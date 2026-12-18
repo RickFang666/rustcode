@@ -5,6 +5,7 @@
 //!
 //! - 独立读取线程解析 `Content-Length` 帧，UI/调用方永远不阻塞在 IO 上；
 //! - `request()` 支持**超时**与**通知旁路**（服务器推送的诊断不会打断等待）；
+//! - 传输可替换：子进程 stdio、socket、内存管道（测试）都走同一套逻辑；
 //! - 崩溃后可重新 `spawn`，由上层 `LanguageServerManager` 做退避重启（M2）。
 //!
 //! ```no_run
@@ -13,9 +14,9 @@
 //! client.initialize(std::path::Path::new(".")).unwrap();
 //! ```
 
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -37,10 +38,13 @@ pub enum LspError {
     Disconnected,
 }
 
-/// 与一个语言服务器进程的连接。
+/// 与一个语言服务器的连接。
+///
+/// 通常通过 [`LspClient::spawn`] 连接子进程；测试或自定义传输
+/// （socket、内存管道）可以用 [`LspClient::from_streams`]。
 pub struct LspClient {
-    child: Child,
-    stdin: ChildStdin,
+    child: Option<Child>,
+    writer: Box<dyn Write + Send>,
     inbox: Receiver<Message>,
     /// 请求过程中收到的通知（诊断、进度等），由调用方按需取走。
     notifications: Vec<Notification>,
@@ -54,7 +58,7 @@ pub struct LspClient {
 impl std::fmt::Debug for LspClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LspClient")
-            .field("pid", &self.child.id())
+            .field("pid", &self.child.as_ref().map(Child::id))
             .field("next_id", &self.next_id)
             .finish_non_exhaustive()
     }
@@ -91,11 +95,22 @@ impl LspClient {
             .take()
             .ok_or_else(|| LspError::Protocol("no stdout pipe".into()))?;
 
+        let mut client = Self::from_streams(stdout, stdin);
+        client.child = Some(child);
+        Ok(client)
+    }
+
+    /// 用自定义读写流创建客户端（测试、socket、内存管道）。
+    pub fn from_streams<R, W>(reader: R, writer: W) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("lsp-reader".into())
             .spawn(move || {
-                let mut reader = BufReader::new(stdout);
+                let mut reader = BufReader::new(reader);
                 // EOF 或帧错误时退出线程，request 会得到 Disconnected
                 while let Ok(msg) = rc_proto::read_message(&mut reader) {
                     if tx.send(msg).is_err() {
@@ -103,17 +118,17 @@ impl LspClient {
                     }
                 }
             })
-            .map_err(|e| LspError::Protocol(format!("failed to spawn reader thread: {e}")))?;
+            .expect("failed to spawn lsp reader thread");
 
-        Ok(Self {
-            child,
-            stdin,
+        Self {
+            child: None,
+            writer: Box::new(writer),
             inbox: rx,
             notifications: Vec::new(),
             next_id: 1,
             server_capabilities: Value::Null,
             request_timeout: Duration::from_secs(10),
-        })
+        }
     }
 
     /// 发送 `initialize` 并返回服务器能力。
@@ -182,7 +197,7 @@ impl LspClient {
     /// 发送通知（不等待回复）。
     pub fn notify(&mut self, method: &str, params: Value) -> Result<(), LspError> {
         let msg = Message::Notification(Notification::new(method, params));
-        rc_proto::write_message(&mut self.stdin, &msg)
+        rc_proto::write_message(&mut self.writer, &msg)
             .map_err(|e| LspError::Protocol(e.to_string()))
     }
 
@@ -194,7 +209,7 @@ impl LspClient {
         self.next_id += 1;
 
         let msg = Message::Request(Request::new(id, method, params));
-        rc_proto::write_message(&mut self.stdin, &msg)
+        rc_proto::write_message(&mut self.writer, &msg)
             .map_err(|e| LspError::Protocol(e.to_string()))?;
 
         let deadline = self.request_timeout;
@@ -238,15 +253,17 @@ impl LspClient {
         Ok(())
     }
 
-    /// 子进程 PID。
+    /// 子进程 PID（自定义传输时为 `None`）。
     pub fn pid(&self) -> Option<u32> {
-        Some(self.child.id())
+        self.child.as_ref().map(Child::id)
     }
 
-    /// 强制结束进程。
+    /// 强制结束进程（自定义传输时无操作）。
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -254,10 +271,12 @@ impl Drop for LspClient {
     fn drop(&mut self) {
         // 优先礼貌关闭，超时则强杀，避免残留进程
         let _ = self.notify("exit", Value::Null);
-        let _ = self.stdin.flush();
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let _ = self.writer.flush();
+        if let Some(child) = self.child.as_mut() {
+            if child.try_wait().ok().flatten().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 }

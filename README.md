@@ -8,7 +8,9 @@
 ## 项目状态
 
 **M0 骨架已完成**：多 crate workspace、文本缓冲（Rope + 事务 + 撤销）、tree-sitter 语法高亮、
-并行工作区搜索、LSP 客户端骨架、扩展宿主骨架、终端 PTY 抽象、视图模型与 ANSI 渲染器。
+缓冲内查找、词边界移动、括号配对、自动缩进、注释切换、行尾保持、
+gitignore 感知的并行工作区搜索、LSP 客户端（含端到端集成测试）、扩展宿主骨架、
+终端 PTY 抽象、视图模型与 ANSI 渲染器。
 
 GUI（GPUI）将在 M1 接入。当前可通过 CLI 验证整条核心链路。
 
@@ -27,6 +29,10 @@ cargo build --release
 
 # 启用 tree-sitter 语法高亮（需要 C 编译器）
 cargo build --release --features rc-syntax/tree-sitter
+
+# Windows GNU 工具链 + MinGW 时，需要先设置（rustc 仍使用自带 rust-lld 链接）：
+#   $env:CC_x86_64_pc_windows_gnu = "D:/rust/mingw64/bin/gcc.exe"
+#   $env:AR_x86_64_pc_windows_gnu = "D:/rust/mingw64/bin/ar.exe"
 ```
 
 ## 快速开始

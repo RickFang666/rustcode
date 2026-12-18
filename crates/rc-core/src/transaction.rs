@@ -1,4 +1,4 @@
-//! 事务（Transaction）：一组原子编辑，支持正向应用与反向撤销。
+﻿//! 事务（Transaction）：一组原子编辑，支持正向应用与反向撤销。
 
 use ropey::Rope;
 
@@ -75,6 +75,12 @@ impl Transaction {
 
     pub fn from_edit(edit: Edit) -> Self {
         Self { edits: vec![edit] }
+    }
+
+    /// 由多条编辑构造事务（自动按起点排序）。
+    pub fn from_edits(mut edits: Vec<Edit>) -> Self {
+        edits.sort_by_key(|e| e.start);
+        Self { edits }
     }
 
     pub fn insert(at: usize, text: impl Into<String>) -> Self {

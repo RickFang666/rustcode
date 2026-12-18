@@ -1,0 +1,329 @@
+//! 编辑辅助逻辑：行尾处理、自动缩进、缓冲内查找、注释切换。
+//!
+//! 这些函数都是「纯逻辑 + 事务」，不依赖 UI，可直接被快捷键与命令复用。
+
+use std::ops::Range;
+
+use crate::buffer::TextBuffer;
+use crate::motion::char_kind;
+use crate::transaction::{Edit, Transaction};
+
+/// 文档的换行风格。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineEnding {
+    /// 无换行（空文档或单行）。
+    None,
+    Lf,
+    Crlf,
+    /// 同时存在 LF 与 CRLF。
+    Mixed,
+}
+
+impl LineEnding {
+    /// 该风格的换行符文本。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LineEnding::Crlf => "\r\n",
+            _ => "\n",
+        }
+    }
+}
+
+/// 检测文本的换行风格。
+pub fn detect_line_ending(text: &str) -> LineEnding {
+    let bytes = text.as_bytes();
+    let mut crlf = false;
+    let mut lf = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            crlf = true;
+            i += 2;
+        } else if bytes[i] == b'\n' {
+            lf = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+
+    match (crlf, lf) {
+        (false, false) => LineEnding::None,
+        (true, false) => LineEnding::Crlf,
+        (false, true) => LineEnding::Lf,
+        (true, true) => LineEnding::Mixed,
+    }
+}
+
+/// 缓冲内查找选项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BufferSearchOptions {
+    pub case_insensitive: bool,
+    pub whole_word: bool,
+    pub max_results: Option<usize>,
+}
+
+impl TextBuffer {
+    /// 当前文档的换行风格。
+    pub fn line_ending(&self) -> LineEnding {
+        let mut has_crlf = false;
+        let mut has_lf = false;
+
+        for (i, chunk) in self.rope().chunks().enumerate() {
+            let bytes = chunk.as_bytes();
+            let mut j = 0usize;
+            while j < bytes.len() {
+                if bytes[j] == b'\r' && bytes.get(j + 1) == Some(&b'\n') {
+                    has_crlf = true;
+                    j += 2;
+                } else if bytes[j] == b'\n' {
+                    has_lf = true;
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            if i > 64 {
+                // 超大文档只扫描前若干块，剩余按已检测到的风格处理
+                break;
+            }
+        }
+
+        match (has_crlf, has_lf) {
+            (false, false) => LineEnding::None,
+            (true, false) => LineEnding::Crlf,
+            (false, true) => LineEnding::Lf,
+            (true, true) => LineEnding::Mixed,
+        }
+    }
+
+    /// 插入新行时应使用的换行符。
+    pub fn newline(&self) -> &'static str {
+        match self.line_ending() {
+            LineEnding::Crlf => "\r\n",
+            _ => "\n",
+        }
+    }
+
+    /// 在 `line` 末尾换行时的缩进字符串（自动缩进）。
+    pub fn indent_for_newline(&self, line: usize, indent_unit: &str) -> String {
+        let text = self.line_text(line);
+        let indent: String = text
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .collect();
+        let trimmed = text.trim_end();
+
+        let extra = if trimmed.ends_with('{') || trimmed.ends_with(':') || trimmed.ends_with("=>") {
+            indent_unit
+        } else {
+            ""
+        };
+
+        format!("{indent}{extra}")
+    }
+
+    /// 查找所有匹配，返回字符区间（按出现顺序）。
+    pub fn find_all(&self, pattern: &str, opts: &BufferSearchOptions) -> Vec<Range<usize>> {
+        if pattern.is_empty() {
+            return Vec::new();
+        }
+
+        let text = self.to_string();
+        let lowered = opts.case_insensitive.then(|| text.to_ascii_lowercase());
+        let needle = if opts.case_insensitive {
+            pattern.to_ascii_lowercase()
+        } else {
+            pattern.to_string()
+        };
+        let hay: &str = lowered.as_deref().unwrap_or(&text);
+
+        let mut out = Vec::new();
+        let mut from = 0usize;
+
+        while let Some(pos) = hay[from..].find(&needle) {
+            let byte_start = from + pos;
+            let byte_end = byte_start + needle.len();
+            from = byte_end.max(byte_start + 1);
+
+            let start = self.rope().byte_to_char(byte_start);
+            let end = self.rope().byte_to_char(byte_end);
+
+            if opts.whole_word && !self.is_word_boundary(start, end) {
+                continue;
+            }
+
+            out.push(start..end);
+            if let Some(max) = opts.max_results {
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+
+        out
+    }
+
+    /// 判断 `[start, end)` 两侧是否都是非单词字符。
+    fn is_word_boundary(&self, start: usize, end: usize) -> bool {
+        let before_ok = start == 0
+            || self
+                .rope()
+                .get_char(start - 1)
+                .map(|c| char_kind(c) != crate::motion::CharKind::Word)
+                .unwrap_or(true);
+        let after_ok = end >= self.len_chars()
+            || self
+                .rope()
+                .get_char(end)
+                .map(|c| char_kind(c) != crate::motion::CharKind::Word)
+                .unwrap_or(true);
+        before_ok && after_ok
+    }
+
+    /// 切换行注释：已全部注释则取消，否则添加。
+    ///
+    /// 返回单个事务，可整体撤销。
+    pub fn toggle_line_comments(&mut self, range: Range<usize>, prefix: &str) -> Transaction {
+        let len = self.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+
+        let first = self.char_to_line(start);
+        let last = self.char_to_line(end);
+
+        let mut all_commented = true;
+        let mut has_content = false;
+        for line in first..=last {
+            let line_text = self.line_text(line);
+            let trimmed = line_text.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            has_content = true;
+            if !trimmed.starts_with(prefix) {
+                all_commented = false;
+                break;
+            }
+        }
+
+        let mut edits = Vec::new();
+        for line in first..=last {
+            let text = self.line_text(line);
+            let indent = text.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
+            let at = self.line_to_char(line) + indent;
+            let prefix_len = prefix.chars().count();
+
+            if all_commented && has_content {
+                let mut remove_end = (at + prefix_len).min(len);
+                if self.text_range(remove_end..(remove_end + 1).min(len)) == " " {
+                    remove_end += 1;
+                }
+                if self.text_range(at..remove_end).starts_with(prefix) {
+                    let old = self.text_range(at..remove_end);
+                    edits.push(Edit::delete(at, remove_end, old));
+                }
+            } else if !text.trim().is_empty() {
+                edits.push(Edit::insert(at, format!("{prefix} ")));
+            }
+        }
+
+        let tx = Transaction::from_edits(edits);
+        self.apply(&tx);
+        tx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_line_endings() {
+        assert_eq!(detect_line_ending("a\nb"), LineEnding::Lf);
+        assert_eq!(detect_line_ending("a\r\nb"), LineEnding::Crlf);
+        assert_eq!(detect_line_ending("a\r\nb\nc"), LineEnding::Mixed);
+        assert_eq!(detect_line_ending("abc"), LineEnding::None);
+    }
+
+    #[test]
+    fn newline_matches_document_style() {
+        assert_eq!(TextBuffer::from_str("a\r\nb").newline(), "\r\n");
+        assert_eq!(TextBuffer::from_str("a\nb").newline(), "\n");
+        assert_eq!(TextBuffer::from_str("abc").newline(), "\n");
+    }
+
+    #[test]
+    fn indent_inherits_and_grows_after_brace() {
+        let buf = TextBuffer::from_str("fn main() {\n    let x = 1;\n}\n");
+        assert_eq!(buf.indent_for_newline(0, "    "), "    ");
+        assert_eq!(buf.indent_for_newline(1, "    "), "    ");
+    }
+
+    #[test]
+    fn find_all_returns_char_ranges() {
+        let buf = TextBuffer::from_str("let x = 1; let y = 2;");
+        let hits = buf.find_all("let", &BufferSearchOptions::default());
+        assert_eq!(hits.len(), 2);
+        assert_eq!(buf.text_range(hits[0].clone()), "let");
+
+        let ci = buf.find_all(
+            "LET",
+            &BufferSearchOptions {
+                case_insensitive: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(ci.len(), 2);
+
+        let ww = buf.find_all(
+            "le",
+            &BufferSearchOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+        );
+        assert!(ww.is_empty());
+    }
+
+    #[test]
+    fn find_all_respects_max_results() {
+        let buf = TextBuffer::from_str("aaaa");
+        let hits = buf.find_all(
+            "a",
+            &BufferSearchOptions {
+                max_results: Some(2),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 2);
+    }
+
+    #[test]
+    fn toggles_comments_on_and_off() {
+        let mut buf = TextBuffer::from_str("fn main() {\n    let x = 1;\n}\n");
+
+        let tx = buf.toggle_line_comments(0..buf.len_chars(), "//");
+        assert_eq!(buf.line_text(0), "// fn main() {");
+        assert_eq!(buf.line_text(1), "    // let x = 1;");
+
+        buf.revert(&tx);
+        assert_eq!(buf.line_text(0), "fn main() {");
+
+        let tx2 = buf.toggle_line_comments(0..buf.len_chars(), "//");
+        let tx3 = buf.toggle_line_comments(0..buf.len_chars(), "//");
+        assert_eq!(buf.line_text(0), "fn main() {");
+        assert!(tx2.edits.len() >= 3);
+        assert!(!tx3.edits.is_empty());
+    }
+
+    #[test]
+    fn comment_toggle_skips_empty_lines() {
+        let mut buf = TextBuffer::from_str("a\n\nb\n");
+        buf.toggle_line_comments(0..buf.len_chars(), "#");
+        assert_eq!(buf.line_text(0), "# a");
+        assert_eq!(buf.line_text(1), "");
+        assert_eq!(buf.line_text(2), "# b");
+    }
+}

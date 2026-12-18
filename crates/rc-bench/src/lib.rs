@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use rc_core::{History, Merge, TextBuffer};
 use rc_search::{search, SearchOptions};
-use rc_syntax::{PlainEngine, SyntaxEngine};
+#[cfg(not(feature = "tree-sitter"))]
+use rc_syntax::PlainEngine;
+use rc_syntax::SyntaxEngine;
 
 /// 一次基准的结果。
 #[derive(Debug, Clone)]

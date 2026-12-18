@@ -1,4 +1,4 @@
-﻿//! 编辑器核心数据结构：文本缓冲、事务、撤销历史、多光标选择。
+//! 编辑器核心数据结构：文本缓冲、事务、撤销历史、多光标选择。
 //!
 //! 设计要点：
 //! - 文本以 [`ropey::Rope`] 存储，所有编辑都经由 [`Transaction`]，可正向应用也可反向撤销。
@@ -6,13 +6,19 @@
 //! - 位置统一用字符偏移（`usize`），行列用 [`Point`] 表示，二者可在 O(log n) 内互转。
 
 pub mod buffer;
+pub mod edit;
 pub mod history;
+pub mod motion;
 pub mod point;
 pub mod selection;
 pub mod transaction;
 
 pub use buffer::{BufferSnapshot, TextBuffer};
+pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
 pub use history::{History, Merge};
+pub use motion::{
+    char_kind, matching_bracket, next_word_boundary, prev_word_boundary, word_range, CharKind,
+};
 pub use point::Point;
 pub use selection::{Selection, Selections};
 pub use transaction::{Edit, Transaction};

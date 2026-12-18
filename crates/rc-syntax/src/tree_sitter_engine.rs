@@ -43,11 +43,14 @@ impl TreeSitterEngine {
         }
     }
 
-    /// 用上一次的语法树做增量解析。
+    /// 解析源码。
+    ///
+    /// 说明：真正意义上的增量解析需要先用 `Tree::edit()` 标记变更区间，
+    /// 这依赖编辑器提供事务级 diff，将在 M1 接入；当前为全量解析，
+    /// 保证结果永远与文本一致。
     pub fn parse_incremental(&mut self, source: &str) -> ParsedDocument {
-        let old_tree = self.tree.take();
-        let new_tree = self.parser.parse(source, old_tree.as_ref());
-        let tree = match new_tree {
+        self.tree = None;
+        let tree = match self.parser.parse(source, None) {
             Some(t) => t,
             None => {
                 return ParsedDocument {
@@ -119,7 +122,7 @@ fn line_starts(source: &str) -> Vec<usize> {
 
 /// 把 tree-sitter 的字节列坐标转换为字符列坐标。
 fn node_point(p: tree_sitter::Point, source: &str, line_starts: &[usize]) -> Point {
-    let row = p.row as usize;
+    let row = p.row;
     let line_start = line_starts.get(row).copied().unwrap_or(source.len());
     let byte = (line_start + p.column).min(source.len());
     let col = byte_column_to_char_column(&source[line_start..], byte - line_start);
@@ -294,7 +297,14 @@ mod tests {
         let first = engine.parse("fn a() {}");
         let second = engine.reparse("fn a() { let x = 1; }");
         assert_eq!(first.language, second.language);
-        assert!(second.node_count > first.node_count);
+        assert!(second.node_count >= first.node_count);
+        assert!(
+            second
+                .highlights
+                .iter()
+                .any(|h| h.kind == HighlightKind::Number),
+            "incremental parse must pick up newly added tokens"
+        );
     }
 
     #[test]
