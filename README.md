@@ -18,7 +18,7 @@ GUI（GPUI）将在 M1 接入。当前可通过 CLI 验证整条核心链路。
 
 - Rust stable（本仓库带 `rust-toolchain.toml`）
 - **默认特性不需要 C 编译器**，任何平台都能直接构建
-- 若启用 tree-sitter（推荐），需要本机有 C 编译器：
+- GUI（M1，GPUI）在 Windows 上需要 **MSVC 工具链**（Visual Studio Build Tools + Windows SDK）；GNU 工具链只能构建当前的纯 Rust 部分。\n- 若启用 tree-sitter（推荐），需要本机有 C 编译器：
   - Windows：MSVC Build Tools 或 MinGW-w64（`gcc` 在 PATH 中）
   - macOS：Xcode Command Line Tools
   - Linux：`gcc` / `clang`
