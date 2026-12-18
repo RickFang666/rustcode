@@ -1,0 +1,8 @@
+﻿# 统一使用 LF，避免 Windows 上 CRLF 与 rustfmt 冲突
+* text=auto eol=lf
+
+*.rs   text eol=lf
+*.md   text eol=lf
+*.toml text eol=lf
+*.yml  text eol=lf
+*.lock text eol=lf
