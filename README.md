@@ -50,6 +50,9 @@ cargo run -p rc-app -- search "TextBuffer" crates/
 
 # 微基准（编辑 / 语法 / 搜索）
 cargo run -p rc-app -- bench
+
+# 核心编辑能力演示（编辑/撤销/注释切换/查找/括号配对）
+cargo run -p rc-app -- demo
 ```
 
 ## 架构一览

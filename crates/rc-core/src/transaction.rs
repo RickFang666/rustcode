@@ -114,20 +114,27 @@ impl Transaction {
         self.edits.iter().map(Edit::delta).sum()
     }
 
-    /// 生成逆事务：按逆序撤销每个编辑。
+    /// 生成逆事务。
+    ///
+    /// 关键点：逆编辑的坐标必须落在**事务应用之后**的坐标系里。
+    /// 因此遍历（升序）时要累加前面编辑带来的长度偏移，
+    /// 否则多编辑事务（如多行注释切换）撤销时会错位。
     pub fn invert(&self) -> Transaction {
-        let mut edits: Vec<Edit> = self
-            .edits
-            .iter()
-            .rev()
-            .map(|e| Edit {
-                start: e.start,
-                end: e.start + e.new_text.chars().count(),
+        let mut shift = 0isize;
+        let mut edits = Vec::with_capacity(self.edits.len());
+
+        for e in &self.edits {
+            let new_start = (e.start as isize + shift).max(0) as usize;
+            let new_len = e.new_text.chars().count();
+            edits.push(Edit {
+                start: new_start,
+                end: new_start + new_len,
                 old_text: e.new_text.clone(),
                 new_text: e.old_text.clone(),
-            })
-            .collect();
-        edits.sort_by_key(|e| e.start);
+            });
+            shift += e.delta();
+        }
+
         Transaction { edits }
     }
 
@@ -189,6 +196,20 @@ mod tests {
         assert_eq!(rope.to_string(), "hello rust");
         tx.invert().apply_to(&mut rope);
         assert_eq!(rope.to_string(), "hello world");
+    }
+
+    #[test]
+    fn multi_edit_inverse_uses_shifted_coordinates() {
+        let mut rope = Rope::from_str("ab\ncd\nef");
+        let mut tx = Transaction::new();
+        tx.push(Edit::insert(0, "1"));
+        tx.push(Edit::insert(3, "2"));
+        tx.push(Edit::insert(6, "3"));
+        tx.apply_to(&mut rope);
+        assert_eq!(rope.to_string(), "1ab\n2cd\n3ef");
+
+        tx.invert().apply_to(&mut rope);
+        assert_eq!(rope.to_string(), "ab\ncd\nef");
     }
 
     #[test]

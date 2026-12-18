@@ -22,6 +22,7 @@ COMMANDS:
     search <pattern> [path] 在目录中递归搜索（尊重 .gitignore）
     bench                   运行内置微基准（编辑 / 语法 / 搜索）
     info                    打印设置、快捷键与扩展目录信息
+    demo                    演示编辑/撤销/注释切换/查找等核心能力
     help                    显示本帮助
     version                 显示版本号
 
@@ -97,6 +98,7 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
         },
         "bench" => cmd_bench(),
         "info" => cmd_info(),
+        "demo" => cmd_demo(),
         other => {
             eprintln!("error: unknown command `{other}`\n\n{USAGE}");
             2
@@ -258,6 +260,63 @@ fn cmd_search(pattern: &str, root: &Path, opts: &Options) -> i32 {
             2
         }
     }
+}
+
+fn cmd_demo() -> i32 {
+    use rc_core::{matching_bracket, word_range, BufferSearchOptions, History, Merge, TextBuffer};
+
+    let mut buf = TextBuffer::from_str("fn main() {\n    let x = 1;\n}\n");
+    let mut history = History::new();
+
+    println!("=== 1. 编辑 + 撤销 ===");
+    let hits = buf.find_all("let x", &BufferSearchOptions::default());
+    let range = hits[0].clone();
+    let tx = buf.replace_range(range, "let y");
+    history.push(tx, Merge::None);
+    println!("{}", buf);
+    history.undo(&mut buf);
+    println!("--- 撤销后 ---");
+    println!("{}", buf);
+
+    println!("=== 2. 注释切换（单事务，可整体撤销） ===");
+    let tx = buf.toggle_line_comments(0..buf.len_chars(), "//");
+    println!("{}", buf);
+    buf.revert(&tx);
+    println!("--- 撤销后 ---");
+    println!("{}", buf);
+
+    println!("=== 3. 词边界与括号配对 ===");
+    let rope = buf.rope();
+    let word = word_range(rope, 5);
+    println!(
+        "offset 5 的词区间: {}..{} -> {:?}",
+        word.start,
+        word.end,
+        buf.text_range(word.clone())
+    );
+    let open = buf.to_string().find('{').unwrap();
+    match matching_bracket(rope, open) {
+        Some(close) => println!("'{{' at {open} 与 '}}' at {close} 配对"),
+        None => println!("未找到配对括号"),
+    }
+
+    println!("=== 4. 缓冲内查找 ===");
+    for hit in buf.find_all("let", &BufferSearchOptions::default()) {
+        println!(
+            "  命中 {}..{}: {}",
+            hit.start,
+            hit.end,
+            buf.text_range(hit.clone())
+        );
+    }
+
+    println!("=== 5. 行尾风格 ===");
+    println!(
+        "当前文档: {:?}，插入新行使用 {:?}",
+        buf.line_ending(),
+        buf.newline()
+    );
+    0
 }
 
 fn cmd_info() -> i32 {

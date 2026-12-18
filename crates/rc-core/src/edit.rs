@@ -1,4 +1,4 @@
-//! 编辑辅助逻辑：行尾处理、自动缩进、缓冲内查找、注释切换。
+﻿//! 编辑辅助逻辑：行尾处理、自动缩进、缓冲内查找、注释切换。
 //!
 //! 这些函数都是「纯逻辑 + 事务」，不依赖 UI，可直接被快捷键与命令复用。
 
@@ -316,6 +316,15 @@ mod tests {
         assert_eq!(buf.line_text(0), "fn main() {");
         assert!(tx2.edits.len() >= 3);
         assert!(!tx3.edits.is_empty());
+    }
+
+    #[test]
+    fn comment_toggle_revert_restores_exact_text() {
+        let original = "fn main() {\n    let x = 1;\n}\n";
+        let mut buf = TextBuffer::from_str(original);
+        let tx = buf.toggle_line_comments(0..buf.len_chars(), "//");
+        buf.revert(&tx);
+        assert_eq!(buf.to_string(), original);
     }
 
     #[test]
