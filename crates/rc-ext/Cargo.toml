@@ -1,0 +1,16 @@
+﻿[package]
+name = "rc-ext"
+description = "Extension manifest, command registry and WASM host skeleton."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = []
+# M2 启用：wasmtime 沙箱执行 WASM 扩展
+wasm = []

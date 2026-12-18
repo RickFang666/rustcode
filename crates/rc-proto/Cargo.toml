@@ -1,0 +1,10 @@
+﻿[package]
+name = "rc-proto"
+description = "IPC message definitions and framing for RustCode processes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

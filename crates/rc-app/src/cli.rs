@@ -1,0 +1,370 @@
+//! 命令行解析与分发。
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use rc_core::TextBuffer;
+use rc_search::{search, SearchOptions};
+use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
+use rc_ui::EditorView;
+use rc_workspace::{Keymap, Settings};
+
+const USAGE: &str = "\
+RustCode — a VSCode-like editor written in Rust
+
+USAGE:
+    rustcode <COMMAND> [OPTIONS]
+
+COMMANDS:
+    cat <file>              语法高亮输出到终端（带行号与光标行标记）
+    check <file>            解析文件并打印统计信息
+    search <pattern> [path] 在目录中递归搜索（尊重 .gitignore）
+    bench                   运行内置微基准（编辑 / 语法 / 搜索）
+    info                    打印设置、快捷键与扩展目录信息
+    help                    显示本帮助
+    version                 显示版本号
+
+OPTIONS:
+    --no-color              关闭 ANSI 颜色
+    --ignore-case, -i       搜索时忽略大小写
+    --word, -w              全词匹配
+    --max <n>               限制搜索结果条数
+";
+
+/// 解析并执行命令，返回进程退出码。
+pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
+    let args: Vec<String> = args.collect();
+    let mut opts = Options::default();
+
+    let mut positional: Vec<String> = Vec::new();
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--no-color" => opts.color = false,
+            "-i" | "--ignore-case" => opts.ignore_case = true,
+            "-w" | "--word" => opts.whole_word = true,
+            "--max" => {
+                if let Some(v) = iter.next() {
+                    opts.max_results = v.parse().ok();
+                }
+            }
+            "-h" | "--help" | "help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            "-V" | "--version" | "version" => {
+                println!("rustcode {}", env!("CARGO_PKG_VERSION"));
+                return 0;
+            }
+            _ => positional.push(arg),
+        }
+    }
+
+    if std::env::var_os("NO_COLOR").is_some() {
+        opts.color = false;
+    }
+
+    let Some(command) = positional.first().cloned() else {
+        print!("{USAGE}");
+        return 2;
+    };
+
+    match command.as_str() {
+        "cat" => match positional.get(1) {
+            Some(file) => cmd_cat(Path::new(file), &opts),
+            None => {
+                eprintln!("error: `cat` requires a file path");
+                2
+            }
+        },
+        "check" => match positional.get(1) {
+            Some(file) => cmd_check(Path::new(file), &opts),
+            None => {
+                eprintln!("error: `check` requires a file path");
+                2
+            }
+        },
+        "search" => match positional.get(1) {
+            Some(pattern) => {
+                let path = positional.get(2).cloned().unwrap_or_else(|| ".".into());
+                cmd_search(pattern, Path::new(&path), &opts)
+            }
+            None => {
+                eprintln!("error: `search` requires a pattern");
+                2
+            }
+        },
+        "bench" => cmd_bench(),
+        "info" => cmd_info(),
+        other => {
+            eprintln!("error: unknown command `{other}`\n\n{USAGE}");
+            2
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Options {
+    color: bool,
+    ignore_case: bool,
+    whole_word: bool,
+    max_results: Option<usize>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            color: true,
+            ignore_case: false,
+            whole_word: false,
+            max_results: None,
+        }
+    }
+}
+
+fn cmd_cat(path: &Path, opts: &Options) -> i32 {
+    let buffer = match TextBuffer::load(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", path.display());
+            return 1;
+        }
+    };
+
+    let started = Instant::now();
+    let text = buffer.to_string();
+    let language = language_for_path(path).unwrap_or("plain");
+    let mut engine: Box<dyn SyntaxEngine> =
+        engine_for(language).unwrap_or_else(|| Box::new(PlainEngine::new(language, &[])));
+    let parsed = engine.parse(&text);
+    let elapsed = started.elapsed();
+
+    let mut view = EditorView::new(buffer.snapshot(), parsed);
+    view.set_show_line_numbers(true);
+    let stats = view.document_stats();
+    let out = view.render_ansi();
+
+    let mut stdout = std::io::stdout();
+    let _ = writeln!(stdout, "{}", paint(&out, opts.color));
+    let _ = writeln!(
+        stdout,
+        "{}",
+        paint(
+            &format!(
+                "\n{} {}  ·  {} lines  ·  {} chars  ·  {} nodes  ·  {} errors  ·  parse {:?}",
+                language,
+                path.display(),
+                buffer.len_lines(),
+                buffer.len_chars(),
+                stats.0,
+                stats.1,
+                elapsed
+            ),
+            opts.color
+        )
+    );
+    let _ = writeln!(stdout, "(GUI 将在 M1 通过 GPUI 接入，当前为 headless 渲染)");
+    0
+}
+
+fn cmd_check(path: &Path, opts: &Options) -> i32 {
+    let buffer = match TextBuffer::load(path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {e}", path.display());
+            return 1;
+        }
+    };
+
+    let text = buffer.to_string();
+    let language = language_for_path(path).unwrap_or("plain");
+    let mut engine: Box<dyn SyntaxEngine> =
+        engine_for(language).unwrap_or_else(|| Box::new(PlainEngine::new(language, &[])));
+
+    let started = Instant::now();
+    let parsed = engine.parse(&text);
+    let elapsed = started.elapsed();
+
+    let (nodes, errors) = (parsed.node_count, parsed.error_count);
+    println!(
+        "{}",
+        paint(&format!("file:    {}", path.display()), opts.color)
+    );
+    println!("{}", paint(&format!("language: {language}"), opts.color));
+    println!(
+        "{}",
+        paint(
+            &format!(
+                "size:    {} chars / {} lines",
+                buffer.len_chars(),
+                buffer.len_lines()
+            ),
+            opts.color
+        )
+    );
+    println!(
+        "{}",
+        paint(&format!("root:    {}", parsed.root_kind), opts.color)
+    );
+    println!("{}", paint(&format!("nodes:   {nodes}"), opts.color));
+    println!(
+        "{}",
+        paint(
+            &format!("highlights: {}", parsed.highlights.len()),
+            opts.color
+        )
+    );
+    println!("{}", paint(&format!("errors:  {errors}"), opts.color));
+    println!("{}", paint(&format!("parse:   {elapsed:?}"), opts.color));
+
+    if errors > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn cmd_search(pattern: &str, root: &Path, opts: &Options) -> i32 {
+    let search_opts = SearchOptions {
+        case_insensitive: opts.ignore_case,
+        whole_word: opts.whole_word,
+        max_results: opts.max_results,
+        ..Default::default()
+    };
+
+    let started = Instant::now();
+    match search(root, pattern, &search_opts) {
+        Ok(hits) => {
+            let elapsed = started.elapsed();
+            for hit in &hits {
+                println!(
+                    "{}:{}:{}: {}",
+                    hit.path.display(),
+                    hit.line,
+                    hit.column,
+                    hit.text.trim()
+                );
+            }
+            eprintln!("{} matches in {:?}", hits.len(), elapsed);
+            if hits.is_empty() {
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            2
+        }
+    }
+}
+
+fn cmd_info() -> i32 {
+    let settings = Settings::default_settings();
+    println!("settings");
+    println!("  font size      {:?}", settings.editor.font_size);
+    println!("  tab size       {:?}", settings.editor.tab_size);
+    println!("  theme          {:?}", settings.workbench.color_theme);
+    println!("  minimap        {:?}", settings.editor.minimap_enabled);
+
+    let keymap = Keymap::default_keymap();
+    println!("keybindings");
+    for binding in keymap.bindings.iter().take(6) {
+        let when = binding.when_expr.as_deref().unwrap_or("-");
+        println!(
+            "  {:<16} {}   [when: {}]",
+            binding.key, binding.command, when
+        );
+    }
+    println!("  ... {} bindings in total", keymap.bindings.len());
+
+    let ext_dir = std::env::var("RUSTCODE_EXTENSIONS").unwrap_or_else(|_| "extensions".into());
+    let mut host = rc_ext::ExtensionHost::new();
+    let loaded = match std::fs::read_dir(&ext_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .fold(0, |acc, entry| {
+                if host
+                    .load_dir(&entry.path(), env!("CARGO_PKG_VERSION"))
+                    .is_ok()
+                {
+                    acc + 1
+                } else {
+                    acc
+                }
+            }),
+        Err(_) => 0,
+    };
+    println!("extensions");
+    println!("  directory      {ext_dir} ({loaded} loaded)");
+
+    0
+}
+
+fn cmd_bench() -> i32 {
+    println!("RustCode micro benchmarks\n");
+    let workspace = workspace_root();
+    for result in rc_bench::run_all(&workspace) {
+        println!("{}", result.report());
+    }
+    0
+}
+
+/// 定位仓库根目录（用于搜索基准），找不到时退回当前目录。
+fn workspace_root() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 关闭颜色时剥离 ANSI 转义序列。
+fn paint(text: &str, enabled: bool) -> String {
+    if enabled {
+        text.to_string()
+    } else {
+        strip_ansi(text)
+    }
+}
+
+/// 删除 ANSI CSI 序列。
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // 跳过 `[` 后直到遇到字母结束符
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_ansi() {
+        assert_eq!(strip_ansi("\x1b[38;2;1;2;3mhi\x1b[0m"), "hi");
+        assert_eq!(strip_ansi("plain"), "plain");
+    }
+
+    #[test]
+    fn usage_is_shown_without_args() {
+        let code = run(std::iter::empty());
+        assert_eq!(code, 2);
+    }
+}

@@ -1,0 +1,190 @@
+//! 用户设置（兼容 VSCode `settings.json` 的 JSONC 格式）。
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::jsonc;
+
+/// 编辑器设置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EditorSettings {
+    pub font_family: Option<String>,
+    pub font_size: Option<f32>,
+    pub tab_size: Option<u32>,
+    pub insert_spaces: Option<bool>,
+    pub render_whitespace: Option<String>,
+    pub word_wrap: Option<String>,
+    pub minimap_enabled: Option<bool>,
+    pub line_height: Option<f32>,
+    pub format_on_save: Option<bool>,
+    pub auto_indent: Option<String>,
+}
+
+/// 工作台设置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkbenchSettings {
+    pub color_theme: Option<String>,
+    pub icon_theme: Option<String>,
+    pub startup_editor: Option<String>,
+    pub enable_experiments: Option<bool>,
+}
+
+/// 全部设置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub editor: EditorSettings,
+    pub workbench: WorkbenchSettings,
+    /// 无法识别的键，保留下来避免保存时丢失。
+    #[serde(flatten)]
+    pub extra: Value,
+}
+
+impl Settings {
+    /// 内置默认值。
+    pub fn default_settings() -> Self {
+        Self {
+            editor: EditorSettings {
+                font_family: Some("Cascadia Code, Consolas, monospace".into()),
+                font_size: Some(14.0),
+                tab_size: Some(4),
+                insert_spaces: Some(true),
+                render_whitespace: Some("selection".into()),
+                word_wrap: Some("off".into()),
+                minimap_enabled: Some(true),
+                line_height: Some(1.5),
+                format_on_save: Some(false),
+                auto_indent: Some("advanced".into()),
+            },
+            workbench: WorkbenchSettings {
+                color_theme: Some("RustCode Dark".into()),
+                icon_theme: Some("default".into()),
+                startup_editor: Some("welcome".into()),
+                enable_experiments: Some(false),
+            },
+            extra: Value::Null,
+        }
+    }
+
+    /// 从 JSONC 文本解析。
+    pub fn from_jsonc(input: &str) -> Result<Self, serde_json::Error> {
+        let value = jsonc::parse(input)?;
+        // `extra` 用 flatten，直接反序列化会把所有键都塞进去，这里手动剥离已知段落。
+        let mut settings: Settings = serde_json::from_value(value.clone())?;
+        if let Value::Object(map) = &mut settings.extra {
+            map.remove("editor");
+            map.remove("workbench");
+        }
+        Ok(settings)
+    }
+
+    /// 从文件加载；文件不存在时返回默认值。
+    pub fn load(path: &Path) -> Result<Self, SettingsError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default_settings())
+            }
+            Err(e) => return Err(SettingsError::Io(e)),
+        };
+        Self::from_jsonc(&text).map_err(SettingsError::Json)
+    }
+
+    /// 用 `overrides` 覆盖自身（`None` 不覆盖）。
+    pub fn merge(&mut self, overrides: &Self) {
+        macro_rules! merge_field {
+            ($target:expr, $value:expr) => {
+                if $value.is_some() {
+                    $target = $value.clone();
+                }
+            };
+        }
+        merge_field!(self.editor.font_family, overrides.editor.font_family);
+        merge_field!(self.editor.font_size, overrides.editor.font_size);
+        merge_field!(self.editor.tab_size, overrides.editor.tab_size);
+        merge_field!(self.editor.insert_spaces, overrides.editor.insert_spaces);
+        merge_field!(
+            self.editor.render_whitespace,
+            overrides.editor.render_whitespace
+        );
+        merge_field!(self.editor.word_wrap, overrides.editor.word_wrap);
+        merge_field!(
+            self.editor.minimap_enabled,
+            overrides.editor.minimap_enabled
+        );
+        merge_field!(self.editor.line_height, overrides.editor.line_height);
+        merge_field!(self.editor.format_on_save, overrides.editor.format_on_save);
+        merge_field!(self.editor.auto_indent, overrides.editor.auto_indent);
+        merge_field!(self.workbench.color_theme, overrides.workbench.color_theme);
+        merge_field!(self.workbench.icon_theme, overrides.workbench.icon_theme);
+        merge_field!(
+            self.workbench.startup_editor,
+            overrides.workbench.startup_editor
+        );
+        merge_field!(
+            self.workbench.enable_experiments,
+            overrides.workbench.enable_experiments
+        );
+
+        if let (Value::Object(base), Value::Object(add)) = (&mut self.extra, &overrides.extra) {
+            for (k, v) in add {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    /// 序列化为格式化的 JSON。
+    pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// 设置加载错误。
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("failed to read settings: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("failed to parse settings: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_user_settings() {
+        let settings = Settings::from_jsonc(
+            r#"{
+            "editor": { "fontSize": 16, "tabSize": 2 },
+            "workbench": { "colorTheme": "Light" },
+            "unknown.key": true
+        }"#,
+        )
+        .unwrap();
+
+        assert_eq!(settings.editor.font_size, Some(16.0));
+        assert_eq!(settings.editor.tab_size, Some(2));
+        assert_eq!(settings.workbench.color_theme.as_deref(), Some("Light"));
+        assert_eq!(settings.extra["unknown.key"], Value::Bool(true));
+    }
+
+    #[test]
+    fn merge_overrides_only_present_fields() {
+        let mut base = Settings::default_settings();
+        let overrides = Settings::from_jsonc(r#"{"editor": {"fontSize": 20}}"#).unwrap();
+        base.merge(&overrides);
+        assert_eq!(base.editor.font_size, Some(20.0));
+        assert_eq!(base.editor.tab_size, Some(4), "unset fields keep defaults");
+    }
+
+    #[test]
+    fn missing_file_falls_back_to_defaults() {
+        let settings = Settings::load(Path::new("definitely/not/here/settings.json")).unwrap();
+        assert_eq!(settings.editor.font_size, Some(14.0));
+    }
+}

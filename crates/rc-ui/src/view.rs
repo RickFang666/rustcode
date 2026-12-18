@@ -1,0 +1,322 @@
+//! 编辑器视图模型：把「缓冲 + 高亮 + 主题 + 光标」变成带样式的行。
+//!
+//! 这里不依赖任何窗口系统，因此可以被 CLI、测试、GPUI 后端共用。
+
+use std::ops::Range;
+
+use rc_core::{BufferSnapshot, Point, Selections};
+use rc_syntax::{HighlightKind, ParsedDocument};
+
+use crate::ansi;
+use crate::style::StyledSpan;
+use crate::theme::Theme;
+
+/// 一行渲染结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    /// 行号（从 1 开始）。
+    pub number: usize,
+    /// 该行的样式片段（按顺序拼接即整行文本）。
+    pub spans: Vec<StyledSpan>,
+    /// 是否为光标所在行。
+    pub is_cursor_line: bool,
+}
+
+impl Line {
+    /// 该行的纯文本。
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
+/// 编辑器视图。
+#[derive(Debug, Clone)]
+pub struct EditorView {
+    snapshot: BufferSnapshot,
+    document: ParsedDocument,
+    theme: Theme,
+    first_line: usize,
+    visible_lines: usize,
+    cursor: Point,
+    selections: Selections,
+    show_line_numbers: bool,
+}
+
+impl EditorView {
+    /// 用缓冲快照与解析结果创建视图。
+    pub fn new(snapshot: BufferSnapshot, document: ParsedDocument) -> Self {
+        let line_count = snapshot.len_lines().max(1);
+        Self {
+            snapshot,
+            document,
+            theme: Theme::dark_default(),
+            first_line: 0,
+            visible_lines: line_count.min(100),
+            cursor: Point::ZERO,
+            selections: Selections::caret(0),
+            show_line_numbers: true,
+        }
+    }
+
+    /// 替换文档内容（编辑后调用，重新解析的高亮结果随之更新）。
+    pub fn set_document(&mut self, snapshot: BufferSnapshot, document: ParsedDocument) {
+        self.snapshot = snapshot;
+        self.document = document;
+        self.clamp_viewport();
+    }
+
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.theme = theme;
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn set_show_line_numbers(&mut self, show: bool) {
+        self.show_line_numbers = show;
+    }
+
+    /// 总行数（空文档视为 1 行）。
+    pub fn line_count(&self) -> usize {
+        self.snapshot.len_lines().max(1)
+    }
+
+    /// 可见行范围 `[first, last)`。
+    pub fn visible_range(&self) -> Range<usize> {
+        self.first_line..(self.first_line + self.visible_lines.max(1)).min(self.line_count())
+    }
+
+    /// 滚动到指定行（作为视口顶部）。
+    pub fn scroll_to(&mut self, line: usize) {
+        let max_start = self.line_count().saturating_sub(1);
+        self.first_line = line.min(max_start);
+    }
+
+    pub fn first_line(&self) -> usize {
+        self.first_line
+    }
+
+    pub fn set_visible_lines(&mut self, count: usize) {
+        self.visible_lines = count.max(1);
+        self.clamp_viewport();
+    }
+
+    pub fn cursor(&self) -> Point {
+        self.cursor
+    }
+
+    /// 移动光标；必要时滚动使其可见。
+    pub fn set_cursor(&mut self, cursor: Point) {
+        self.cursor = cursor;
+        let line = cursor.line as usize;
+        if line < self.first_line {
+            self.first_line = line;
+        } else if line >= self.first_line + self.visible_lines {
+            self.first_line = line + 1 - self.visible_lines;
+        }
+        self.clamp_viewport();
+    }
+
+    pub fn selections(&self) -> &Selections {
+        &self.selections
+    }
+
+    pub fn set_selections(&mut self, selections: Selections) {
+        self.selections = selections;
+    }
+
+    /// 渲染可见行。
+    pub fn render(&self) -> Vec<Line> {
+        let range = self.visible_range();
+        if self.snapshot.is_empty() {
+            return vec![Line {
+                number: 1,
+                spans: vec![],
+                is_cursor_line: true,
+            }];
+        }
+        range.map(|line| self.render_line(line)).collect()
+    }
+
+    /// 渲染单行（含语法高亮）。
+    pub fn render_line(&self, line: usize) -> Line {
+        let text = self.snapshot.line_text(line);
+        let total = text.chars().count();
+        let line_no = line as u32;
+
+        // 1) 收集与该行相交的高亮区间（裁剪到行内）
+        let mut intervals: Vec<(usize, usize, HighlightKind)> = Vec::new();
+        for h in &self.document.highlights {
+            if h.end.line < line_no || h.start.line > line_no {
+                continue;
+            }
+            let start = if h.start.line == line_no {
+                (h.start.column as usize).min(total)
+            } else {
+                0
+            };
+            let end = if h.end.line == line_no {
+                (h.end.column as usize).min(total)
+            } else {
+                total
+            };
+            if end > start {
+                intervals.push((start, end, h.kind));
+            }
+        }
+        intervals.sort_by_key(|i| (i.0, i.1));
+
+        // 2) 按区间切分文本，填充默认样式
+        let default_style = self.theme.default_style();
+        let mut spans = Vec::new();
+        let mut col = 0usize;
+        for (start, end, kind) in intervals {
+            if start > col {
+                spans.push(StyledSpan::new(
+                    take_chars(&text, col, start),
+                    default_style,
+                ));
+            }
+            let s = start.max(col);
+            if end > s {
+                spans.push(StyledSpan::new(
+                    take_chars(&text, s, end),
+                    self.theme.style(kind),
+                ));
+                col = end;
+            }
+        }
+        if col < total {
+            spans.push(StyledSpan::new(
+                take_chars(&text, col, total),
+                default_style,
+            ));
+        }
+
+        Line {
+            number: line + 1,
+            spans,
+            is_cursor_line: line_no == self.cursor.line,
+        }
+    }
+
+    /// 语法统计（节点数, 错误数）。
+    pub fn document_stats(&self) -> (usize, usize) {
+        (self.document.node_count, self.document.error_count)
+    }
+
+    /// 渲染为 ANSI 彩色文本（终端 / 日志用）。
+    pub fn render_ansi(&self) -> String {
+        ansi::render_lines(&self.render(), &self.theme, self.show_line_numbers)
+    }
+
+    fn clamp_viewport(&mut self) {
+        let max_start = self.line_count().saturating_sub(1);
+        if self.first_line > max_start {
+            self.first_line = max_start;
+        }
+    }
+}
+
+/// 取 `[start, end)` 字符区间的文本。
+fn take_chars(text: &str, start: usize, end: usize) -> String {
+    text.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_core::TextBuffer;
+    use rc_syntax::{Highlight, HighlightKind, PlainEngine, SyntaxEngine};
+
+    fn doc(source: &str) -> (BufferSnapshot, ParsedDocument) {
+        let mut engine = PlainEngine::rust();
+        (
+            TextBuffer::from_str(source).snapshot(),
+            engine.parse(source),
+        )
+    }
+
+    #[test]
+    fn renders_lines_with_default_style() {
+        let (snap, parsed) = doc("hello\nworld");
+        let view = EditorView::new(snap, parsed);
+        let lines = view.render();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text(), "hello");
+        assert_eq!(lines[1].text(), "world");
+        assert_eq!(lines[0].number, 1);
+    }
+
+    #[test]
+    fn highlights_are_split_into_spans() {
+        let (snap, parsed) = doc("fn main() {}");
+        let view = EditorView::new(snap, parsed);
+        let line = view.render_line(0);
+        assert!(line.spans.iter().any(|s| s.text == "fn"));
+        assert!(line
+            .spans
+            .iter()
+            .any(|s| s.style.fg != view.theme().default_style().fg));
+    }
+
+    #[test]
+    fn multi_line_highlight_is_clipped_per_line() {
+        let source = "/* a\nb */";
+        let parsed = ParsedDocument {
+            highlights: vec![Highlight {
+                start: Point::new(0, 0),
+                end: Point::new(1, 4),
+                kind: HighlightKind::Comment,
+            }],
+            ..Default::default()
+        };
+        let snap = TextBuffer::from_str(source).snapshot();
+        let view = EditorView::new(snap, parsed);
+
+        let first = view.render_line(0);
+        let second = view.render_line(1);
+        assert_eq!(first.spans[0].text, "/* a");
+        assert_eq!(second.spans[0].text, "b */");
+        assert_eq!(first.spans[0].style, second.spans[0].style);
+    }
+
+    #[test]
+    fn cursor_scrolls_into_view() {
+        let (snap, parsed) = doc((0..100)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>()
+            .as_str());
+        let mut view = EditorView::new(snap, parsed);
+        view.set_visible_lines(10);
+        assert_eq!(view.first_line(), 0);
+
+        view.set_cursor(Point::new(50, 0));
+        assert!(view.visible_range().contains(&50));
+
+        view.set_cursor(Point::new(3, 0));
+        assert!(view.visible_range().contains(&3));
+    }
+
+    #[test]
+    fn empty_buffer_renders_single_empty_line() {
+        let (snap, parsed) = doc("");
+        let view = EditorView::new(snap, parsed);
+        let lines = view.render();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "");
+    }
+
+    #[test]
+    fn ansi_output_contains_reset_codes() {
+        let (snap, parsed) = doc("fn main() {}");
+        let view = EditorView::new(snap, parsed);
+        let out = view.render_ansi();
+        assert!(out.contains("\x1b[0m"));
+        assert!(out.contains("fn"));
+    }
+}

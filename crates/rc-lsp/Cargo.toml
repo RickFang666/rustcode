@@ -1,0 +1,12 @@
+﻿[package]
+name = "rc-lsp"
+description = "Minimal, dependency-light LSP client over stdio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rc-proto = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

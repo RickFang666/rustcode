@@ -1,0 +1,17 @@
+﻿[package]
+name = "rc-syntax"
+description = "Syntax parsing and highlighting (tree-sitter with a plain fallback)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# tree-sitter 需要本机有 C 编译器（Windows 上可用 MinGW-w64）。
+# 未启用时使用零依赖的简易高亮器，保证在任何环境都能构建。
+default = []
+tree-sitter = ["dep:tree-sitter", "dep:tree-sitter-rust"]
+
+[dependencies]
+rc-core = { workspace = true }
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }

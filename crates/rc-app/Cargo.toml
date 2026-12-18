@@ -1,0 +1,19 @@
+﻿[package]
+name = "rc-app"
+description = "RustCode CLI entry point (GUI lands in M1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rustcode"
+path = "src/main.rs"
+
+[dependencies]
+rc-bench = { workspace = true }
+rc-core = { workspace = true }
+rc-ext = { workspace = true }
+rc-search = { workspace = true }
+rc-syntax = { workspace = true }
+rc-ui = { workspace = true }
+rc-workspace = { workspace = true }

@@ -1,0 +1,15 @@
+﻿[package]
+name = "rc-bench"
+description = "Micro and end-to-end benchmarks for the editor core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+tree-sitter = ["rc-syntax/tree-sitter"]
+
+[dependencies]
+rc-core = { workspace = true }
+rc-search = { workspace = true }
+rc-syntax = { workspace = true }

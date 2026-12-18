@@ -1,0 +1,10 @@
+﻿[package]
+name = "rc-ui"
+description = "Editor view model, styling and a headless ANSI renderer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rc-core = { workspace = true }
+rc-syntax = { workspace = true }

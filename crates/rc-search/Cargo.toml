@@ -1,0 +1,10 @@
+﻿[package]
+name = "rc-search"
+description = "Parallel workspace search with gitignore support (no external walker deps)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regex = { workspace = true }
+thiserror = { workspace = true }

@@ -1,0 +1,100 @@
+﻿# RustCode
+
+> 用 Rust 编写、功能对标 VSCode、性能对标社区 Rust 编辑器的代码编辑器。
+
+[![CI](https://github.com/your-org/rustcode/actions/workflows/ci.yml/badge.svg)](../../actions)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](./Cargo.toml)
+
+## 项目状态
+
+**M0 骨架已完成**：多 crate workspace、文本缓冲（Rope + 事务 + 撤销）、tree-sitter 语法高亮、
+并行工作区搜索、LSP 客户端骨架、扩展宿主骨架、终端 PTY 抽象、视图模型与 ANSI 渲染器。
+
+GUI（GPUI）将在 M1 接入。当前可通过 CLI 验证整条核心链路。
+
+## 构建要求
+
+- Rust stable（本仓库带 `rust-toolchain.toml`）
+- **默认特性不需要 C 编译器**，任何平台都能直接构建
+- 若启用 tree-sitter（推荐），需要本机有 C 编译器：
+  - Windows：MSVC Build Tools 或 MinGW-w64（`gcc` 在 PATH 中）
+  - macOS：Xcode Command Line Tools
+  - Linux：`gcc` / `clang`
+
+```bash
+# 默认构建（零 C 依赖，使用内置简易高亮器）
+cargo build --release
+
+# 启用 tree-sitter 语法高亮（需要 C 编译器）
+cargo build --release --features rc-syntax/tree-sitter
+```
+
+## 快速开始
+
+```bash
+
+# 语法高亮预览（带行号与光标行标记）
+cargo run -p rc-app -- cat crates/rc-core/src/buffer.rs
+
+# 语法检查与统计
+cargo run -p rc-app -- check crates/rc-syntax/src/tree_sitter_engine.rs
+
+# 全局搜索（尊重 .gitignore，二进制文件自动跳过）
+cargo run -p rc-app -- search "TextBuffer" crates/
+
+# 微基准（编辑 / 语法 / 搜索）
+cargo run -p rc-app -- bench
+```
+
+## 架构一览
+
+```
+UI 进程（渲染 / 输入 / 编辑器状态机）  ←→  扩展宿主进程（WASM 沙箱）
+        │  只读快照（零拷贝）                      │ JSON-RPC
+        ├── 工作线程池：语法解析 / 搜索 / IO          ├── 语言服务器进程 × N（LSP）
+        └── 文件监视 / Git / 终端 PTY               └── 调试适配器进程（DAP）
+```
+
+详细设计见 [`docs/技术方案.md`](./docs/技术方案.md)，版本计划见 [`docs/里程碑.md`](./docs/里程碑.md)。
+
+## Crate 结构
+
+| Crate | 职责 |
+|---|---|
+| `rc-proto` | 进程间消息定义与 JSON-RPC 分帧 |
+| `rc-core` | 文本缓冲、事务、撤销历史、多光标选择 |
+| `rc-syntax` | tree-sitter 解析与高亮（含零依赖兜底实现） |
+| `rc-search` | 并行工作区搜索（尊重 .gitignore） |
+| `rc-lsp` | LSP 客户端（stdio、超时、通知旁路） |
+| `rc-workspace` | JSONC 设置、快捷键、文件监视 |
+| `rc-ext` | 扩展清单、命令注册表、扩展宿主 |
+| `rc-terminal` | PTY 抽象（ConPTY 接入点） |
+| `rc-ui` | 视图模型、样式、主题、headless ANSI 渲染 |
+| `rc-bench` | 微基准 |
+| `rc-app` | CLI 入口 |
+
+## 技术选型
+
+| 领域 | 选型 |
+|---|---|
+| 语言 | Rust stable |
+| UI | GPUI（M1 接入，抽象层已就绪） |
+| 文本 | ropey（Rope + 不可变快照） |
+| 语法 | tree-sitter（可选特性）+ 简易词法兜底 |
+| 语义 | LSP（自研轻客户端） |
+| 扩展 | wasmtime WASM 沙箱（M2） |
+| 搜索 | 自研 gitignore 遍历 + 并行 regex 匹配 |
+| 终端 | ConPTY / portable-pty（M2） |
+| 文件监视 | 轮询实现（M1 接入原生 API） |
+
+## 开发
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## License
+
+MIT OR Apache-2.0

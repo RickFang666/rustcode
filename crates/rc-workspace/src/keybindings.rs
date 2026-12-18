@@ -1,0 +1,360 @@
+//! 快捷键映射（兼容 VSCode `keybindings.json` 的结构）。
+//!
+//! 键位比较会做归一化：大小写、修饰键顺序、`Cmd`/`Ctrl` 别名。
+//! `when` 表达式当前只支持常用子集（见 [`Condition::eval`]）。
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 单条快捷键绑定。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Keybinding {
+    /// 键位描述，如 `ctrl+shift+p`、`ctrl+k ctrl+s`。
+    pub key: String,
+    /// 绑定的命令 id，如 `workbench.action.showCommands`。
+    pub command: String,
+    /// 生效条件表达式。
+    #[serde(default, rename = "when", skip_serializing_if = "Option::is_none")]
+    pub when_expr: Option<String>,
+    /// 传给命令的参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Value>,
+}
+
+/// 一组快捷键绑定。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Keymap {
+    #[serde(default)]
+    pub bindings: Vec<Keybinding>,
+}
+
+/// 键位解析结果。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Chord {
+    /// 修饰键集合（已归一化为小写）。
+    pub modifiers: BTreeSet<String>,
+    /// 主键（小写）。
+    pub key: String,
+}
+
+impl Chord {
+    /// 解析 `ctrl+shift+p` 形式的键位。
+    pub fn parse(spec: &str) -> Self {
+        let mut modifiers = BTreeSet::new();
+        let mut key = String::new();
+
+        for part in spec.split('+') {
+            let part = part.trim().to_ascii_lowercase();
+            if part.is_empty() {
+                continue;
+            }
+            match part.as_str() {
+                "ctrl" | "control" => {
+                    modifiers.insert("ctrl".into());
+                }
+                "shift" => {
+                    modifiers.insert("shift".into());
+                }
+                "alt" | "option" | "opt" => {
+                    modifiers.insert("alt".into());
+                }
+                "meta" | "cmd" | "command" | "super" | "win" => {
+                    modifiers.insert("meta".into());
+                }
+                other => key = other.to_string(),
+            }
+        }
+
+        Self { modifiers, key }
+    }
+}
+
+impl Keymap {
+    /// 内置默认快捷键（与 VSCode 的常用默认值保持一致）。
+    pub fn default_keymap() -> Self {
+        let bindings = [
+            ("ctrl+shift+p", "workbench.action.showCommands", None),
+            ("ctrl+p", "workbench.action.quickOpen", None),
+            ("ctrl+shift+f", "workbench.action.search", None),
+            ("ctrl+b", "workbench.action.toggleSidebar", None),
+            ("ctrl+`", "workbench.action.terminal.toggle", None),
+            ("ctrl+s", "workbench.action.files.save", None),
+            ("ctrl+z", "edit.undo", Some("editorTextFocus")),
+            ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
+            ("ctrl+/", "edit.toggleComment", Some("editorTextFocus")),
+            (
+                "ctrl+d",
+                "edit.addSelectionToNextFindMatch",
+                Some("editorTextFocus"),
+            ),
+            ("f5", "workbench.action.debug.start", None),
+            ("ctrl+shift+`", "workbench.action.terminal.new", None),
+        ];
+
+        let mut map = Self::default();
+        for (key, command, when_expr) in bindings {
+            map.add(Keybinding {
+                key: key.into(),
+                command: command.into(),
+                when_expr: when_expr.map(Into::into),
+                args: None,
+            });
+        }
+        map
+    }
+
+    /// 从 JSONC 文本解析。
+    pub fn from_jsonc(input: &str) -> Result<Self, serde_json::Error> {
+        let value = crate::jsonc::parse(input)?;
+        let bindings: Vec<Keybinding> = if value.is_array() {
+            serde_json::from_value(value)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self { bindings })
+    }
+
+    /// 查找匹配某个按键的绑定（可能有多条，按 `when` 更具体者优先，由调用方裁决）。
+    pub fn resolve(&self, pressed: &str) -> Vec<&Keybinding> {
+        let chord = Chord::parse(pressed);
+        self.bindings
+            .iter()
+            .filter(|b| Chord::parse(&b.key) == chord)
+            .collect()
+    }
+
+    /// 追加绑定。
+    pub fn add(&mut self, binding: Keybinding) {
+        self.bindings.push(binding);
+    }
+
+    /// 按「声明顺序」覆盖语义：后出现的同名键位优先。
+    pub fn resolve_best<'a>(
+        &'a self,
+        pressed: &str,
+        ctx: &ConditionContext,
+    ) -> Option<&'a Keybinding> {
+        self.resolve(pressed).into_iter().rev().find(|b| {
+            b.when_expr
+                .as_deref()
+                .map(|e| eval_condition(e, ctx))
+                .unwrap_or(true)
+        })
+    }
+}
+
+/// `when` 表达式上下文。
+#[derive(Debug, Clone, Default)]
+pub struct ConditionContext {
+    /// 上下文布尔量，例如 `editorTextFocus`、`config.editor.formatOnSave`。
+    pub flags: std::collections::HashMap<String, bool>,
+}
+
+impl ConditionContext {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with(mut self, key: impl Into<String>, value: bool) -> Self {
+        self.flags.insert(key.into(), value);
+        self
+    }
+}
+
+/// 极简 `when` 求值：支持 `a`、`!a`、`a && b`、`a || b` 与括号。
+pub mod condition {
+    use super::ConditionContext;
+
+    /// 求值；遇到不支持的语法时返回 `false`（宁可少触发，也不要误触发）。
+    pub fn eval(expr: &str, ctx: &ConditionContext) -> bool {
+        match parse(expr.trim()) {
+            Some(value) => value.evaluate(ctx),
+            None => false,
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    enum Node {
+        Flag(String),
+        Not(Box<Node>),
+        And(Box<Node>, Box<Node>),
+        Or(Box<Node>, Box<Node>),
+    }
+
+    impl Node {
+        fn evaluate(&self, ctx: &ConditionContext) -> bool {
+            match self {
+                Node::Flag(name) => {
+                    // 支持 "config.editor.formatOnSave" 形式的键名
+                    let name = name.replace('\\', ".");
+                    ctx.flags.get(&name).copied().unwrap_or(false)
+                }
+                Node::Not(inner) => !inner.evaluate(ctx),
+                Node::And(a, b) => a.evaluate(ctx) && b.evaluate(ctx),
+                Node::Or(a, b) => a.evaluate(ctx) || b.evaluate(ctx),
+            }
+        }
+    }
+
+    fn parse(expr: &str) -> Option<Node> {
+        let tokens = tokenize(expr)?;
+        let mut pos = 0usize;
+        let node = parse_or(&tokens, &mut pos)?;
+        if pos != tokens.len() {
+            return None;
+        }
+        Some(node)
+    }
+
+    fn parse_or(tokens: &[String], pos: &mut usize) -> Option<Node> {
+        let mut left = parse_and(tokens, pos)?;
+        while *pos < tokens.len() && tokens[*pos] == "||" {
+            *pos += 1;
+            let right = parse_and(tokens, pos)?;
+            left = Node::Or(Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_and(tokens: &[String], pos: &mut usize) -> Option<Node> {
+        let mut left = parse_unary(tokens, pos)?;
+        while *pos < tokens.len() && tokens[*pos] == "&&" {
+            *pos += 1;
+            let right = parse_unary(tokens, pos)?;
+            left = Node::And(Box::new(left), Box::new(right));
+        }
+        Some(left)
+    }
+
+    fn parse_unary(tokens: &[String], pos: &mut usize) -> Option<Node> {
+        if *pos >= tokens.len() {
+            return None;
+        }
+        let tok = &tokens[*pos];
+        if tok == "!" {
+            *pos += 1;
+            return Some(Node::Not(Box::new(parse_unary(tokens, pos)?)));
+        }
+        if tok == "(" {
+            *pos += 1;
+            let inner = parse_or(tokens, pos)?;
+            if tokens.get(*pos).map(String::as_str) != Some(")") {
+                return None;
+            }
+            *pos += 1;
+            return Some(inner);
+        }
+        if tok == "true" || tok == "false" {
+            let name = tok.clone();
+            *pos += 1;
+            return Some(Node::Flag(name));
+        }
+        if tok
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '\\')
+        {
+            let name = tok.clone();
+            *pos += 1;
+            return Some(Node::Flag(name));
+        }
+        None
+    }
+
+    fn tokenize(expr: &str) -> Option<Vec<String>> {
+        let mut tokens = Vec::new();
+        let mut chars = expr.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            match c {
+                ' ' | '\t' => {
+                    chars.next();
+                }
+                '(' | ')' | '!' => {
+                    tokens.push(c.to_string());
+                    chars.next();
+                }
+                '&' | '|' => {
+                    chars.next();
+                    if chars.next() != Some(c) {
+                        return None; // 必须是 && 或 ||
+                    }
+                    tokens.push(format!("{c}{c}"));
+                }
+                _ => {
+                    let mut word = String::new();
+                    while let Some(&c) = chars.peek() {
+                        if c.is_whitespace() || matches!(c, '(' | ')' | '!' | '&' | '|') {
+                            break;
+                        }
+                        word.push(c);
+                        chars.next();
+                    }
+                    if word.is_empty() {
+                        return None;
+                    }
+                    tokens.push(word);
+                }
+            }
+        }
+        Some(tokens)
+    }
+}
+
+pub use condition::eval as eval_condition;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chord_normalization() {
+        assert_eq!(Chord::parse("Ctrl+Shift+P"), Chord::parse("shift+ctrl+p"));
+        assert_eq!(Chord::parse("Cmd+K"), Chord::parse("Meta+k"));
+        assert_ne!(Chord::parse("ctrl+p"), Chord::parse("ctrl+shift+p"));
+    }
+
+    #[test]
+    fn keymap_resolve_and_when() {
+        let km = Keymap::from_jsonc(
+            r#"[
+              { "key": "ctrl+p", "command": "workbench.quickOpen" },
+              { "key": "ctrl+p", "command": "print", "when": "editorTextFocus" }
+            ]"#,
+        )
+        .unwrap();
+
+        let ctx = ConditionContext::new();
+        assert_eq!(
+            km.resolve_best("ctrl+p", &ctx).unwrap().command,
+            "workbench.quickOpen"
+        );
+
+        let ctx = ctx.with("editorTextFocus", true);
+        assert_eq!(km.resolve_best("ctrl+p", &ctx).unwrap().command, "print");
+    }
+
+    #[test]
+    fn condition_expressions() {
+        let ctx = ConditionContext::new()
+            .with("editorTextFocus", true)
+            .with("config.editor.formatOnSave", true);
+
+        assert!(eval_condition("editorTextFocus", &ctx));
+        assert!(eval_condition(
+            "!editorTextFocus || config.editor.formatOnSave",
+            &ctx
+        ));
+        assert!(!eval_condition("!editorTextFocus", &ctx));
+        assert!(
+            !eval_condition("editorTextFocus &&", &ctx),
+            "malformed expr must not fire"
+        );
+    }
+
+    #[test]
+    fn empty_keymap_is_valid() {
+        let km = Keymap::from_jsonc("[]").unwrap();
+        assert!(km.resolve("ctrl+p").is_empty());
+    }
+}
