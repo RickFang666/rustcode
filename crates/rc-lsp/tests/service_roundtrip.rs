@@ -140,14 +140,14 @@ fn service_initializes_publishes_diagnostics_and_answers_requests() {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     let mut saw_diagnostic = false;
     while std::time::Instant::now() < deadline {
-        if let Some(event) = service.recv_timeout(Duration::from_millis(200)) {
-            if let ServiceEvent::Diagnostics { uri, diagnostics } = event {
-                assert_eq!(uri, "file:///tmp/main.rs");
-                assert_eq!(diagnostics.len(), 1);
-                assert_eq!(diagnostics[0]["message"], json!("测试诊断"));
-                saw_diagnostic = true;
-                break;
-            }
+        if let Some(ServiceEvent::Diagnostics { uri, diagnostics }) =
+            service.recv_timeout(Duration::from_millis(200))
+        {
+            assert_eq!(uri, "file:///tmp/main.rs");
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0]["message"], json!("测试诊断"));
+            saw_diagnostic = true;
+            break;
         }
     }
     assert!(saw_diagnostic, "expected publishDiagnostics event");

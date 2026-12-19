@@ -16,15 +16,17 @@
 
 pub mod service;
 
-pub use service::{LspService, ServiceCommand, ServiceEvent};
+pub use service::{rust_analyzer_command, LspService, ServiceCommand, ServiceEvent};
 
-use std::io::{self, BufReader, Read, Write};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rc_proto::{Message, Notification, Request};
+use rc_proto::{Message, Notification, Request, Response, RpcError};
 use serde_json::{json, Value};
 
 /// LSP 客户端错误。
@@ -57,6 +59,10 @@ pub struct LspClient {
     pub server_capabilities: Value,
     /// 默认请求超时。
     pub request_timeout: Duration,
+    /// 子进程 stderr 尾部（用于诊断启动/崩溃失败）。
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    /// 读取线程遇到的协议/解码错误。
+    reader_error: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for LspClient {
@@ -84,7 +90,7 @@ impl LspClient {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
@@ -99,8 +105,23 @@ impl LspClient {
             .take()
             .ok_or_else(|| LspError::Protocol("no stdout pipe".into()))?;
 
+        let stderr = child.stderr.take();
         let mut client = Self::from_streams(stdout, stdin);
         client.child = Some(child);
+        if let Some(stderr) = stderr {
+            let tail = Arc::clone(&client.stderr_tail);
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Ok(mut tail) = tail.lock() {
+                        if tail.len() >= 20 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(line);
+                    }
+                }
+            });
+        }
         Ok(client)
     }
 
@@ -111,14 +132,26 @@ impl LspClient {
         W: Write + Send + 'static,
     {
         let (tx, rx) = mpsc::channel();
+        let reader_error = Arc::new(Mutex::new(None));
+        let thread_error = Arc::clone(&reader_error);
         std::thread::Builder::new()
             .name("lsp-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(reader);
-                // EOF 或帧错误时退出线程，request 会得到 Disconnected
-                while let Ok(msg) = rc_proto::read_message(&mut reader) {
-                    if tx.send(msg).is_err() {
-                        break;
+                loop {
+                    match rc_proto::read_message(&mut reader) {
+                        Ok(msg) => {
+                            if tx.send(msg).is_err() {
+                                break;
+                            }
+                        }
+                        Err(rc_proto::DecodeError::Eof) => break,
+                        Err(error) => {
+                            if let Ok(mut slot) = thread_error.lock() {
+                                *slot = Some(error.to_string());
+                            }
+                            break;
+                        }
                     }
                 }
             })
@@ -132,7 +165,25 @@ impl LspClient {
             next_id: 1,
             server_capabilities: Value::Null,
             request_timeout: Duration::from_secs(10),
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            reader_error: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 读取线程遇到的首个协议错误。
+    pub fn reader_error(&self) -> Option<String> {
+        self.reader_error
+            .lock()
+            .ok()
+            .and_then(|value| value.clone())
+    }
+
+    /// 最近捕获的 stderr 行（最多 20 行）。
+    pub fn stderr_tail(&self) -> String {
+        self.stderr_tail
+            .lock()
+            .map(|lines| lines.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
     }
 
     /// 发送 `initialize` 并返回服务器能力。
@@ -239,13 +290,21 @@ impl LspClient {
                 Ok(Message::Notification(n)) => {
                     self.notifications.push(n);
                 }
-                Ok(Message::Request(_)) => {
-                    // 服务器反向请求（workspace/configuration 等），M2 再实现
+                Ok(Message::Request(request)) => {
+                    if let Err(error) = self.respond_to_server_request(request) {
+                        return Err(LspError::Protocol(error.to_string()));
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(LspError::Timeout(method.to_string()))
                 }
-                Err(RecvTimeoutError::Disconnected) => return Err(LspError::Disconnected),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return if let Some(error) = self.reader_error() {
+                        Err(LspError::Protocol(format!("reader stopped: {error}")))
+                    } else {
+                        Err(LspError::Disconnected)
+                    }
+                }
             }
         }
     }
@@ -256,11 +315,44 @@ impl LspClient {
     }
 
     /// 非阻塞（可带短超时）读取服务器主动推送的通知。
+    ///
+    /// 期间若收到服务器反向请求，会立即回复，避免服务器一直等待。
     pub fn poll_notification(&mut self, timeout: Duration) -> Option<Notification> {
         match self.inbox.recv_timeout(timeout) {
             Ok(Message::Notification(notification)) => Some(notification),
+            Ok(Message::Request(request)) => {
+                let _ = self.respond_to_server_request(request);
+                None
+            }
             _ => None,
         }
+    }
+
+    /// 回复服务器发起的请求（例如 workspace/configuration）。
+    fn respond_to_server_request(&mut self, request: Request) -> Result<(), rc_proto::EncodeError> {
+        let response = match request.method.as_str() {
+            "workspace/configuration" => {
+                let count = request
+                    .params
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                Response::ok(request.id, json!(vec![Value::Null; count]))
+            }
+            "workspace/workspaceFolders" => Response::ok(request.id, json!([])),
+            "client/registerCapability"
+            | "client/unregisterCapability"
+            | "window/workDoneProgress/create"
+            | "window/showMessageRequest" => Response::ok(request.id, Value::Null),
+            _ => Response::err(
+                request.id,
+                RpcError::new(
+                    -32601,
+                    format!("unsupported server request: {}", request.method),
+                ),
+            ),
+        };
+        rc_proto::write_message(&mut self.writer, &Message::Response(response))
     }
 
     /// 按协议顺序关闭：`shutdown` 请求 + `exit` 通知。
@@ -304,7 +396,7 @@ fn client_capabilities() -> Value {
         "textDocument": {
             "synchronization": { "dynamicRegistration": false, "didSave": true },
             "hover": { "contentFormat": ["markdown", "plaintext"] },
-            "completion": { "completionItem": { "snippetSupport": true } },
+            "completion": { "completionItem": { "snippetSupport": false } },
             "signatureHelp": {},
             "definition": { "linkSupport": true },
             "typeDefinition": {},
@@ -322,28 +414,39 @@ fn client_capabilities() -> Value {
             "workspaceFolders": true,
             "configuration": true,
         },
-        "window": { "showMessage": {}, "showDocument": {} },
+        "window": { "showMessage": {}, "showDocument": { "support": true } },
     })
 }
 
 /// 把本地路径转换为符合 RFC 8089 的 file URI。
 pub fn path_to_uri(path: &Path) -> String {
-    let path_str = path.to_string_lossy().replace('\\', "/");
-    let mut out = String::from("file://");
-    if !path_str.starts_with('/') {
-        out.push('/');
-    }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    // Windows canonicalize 返回 verbatim 前缀：\\?\D:\x 或 \\?\UNC\server\share\x
+    let normalized = if let Some(rest) = raw.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        rest.to_string()
+    } else {
+        raw
+    };
 
-    for &byte in path_str.as_bytes() {
-        // path 中保留 unreserved、分隔符和 Windows 盘符冒号；
-        // 空格、#、?、% 与非 ASCII UTF-8 字节必须百分号编码。
+    let unc = normalized.starts_with("//");
+    let mut encoded = String::with_capacity(normalized.len());
+    for &byte in normalized.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
-            out.push(byte as char);
+            encoded.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    out
+
+    if unc {
+        format!("file:{encoded}")
+    } else if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
 }
 
 /// 把 file URI 转回本地路径，支持 UTF-8 百分号解码。
@@ -414,6 +517,18 @@ mod tests {
         assert_eq!(
             uri_to_path(&path_to_uri(win)).unwrap(),
             PathBuf::from("D:/a b/#x.rs")
+        );
+    }
+
+    #[test]
+    fn windows_verbatim_and_unc_paths() {
+        assert_eq!(
+            path_to_uri(Path::new(r"\\?\D:\work\demo")),
+            "file:///D:/work/demo"
+        );
+        assert_eq!(
+            path_to_uri(Path::new(r"\\?\UNC\server\share\a b.rs")),
+            "file://server/share/a%20b.rs"
         );
     }
 

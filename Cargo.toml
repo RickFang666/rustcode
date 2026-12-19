@@ -14,6 +14,7 @@ rc-core = { path = "crates/rc-core" }
 rc-syntax = { path = "crates/rc-syntax" }
 rc-search = { path = "crates/rc-search" }
 rc-workspace = { path = "crates/rc-workspace" }
+rc-lsp = { path = "crates/rc-lsp" }
 rc-ext = { path = "crates/rc-ext" }
 rc-ui = { path = "crates/rc-ui" }
 rc-bench = { path = "crates/rc-bench" }

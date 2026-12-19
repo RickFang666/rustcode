@@ -2724,10 +2724,12 @@ dependencies = [
  "eframe",
  "egui",
  "rc-core",
+ "rc-lsp",
  "rc-search",
  "rc-syntax",
  "rc-ui",
  "rc-workspace",
+ "serde_json",
 ]
 
 [[package]]

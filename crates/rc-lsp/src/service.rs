@@ -3,6 +3,7 @@
 //! GUI 线程只发送命令、轮询事件；initialize、文档同步、请求等待都在本线程完成。
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -157,7 +158,15 @@ fn run_worker(
             }
         }
         Err(error) => {
-            let _ = events.send(ServiceEvent::Initialized(Err(error.to_string())));
+            // stderr 读取线程可能比 EOF 检测稍晚，短暂等待以带回真实错误。
+            std::thread::sleep(Duration::from_millis(30));
+            let stderr = client.stderr_tail();
+            let message = if stderr.is_empty() {
+                error.to_string()
+            } else {
+                format!("{error}; stderr: {stderr}")
+            };
+            let _ = events.send(ServiceEvent::Initialized(Err(message)));
             return;
         }
     }
@@ -218,4 +227,33 @@ fn notification_to_event(notification: rc_proto::Notification) -> ServiceEvent {
             params: notification.params,
         }
     }
+}
+
+/// 查找 rust-analyzer：优先使用 RUSTUP_HOME 下已安装的真实二进制，
+/// 找不到时回退到 PATH 中的 rust-analyzer（rustup 代理）。
+pub fn rust_analyzer_command() -> PathBuf {
+    let executable = if cfg!(windows) {
+        "rust-analyzer.exe"
+    } else {
+        "rust-analyzer"
+    };
+    if let Some(home) = std::env::var_os("RUSTUP_HOME") {
+        let toolchains = PathBuf::from(home).join("toolchains");
+        if let Ok(entries) = std::fs::read_dir(toolchains) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path().join("bin").join(executable))
+                .filter(|path| path.is_file())
+                .collect();
+            candidates.sort();
+            if let Some(path) = candidates
+                .iter()
+                .find(|path| path.to_string_lossy().contains("stable"))
+                .or_else(|| candidates.first())
+            {
+                return path.clone();
+            }
+        }
+    }
+    PathBuf::from(executable)
 }

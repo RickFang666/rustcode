@@ -19,6 +19,7 @@ use crate::document::DocumentState;
 
 use crate::explorer::FileTree;
 use crate::find::FindReplaceState;
+use crate::lsp_client::{char_column_from_utf16, utf16_column, LspAction, LspManager};
 use crate::tabs::TabManager;
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 
@@ -41,6 +42,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("edit.toggleComment", "切换行注释"),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
     ("rustcode.reloadConfig", "重新加载设置与快捷键"),
+    ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
+    ("rustcode.lsp.definition", "LSP: 转到定义"),
+    ("rustcode.lsp.completion", "LSP: 触发补全"),
     ("workbench.action.quit", "退出"),
 ];
 
@@ -83,6 +87,7 @@ pub struct EditorApp {
     show_line_numbers: bool,
     settings: Settings,
     keymap: Keymap,
+    lsp: LspManager,
     /// 查找/替换面板状态。
     find: FindReplaceState,
     /// 打开查找面板后只请求一次输入框焦点。
@@ -100,6 +105,7 @@ impl EditorApp {
         let workspace_files =
             list_files(&workspace_root, &SearchOptions::default()).unwrap_or_default();
         let explorer = FileTree::new(workspace_root.clone());
+        let lsp = LspManager::start(&workspace_root, &document.path);
         let settings = Settings::load_for_workspace(&workspace_root);
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
@@ -114,6 +120,7 @@ impl EditorApp {
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
+            lsp,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -282,6 +289,7 @@ impl EditorApp {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
             self.find.refresh(&self.document.buffer, cursor);
         }
+        self.sync_lsp_document();
     }
 
     /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
@@ -497,6 +505,7 @@ impl EditorApp {
             self.document.anchor = self.document.cursor;
             self.document.extra_selections.clear();
         }
+        self.lsp.hover = None;
         self.document.view.set_cursor(self.document.cursor);
         self.ensure_cursor_visible = true;
         self.status = format!(
@@ -655,6 +664,151 @@ impl EditorApp {
         )
     }
 
+    fn lsp_language(path: &Path) -> Option<&'static str> {
+        (path.extension().and_then(|ext| ext.to_str()) == Some("rs")).then_some("rust")
+    }
+
+    fn lsp_character(&self) -> (u32, u32) {
+        let line = self.document.cursor.line;
+        let text = self.document.buffer.line_text(line as usize);
+        (
+            line,
+            utf16_column(&text, self.document.cursor.column as usize),
+        )
+    }
+
+    /// 把当前文档内容同步给语言服务器。
+    fn sync_lsp_document(&mut self) {
+        let Some(language) = Self::lsp_language(&self.document.path) else {
+            return;
+        };
+        if !self.lsp.ready {
+            return;
+        }
+        let text = self.document.buffer.to_string();
+        self.lsp.did_change(&self.document.path, language, &text);
+    }
+
+    fn goto_definition(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
+        self.open_path(path);
+        let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
+        let line = line.min(last_line);
+        let text = self.document.buffer.line_text(line as usize);
+        let column = char_column_from_utf16(&text, utf16_col);
+        let point = Point::new(line, column);
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.status = "已跳转到定义".into();
+    }
+
+    fn request_hover(&mut self) {
+        let (line, character) = self.lsp_character();
+        let path = self.document.path.clone();
+        if !self.lsp.request_hover(&path, line, character) {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn request_definition(&mut self) {
+        let (line, character) = self.lsp_character();
+        let path = self.document.path.clone();
+        if !self.lsp.request_definition(&path, line, character) {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn request_completion(&mut self) {
+        self.lsp.hover = None;
+        let (line, character) = self.lsp_character();
+        let line_text = self.document.buffer.line_text(line as usize);
+        let before_cursor: String = line_text
+            .chars()
+            .take(self.document.cursor.column as usize)
+            .collect();
+        let prefix_chars = before_cursor
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .count();
+        let path = self.document.path.clone();
+        if !self
+            .lsp
+            .request_completion(&path, line, character, prefix_chars)
+        {
+            self.status = "LSP 尚未就绪".into();
+        } else {
+            self.status = "正在请求补全…".into();
+        }
+    }
+
+    fn accept_completion(&mut self) {
+        let Some(state) = self.lsp.completions.take() else {
+            return;
+        };
+        let Some(item) = state.items.get(state.selected).cloned() else {
+            return;
+        };
+        let cursor_offset = self.document.buffer.point_to_char(self.document.cursor);
+        let start = cursor_offset.saturating_sub(state.prefix_chars);
+        let range = SelectionRange::new(start, cursor_offset);
+        let text = item.insert_text.replace("$0", "");
+        let result = replace_selections(&mut self.document.buffer, &[range], &text);
+        self.document.history.push(result.transaction, Merge::None);
+        self.document.dirty = true;
+        self.apply_multi_cursors(&result.cursors);
+        self.status = format!("已补全 {}", item.label);
+        self.refresh_view();
+    }
+
+    fn poll_lsp(&mut self) {
+        let (actions, had_events) = self.lsp.poll();
+        for action in actions {
+            match action {
+                LspAction::SyncActive => self.sync_lsp_document(),
+                LspAction::GotoDefinition {
+                    path,
+                    line,
+                    utf16_column,
+                } => self.goto_definition(path, line, utf16_column),
+            }
+        }
+        if had_events {
+            self.status = self.lsp.status.clone();
+        }
+    }
+
+    fn diagnostic_columns_for_line(&self, line: usize) -> Vec<(usize, usize, i64)> {
+        let Some(diagnostics) = self.lsp.diagnostics.get(&self.document.path) else {
+            return Vec::new();
+        };
+        let line_no = line as u32;
+        let text = self.document.buffer.line_text(line);
+        let line_len = text.chars().count();
+        let mut ranges = Vec::new();
+        for diagnostic in diagnostics {
+            if diagnostic.end_line < line_no || diagnostic.start_line > line_no {
+                continue;
+            }
+            let start = if diagnostic.start_line == line_no {
+                (char_column_from_utf16(&text, diagnostic.start_character) as usize).min(line_len)
+            } else {
+                0
+            };
+            let end = if diagnostic.end_line == line_no {
+                (char_column_from_utf16(&text, diagnostic.end_character) as usize).min(line_len)
+            } else {
+                line_len
+            };
+            if end > start {
+                ranges.push((start, end, diagnostic.severity));
+            }
+        }
+        ranges
+    }
+
     /// 重置与文档相关的临时 UI 状态。
     fn reset_document_ui(&mut self) {
         self.pending_cursor = None;
@@ -675,11 +829,13 @@ impl EditorApp {
             self.status = status;
         }
         self.reset_document_ui();
+        self.sync_lsp_document();
     }
 
     fn activate_tab(&mut self, index: usize) {
         self.tabs.activate(index, &mut self.document);
         self.reset_document_ui();
+        self.sync_lsp_document();
     }
 
     fn close_tab(&mut self, index: usize) {
@@ -701,6 +857,9 @@ impl EditorApp {
             "workbench.action.showCommands" => self.open_palette(PaletteMode::Commands),
             "workbench.action.search" => self.open_find(false),
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
+            "rustcode.lsp.hover" => self.request_hover(),
+            "rustcode.lsp.definition" => self.request_definition(),
+            "rustcode.lsp.completion" => self.request_completion(),
             "rustcode.reloadConfig" => {
                 self.settings = Settings::load_for_workspace(&self.workspace_root);
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
@@ -856,6 +1015,46 @@ impl EditorApp {
             return;
         }
 
+        // 补全弹窗：方向键选择，Enter/Tab 接受，其他按键关闭后继续输入。
+        if self.lsp.completions.is_some() {
+            let mut handled = false;
+            for event in &events {
+                if let egui::Event::Key {
+                    key, pressed: true, ..
+                } = event
+                {
+                    match key {
+                        egui::Key::ArrowDown => {
+                            if let Some(state) = self.lsp.completions.as_mut() {
+                                state.selected =
+                                    (state.selected + 1).min(state.items.len().saturating_sub(1));
+                            }
+                            handled = true;
+                        }
+                        egui::Key::ArrowUp => {
+                            if let Some(state) = self.lsp.completions.as_mut() {
+                                state.selected = state.selected.saturating_sub(1);
+                            }
+                            handled = true;
+                        }
+                        egui::Key::Enter | egui::Key::Tab => {
+                            self.accept_completion();
+                            handled = true;
+                        }
+                        egui::Key::Escape => {
+                            self.lsp.completions = None;
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if handled {
+                return;
+            }
+            self.lsp.completions = None;
+        }
+
         for event in events {
             match event {
                 egui::Event::Key {
@@ -910,6 +1109,7 @@ impl EditorApp {
                                 }
                             }
                             egui::Key::A => self.select_all(),
+                            egui::Key::Space => self.request_completion(),
                             egui::Key::F => self.open_find(false),
                             egui::Key::H => self.open_find(true),
                             egui::Key::P if modifiers.shift => {
@@ -924,6 +1124,8 @@ impl EditorApp {
                     }
 
                     match key {
+                        egui::Key::F1 => self.request_hover(),
+                        egui::Key::F12 => self.request_definition(),
                         egui::Key::F3 if shift => self.find_previous(),
                         egui::Key::F3 => self.find_next(),
                         egui::Key::ArrowUp => self.move_cursor(0, -1, shift),
@@ -1030,6 +1232,31 @@ impl EditorApp {
                 selection_rect,
                 egui::CornerRadius::ZERO,
                 theme.selection_bg.into_color32(),
+            );
+        }
+
+        // 诊断波浪下划线（当前以实线表示，颜色区分严重度）
+        for (start_col, end_col, severity) in self.diagnostic_columns_for_line(index) {
+            let text = line.text();
+            let start_x = rect.left()
+                + self.text_x_offset()
+                + measure_text(ui, &prefix_chars(&text, start_col), font_size);
+            let end_x = rect.left()
+                + self.text_x_offset()
+                + measure_text(ui, &prefix_chars(&text, end_col), font_size);
+            let color = match severity {
+                1 => Color32::from_rgb(244, 71, 71),
+                2 => Color32::from_rgb(255, 165, 0),
+                3 => Color32::from_rgb(86, 156, 214),
+                _ => Color32::from_rgb(150, 150, 150),
+            };
+            let y = rect.bottom() - 3.0;
+            ui.painter().line_segment(
+                [
+                    egui::pos2(start_x, y),
+                    egui::pos2(end_x.max(start_x + 4.0), y),
+                ],
+                Stroke::new(1.5, color),
             );
         }
 
@@ -1287,9 +1514,85 @@ impl EditorApp {
     }
 }
 
+impl EditorApp {
+    fn render_lsp_popups(&mut self, ctx: &egui::Context) {
+        if let Some(hover) = self.lsp.hover.clone() {
+            egui::Window::new("悬停信息")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(420.0)
+                .anchor(egui::Align2::RIGHT_TOP, [-20.0, 190.0])
+                .show(ctx, |ui| {
+                    ui.label(RichText::new(hover).monospace().size(13.0));
+                });
+        }
+
+        let Some(state) = self.lsp.completions.clone() else {
+            return;
+        };
+        let mut accept = None;
+        egui::Window::new("补全建议")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::RIGHT_TOP, [-20.0, 40.0])
+            .show(ctx, |ui| {
+                let page_start = (state.selected / 12) * 12;
+                let page_end = (page_start + 12).min(state.items.len());
+                for index in page_start..page_end {
+                    let item = &state.items[index];
+                    let detail = if item.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("    {}", item.detail)
+                    };
+                    let label = format!(
+                        "{}  {}{}",
+                        completion_kind_icon(item.kind),
+                        item.label,
+                        detail
+                    );
+                    if ui
+                        .selectable_label(index == state.selected, label)
+                        .clicked()
+                    {
+                        accept = Some(index);
+                    }
+                }
+                ui.label("↑/↓ 选择 · Enter/Tab 接受 · Esc 关闭");
+            });
+        if let Some(index) = accept {
+            if let Some(state) = self.lsp.completions.as_mut() {
+                state.selected = index;
+            }
+            self.accept_completion();
+        }
+    }
+}
+
+fn completion_kind_icon(kind: i64) -> &'static str {
+    match kind {
+        2 | 3 => "ƒ",
+        4 => "▫",
+        5 => "▫",
+        7 => "◈",
+        8 => "◇",
+        9 => "≡",
+        12 => "◇",
+        14 => "⌗",
+        15 => "⌘",
+        21 => "◇",
+        _ => "·",
+    }
+}
+
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_lsp();
+        if self.lsp.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
 
         // 面板关闭后立即恢复编辑器焦点，否则 IME 仍会归属已销毁的输入框。
         if !self.palette_open && !self.find.visible && !ctx.memory(|m| m.has_focus(editor_id())) {
@@ -1449,6 +1752,7 @@ impl eframe::App for EditorApp {
                 });
             });
 
+        self.render_lsp_popups(&ctx);
         self.render_find_panel(&ctx);
 
         // 命令 / 文件快速打开面板
