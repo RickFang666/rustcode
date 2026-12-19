@@ -14,6 +14,10 @@
 //! client.initialize(std::path::Path::new(".")).unwrap();
 //! ```
 
+pub mod service;
+
+pub use service::{LspService, ServiceCommand, ServiceEvent};
+
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -249,6 +253,14 @@ impl LspClient {
     /// 取走等待期间积累的通知。
     pub fn take_notifications(&mut self) -> Vec<Notification> {
         std::mem::take(&mut self.notifications)
+    }
+
+    /// 非阻塞（可带短超时）读取服务器主动推送的通知。
+    pub fn poll_notification(&mut self, timeout: Duration) -> Option<Notification> {
+        match self.inbox.recv_timeout(timeout) {
+            Ok(Message::Notification(notification)) => Some(notification),
+            _ => None,
+        }
     }
 
     /// 按协议顺序关闭：`shutdown` 请求 + `exit` 通知。
