@@ -1,4 +1,4 @@
-//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::path::{Path, PathBuf};
 
@@ -181,6 +181,16 @@ impl EditorApp {
         self.view.set_cursor(point);
         self.status = format!("输入 {} 字符", text.chars().count());
         self.refresh_view();
+    }
+
+    /// 插入成对括号/引号，并把光标放在中间。
+    fn insert_pair(&mut self, open: char, close: char) {
+        let text = format!("{open}{close}");
+        self.insert_text(&text);
+        self.cursor.column = self.cursor.column.saturating_sub(1);
+        self.anchor = self.cursor;
+        self.view.set_cursor(self.cursor);
+        self.status = format!("自动配对 {open}{close}");
     }
 
     /// 删除选区内容。
@@ -461,14 +471,29 @@ impl EditorApp {
                         }
                         egui::Key::Backspace => self.backspace(),
                         egui::Key::Delete => self.delete_forward(),
-                        egui::Key::Enter => self.insert_text(self.buffer.newline()),
+                        egui::Key::Enter => {
+                            let indent = self
+                                .buffer
+                                .indent_for_newline(self.cursor.line as usize, "    ");
+                            let text = format!("{}{}", self.buffer.newline(), indent);
+                            self.insert_text(&text);
+                        }
                         egui::Key::Tab => self.insert_text("    "),
                         egui::Key::Space => self.insert_text(" "),
                         _ => {
                             if let Some(ch) = key_to_char(key, shift) {
-                                let mut s = String::new();
-                                s.push(ch);
-                                self.insert_text(&s);
+                                match ch {
+                                    '(' => self.insert_pair('(', ')'),
+                                    '[' => self.insert_pair('[', ']'),
+                                    '{' => self.insert_pair('{', '}'),
+                                    '"' => self.insert_pair('"', '"'),
+                                    '\'' => self.insert_pair('\'', '\''),
+                                    other => {
+                                        let mut s = String::new();
+                                        s.push(other);
+                                        self.insert_text(&s);
+                                    }
+                                }
                             }
                         }
                     }
@@ -916,6 +941,22 @@ mod tests {
         };
         let job = build_line_job(&line, &Theme::dark_default());
         assert_eq!(job.text, "fn");
+    }
+
+    #[test]
+    fn bracket_pairs_keep_cursor_in_middle() {
+        let dir = std::env::temp_dir().join(format!("rc-gui-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pair.txt");
+        std::fs::write(&path, "abc\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.insert_pair('(', ')');
+        assert_eq!(app.buffer.to_string(), "()abc\n");
+        assert_eq!(app.cursor, Point::new(0, 1));
+        assert!(!app.has_selection());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
