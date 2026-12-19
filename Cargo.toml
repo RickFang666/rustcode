@@ -17,6 +17,7 @@ rc-workspace = { path = "crates/rc-workspace" }
 rc-ext = { path = "crates/rc-ext" }
 rc-ui = { path = "crates/rc-ui" }
 rc-bench = { path = "crates/rc-bench" }
+rc-ui-egui = { path = "crates/rc-ui-egui" }
 
 # external
 thiserror = "1"

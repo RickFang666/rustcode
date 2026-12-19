@@ -1,0 +1,29 @@
+﻿[package]
+name = "rc-ui-egui"
+description = "egui/eframe backend for the RustCode editor (M1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# GUI 后端是可选的：默认构建不拉取 eframe/egui，保证 CLI 构建轻量。
+gui = [
+    "dep:eframe",
+    "dep:egui",
+    "dep:rc-core",
+    "dep:rc-syntax",
+    "dep:rc-ui",
+]
+
+[dependencies]
+rc-core = { workspace = true, optional = true }
+rc-syntax = { workspace = true, optional = true }
+rc-ui = { workspace = true, optional = true }
+eframe = { version = "0.38", optional = true }
+egui = { version = "0.38", optional = true }
+
+[[bin]]
+name = "rustcode-gui"
+path = "src/main.rs"
+required-features = ["gui"]

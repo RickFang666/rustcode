@@ -9,6 +9,11 @@ license.workspace = true
 name = "rustcode"
 path = "src/main.rs"
 
+[features]
+default = []
+# 需要在 MSVC 工具链上构建（Windows），见 docs/技术方案.md
+gui = ["dep:rc-ui-egui", "rc-ui-egui/gui"]
+
 [dependencies]
 rc-bench = { workspace = true }
 rc-core = { workspace = true }
@@ -16,4 +21,5 @@ rc-ext = { workspace = true }
 rc-search = { workspace = true }
 rc-syntax = { workspace = true }
 rc-ui = { workspace = true }
+rc-ui-egui = { workspace = true, optional = true }
 rc-workspace = { workspace = true }

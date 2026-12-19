@@ -12,7 +12,9 @@
 gitignore 感知的并行工作区搜索、LSP 客户端（含端到端集成测试）、扩展宿主骨架、
 终端 PTY 抽象、视图模型与 ANSI 渲染器。
 
-GUI（GPUI）将在 M1 接入。当前可通过 CLI 验证整条核心链路。
+**M1 图形界面已可用（egui/eframe 后端）**：打开文件、语法着色、行号、光标行高亮、
+虚拟化滚动、ASCII 输入、退格/删除、撤销/重做、Ctrl+S 保存。GPUI 因 crates.io 发布包缺少
+`gpui_platform` 依赖暂不可用，`rc-ui` 抽象层保持可替换。
 
 ## 构建要求
 
@@ -38,6 +40,8 @@ cargo build --release --features rc-syntax/tree-sitter
 ## 快速开始
 
 ```bash
+# 图形界面（Windows 需要 MSVC 工具链）
+cargo +stable-x86_64-pc-windows-msvc run --release -p rc-app --features gui -- gui crates/rc-core/src/lib.rs
 
 # 语法高亮预览（带行号与光标行标记）
 cargo run -p rc-app -- cat crates/rc-core/src/buffer.rs
@@ -87,7 +91,7 @@ UI 进程（渲染 / 输入 / 编辑器状态机）  ←→  扩展宿主进程�
 | 领域 | 选型 |
 |---|---|
 | 语言 | Rust stable |
-| UI | GPUI（M1 接入，抽象层已就绪） |
+| UI | egui/eframe（M1 已接入）；GPUI 保留为可替换后端 |
 | 文本 | ropey（Rope + 不可变快照） |
 | 语法 | tree-sitter（可选特性）+ 简易词法兜底 |
 | 语义 | LSP（自研轻客户端） |

@@ -1,0 +1,27 @@
+//! egui/eframe 图形后端（M1）。
+//!
+//! 设计目标：
+//! - 只做「视图 + 输入」，所有文本操作都走 `rc-core` 的事务与历史；
+//! - 复用 `rc-ui::EditorView` 的行渲染结果，UI 后端可替换；
+//! - 只渲染可见行（`ScrollArea::show_rows` 虚拟化）。
+//!
+//! 说明：GPUI 0.3.0 的 crates.io 发布包缺少 `gpui_platform` 依赖
+//! （原始清单里是 path 依赖，发布时被剥离），因此 M1 先用 egui 实现，
+//! `rc-ui` 的抽象保持不变，后续可平滑替换为 GPUI。
+
+#![cfg_attr(not(feature = "gui"), allow(unused_crate_dependencies))]
+
+#[cfg(feature = "gui")]
+pub mod app;
+
+#[cfg(feature = "gui")]
+pub use app::run;
+
+/// 无 GUI 特性时的占位启动函数：给出清晰的错误信息而不是编译失败。
+#[cfg(not(feature = "gui"))]
+pub fn run(_path: std::path::PathBuf) -> Result<(), String> {
+    Err(
+        "this build was compiled without the `gui` feature; rebuild with --features rc-ui-egui/gui"
+            .into(),
+    )
+}

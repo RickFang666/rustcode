@@ -1,4 +1,4 @@
-//! 命令行解析与分发。
+﻿//! 命令行解析与分发。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ COMMANDS:
     bench                   运行内置微基准（编辑 / 语法 / 搜索）
     info                    打印设置、快捷键与扩展目录信息
     demo                    演示编辑/撤销/注释切换/查找等核心能力
+    gui <file>              用图形界面打开文件（需 --features gui）
     help                    显示本帮助
     version                 显示版本号
 
@@ -99,6 +100,7 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
         "bench" => cmd_bench(),
         "info" => cmd_info(),
         "demo" => cmd_demo(),
+        "gui" => cmd_gui(positional.get(1).map(Path::new)),
         other => {
             eprintln!("error: unknown command `{other}`\n\n{USAGE}");
             2
@@ -259,6 +261,33 @@ fn cmd_search(pattern: &str, root: &Path, opts: &Options) -> i32 {
             eprintln!("error: {e}");
             2
         }
+    }
+}
+
+fn cmd_gui(path: Option<&Path>) -> i32 {
+    #[cfg(feature = "gui")]
+    {
+        let path = match path {
+            Some(p) => p.to_path_buf(),
+            None => {
+                eprintln!("error: `gui` requires a file path");
+                return 2;
+            }
+        };
+        match rc_ui_egui::run(path) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("gui error: {e}");
+                1
+            }
+        }
+    }
+
+    #[cfg(not(feature = "gui"))]
+    {
+        let _ = path;
+        eprintln!("error: this build has no gui support; rebuild with `--features rc-app/gui` (MSVC toolchain on Windows)");
+        2
     }
 }
 

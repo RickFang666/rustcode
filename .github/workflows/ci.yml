@@ -55,3 +55,17 @@ jobs:
 
       - name: Check with tree-sitter
         run: cargo check --workspace --all-targets --features rc-syntax/tree-sitter
+
+  gui:
+    name: GUI (windows-msvc)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build GUI
+        run: cargo build --release -p rc-ui-egui --features gui
+
+      - name: Test GUI helpers
+        run: cargo test -p rc-ui-egui --features gui
