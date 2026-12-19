@@ -117,6 +117,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+## 第三方开源资产
+
+- 图标采用 VSCode 官方开源 Codicons（@vscode/codicons，CC-BY-4.0 / MIT），已内嵌字体并生成 746 项图标映射。详见 THIRD_PARTY_NOTICES.md。
+
 ## License
 
 MIT OR Apache-2.0

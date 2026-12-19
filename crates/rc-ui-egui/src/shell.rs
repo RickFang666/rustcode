@@ -4,6 +4,7 @@
 #![allow(deprecated)] // egui 0.38 的 Id::new 仍是稳定用法，替代 API 尚在调整
 
 use super::*;
+use crate::codicons;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
     Stroke, TextEdit, TextStyle,
@@ -16,6 +17,14 @@ const H_BREADCRUMB: f32 = 24.0;
 const W_ACTIVITY: f32 = 48.0;
 const W_SIDEBAR: f32 = 280.0;
 const H_ROW: f32 = 24.0;
+
+fn icon_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name(codicons::FONT_FAMILY.into()))
+}
+
+fn icon_glyph(name: &str) -> String {
+    codicons::glyph(name).unwrap_or('?').to_string()
+}
 
 fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb(
@@ -79,6 +88,17 @@ fn warning_orange() -> Color32 {
 
 /// 设置 egui 的基础 Visuals 与字体层级，使其接近 VSCode Dark Modern。
 pub(super) fn configure_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        codicons::FONT_FAMILY.to_string(),
+        std::sync::Arc::new(egui::FontData::from_static(codicons::FONT)),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name(codicons::FONT_FAMILY.into()),
+        vec![codicons::FONT_FAMILY.to_string()],
+    );
+    ctx.set_fonts(fonts);
+
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = bg_editor();
     visuals.window_fill = bg_popup();
@@ -331,9 +351,9 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
                 egui::pos2(controls.right() - 92.0, controls.bottom()),
             );
             for (id, rect, icon, is_close) in [
-                ("vscode-win-close", close_rect, "×", true),
-                ("vscode-win-max", max_rect, "□", false),
-                ("vscode-win-min", min_rect, "—", false),
+                ("vscode-win-close", close_rect, "chrome-close", true),
+                ("vscode-win-max", max_rect, "chrome-maximize", false),
+                ("vscode-win-min", min_rect, "chrome-minimize", false),
             ] {
                 let response = ui.interact(rect, egui::Id::new(id), Sense::click());
                 if response.hovered() {
@@ -350,8 +370,8 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    icon,
-                    FontId::proportional(if is_close { 18.0 } else { 14.0 }),
+                    icon_glyph(icon),
+                    icon_font(if is_close { 16.0 } else { 14.0 }),
                     if response.hovered() {
                         fg_bright()
                     } else {
@@ -409,8 +429,8 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                 ui.painter().text(
                     remote_rect.center(),
                     Align2::CENTER_CENTER,
-                    "><",
-                    FontId::monospace(11.0),
+                    icon_glyph("remote"),
+                    icon_font(13.0),
                     fg_bright(),
                 );
                 ui.add_space(8.0);
@@ -418,13 +438,13 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                 ui.painter().text(
                     dot_rect.center(),
                     Align2::CENTER_CENTER,
-                    "●",
-                    FontId::proportional(10.0),
+                    icon_glyph("circle-small-filled"),
+                    icon_font(13.0),
                     accent_light(),
                 );
                 status_item(ui, &format!("LSP: {}", app.lsp.status));
                 if let Some(branch) = app.git.status.branch.as_deref() {
-                    status_item(ui, &format!("⑂ {branch}"));
+                    status_icon_item(ui, "source-control", branch);
                 }
                 ui.add_space(10.0);
                 let diagnostics = app
@@ -435,8 +455,25 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     .unwrap_or(&[]);
                 let errors = diagnostics.iter().filter(|d| d.severity == 1).count();
                 let warnings = diagnostics.iter().filter(|d| d.severity == 2).count();
+                ui.add_space(8.0);
                 ui.label(
-                    RichText::new(format!("⊗ {errors}  ⚠ {warnings}"))
+                    RichText::new(icon_glyph("error"))
+                        .font(icon_font(12.0))
+                        .color(error_red()),
+                );
+                ui.label(
+                    RichText::new(format!("{errors}"))
+                        .size(11.0)
+                        .color(fg_primary()),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(icon_glyph("warning"))
+                        .font(icon_font(12.0))
+                        .color(warning_orange()),
+                );
+                ui.label(
+                    RichText::new(format!("{warnings}"))
                         .size(11.0)
                         .color(fg_primary()),
                 );
@@ -453,7 +490,11 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("🔔").size(11.0).color(fg_primary()));
+                    ui.label(
+                        RichText::new(icon_glyph("bell"))
+                            .font(icon_font(12.0))
+                            .color(fg_primary()),
+                    );
                     ui.add_space(10.0);
                     let language =
                         rc_syntax::language_for_path(&app.document.path).unwrap_or("Plain Text");
@@ -508,6 +549,18 @@ fn status_item(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
 }
 
+fn status_icon_item(ui: &mut egui::Ui, icon: &str, text: &str) {
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(icon_glyph(icon))
+            .font(icon_font(12.0))
+            .color(fg_primary()),
+    );
+    ui.add_space(3.0);
+    ui.label(RichText::new(text).size(11.0).color(fg_primary()));
+    ui.add_space(8.0);
+}
+
 fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut activate: Option<SidebarView> = None;
     let mut toggle_settings = false;
@@ -522,29 +575,29 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let explorer_active = app.explorer_open && app.sidebar_view == SidebarView::Explorer;
-            if activity_button(ui, "▤", explorer_active, "资源管理器 (Ctrl+Shift+E)").clicked()
+            if activity_button(ui, "files", explorer_active, "资源管理器 (Ctrl+Shift+E)").clicked()
             {
                 activate = Some(SidebarView::Explorer);
             }
             let search_active = app.explorer_open && app.sidebar_view == SidebarView::Search;
-            if activity_button(ui, "⌕", search_active, "搜索 (Ctrl+Shift+F)").clicked() {
+            if activity_button(ui, "search", search_active, "搜索 (Ctrl+Shift+F)").clicked() {
                 app.open_workspace_search(false);
             }
             let scm_active = app.explorer_open && app.sidebar_view == SidebarView::SourceControl;
-            if activity_button(ui, "⑂", scm_active, "源代码管理").clicked() {
+            if activity_button(ui, "source-control", scm_active, "源代码管理").clicked() {
                 app.open_source_control();
             }
-            activity_button(ui, "▷", false, "运行和调试（阶段 C 接入）");
-            activity_button(ui, "▦", false, "扩展（阶段 C 接入）");
+            activity_button(ui, "run-all", false, "运行和调试（阶段 C 接入）");
+            activity_button(ui, "extensions", false, "扩展（阶段 C 接入）");
 
             let remaining = ui.available_height();
             if remaining > 96.0 {
                 ui.add_space(remaining - 96.0);
             }
-            if activity_button(ui, "◉", false, "账户").clicked() {
+            if activity_button(ui, "account", false, "账户").clicked() {
                 app.status = "RustCode 本地模式".into();
             }
-            if activity_button(ui, "⚙", false, "管理设置").clicked() {
+            if activity_button(ui, "settings-gear", false, "管理设置").clicked() {
                 toggle_settings = true;
             }
         });
@@ -562,7 +615,12 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let _ = ctx;
 }
 
-fn activity_button(ui: &mut egui::Ui, icon: &str, active: bool, tooltip: &str) -> egui::Response {
+fn activity_button(
+    ui: &mut egui::Ui,
+    icon_name: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(W_ACTIVITY, 48.0), Sense::click());
     if active {
         ui.painter()
@@ -584,8 +642,8 @@ fn activity_button(ui: &mut egui::Ui, icon: &str, active: bool, tooltip: &str) -
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(24.0),
+        icon_glyph(icon_name),
+        icon_font(24.0),
         color,
     );
     response.on_hover_text(tooltip)
@@ -609,8 +667,12 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
             ui.add_space(8.0);
             if ui
                 .add(
-                    egui::Button::new(RichText::new("⟳").size(14.0).color(fg_primary()))
-                        .frame(false),
+                    egui::Button::new(
+                        RichText::new(icon_glyph("refresh"))
+                            .font(icon_font(14.0))
+                            .color(fg_primary()),
+                    )
+                    .frame(false),
                 )
                 .on_hover_text("刷新")
                 .clicked()
@@ -648,7 +710,14 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
             ui.painter().text(
                 egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
-                format!("⌄  {root_name}"),
+                icon_glyph("chevron-down"),
+                icon_font(14.0),
+                fg_muted(),
+            );
+            ui.painter().text(
+                egui::pos2(row_rect.left() + 26.0, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                root_name,
                 FontId::proportional(12.0),
                 fg_primary(),
             );
@@ -670,28 +739,34 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                                 .rect_filled(rect, CornerRadius::ZERO, bg_hover());
                         }
                         let x = rect.left() + 10.0 + entry.depth as f32 * 12.0;
-                        let marker = if entry.is_dir {
-                            if entry.expanded {
-                                "⌄"
+                        if entry.is_dir {
+                            let marker = if entry.expanded {
+                                "chevron-down"
                             } else {
-                                "›"
+                                "chevron-right"
+                            };
+                            ui.painter().text(
+                                egui::pos2(x, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                icon_glyph(marker),
+                                icon_font(14.0),
+                                fg_muted(),
+                            );
+                        }
+                        let icon = if entry.is_dir {
+                            if entry.expanded {
+                                "folder-opened"
+                            } else {
+                                "folder"
                             }
                         } else {
-                            "·"
+                            "file"
                         };
                         ui.painter().text(
-                            egui::pos2(x, rect.center().y),
+                            egui::pos2(x + 17.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            marker,
-                            FontId::monospace(13.0),
-                            fg_muted(),
-                        );
-                        let icon = if entry.is_dir { "▰" } else { "▫" };
-                        ui.painter().text(
-                            egui::pos2(x + 14.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            icon,
-                            FontId::proportional(11.0),
+                            icon_glyph(icon),
+                            icon_font(14.0),
                             if entry.is_dir {
                                 accent_light()
                             } else {
@@ -700,7 +775,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                         );
                         let text_color = if selected { fg_bright() } else { fg_primary() };
                         ui.painter().text(
-                            egui::pos2(x + 30.0, rect.center().y),
+                            egui::pos2(x + 36.0, rect.center().y),
                             Align2::LEFT_CENTER,
                             &entry.name,
                             FontId::proportional(13.0),
@@ -760,12 +835,12 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(if app.workspace_search.replace_visible {
-                                "⌄"
+                            RichText::new(icon_glyph(if app.workspace_search.replace_visible {
+                                "chevron-down"
                             } else {
-                                "›"
-                            })
-                            .size(16.0)
+                                "chevron-right"
+                            }))
+                            .font(icon_font(13.0))
                             .color(fg_primary()),
                         )
                         .frame(false),
@@ -912,8 +987,15 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                             ui.painter().text(
                                 egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
                                 Align2::LEFT_CENTER,
-                                "⌄ ▰",
-                                FontId::proportional(11.0),
+                                icon_glyph("chevron-down"),
+                                icon_font(12.0),
+                                fg_muted(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(header_rect.left() + 26.0, header_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                icon_glyph("folder"),
+                                icon_font(13.0),
                                 accent_light(),
                             );
                             ui.painter().text(
@@ -1024,10 +1106,11 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 ui.add_space(16.0);
                 let branch = app.git.status.branch.as_deref().unwrap_or("HEAD");
                 ui.label(
-                    RichText::new(format!("⑂  {branch}"))
-                        .size(12.0)
+                    RichText::new(icon_glyph("source-control"))
+                        .font(icon_font(13.0))
                         .color(fg_primary()),
                 );
+                ui.label(RichText::new(branch).size(12.0).color(fg_primary()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(12.0);
                     ui.label(
@@ -1069,8 +1152,8 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                         ui.painter().text(
                             egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
                             Align2::LEFT_CENTER,
-                            "⌄",
-                            FontId::proportional(12.0),
+                            icon_glyph("chevron-down"),
+                            icon_font(13.0),
                             fg_muted(),
                         );
                         ui.painter().text(
@@ -1126,15 +1209,8 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                                 FontId::proportional(13.0),
                                 fg_primary(),
                             );
-                            ui.painter().text(
-                                egui::pos2(row_rect.right() - 10.0, row_rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                display,
-                                FontId::proportional(10.5),
-                                fg_muted(),
-                            );
                             if response
-                                .on_hover_text(change.path.display().to_string())
+                                .on_hover_text(format!("{display} · {}", change.path.display()))
                                 .clicked()
                             {
                                 open_file = Some(change.path.clone());
@@ -1190,8 +1266,8 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     ui.painter().text(
                         egui::pos2(rect.left() + 12.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        "▫",
-                        FontId::proportional(11.0),
+                        icon_glyph("file"),
+                        icon_font(13.0),
                         icon_color,
                     );
                     let text_color = if active { fg_bright() } else { fg_muted() };
@@ -1211,7 +1287,11 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.make_persistent_id(("vscode-tab-close", index)),
                         Sense::click(),
                     );
-                    let symbol = if dirty { "●" } else { "×" };
+                    let (symbol, symbol_font) = if dirty {
+                        (icon_glyph("circle-small-filled"), icon_font(11.0))
+                    } else {
+                        (icon_glyph("close"), icon_font(15.0))
+                    };
                     let symbol_color = if close_response.hovered() {
                         fg_bright()
                     } else {
@@ -1221,7 +1301,7 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         close_rect.center(),
                         Align2::CENTER_CENTER,
                         symbol,
-                        FontId::proportional(if dirty { 10.0 } else { 17.0 }),
+                        symbol_font,
                         symbol_color,
                     );
                     if close_response.clicked() {
@@ -1232,7 +1312,11 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
-                    ui.label(RichText::new("⋯").size(18.0).color(fg_muted()));
+                    ui.label(
+                        RichText::new(icon_glyph("ellipsis"))
+                            .font(icon_font(16.0))
+                            .color(fg_muted()),
+                    );
                     ui.add_space(8.0);
                 });
             });
@@ -1280,7 +1364,11 @@ fn render_breadcrumb(app: &mut EditorApp, ui: &mut egui::Ui) {
                     ui.label(RichText::new(*part).size(11.5).color(color));
                     if !last {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("›").size(11.0).color(fg_icon()));
+                        ui.label(
+                            RichText::new(icon_glyph("chevron-right"))
+                                .font(icon_font(12.0))
+                                .color(fg_icon()),
+                        );
                         ui.add_space(4.0);
                     }
                 }
@@ -1363,13 +1451,15 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                             app.find.matches().len()
                         );
                         ui.label(RichText::new(count).size(11.0).color(fg_muted()));
-                        if small_icon_button(ui, "↑", "上一个匹配 (Shift+Enter)").clicked() {
+                        if small_icon_button(ui, "arrow-up", "上一个匹配 (Shift+Enter)").clicked()
+                        {
                             action = Some(2);
                         }
-                        if small_icon_button(ui, "↓", "下一个匹配 (Enter)").clicked() {
+                        if small_icon_button(ui, "arrow-down", "下一个匹配 (Enter)").clicked()
+                        {
                             action = Some(1);
                         }
-                        if small_icon_button(ui, "×", "关闭 (Esc)").clicked() {
+                        if small_icon_button(ui, "close", "关闭 (Esc)").clicked() {
                             action = Some(5);
                         }
                     });
@@ -1429,8 +1519,15 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
 }
 
 fn small_icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> egui::Response {
-    ui.add(egui::Button::new(RichText::new(icon).size(14.0).color(fg_primary())).frame(false))
-        .on_hover_text(tooltip)
+    ui.add(
+        egui::Button::new(
+            RichText::new(icon_glyph(icon))
+                .font(icon_font(14.0))
+                .color(fg_primary()),
+        )
+        .frame(false),
+    )
+    .on_hover_text(tooltip)
 }
 
 fn toggle_chip(ui: &mut egui::Ui, label: &str, tooltip: &str, active: bool) -> egui::Response {
@@ -1529,8 +1626,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                         ui.painter().text(
                                             egui::pos2(rect.left() + 10.0, rect.center().y),
                                             Align2::LEFT_CENTER,
-                                            "›",
-                                            FontId::proportional(15.0),
+                                            icon_glyph("chevron-right"),
+                                            icon_font(15.0),
                                             fg_muted(),
                                         );
                                         if response.clicked() {
@@ -1576,8 +1673,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                         ui.painter().text(
                                             egui::pos2(rect.left() + 12.0, rect.center().y),
                                             Align2::LEFT_CENTER,
-                                            "▫",
-                                            FontId::proportional(11.0),
+                                            icon_glyph("file"),
+                                            icon_font(13.0),
                                             file_icon_color(&name),
                                         );
                                         ui.painter().text(
@@ -1694,8 +1791,8 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                         ui.painter().text(
                             egui::pos2(rect.left() + 8.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            completion_kind_icon(item.kind),
-                            FontId::proportional(12.0),
+                            icon_glyph(completion_codicon(item.kind)),
+                            icon_font(13.0),
                             accent_light(),
                         );
                         ui.painter().text(
@@ -1723,5 +1820,34 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
             state.selected = index;
         }
         app.accept_completion();
+    }
+}
+
+/// LSP CompletionItemKind -> official Codicon name.
+fn completion_codicon(kind: i64) -> &'static str {
+    match kind {
+        2..=4 => "symbol-method",
+        5 => "symbol-field",
+        6 => "symbol-variable",
+        7 => "symbol-class",
+        8 => "symbol-interface",
+        9 => "symbol-namespace",
+        10 => "symbol-property",
+        11 => "symbol-ruler",
+        12 => "symbol-constant",
+        13 => "symbol-enum",
+        14 => "symbol-keyword",
+        15 => "symbol-snippet",
+        16 => "symbol-color",
+        17 => "symbol-file",
+        18 => "symbol-file",
+        19 => "symbol-file",
+        20 => "symbol-enum-member",
+        21 => "symbol-constant",
+        22 => "symbol-struct",
+        23 => "symbol-event",
+        24 => "symbol-operator",
+        25 => "symbol-type-parameter",
+        _ => "symbol-misc",
     }
 }

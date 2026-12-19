@@ -14,6 +14,8 @@
 #[cfg(feature = "gui")]
 pub mod app;
 
+pub mod codicons;
+
 #[cfg(feature = "gui")]
 pub mod document;
 #[cfg(feature = "gui")]

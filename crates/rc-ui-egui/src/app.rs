@@ -1537,22 +1537,6 @@ fn build_preedit_job(
     job
 }
 
-fn completion_kind_icon(kind: i64) -> &'static str {
-    match kind {
-        2 | 3 => "ƒ",
-        4 => "▫",
-        5 => "▫",
-        7 => "◈",
-        8 => "◇",
-        9 => "≡",
-        12 => "◇",
-        14 => "⌗",
-        15 => "⌘",
-        21 => "◇",
-        _ => "·",
-    }
-}
-
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         shell::render_workbench(self, ui);
