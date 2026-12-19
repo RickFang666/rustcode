@@ -6,7 +6,10 @@ use eframe::egui;
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, RichText, Stroke, TextFormat};
 
-use rc_core::{Edit, Merge, Point, TextBuffer, Transaction};
+use rc_core::{
+    delete_backward, delete_forward, normalize_selections, replace_selections, word_range,
+    BufferSearchOptions, Merge, Point, SelectionRange, TextBuffer, Transaction,
+};
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
@@ -186,33 +189,87 @@ impl EditorApp {
         Some((a.min(b), a.max(b)))
     }
 
-    /// 选区在某一行的列区间 `[start, end)`。
-    fn selection_columns_for_line(&self, line: usize) -> Option<(usize, usize)> {
-        if !self.has_selection() {
-            return None;
+    fn all_selection_offsets(&self) -> Vec<(usize, usize)> {
+        let mut ranges = self.document.extra_selections.clone();
+        if let Some(range) = self.selection_offsets() {
+            ranges.push(range);
+        } else {
+            let offset = self.document.buffer.point_to_char(self.document.cursor);
+            ranges.push((offset, offset));
         }
-        let (start, end) = (
-            self.document.anchor.min(self.document.cursor),
-            self.document.anchor.max(self.document.cursor),
+        let normalized = normalize_selections(
+            &ranges
+                .iter()
+                .map(|&(start, end)| SelectionRange::new(start, end))
+                .collect::<Vec<_>>(),
+            self.document.buffer.len_chars(),
         );
-        let first = start.line as usize;
-        let last = end.line as usize;
-        if line < first || line > last {
-            return None;
-        }
+        normalized
+            .into_iter()
+            .map(|range| (range.start, range.end))
+            .collect()
+    }
 
-        let len = self.document.buffer.line_text(line).chars().count();
-        let start_col = if line == first {
-            (start.column as usize).min(len)
-        } else {
-            0
+    fn all_selection_ranges(&self) -> Vec<SelectionRange> {
+        self.all_selection_offsets()
+            .into_iter()
+            .map(|(start, end)| SelectionRange::new(start, end))
+            .collect()
+    }
+
+    fn has_extra_cursors(&self) -> bool {
+        !self.document.extra_selections.is_empty()
+    }
+
+    /// 应用批量编辑后的光标偏移；最后一个作为主光标。
+    fn apply_multi_cursors(&mut self, cursors: &[usize]) {
+        let carets: Vec<_> = cursors
+            .iter()
+            .map(|&offset| SelectionRange::caret(offset))
+            .collect();
+        let mut normalized = normalize_selections(&carets, self.document.buffer.len_chars());
+        let Some(last) = normalized.pop() else {
+            return;
         };
-        let end_col = if line == last {
-            (end.column as usize).min(len)
-        } else {
-            len
-        };
-        (end_col > start_col).then_some((start_col, end_col))
+        self.document.extra_selections = normalized
+            .into_iter()
+            .map(|range| (range.start, range.end))
+            .collect();
+        let point = self.document.buffer.char_to_point(last.start);
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+    }
+
+    /// 每一行与所有选区相交的列区间，用于绘制多个选区背景。
+    fn all_selection_columns_for_line(&self, line: usize) -> Vec<(usize, usize)> {
+        let line_len = self.document.buffer.line_text(line).chars().count();
+        let mut columns = Vec::new();
+        for (start, end) in self.all_selection_offsets() {
+            if start >= end {
+                continue;
+            }
+            let start_point = self.document.buffer.char_to_point(start);
+            let end_point = self.document.buffer.char_to_point(end);
+            if end_point.line < line as u32 || start_point.line > line as u32 {
+                continue;
+            }
+            let start_col = if start_point.line == line as u32 {
+                start_point.column as usize
+            } else {
+                0
+            };
+            let end_col = if end_point.line == line as u32 {
+                (end_point.column as usize).min(line_len)
+            } else {
+                line_len
+            };
+            if end_col > start_col {
+                columns.push((start_col.min(line_len), end_col));
+            }
+        }
+        columns
     }
 
     /// 重新解析并刷新视图（每次编辑后调用；后续改为增量解析）。
@@ -227,46 +284,36 @@ impl EditorApp {
         }
     }
 
-    /// 在光标处插入文本；若有选区则先替换选区（单事务，可一次撤销）。
+    /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
     fn insert_text(&mut self, text: &str) {
-        let (start, end) = self.selection_offsets().unwrap_or_else(|| {
-            let offset = self.document.buffer.point_to_char(self.document.cursor);
-            (offset, offset)
-        });
-
-        let mut edits = Vec::new();
-        // 注意顺序：apply_to 按逆序应用，因此先插入后删除，
-        // 实际执行时是「删除选区 → 插入文本」。
-        edits.push(Edit::insert(start, text));
-        if end > start {
-            let old = self.document.buffer.text_range(start..end);
-            edits.push(Edit::delete(start, end, old));
+        let ranges = self.all_selection_ranges();
+        let result = replace_selections(&mut self.document.buffer, &ranges, text);
+        if result.transaction.is_empty() {
+            return;
         }
-
-        let tx = Transaction::from_edits(edits);
-        self.document.buffer.apply(&tx);
-        self.document.history.push(tx, Merge::None);
-
-        let point = self
-            .document
-            .buffer
-            .char_to_point(start + text.chars().count());
-        self.document.cursor = point;
-        self.document.anchor = point;
+        self.document.history.push(result.transaction, Merge::None);
         self.document.dirty = true;
-        self.document.view.set_cursor(point);
-        self.ensure_cursor_visible = true;
-        self.ensure_cursor_visible = true;
-        self.status = format!("输入 {} 字符", text.chars().count());
+        self.apply_multi_cursors(&result.cursors);
+        let count = self.document.extra_selections.len() + 1;
+        self.status = if count > 1 {
+            format!("在 {count} 个光标处插入")
+        } else {
+            format!("输入 {} 字符", text.chars().count())
+        };
         self.refresh_view();
     }
 
     /// 输入普通字符或配对符号；已有配对闭符号时只越过，不重复插入。
     fn type_char(&mut self, ch: char) {
-        if matches!(ch, ')' | ']' | '}' | '"' | '\'') {
-            let offset = self.document.buffer.point_to_char(self.document.cursor);
-            if self.document.buffer.rope().get_char(offset) == Some(ch) {
-                self.move_cursor(1, 0, false);
+        if matches!(ch, ')' | ']' | '}' | '"' | '\'') && !self.has_selection() {
+            let offsets = self.all_selection_offsets();
+            if !offsets.is_empty()
+                && offsets
+                    .iter()
+                    .all(|&(start, _)| self.document.buffer.rope().get_char(start) == Some(ch))
+            {
+                let next: Vec<usize> = offsets.iter().map(|&(start, _)| start + 1).collect();
+                self.apply_multi_cursors(&next);
                 self.status = format!("越过 {ch}");
                 return;
             }
@@ -286,8 +333,20 @@ impl EditorApp {
         }
     }
 
-    /// 插入成对括号/引号；有选区时包裹选区，否则把光标放在中间。
+    /// 插入成对括号/引号；单光标时包裹选区，多光标时成对插入并回退一格。
     fn insert_pair(&mut self, open: char, close: char) {
+        if self.has_extra_cursors() {
+            self.insert_text(&format!("{open}{close}"));
+            let mut offsets = self.all_selection_offsets();
+            for (start, _) in &mut offsets {
+                *start = start.saturating_sub(1);
+            }
+            let carets: Vec<usize> = offsets.into_iter().map(|(start, _)| start).collect();
+            self.apply_multi_cursors(&carets);
+            self.status = format!("在多个光标处配对 {open}{close}");
+            return;
+        }
+
         if let Some((start, end)) = self.selection_offsets() {
             let selected = self.document.buffer.text_range(start..end);
             let wrapped = format!("{open}{selected}{close}");
@@ -314,67 +373,82 @@ impl EditorApp {
         self.status = format!("自动配对 {open}{close}");
     }
 
-    /// 删除选区内容。
-    fn delete_selection(&mut self) -> bool {
-        let Some((start, end)) = self.selection_offsets() else {
-            return false;
-        };
-        if start == end {
-            return false;
-        }
-
-        let old = self.document.buffer.text_range(start..end);
-        let tx = Transaction::delete(start, end, old);
-        self.document.buffer.apply(&tx);
-        self.document.history.push(tx, Merge::None);
-
-        let point = self.document.buffer.char_to_point(start);
-        self.document.cursor = point;
-        self.document.anchor = point;
-        self.document.dirty = true;
-        self.document.view.set_cursor(point);
-        self.ensure_cursor_visible = true;
-        self.status = "删除选区".into();
-        self.refresh_view();
-        true
-    }
-
-    /// 退格删除光标前一个字符。
+    /// 退格删除光标前一个字符（多光标/多选区为单事务）。
     fn backspace(&mut self) {
-        if self.delete_selection() {
+        let ranges = self.all_selection_ranges();
+        let result = delete_backward(&mut self.document.buffer, &ranges);
+        if result.transaction.is_empty() {
             return;
         }
-        let offset = self.document.buffer.point_to_char(self.document.cursor);
-        if offset == 0 {
-            return;
-        }
-        let start = offset - 1;
-        let tx = self.document.buffer.delete(start..offset);
-        self.document.history.push(tx, Merge::None);
-        let point = self.document.buffer.char_to_point(start);
-        self.document.cursor = point;
-        self.document.anchor = point;
+        self.document.history.push(result.transaction, Merge::None);
         self.document.dirty = true;
-        self.document.view.set_cursor(point);
-        self.ensure_cursor_visible = true;
+        self.apply_multi_cursors(&result.cursors);
         self.status = "删除".into();
         self.refresh_view();
     }
 
-    /// 删除光标处字符。
+    /// 删除光标处字符（多光标/多选区为单事务）。
     fn delete_forward(&mut self) {
-        if self.delete_selection() {
+        let ranges = self.all_selection_ranges();
+        let result = delete_forward(&mut self.document.buffer, &ranges);
+        if result.transaction.is_empty() {
             return;
         }
-        let offset = self.document.buffer.point_to_char(self.document.cursor);
-        if offset >= self.document.buffer.len_chars() {
-            return;
-        }
-        let tx = self.document.buffer.delete(offset..offset + 1);
-        self.document.history.push(tx, Merge::None);
+        self.document.history.push(result.transaction, Merge::None);
         self.document.dirty = true;
+        self.apply_multi_cursors(&result.cursors);
         self.status = "删除".into();
         self.refresh_view();
+    }
+
+    /// Ctrl+D：无选区时选中当前词，再次触发时添加下一个相同文本选区。
+    fn add_selection_to_next_match(&mut self) {
+        let offset = self.document.buffer.point_to_char(self.document.cursor);
+        let has_primary = self.document.anchor != self.document.cursor;
+        if !has_primary && !self.has_extra_cursors() {
+            let range = word_range(self.document.buffer.rope(), offset);
+            if range.is_empty() {
+                return;
+            }
+            self.document.anchor = self.document.buffer.char_to_point(range.start);
+            self.document.cursor = self.document.buffer.char_to_point(range.end);
+            self.document.view.set_cursor(self.document.cursor);
+            self.ensure_cursor_visible = true;
+            self.status = "已选中当前词，再按 Ctrl+D 添加下一个".into();
+            return;
+        }
+
+        let Some((primary_start, primary_end)) = self.selection_offsets() else {
+            return;
+        };
+        if primary_start == primary_end {
+            return;
+        }
+        let needle = self.document.buffer.text_range(primary_start..primary_end);
+        let matches = self
+            .document
+            .buffer
+            .find_all(&needle, &BufferSearchOptions::default());
+        let existing = self.all_selection_offsets();
+        let Some(next) = matches
+            .into_iter()
+            .find(|range| !existing.contains(&(range.start, range.end)))
+        else {
+            self.status = "没有更多匹配项".into();
+            return;
+        };
+
+        // 原主选区降级为额外选区，新匹配成为主选区。
+        self.document
+            .extra_selections
+            .push((primary_start, primary_end));
+        self.document.extra_selections.sort_unstable();
+        self.document.extra_selections.dedup();
+        self.document.anchor = self.document.buffer.char_to_point(next.start);
+        self.document.cursor = self.document.buffer.char_to_point(next.end);
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        self.status = format!("{} 个光标/选区", self.document.extra_selections.len() + 1);
     }
 
     /// 移动光标；extend 为 true 时扩展选区。
@@ -421,6 +495,7 @@ impl EditorApp {
         self.document.cursor = Point::new(line, col.max(0) as u32);
         if !extend {
             self.document.anchor = self.document.cursor;
+            self.document.extra_selections.clear();
         }
         self.document.view.set_cursor(self.document.cursor);
         self.ensure_cursor_visible = true;
@@ -433,6 +508,7 @@ impl EditorApp {
 
     /// 全选。
     fn select_all(&mut self) {
+        self.document.extra_selections.clear();
         self.document.anchor = Point::ZERO;
         let last = self.document.buffer.len_lines().saturating_sub(1);
         self.document.cursor = Point::new(
@@ -495,6 +571,7 @@ impl EditorApp {
     fn select_match(&mut self, range: std::ops::Range<usize>) {
         let start = self.document.buffer.char_to_point(range.start);
         let end = self.document.buffer.char_to_point(range.end);
+        self.document.extra_selections.clear();
         self.document.anchor = start;
         self.document.cursor = end;
         self.document.view.set_cursor(end);
@@ -635,7 +712,7 @@ impl EditorApp {
             }
             "workbench.action.terminal.toggle" => self.status = "集成终端尚未接入（阶段 C）".into(),
             "workbench.action.debug.start" => self.status = "调试适配器尚未接入（阶段 C）".into(),
-            "edit.addSelectionToNextFindMatch" => self.status = "多光标编辑尚未接入".into(),
+            "edit.addSelectionToNextFindMatch" => self.add_selection_to_next_match(),
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
             "workbench.action.closeTab" => {
                 let index = self.tabs.active_index();
@@ -647,6 +724,7 @@ impl EditorApp {
                 if let Some(tx) = self.document.history.undo(&mut self.document.buffer) {
                     self.document.cursor = self.cursor_after_undo(&tx);
                     self.document.anchor = self.document.cursor;
+                    self.document.extra_selections.clear();
                     self.document.dirty = true;
                     self.refresh_view();
                 }
@@ -655,6 +733,7 @@ impl EditorApp {
                 if let Some(tx) = self.document.history.redo(&mut self.document.buffer) {
                     self.document.cursor = self.cursor_after_redo(&tx);
                     self.document.anchor = self.document.cursor;
+                    self.document.extra_selections.clear();
                     self.document.dirty = true;
                     self.refresh_view();
                 }
@@ -936,8 +1015,8 @@ impl EditorApp {
             );
         }
 
-        // 选区背景
-        if let Some((start_col, end_col)) = self.selection_columns_for_line(index) {
+        // 选区背景（主选区 + 多光标选区）
+        for (start_col, end_col) in self.all_selection_columns_for_line(index) {
             let text = line.text();
             let start_x = measure_text(ui, &prefix_chars(&text, start_col), font_size);
             let end_x = measure_text(ui, &prefix_chars(&text, end_col), font_size);
@@ -1328,6 +1407,7 @@ impl eframe::App for EditorApp {
                 if let Some(cursor) = self.pending_cursor.take() {
                     self.document.cursor = cursor;
                     self.document.anchor = cursor;
+                    self.document.extra_selections.clear();
                     self.document.view.set_cursor(cursor);
                     self.status = format!("光标 {cursor}");
                 }
@@ -1880,6 +1960,37 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_d_multiedit_and_undo() {
+        let dir = std::env::temp_dir().join(format!("rc-gui-multi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("multi.txt");
+        std::fs::write(&path, "cat dog cat\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.add_selection_to_next_match();
+        assert_eq!(app.document.anchor, Point::new(0, 0));
+        assert_eq!(app.document.cursor, Point::new(0, 3));
+        assert!(app.document.extra_selections.is_empty());
+
+        app.add_selection_to_next_match();
+        assert_eq!(app.document.cursor, Point::new(0, 11));
+        assert_eq!(app.document.extra_selections, vec![(0, 3)]);
+        assert_eq!(app.all_selection_columns_for_line(0), vec![(0, 3), (8, 11)]);
+
+        app.insert_text("fox");
+        assert_eq!(app.document.buffer.to_string(), "fox dog fox\n");
+        assert_eq!(app.document.extra_selections, vec![(3, 3)]);
+        assert_eq!(app.document.cursor, Point::new(0, 11));
+        assert!(app.document.history.can_undo());
+
+        let ctx = egui::Context::default();
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "cat dog cat\n");
+        assert!(app.document.extra_selections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn command_palette_filters_by_id_or_title() {
         assert_eq!(filtered_commands("").len(), COMMANDS.len());
         let by_id = filtered_commands("togglecomment");
@@ -1900,8 +2011,8 @@ mod tests {
         let mut app = EditorApp::new(path.clone());
         app.document.anchor = Point::new(0, 0);
         app.document.cursor = Point::new(0, 3);
-        assert_eq!(app.selection_columns_for_line(0), Some((0, 3)));
-        assert_eq!(app.selection_columns_for_line(1), None);
+        assert_eq!(app.all_selection_columns_for_line(0), vec![(0, 3)]);
+        assert!(app.all_selection_columns_for_line(1).is_empty());
 
         app.insert_text("xyz");
         assert_eq!(app.document.buffer.to_string(), "xyz\ndef\n");

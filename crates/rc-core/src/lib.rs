@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod edit;
 pub mod history;
 pub mod motion;
+pub mod multi;
 pub mod point;
 pub mod selection;
 pub mod transaction;
@@ -18,6 +19,10 @@ pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
 pub use history::{History, Merge};
 pub use motion::{
     char_kind, matching_bracket, next_word_boundary, prev_word_boundary, word_range, CharKind,
+};
+pub use multi::{
+    delete_backward, delete_forward, normalize_selections, replace_selections, MultiEditResult,
+    SelectionRange,
 };
 pub use point::Point;
 pub use selection::{Selection, Selections};

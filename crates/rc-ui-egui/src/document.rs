@@ -16,6 +16,8 @@ pub struct DocumentState {
     pub view: EditorView,
     pub cursor: Point,
     pub anchor: Point,
+    /// 主选区之外的额外选区（字符偏移，含零长度光标）。
+    pub extra_selections: Vec<(usize, usize)>,
     pub dirty: bool,
     /// 文件读取失败时保留错误，禁止空缓冲覆盖原文件。
     pub load_error: Option<String>,
@@ -45,6 +47,7 @@ impl DocumentState {
                 view,
                 cursor: Point::ZERO,
                 anchor: Point::ZERO,
+                extra_selections: Vec::new(),
                 dirty: false,
                 load_error,
             },
