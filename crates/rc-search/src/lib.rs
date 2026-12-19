@@ -66,6 +66,10 @@ pub struct SearchHit {
     pub column: usize,
     /// 该行内容（不含换行符）。
     pub text: String,
+    /// 匹配起点（整个文件内的字符偏移）。
+    pub start_char: usize,
+    /// 匹配终点（字符偏移，开区间）。
+    pub end_char: usize,
 }
 
 /// 枚举工作区文件（不读取内容），供 Quick Open / 文件树使用。
@@ -182,23 +186,94 @@ fn match_file(
     if is_binary(&bytes) {
         return;
     }
+    // 只搜索合法 UTF-8，避免 lossy 转换后偏移与磁盘内容不一致。
+    let Ok(text) = String::from_utf8(bytes) else {
+        return;
+    };
 
-    let text = String::from_utf8_lossy(&bytes);
-    for (line_idx, line) in text.lines().enumerate() {
+    let mut line_start_char = 0usize;
+    for (line_idx, segment) in text.split_inclusive('\n').enumerate() {
+        let line = segment
+            .strip_suffix('\n')
+            .unwrap_or(segment)
+            .strip_suffix('\r')
+            .unwrap_or_else(|| segment.strip_suffix('\n').unwrap_or(segment));
         for m in re.find_iter(line) {
             if match_count.load(Ordering::Relaxed) >= limit {
                 return;
             }
-            let column = line[..m.start()].chars().count() + 1;
+            let column_chars = line[..m.start()].chars().count();
+            let match_chars = line[m.start()..m.end()].chars().count();
             out.push(SearchHit {
                 path: path.to_path_buf(),
                 line: line_idx + 1,
-                column,
+                column: column_chars + 1,
                 text: line.trim_end().to_string(),
+                start_char: line_start_char + column_chars,
+                end_char: line_start_char + column_chars + match_chars,
             });
             match_count.fetch_add(1, Ordering::Relaxed);
         }
+        line_start_char += segment.chars().count();
     }
+}
+
+/// 用同一替换文本改写命中所在的 UTF-8 文件，返回被修改的文件列表。
+///
+/// 每个文件采用临时文件 + rename；同文件内按倒序替换字符区间。
+pub fn replace_hits(hits: &[SearchHit], replacement: &str) -> Result<Vec<PathBuf>, SearchError> {
+    use std::collections::BTreeMap;
+
+    let mut by_file: BTreeMap<&Path, Vec<&SearchHit>> = BTreeMap::new();
+    for hit in hits {
+        by_file.entry(hit.path.as_path()).or_default().push(hit);
+    }
+
+    let mut changed = Vec::with_capacity(by_file.len());
+    for (path, mut file_hits) in by_file {
+        let bytes = fs::read(path)?;
+        let text =
+            String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut boundaries: Vec<usize> = text.char_indices().map(|(byte, _)| byte).collect();
+        boundaries.push(text.len());
+        if boundaries.len() <= 1 {
+            continue;
+        }
+
+        file_hits.sort_by_key(|hit| std::cmp::Reverse(hit.start_char));
+        let mut updated = text;
+        for hit in file_hits {
+            let Some(&start) = boundaries.get(hit.start_char) else {
+                continue;
+            };
+            let Some(&end) = boundaries.get(hit.end_char) else {
+                continue;
+            };
+            if start <= end && end <= updated.len() {
+                updated.replace_range(start..end, replacement);
+            }
+        }
+
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("untitled");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = path.with_file_name(format!(
+            ".{file_name}.rustcode-replace-{}-{unique}.tmp",
+            std::process::id()
+        ));
+        fs::write(&temp, updated.as_bytes())?;
+        if let Err(error) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(error.into());
+        }
+        changed.push(path.to_path_buf());
+    }
+    Ok(changed)
 }
 
 /// 前 8KB 内出现 `\0` 即认为是二进制文件。
@@ -348,6 +423,21 @@ mod tests {
         let path = dir.join("src/main.rs");
         let hits = search(&path, "fn main", &SearchOptions::default()).unwrap();
         assert_eq!(hits.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hits_carry_character_offsets_and_can_replace() {
+        let dir = temp_tree("replace");
+        let path = dir.join("replace.txt");
+        fs::write(&path, "中文 needle\nneedle again\n").unwrap();
+        let hits = search(&dir, "needle", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].start_char, 3);
+        assert_eq!(hits[0].end_char, 9);
+        let changed = replace_hits(&hits, "X").unwrap();
+        assert_eq!(changed, vec![path.clone()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "中文 X\nX again\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
