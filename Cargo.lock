@@ -2668,6 +2668,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-git"
+version = "0.1.0"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rc-lsp"
 version = "0.1.0"
 dependencies = [
@@ -2724,6 +2731,7 @@ dependencies = [
  "eframe",
  "egui",
  "rc-core",
+ "rc-git",
  "rc-lsp",
  "rc-search",
  "rc-syntax",

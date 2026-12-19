@@ -132,7 +132,10 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
             app.workspace_search.results.len()
         );
     }
-    if app.lsp.busy() || app.workspace_search.searching {
+    if app.git.poll() {
+        app.status = format!("Git：{} 个变更", app.git.status.changes.len());
+    }
+    if app.lsp.busy() || app.workspace_search.searching || app.git.loading {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
 
@@ -420,6 +423,9 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     accent_light(),
                 );
                 status_item(ui, &format!("LSP: {}", app.lsp.status));
+                if let Some(branch) = app.git.status.branch.as_deref() {
+                    status_item(ui, &format!("⑂ {branch}"));
+                }
                 ui.add_space(10.0);
                 let diagnostics = app
                     .lsp
@@ -524,7 +530,10 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
             if activity_button(ui, "⌕", search_active, "搜索 (Ctrl+Shift+F)").clicked() {
                 app.open_workspace_search(false);
             }
-            activity_button(ui, "⑂", false, "源代码管理（Git 将在阶段 C 接入）");
+            let scm_active = app.explorer_open && app.sidebar_view == SidebarView::SourceControl;
+            if activity_button(ui, "⑂", scm_active, "源代码管理").clicked() {
+                app.open_source_control();
+            }
             activity_button(ui, "▷", false, "运行和调试（阶段 C 接入）");
             activity_button(ui, "▦", false, "扩展（阶段 C 接入）");
 
@@ -586,6 +595,7 @@ fn render_sidebar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     match app.sidebar_view {
         SidebarView::Explorer => render_explorer(app, ui, ctx),
         SidebarView::Search => render_workspace_search(app, ui, ctx),
+        SidebarView::SourceControl => render_source_control(app, ui, ctx),
     }
 }
 
@@ -962,6 +972,186 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
     }
     if replace_all {
         app.replace_all_workspace();
+    }
+}
+
+fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    let mut refresh = false;
+    let mut open_file: Option<PathBuf> = None;
+    egui::Panel::left("vscode-sidebar")
+        .resizable(true)
+        .default_size(300.0)
+        .size_range(200.0..=540.0)
+        .frame(frame_fill(bg_sidebar()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
+            refresh = sidebar_header(ui, "源代码管理");
+            if app.git.loading {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("正在读取 Git 状态…")
+                            .size(12.0)
+                            .color(fg_muted()),
+                    );
+                });
+            }
+            if let Some(error) = &app.git.error {
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new(error).size(12.0).color(error_red()));
+                });
+            }
+            if !app.git.status.is_repo && !app.git.loading {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new("当前文件夹不是 Git 仓库")
+                            .size(12.0)
+                            .color(fg_muted()),
+                    );
+                });
+                return;
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                let branch = app.git.status.branch.as_deref().unwrap_or("HEAD");
+                ui.label(
+                    RichText::new(format!("⑂  {branch}"))
+                        .size(12.0)
+                        .color(fg_primary()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(format!("{} 个更改", app.git.status.changes.len()))
+                            .size(11.0)
+                            .color(fg_muted()),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (title, staged) in [("暂存的更改", true), ("更改", false)] {
+                        let items: Vec<_> = app
+                            .git
+                            .status
+                            .changes
+                            .iter()
+                            .filter(|change| {
+                                if staged {
+                                    change.staged
+                                } else {
+                                    change.unstaged
+                                }
+                            })
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let (header_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(280.0), 26.0),
+                            Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(header_rect, CornerRadius::ZERO, rgb(0x202020));
+                        ui.painter().text(
+                            egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "⌄",
+                            FontId::proportional(12.0),
+                            fg_muted(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(header_rect.left() + 28.0, header_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            FontId::proportional(12.0),
+                            fg_primary(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(header_rect.right() - 12.0, header_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            format!("{}", items.len()),
+                            FontId::proportional(11.0),
+                            fg_muted(),
+                        );
+
+                        for change in items {
+                            let (row_rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(280.0), H_ROW),
+                                Sense::click(),
+                            );
+                            if response.hovered() {
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::ZERO, bg_hover());
+                            }
+                            let color = match change.kind {
+                                rc_git::GitChangeKind::Modified => rgb(0xe2c08d),
+                                rc_git::GitChangeKind::Added | rc_git::GitChangeKind::Untracked => {
+                                    rgb(0x73c991)
+                                }
+                                rc_git::GitChangeKind::Deleted => error_red(),
+                                rc_git::GitChangeKind::Conflict => warning_orange(),
+                                _ => accent_light(),
+                            };
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + 34.0, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                format!("{}", change.kind.badge()),
+                                FontId::monospace(12.0),
+                                color,
+                            );
+                            let display = relative_display(&change.path, &app.workspace_root);
+                            let name = change
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| display.clone());
+                            ui.painter().text(
+                                egui::pos2(row_rect.left() + 54.0, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                &name,
+                                FontId::proportional(13.0),
+                                fg_primary(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(row_rect.right() - 10.0, row_rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                display,
+                                FontId::proportional(10.5),
+                                fg_muted(),
+                            );
+                            if response
+                                .on_hover_text(change.path.display().to_string())
+                                .clicked()
+                            {
+                                open_file = Some(change.path.clone());
+                            }
+                        }
+                    }
+                });
+        });
+    if refresh {
+        app.git.refresh();
+    }
+    if let Some(path) = open_file {
+        if path.is_file() {
+            app.open_path(path);
+        } else {
+            app.status = format!("文件不存在或已删除：{}", path.display());
+        }
     }
 }
 

@@ -19,6 +19,7 @@ rc-ext = { path = "crates/rc-ext" }
 rc-ui = { path = "crates/rc-ui" }
 rc-bench = { path = "crates/rc-bench" }
 rc-ui-egui = { path = "crates/rc-ui-egui" }
+rc-git = { path = "crates/rc-git" }
 
 # external
 thiserror = "1"

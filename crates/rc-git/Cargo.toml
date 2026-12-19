@@ -1,0 +1,9 @@
+[package]
+name = "rc-git"
+description = "Git status integration via the local git executable."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

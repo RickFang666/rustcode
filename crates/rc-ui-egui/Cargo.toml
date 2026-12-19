@@ -18,6 +18,7 @@ gui = [
     "dep:rc-workspace",
     "dep:rc-lsp",
     "dep:serde_json",
+    "dep:rc-git",
 ]
 
 [dependencies]
@@ -28,6 +29,7 @@ rc-search = { workspace = true, optional = true }
 rc-workspace = { workspace = true, optional = true }
 rc-lsp = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
+rc-git = { workspace = true, optional = true }
 eframe = { version = "0.38", optional = true }
 egui = { version = "0.38", optional = true }
 

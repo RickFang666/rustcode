@@ -10,6 +10,7 @@ use rc_core::{
     delete_backward, delete_forward, normalize_selections, replace_selections, word_range,
     BufferSearchOptions, Merge, Point, SelectionRange, TextBuffer, Transaction,
 };
+use rc_git::GitState;
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
@@ -37,6 +38,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.globalSearch", "在工作区中搜索"),
     ("workbench.action.globalReplace", "在工作区中替换"),
     ("workbench.action.showExplorer", "显示资源管理器"),
+    ("workbench.action.showSourceControl", "显示源代码管理"),
+    ("git.refresh", "刷新 Git 状态"),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
     ("workbench.action.nextTab", "下一个标签页"),
@@ -67,6 +70,7 @@ enum PaletteMode {
 pub(super) enum SidebarView {
     Explorer,
     Search,
+    SourceControl,
 }
 
 /// 编辑器控件 id（用于焦点与 IME 归属）。
@@ -85,6 +89,7 @@ pub struct EditorApp {
     explorer_open: bool,
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
+    pub(super) git: GitState,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
@@ -123,6 +128,8 @@ impl EditorApp {
         let workspace_files =
             list_files(&workspace_root, &SearchOptions::default()).unwrap_or_default();
         let explorer = FileTree::new(workspace_root.clone());
+        let mut git = GitState::default();
+        git.set_workspace(workspace_root.clone());
         let lsp = LspManager::start(&workspace_root, &document.path);
         let settings = Settings::load_for_workspace(&workspace_root);
         let keymap = Keymap::load_for_workspace(&workspace_root);
@@ -137,6 +144,7 @@ impl EditorApp {
             explorer_open: true,
             sidebar_view: SidebarView::Explorer,
             workspace_search: WorkspaceSearchState::default(),
+            git,
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
@@ -673,6 +681,12 @@ impl EditorApp {
         self.find.close();
     }
 
+    fn open_source_control(&mut self) {
+        self.explorer_open = true;
+        self.sidebar_view = SidebarView::SourceControl;
+        self.git.refresh();
+    }
+
     fn show_explorer(&mut self) {
         self.explorer_open = true;
         self.sidebar_view = SidebarView::Explorer;
@@ -932,6 +946,12 @@ impl EditorApp {
             }
             "workbench.action.globalReplace" => self.open_workspace_search(true),
             "workbench.action.showExplorer" => self.show_explorer(),
+            "workbench.action.showSourceControl" => {
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::SourceControl;
+                self.git.refresh();
+            }
+            "git.refresh" => self.git.refresh(),
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),

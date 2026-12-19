@@ -20,7 +20,9 @@ Ctrl+S 保存、命令面板（Ctrl+Shift+P）、查找/替换（Ctrl+F / Ctrl+H
 多光标（Ctrl+D）、用户/工作区设置与快捷键、后台 rust-analyzer（诊断、F1 悬停、F12 转到定义、Ctrl+Space 补全）。
 
 **界面**：按 VSCode Dark Modern 布局实现标题/菜单栏、活动栏、侧边栏、标签页、面包屑、状态栏，
-以及查找、命令面板、补全和悬停浮层。GPUI 因 crates.io 发布包缺少
+以及查找、命令面板、补全和悬停浮层。
+
+**Git**：活动栏源代码管理视图、分支、暂存/未暂存变更列表与状态栏分支显示（后台刷新）。GPUI 因 crates.io 发布包缺少
 `gpui_platform` 依赖暂不可用，`rc-ui` 抽象层保持可替换。
 
 ## 构建要求
