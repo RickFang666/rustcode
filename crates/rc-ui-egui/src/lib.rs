@@ -15,6 +15,8 @@
 pub mod app;
 
 #[cfg(feature = "gui")]
+pub mod document;
+#[cfg(feature = "gui")]
 pub mod find;
 
 #[cfg(feature = "gui")]
