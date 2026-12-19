@@ -11,6 +11,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -129,14 +130,20 @@ fn match_parallel(files: &[PathBuf], re: &Regex, opts: &SearchOptions) -> Vec<Se
         .min(files.len());
     let chunk_size = files.len().div_ceil(threads);
     let hits = Mutex::new(Vec::<SearchHit>::new());
+    let match_count = AtomicUsize::new(0);
+    let limit = opts.max_results.unwrap_or(usize::MAX);
 
     std::thread::scope(|scope| {
         for chunk in files.chunks(chunk_size.max(1)) {
             let hits = &hits;
+            let match_count = &match_count;
             scope.spawn(move || {
                 let mut local = Vec::new();
                 for path in chunk {
-                    match_file(path, re, opts, &mut local);
+                    if match_count.load(Ordering::Relaxed) >= limit {
+                        break;
+                    }
+                    match_file(path, re, opts, &mut local, match_count, limit);
                 }
                 if !local.is_empty() {
                     hits.lock().unwrap().extend(local);
@@ -149,7 +156,14 @@ fn match_parallel(files: &[PathBuf], re: &Regex, opts: &SearchOptions) -> Vec<Se
 }
 
 /// 匹配单个文件。
-fn match_file(path: &Path, re: &Regex, opts: &SearchOptions, out: &mut Vec<SearchHit>) {
+fn match_file(
+    path: &Path,
+    re: &Regex,
+    opts: &SearchOptions,
+    out: &mut Vec<SearchHit>,
+    match_count: &AtomicUsize,
+    limit: usize,
+) {
     let Ok(meta) = fs::metadata(path) else { return };
     if meta.len() > opts.max_file_size {
         return;
@@ -162,6 +176,9 @@ fn match_file(path: &Path, re: &Regex, opts: &SearchOptions, out: &mut Vec<Searc
     let text = String::from_utf8_lossy(&bytes);
     for (line_idx, line) in text.lines().enumerate() {
         for m in re.find_iter(line) {
+            if match_count.load(Ordering::Relaxed) >= limit {
+                return;
+            }
             let column = line[..m.start()].chars().count() + 1;
             out.push(SearchHit {
                 path: path.to_path_buf(),
@@ -169,6 +186,7 @@ fn match_file(path: &Path, re: &Regex, opts: &SearchOptions, out: &mut Vec<Searc
                 column,
                 text: line.trim_end().to_string(),
             });
+            match_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -277,6 +295,49 @@ mod tests {
         fs::write(dir.join("u.rs"), "中文 fn\n").unwrap();
         let hits = search(&dir, "fn", &SearchOptions::default()).unwrap();
         assert_eq!(hits[0].column, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_gitignore_can_reinclude_file() {
+        let dir = temp_tree("nested-negation");
+        fs::write(
+            dir.join(".gitignore"),
+            "*.log
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/.gitignore"),
+            "!keep.log
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/drop.log"),
+            "needle drop
+",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/keep.log"),
+            "needle keep
+",
+        )
+        .unwrap();
+
+        let hits = search(&dir, "needle", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("keep.log"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accepts_single_file_as_search_root() {
+        let dir = temp_tree("single-file");
+        let path = dir.join("src/main.rs");
+        let hits = search(&path, "fn main", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

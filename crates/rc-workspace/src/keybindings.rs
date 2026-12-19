@@ -186,6 +186,8 @@ pub mod condition {
     impl Node {
         fn evaluate(&self, ctx: &ConditionContext) -> bool {
             match self {
+                Node::Flag(name) if name == "true" => true,
+                Node::Flag(name) if name == "false" => false,
                 Node::Flag(name) => {
                     // 支持 "config.editor.formatOnSave" 形式的键名
                     let name = name.replace('\\', ".");
@@ -341,6 +343,9 @@ mod tests {
             .with("config.editor.formatOnSave", true);
 
         assert!(eval_condition("editorTextFocus", &ctx));
+        assert!(eval_condition("true", &ctx));
+        assert!(!eval_condition("false", &ctx));
+        assert!(eval_condition("true && editorTextFocus", &ctx));
         assert!(eval_condition(
             "!editorTextFocus || config.editor.formatOnSave",
             &ctx

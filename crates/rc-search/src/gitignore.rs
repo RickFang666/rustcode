@@ -94,20 +94,26 @@ impl Gitignore {
     ///
     /// `rel_path` 是相对于**搜索根目录**的路径；规则会先换算到自身 base 下再匹配。
     pub fn is_ignored(&self, root: &Path, rel_path: &Path, is_dir: bool) -> bool {
+        self.match_decision(root, rel_path, is_dir).unwrap_or(false)
+    }
+
+    /// 返回最后一条命中规则的决定：Some(true) 忽略，Some(false) 反选，
+    /// None 表示这个文件没有命中任何规则。
+    pub fn match_decision(&self, root: &Path, rel_path: &Path, is_dir: bool) -> Option<bool> {
         if self.rules.is_empty() {
-            return false;
+            return None;
         }
 
         // 规则所在目录相对于根目录的前缀
         let Ok(base_rel) = self.base.strip_prefix(root) else {
-            return false;
+            return None;
         };
         let Ok(sub) = rel_path.strip_prefix(base_rel) else {
-            return false;
+            return None;
         };
 
         let sub_str = sub.to_string_lossy().replace('\\', "/");
-        let mut ignored = false;
+        let mut decision = None;
 
         for rule in &self.rules {
             if rule.directory_only && !is_dir {
@@ -124,11 +130,11 @@ impl Gitignore {
             };
 
             if matched {
-                ignored = !rule.negated;
+                decision = Some(!rule.negated);
             }
         }
 
-        ignored
+        decision
     }
 }
 

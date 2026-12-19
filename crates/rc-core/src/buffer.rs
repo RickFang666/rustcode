@@ -13,10 +13,21 @@ use ropey::Rope;
 use crate::transaction::Transaction;
 use crate::Point;
 
+/// 文件编码。当前支持 UTF-8（含 BOM）与 UTF-16 LE/BE。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextEncoding {
+    #[default]
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
 /// 可变文本缓冲。
 #[derive(Debug, Clone, Default)]
 pub struct TextBuffer {
     rope: Rope,
+    encoding: TextEncoding,
 }
 
 /// 文本缓冲的只读快照。
@@ -31,7 +42,10 @@ pub struct BufferSnapshot {
 impl TextBuffer {
     /// 空缓冲。
     pub fn new() -> Self {
-        Self { rope: Rope::new() }
+        Self {
+            rope: Rope::new(),
+            encoding: TextEncoding::Utf8,
+        }
     }
 
     /// 从字符串构造。
@@ -39,6 +53,7 @@ impl TextBuffer {
     pub fn from_str(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
+            encoding: TextEncoding::Utf8,
         }
     }
 
@@ -46,19 +61,18 @@ impl TextBuffer {
     pub fn from_reader<R: Read>(mut reader: R) -> io::Result<Self> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        Ok(Self::from_bytes(bytes))
+        Self::from_bytes(bytes)
     }
 
-    /// 从字节构造，处理 UTF-8 BOM，非法字节以替换字符处理。
-    pub fn from_bytes(mut bytes: Vec<u8>) -> Self {
-        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            bytes.drain(..3);
-        }
-        let text = match String::from_utf8(bytes) {
-            Ok(s) => s,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        };
-        Self::from_str(&text)
+    /// 从字节构造，识别 UTF-8/UTF-16 BOM。
+    ///
+    /// 非法 UTF-8 会被拒绝而不是静默替换，避免保存时破坏原文件。
+    pub fn from_bytes(bytes: Vec<u8>) -> io::Result<Self> {
+        let (text, encoding) = decode_bytes(bytes)?;
+        Ok(Self {
+            rope: Rope::from_str(&text),
+            encoding,
+        })
     }
 
     /// 从文件加载。
@@ -68,13 +82,46 @@ impl TextBuffer {
         Self::from_reader(&mut buf)
     }
 
-    /// 保存到文件（UTF-8，保留原有换行风格不做转换）。
+    /// 当前文件编码。
+    pub fn encoding(&self) -> TextEncoding {
+        self.encoding
+    }
+
+    /// 原子式保存：先写同目录临时文件，再替换目标，保留原编码与换行。
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        let mut file = io::BufWriter::new(fs::File::create(path)?);
-        for chunk in self.rope.chunks() {
-            file.write_all(chunk.as_bytes())?;
+        let path = path.as_ref();
+        let bytes = encode_text(&self.to_string(), self.encoding);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("untitled");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_path = path.with_file_name(format!(
+            ".{file_name}.rustcode-{}-{unique}.tmp",
+            std::process::id()
+        ));
+
+        let result = (|| {
+            let mut file = io::BufWriter::new(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp_path)?,
+            );
+            file.write_all(&bytes)?;
+            file.flush()?;
+            file.get_ref().sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, path)
+        })();
+
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
         }
-        file.flush()
+        result
     }
 
     pub fn rope(&self) -> &Rope {
@@ -128,8 +175,8 @@ impl TextBuffer {
         let last_line = self.rope.len_lines() - 1;
         let line = (point.line as usize).min(last_line);
         let start = self.rope.line_to_char(line);
-        let end = self.rope.line_to_char(line + 1);
-        let line_len = end - start;
+        // 行列坐标不能把光标放进换行符；CRLF 也只对应内容末尾。
+        let line_len = self.line_text(line).chars().count();
         let col = (point.column as usize).min(line_len);
         start + col
     }
@@ -307,6 +354,68 @@ impl From<&str> for TextBuffer {
     }
 }
 
+fn decode_bytes(bytes: Vec<u8>) -> io::Result<(String, TextEncoding)> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return decode_utf16(&bytes[2..], true).map(|text| (text, TextEncoding::Utf16Le));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return decode_utf16(&bytes[2..], false).map(|text| (text, TextEncoding::Utf16Be));
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let text = String::from_utf8(bytes[3..].to_vec())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        return Ok((text, TextEncoding::Utf8Bom));
+    }
+
+    String::from_utf8(bytes)
+        .map(|text| (text, TextEncoding::Utf8))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> io::Result<String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UTF-16 input has an odd byte length",
+        ));
+    }
+    let units = bytes.as_chunks::<2>().0.iter().map(|pair| {
+        if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    char::decode_utf16(units)
+        .map(|result| result.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)))
+        .collect()
+}
+
+fn encode_text(text: &str, encoding: TextEncoding) -> Vec<u8> {
+    match encoding {
+        TextEncoding::Utf8 => text.as_bytes().to_vec(),
+        TextEncoding::Utf8Bom => {
+            let mut out = vec![0xEF, 0xBB, 0xBF];
+            out.extend_from_slice(text.as_bytes());
+            out
+        }
+        TextEncoding::Utf16Le => {
+            let mut out = vec![0xFF, 0xFE];
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_le_bytes());
+            }
+            out
+        }
+        TextEncoding::Utf16Be => {
+            let mut out = vec![0xFE, 0xFF];
+            for unit in text.encode_utf16() {
+                out.extend_from_slice(&unit.to_be_bytes());
+            }
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +473,48 @@ mod tests {
         assert_eq!(buf.char_to_point(999), Point::new(0, 3));
         assert!(buf.delete(10..20).is_empty());
         assert_eq!(buf.to_string(), "abc");
+    }
+
+    #[test]
+    fn save_preserves_bom_utf16_and_crlf() {
+        let dir = std::env::temp_dir().join(format!("rc-buffer-io-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let bom_path = dir.join("bom.txt");
+        let mut bom = Vec::from([0xEF, 0xBB, 0xBF]);
+        bom.extend_from_slice("中文\r\nabc".as_bytes());
+        let buf = TextBuffer::from_bytes(bom).unwrap();
+        assert_eq!(buf.encoding(), TextEncoding::Utf8Bom);
+        buf.save(&bom_path).unwrap();
+        // 第二次保存覆盖已有文件，验证 Windows 上的替换路径。
+        buf.save(&bom_path).unwrap();
+        assert_eq!(fs::read(&bom_path).unwrap(), {
+            let mut expected = vec![0xEF, 0xBB, 0xBF];
+            expected.extend_from_slice("中文\r\nabc".as_bytes());
+            expected
+        });
+
+        let utf16_path = dir.join("utf16.txt");
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "中A\r\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let buf = TextBuffer::from_bytes(utf16).unwrap();
+        assert_eq!(buf.to_string(), "中A\r\n");
+        buf.save(&utf16_path).unwrap();
+        let loaded = TextBuffer::load(&utf16_path).unwrap();
+        assert_eq!(loaded.encoding(), TextEncoding::Utf16Le);
+        assert_eq!(loaded.to_string(), "中A\r\n");
+
+        assert!(TextBuffer::from_bytes(vec![0xFF, 0x00, 0xFF]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn point_columns_never_enter_crlf() {
+        let buf = TextBuffer::from_str("ab\r\ncd");
+        assert_eq!(buf.point_to_char(Point::new(0, 999)), 2);
+        assert_eq!(buf.char_to_point(2), Point::new(0, 2));
     }
 
     #[test]

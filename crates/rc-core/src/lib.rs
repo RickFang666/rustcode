@@ -13,7 +13,7 @@ pub mod point;
 pub mod selection;
 pub mod transaction;
 
-pub use buffer::{BufferSnapshot, TextBuffer};
+pub use buffer::{BufferSnapshot, TextBuffer, TextEncoding};
 pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
 pub use history::{History, Merge};
 pub use motion::{

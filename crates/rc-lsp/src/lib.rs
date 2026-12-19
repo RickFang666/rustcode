@@ -18,7 +18,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_proto::{Message, Notification, Request};
 use serde_json::{json, Value};
@@ -133,15 +133,16 @@ impl LspClient {
 
     /// 发送 `initialize` 并返回服务器能力。
     pub fn initialize(&mut self, root: &Path) -> Result<Value, LspError> {
-        let root_path = root.to_string_lossy().to_string();
-        let root_uri = path_to_uri(root);
+        let absolute_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root_path = absolute_root.to_string_lossy().to_string();
+        let root_uri = path_to_uri(&absolute_root);
         let params = json!({
             "processId": std::process::id(),
             "clientInfo": { "name": "rustcode", "version": env!("CARGO_PKG_VERSION") },
             "rootPath": root_path,
             "rootUri": root_uri,
             "workspaceFolders": [
-                { "uri": root_uri, "name": root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default() }
+                { "uri": root_uri, "name": absolute_root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default() }
             ],
             "capabilities": client_capabilities(),
         });
@@ -212,9 +213,13 @@ impl LspClient {
         rc_proto::write_message(&mut self.writer, &msg)
             .map_err(|e| LspError::Protocol(e.to_string()))?;
 
-        let deadline = self.request_timeout;
+        let deadline = Instant::now() + self.request_timeout;
         loop {
-            match self.inbox.recv_timeout(deadline) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LspError::Timeout(method.to_string()));
+            }
+            match self.inbox.recv_timeout(remaining) {
                 Ok(Message::Response(resp)) => {
                     if resp.id != id {
                         continue; // 其他请求的响应，忽略
@@ -309,25 +314,55 @@ fn client_capabilities() -> Value {
     })
 }
 
-/// 把本地路径转换为 `file://` URI。
+/// 把本地路径转换为符合 RFC 8089 的 file URI。
 pub fn path_to_uri(path: &Path) -> String {
-    let mut out = String::from("file://");
     let path_str = path.to_string_lossy().replace('\\', "/");
-    // Windows: file:///D:/x
-    if path_str.starts_with('/') {
-        out.push_str(&path_str);
-    } else {
+    let mut out = String::from("file://");
+    if !path_str.starts_with('/') {
         out.push('/');
-        out.push_str(&path_str);
+    }
+
+    for &byte in path_str.as_bytes() {
+        // path 中保留 unreserved、分隔符和 Windows 盘符冒号；
+        // 空格、#、?、% 与非 ASCII UTF-8 字节必须百分号编码。
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
     }
     out
 }
 
-/// 把 `file://` URI 转回本地路径（仅处理常见形式）。
+/// 把 file URI 转回本地路径，支持 UTF-8 百分号解码。
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = rest.strip_prefix('/').unwrap_or(rest);
-    Some(PathBuf::from(rest.replace("%20", " ")))
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let high = char::from(*bytes.get(i + 1)?).to_digit(16)?;
+            let low = char::from(*bytes.get(i + 2)?).to_digit(16)?;
+            decoded.push(((high << 4) | low) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    let mut path = String::from_utf8(decoded).ok()?;
+    // Windows 的 file:///D:/x 需要去掉盘符前的斜杠；Unix 的 /tmp/x 必须保留。
+    #[cfg(windows)]
+    if path.starts_with('/')
+        && path.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && path.as_bytes().get(2) == Some(&b':')
+    {
+        path.remove(0);
+    }
+    Some(PathBuf::from(path))
 }
 
 #[cfg(test)]
@@ -349,6 +384,25 @@ mod tests {
     fn windows_drive_uri() {
         let path = Path::new(r"D:\work\demo");
         assert_eq!(path_to_uri(path), "file:///D:/work/demo");
+    }
+
+    #[test]
+    fn uri_encoding_and_unix_absolute_paths() {
+        assert_eq!(
+            path_to_uri(Path::new("/tmp/a b/中.rs")),
+            "file:///tmp/a%20b/%E4%B8%AD.rs"
+        );
+        assert_eq!(
+            uri_to_path("file:///tmp/a%20b/%E4%B8%AD.rs").unwrap(),
+            PathBuf::from("/tmp/a b/中.rs")
+        );
+
+        let win = Path::new("D:/a b/#x.rs");
+        assert_eq!(path_to_uri(win), "file:///D:/a%20b/%23x.rs");
+        assert_eq!(
+            uri_to_path(&path_to_uri(win)).unwrap(),
+            PathBuf::from("D:/a b/#x.rs")
+        );
     }
 
     #[test]

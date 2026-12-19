@@ -130,9 +130,14 @@ impl Settings {
             overrides.workbench.enable_experiments
         );
 
-        if let (Value::Object(base), Value::Object(add)) = (&mut self.extra, &overrides.extra) {
-            for (k, v) in add {
-                base.insert(k.clone(), v.clone());
+        if let Value::Object(add) = &overrides.extra {
+            if !self.extra.is_object() {
+                self.extra = Value::Object(Default::default());
+            }
+            if let Value::Object(base) = &mut self.extra {
+                for (k, v) in add {
+                    base.insert(k.clone(), v.clone());
+                }
             }
         }
     }
@@ -180,6 +185,14 @@ mod tests {
         base.merge(&overrides);
         assert_eq!(base.editor.font_size, Some(20.0));
         assert_eq!(base.editor.tab_size, Some(4), "unset fields keep defaults");
+    }
+
+    #[test]
+    fn merge_preserves_unknown_keys_from_user_settings() {
+        let mut base = Settings::default_settings();
+        let overrides = Settings::from_jsonc(r#"{"custom.lint": true}"#).unwrap();
+        base.merge(&overrides);
+        assert_eq!(base.extra["custom.lint"], Value::Bool(true));
     }
 
     #[test]

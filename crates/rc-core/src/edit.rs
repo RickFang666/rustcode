@@ -5,7 +5,6 @@
 use std::ops::Range;
 
 use crate::buffer::TextBuffer;
-use crate::motion::char_kind;
 use crate::transaction::{Edit, Transaction};
 
 /// 文档的换行风格。
@@ -125,61 +124,35 @@ impl TextBuffer {
     }
 
     /// 查找所有匹配，返回字符区间（按出现顺序）。
+    ///
+    /// 查询按字面量处理；大小写与全词匹配由 Unicode 正则规则实现。
     pub fn find_all(&self, pattern: &str, opts: &BufferSearchOptions) -> Vec<Range<usize>> {
         if pattern.is_empty() {
             return Vec::new();
         }
 
-        let text = self.to_string();
-        let lowered = opts.case_insensitive.then(|| text.to_ascii_lowercase());
-        let needle = if opts.case_insensitive {
-            pattern.to_ascii_lowercase()
+        let escaped = regex::escape(pattern);
+        let expression = if opts.whole_word {
+            format!(r"\b(?:{escaped})\b")
         } else {
-            pattern.to_string()
+            escaped
         };
-        let hay: &str = lowered.as_deref().unwrap_or(&text);
+        let regex = regex::RegexBuilder::new(&expression)
+            .case_insensitive(opts.case_insensitive)
+            .build()
+            .expect("an escaped literal is always a valid regex");
 
+        let text = self.to_string();
         let mut out = Vec::new();
-        let mut from = 0usize;
-
-        while let Some(pos) = hay[from..].find(&needle) {
-            let byte_start = from + pos;
-            let byte_end = byte_start + needle.len();
-            from = byte_end.max(byte_start + 1);
-
-            let start = self.rope().byte_to_char(byte_start);
-            let end = self.rope().byte_to_char(byte_end);
-
-            if opts.whole_word && !self.is_word_boundary(start, end) {
-                continue;
-            }
-
-            out.push(start..end);
-            if let Some(max) = opts.max_results {
-                if out.len() >= max {
-                    break;
-                }
+        for found in regex.find_iter(&text) {
+            out.push(
+                self.rope().byte_to_char(found.start())..self.rope().byte_to_char(found.end()),
+            );
+            if opts.max_results.is_some_and(|max| out.len() >= max) {
+                break;
             }
         }
-
         out
-    }
-
-    /// 判断 `[start, end)` 两侧是否都是非单词字符。
-    fn is_word_boundary(&self, start: usize, end: usize) -> bool {
-        let before_ok = start == 0
-            || self
-                .rope()
-                .get_char(start - 1)
-                .map(|c| char_kind(c) != crate::motion::CharKind::Word)
-                .unwrap_or(true);
-        let after_ok = end >= self.len_chars()
-            || self
-                .rope()
-                .get_char(end)
-                .map(|c| char_kind(c) != crate::motion::CharKind::Word)
-                .unwrap_or(true);
-        before_ok && after_ok
     }
 
     /// 切换行注释：已全部注释则取消，否则添加。
@@ -285,6 +258,21 @@ mod tests {
             },
         );
         assert!(ww.is_empty());
+    }
+
+    #[test]
+    fn find_all_is_unicode_case_insensitive() {
+        let buf = TextBuffer::from_str("Ä ä 中文");
+        let hits = buf.find_all(
+            "ä",
+            &BufferSearchOptions {
+                case_insensitive: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0], 0..1);
+        assert_eq!(hits[1], 2..3);
     }
 
     #[test]

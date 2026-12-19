@@ -15,6 +15,12 @@
 pub mod app;
 
 #[cfg(feature = "gui")]
+pub mod find;
+
+#[cfg(feature = "gui")]
+pub use find::FindReplaceState;
+
+#[cfg(feature = "gui")]
 pub use app::run;
 
 /// 无 GUI 特性时的占位启动函数：给出清晰的错误信息而不是编译失败。

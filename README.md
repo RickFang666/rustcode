@@ -14,7 +14,7 @@ gitignore 感知的并行工作区搜索、LSP 客户端（含端到端集成测
 
 **M1 图形界面已可用（egui/eframe 后端）**：打开文件、语法着色、行号、光标行高亮、
 虚拟化滚动、ASCII 输入、退格/删除、Shift 选区、中文输入法预编辑/提交、撤销/重做、
-Ctrl+S 保存、命令面板（Ctrl+Shift+P）。GPUI 因 crates.io 发布包缺少
+Ctrl+S 保存、命令面板（Ctrl+Shift+P）、查找/替换（Ctrl+F / Ctrl+H）。GPUI 因 crates.io 发布包缺少
 `gpui_platform` 依赖暂不可用，`rc-ui` 抽象层保持可替换。
 
 ## 构建要求

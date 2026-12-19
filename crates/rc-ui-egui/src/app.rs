@@ -1,4 +1,4 @@
-﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::path::{Path, PathBuf};
 
@@ -10,12 +10,12 @@ use rc_core::{Edit, History, Merge, Point, TextBuffer, Transaction};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
 
+use crate::find::FindReplaceState;
+
 /// 行高（逻辑像素）。
 const LINE_HEIGHT: f32 = 22.0;
 /// 字号。
 const FONT_SIZE: f32 = 15.0;
-/// 等宽字符近似宽度（egui 的 monospace 字体约为 0.6em）。
-const CHAR_WIDTH: f32 = FONT_SIZE * 0.6;
 /// 行号栏宽度。
 const GUTTER_WIDTH: f32 = 56.0;
 
@@ -25,6 +25,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("edit.undo", "撤销"),
     ("edit.redo", "重做"),
     ("edit.selectAll", "全选"),
+    ("workbench.action.find", "查找"),
+    ("workbench.action.replace", "替换"),
     ("edit.toggleComment", "切换行注释"),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
     ("workbench.action.quit", "退出"),
@@ -61,12 +63,30 @@ pub struct EditorApp {
     palette_selected: usize,
     /// 是否显示行号。
     show_line_numbers: bool,
+    /// 查找/替换面板状态。
+    find: FindReplaceState,
+    /// 打开查找面板后只请求一次输入框焦点。
+    focus_find_query: bool,
+    /// 光标移动后需要滚动到可见区域。
+    ensure_cursor_visible: bool,
+    /// 读取失败时禁止用空缓冲覆盖原文件。
+    load_error: Option<String>,
 }
 
 impl EditorApp {
     /// 打开文件（不存在时创建空缓冲）。
     pub fn new(path: PathBuf) -> Self {
-        let buffer = TextBuffer::load(&path).unwrap_or_else(|_| TextBuffer::from_str(""));
+        let (buffer, load_error, status) = match TextBuffer::load(&path) {
+            Ok(buffer) => (buffer, None, String::from("就绪")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                (TextBuffer::from_str(""), None, String::from("新文件"))
+            }
+            Err(e) => (
+                TextBuffer::from_str(""),
+                Some(e.to_string()),
+                format!("文件读取失败: {e}"),
+            ),
+        };
         let view = build_view(&buffer, &path);
 
         Self {
@@ -80,11 +100,15 @@ impl EditorApp {
             preedit: String::new(),
             last_cursor_rect: None,
             dirty: false,
-            status: String::from("就绪"),
+            status,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
             show_line_numbers: true,
+            find: FindReplaceState::default(),
+            focus_find_query: false,
+            ensure_cursor_visible: false,
+            load_error,
         }
     }
 
@@ -152,6 +176,10 @@ impl EditorApp {
     fn refresh_view(&mut self) {
         let document = parse_document(&self.buffer, &self.path);
         self.view.set_document(self.buffer.snapshot(), document);
+        if self.find.visible {
+            let cursor = self.buffer.point_to_char(self.cursor);
+            self.find.refresh(&self.buffer, cursor);
+        }
     }
 
     /// 在光标处插入文本；若有选区则先替换选区（单事务，可一次撤销）。
@@ -179,12 +207,56 @@ impl EditorApp {
         self.anchor = point;
         self.dirty = true;
         self.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.ensure_cursor_visible = true;
         self.status = format!("输入 {} 字符", text.chars().count());
         self.refresh_view();
     }
 
-    /// 插入成对括号/引号，并把光标放在中间。
+    /// 输入普通字符或配对符号；已有配对闭符号时只越过，不重复插入。
+    fn type_char(&mut self, ch: char) {
+        if matches!(ch, ')' | ']' | '}' | '"' | '\'') {
+            let offset = self.buffer.point_to_char(self.cursor);
+            if self.buffer.rope().get_char(offset) == Some(ch) {
+                self.move_cursor(1, 0, false);
+                self.status = format!("越过 {ch}");
+                return;
+            }
+        }
+
+        match ch {
+            '(' => self.insert_pair('(', ')'),
+            '[' => self.insert_pair('[', ']'),
+            '{' => self.insert_pair('{', '}'),
+            '"' => self.insert_pair('"', '"'),
+            '\'' => self.insert_pair('\'', '\''),
+            other => {
+                let mut text = String::new();
+                text.push(other);
+                self.insert_text(&text);
+            }
+        }
+    }
+
+    /// 插入成对括号/引号；有选区时包裹选区，否则把光标放在中间。
     fn insert_pair(&mut self, open: char, close: char) {
+        if let Some((start, end)) = self.selection_offsets() {
+            let selected = self.buffer.text_range(start..end);
+            let wrapped = format!("{open}{selected}{close}");
+            let tx = self.buffer.replace_range(start..end, &wrapped);
+            self.history.push(tx, Merge::None);
+            self.anchor = self.buffer.char_to_point(start + 1);
+            self.cursor = self
+                .buffer
+                .char_to_point(start + 1 + selected.chars().count());
+            self.dirty = true;
+            self.view.set_cursor(self.cursor);
+            self.ensure_cursor_visible = true;
+            self.refresh_view();
+            self.status = format!("用 {open}{close} 包裹选区");
+            return;
+        }
+
         let text = format!("{open}{close}");
         self.insert_text(&text);
         self.cursor.column = self.cursor.column.saturating_sub(1);
@@ -212,6 +284,7 @@ impl EditorApp {
         self.anchor = point;
         self.dirty = true;
         self.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
         self.status = "删除选区".into();
         self.refresh_view();
         true
@@ -234,6 +307,7 @@ impl EditorApp {
         self.anchor = point;
         self.dirty = true;
         self.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
         self.status = "删除".into();
         self.refresh_view();
     }
@@ -254,24 +328,38 @@ impl EditorApp {
         self.refresh_view();
     }
 
-    /// 移动光标；`extend` 为 true 时扩展选区（Shift 组合键）。
+    /// 移动光标；extend 为 true 时扩展选区。
     fn move_cursor(&mut self, dc: i32, dl: i32, extend: bool) {
         let last_line = self.buffer.len_lines().saturating_sub(1) as i32;
-        let line = ((self.cursor.line as i32) + dl).clamp(0, last_line) as u32;
-        let text = self.buffer.line_text(line as usize);
-        let max_col = text.chars().count() as i32;
+        let mut line = ((self.cursor.line as i32) + dl).clamp(0, last_line) as u32;
+        let mut col = self.cursor.column as i32;
 
-        let col = if dc == 0 {
-            self.cursor.column as i32
+        if dl == 0 && dc < 0 && col == 0 && line > 0 {
+            line -= 1;
+            col = self.buffer.line_text(line as usize).chars().count() as i32;
+        } else if dl == 0 && dc > 0 {
+            let current_len = self.buffer.line_text(line as usize).chars().count() as i32;
+            if col >= current_len && (line as i32) < last_line {
+                line += 1;
+                col = 0;
+            } else {
+                col = (col + dc).clamp(0, current_len);
+            }
         } else {
-            ((self.cursor.column as i32) + dc).clamp(0, max_col)
-        };
+            let max_col = self.buffer.line_text(line as usize).chars().count() as i32;
+            col = if dc == 0 {
+                col
+            } else {
+                (col + dc).clamp(0, max_col)
+            };
+        }
 
         self.cursor = Point::new(line, col.max(0) as u32);
         if !extend {
             self.anchor = self.cursor;
         }
         self.view.set_cursor(self.cursor);
+        self.ensure_cursor_visible = true;
         self.status = format!(
             "光标 {}{}",
             self.cursor,
@@ -325,6 +413,75 @@ impl EditorApp {
         }
     }
 
+    /// 打开查找或替换面板。
+    fn open_find(&mut self, replace: bool) {
+        self.palette_open = false;
+        if self.find.query.is_empty() {
+            if let Some((start, end)) = self.selection_offsets() {
+                self.find.query = self.buffer.text_range(start..end);
+            }
+        }
+        let cursor = self.buffer.point_to_char(self.cursor);
+        self.find.open(replace, &self.buffer, cursor);
+        self.focus_find_query = true;
+    }
+
+    /// 选中一个匹配并滚动到可见区域。
+    fn select_match(&mut self, range: std::ops::Range<usize>) {
+        let start = self.buffer.char_to_point(range.start);
+        let end = self.buffer.char_to_point(range.end);
+        self.anchor = start;
+        self.cursor = end;
+        self.view.set_cursor(end);
+        self.ensure_cursor_visible = true;
+    }
+
+    fn find_next(&mut self) {
+        if let Some(range) = self.find.select_next() {
+            self.select_match(range);
+        }
+    }
+
+    fn find_previous(&mut self) {
+        if let Some(range) = self.find.select_previous() {
+            self.select_match(range);
+        }
+    }
+
+    fn replace_current(&mut self) {
+        let Some(tx) = self.find.replace_current(&mut self.buffer) else {
+            return;
+        };
+        let fallback = tx.edits.first().map(|edit| {
+            self.buffer
+                .char_to_point(edit.start + edit.new_text.chars().count())
+        });
+        self.history.push(tx, Merge::None);
+        self.dirty = true;
+        self.refresh_view();
+        if let Some(range) = self.find.selected_range() {
+            self.select_match(range);
+        } else if let Some(point) = fallback {
+            self.cursor = point;
+            self.anchor = point;
+            self.view.set_cursor(point);
+            self.ensure_cursor_visible = true;
+        }
+    }
+
+    fn replace_all(&mut self) {
+        let Some(tx) = self.find.replace_all(&mut self.buffer) else {
+            return;
+        };
+        self.history.push(tx, Merge::None);
+        self.dirty = true;
+        self.refresh_view();
+        if let Some(range) = self.find.selected_range() {
+            self.select_match(range);
+        }
+        self.status = "已替换全部匹配".into();
+    }
+
     /// 执行一条内置命令。
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
         match id {
@@ -346,6 +503,8 @@ impl EditorApp {
                 }
             }
             "edit.selectAll" => self.select_all(),
+            "workbench.action.find" => self.open_find(false),
+            "workbench.action.replace" => self.open_find(true),
             "edit.toggleComment" => {
                 let (start, end) = self.selection_offsets().unwrap_or_else(|| {
                     let line = self.cursor.line as usize;
@@ -354,7 +513,11 @@ impl EditorApp {
                         self.buffer.line_to_char(line + 1),
                     )
                 });
-                let tx = self.buffer.toggle_line_comments(start..end, "//");
+                let Some(prefix) = comment_prefix_for_path(&self.path) else {
+                    self.status = "当前语言没有行注释语法".into();
+                    return;
+                };
+                let tx = self.buffer.toggle_line_comments(start..end, prefix);
                 self.history.push(tx, Merge::None);
                 self.dirty = true;
                 self.status = "切换行注释".into();
@@ -370,7 +533,7 @@ impl EditorApp {
     fn handle_input(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
 
-        // 命令面板打开时：只处理面板导航，避免按键同时写入缓冲区
+        // 命令面板打开时只处理面板导航，避免按键同时写入缓冲区。
         if self.palette_open {
             for event in &events {
                 if let egui::Event::Key {
@@ -381,6 +544,9 @@ impl EditorApp {
                 } = event
                 {
                     if modifiers.ctrl || modifiers.command {
+                        if *key == egui::Key::P && modifiers.shift {
+                            self.palette_open = false;
+                        }
                         continue;
                     }
                     match key {
@@ -405,6 +571,35 @@ impl EditorApp {
             }
             return;
         }
+
+        // 查找面板打开时保留全局快捷键，其他字符交给面板的 TextEdit。
+        if self.find.visible {
+            for event in &events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    match key {
+                        egui::Key::F if modifiers.ctrl || modifiers.command => {
+                            self.open_find(false)
+                        }
+                        egui::Key::H if modifiers.ctrl || modifiers.command => self.open_find(true),
+                        egui::Key::Escape => self.find.close(),
+                        egui::Key::F3 if modifiers.shift => self.find_previous(),
+                        egui::Key::F3 => self.find_next(),
+                        egui::Key::Enter if modifiers.ctrl => self.replace_all(),
+                        egui::Key::Enter if modifiers.shift => self.find_previous(),
+                        egui::Key::Enter => self.find_next(),
+                        _ => {}
+                    }
+                }
+            }
+            return;
+        }
+
         for event in events {
             match event {
                 egui::Event::Key {
@@ -415,7 +610,6 @@ impl EditorApp {
                 } => {
                     let shift = modifiers.shift;
 
-                    // 组合键命令
                     if modifiers.ctrl || modifiers.command {
                         match key {
                             egui::Key::S => self.save(),
@@ -424,6 +618,7 @@ impl EditorApp {
                                     self.cursor = self.cursor_after_undo(&tx);
                                     self.anchor = self.cursor;
                                     self.dirty = true;
+                                    self.ensure_cursor_visible = true;
                                     self.refresh_view();
                                 }
                             }
@@ -432,11 +627,15 @@ impl EditorApp {
                                     self.cursor = self.cursor_after_redo(&tx);
                                     self.anchor = self.cursor;
                                     self.dirty = true;
+                                    self.ensure_cursor_visible = true;
                                     self.refresh_view();
                                 }
                             }
                             egui::Key::A => self.select_all(),
+                            egui::Key::F => self.open_find(false),
+                            egui::Key::H => self.open_find(true),
                             egui::Key::P if modifiers.shift => {
+                                self.find.close();
                                 self.palette_open = true;
                                 self.palette_query.clear();
                                 self.palette_selected = 0;
@@ -448,6 +647,8 @@ impl EditorApp {
                     }
 
                     match key {
+                        egui::Key::F3 if shift => self.find_previous(),
+                        egui::Key::F3 => self.find_next(),
                         egui::Key::ArrowUp => self.move_cursor(0, -1, shift),
                         egui::Key::ArrowDown => self.move_cursor(0, 1, shift),
                         egui::Key::ArrowLeft => self.move_cursor(-1, 0, shift),
@@ -459,6 +660,7 @@ impl EditorApp {
                             if !shift {
                                 self.anchor = self.cursor;
                             }
+                            self.ensure_cursor_visible = true;
                             self.view.set_cursor(self.cursor);
                         }
                         egui::Key::End => {
@@ -467,6 +669,7 @@ impl EditorApp {
                             if !shift {
                                 self.anchor = self.cursor;
                             }
+                            self.ensure_cursor_visible = true;
                             self.view.set_cursor(self.cursor);
                         }
                         egui::Key::Backspace => self.backspace(),
@@ -482,18 +685,7 @@ impl EditorApp {
                         egui::Key::Space => self.insert_text(" "),
                         _ => {
                             if let Some(ch) = key_to_char(key, shift) {
-                                match ch {
-                                    '(' => self.insert_pair('(', ')'),
-                                    '[' => self.insert_pair('[', ']'),
-                                    '{' => self.insert_pair('{', '}'),
-                                    '"' => self.insert_pair('"', '"'),
-                                    '\'' => self.insert_pair('\'', '\''),
-                                    other => {
-                                        let mut s = String::new();
-                                        s.push(other);
-                                        self.insert_text(&s);
-                                    }
-                                }
+                                self.type_char(ch);
                             }
                         }
                     }
@@ -506,6 +698,10 @@ impl EditorApp {
 
     /// 保存文件。
     fn save(&mut self) {
+        if let Some(error) = &self.load_error {
+            self.status = format!("拒绝保存：原文件读取失败（{error}）");
+            return;
+        }
         match self.buffer.save(&self.path) {
             Ok(()) => {
                 self.dirty = false;
@@ -524,6 +720,10 @@ impl EditorApp {
         let rect = ui.available_rect_before_wrap();
         if line.is_cursor_line {
             self.last_cursor_rect = Some(rect);
+            if self.ensure_cursor_visible {
+                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                self.ensure_cursor_visible = false;
+            }
             ui.painter().rect_filled(
                 rect,
                 egui::CornerRadius::ZERO,
@@ -533,8 +733,11 @@ impl EditorApp {
 
         // 选区背景
         if let Some((start_col, end_col)) = self.selection_columns_for_line(index) {
-            let x = rect.left() + self.text_x_offset() + start_col as f32 * CHAR_WIDTH;
-            let w = (end_col - start_col) as f32 * CHAR_WIDTH;
+            let text = line.text();
+            let start_x = measure_text(ui, &prefix_chars(&text, start_col));
+            let end_x = measure_text(ui, &prefix_chars(&text, end_col));
+            let x = rect.left() + self.text_x_offset() + start_x;
+            let w = end_x - start_x;
             let selection_rect = egui::Rect::from_min_max(
                 egui::pos2(x, rect.top() + 2.0),
                 egui::pos2(x + w, rect.bottom() - 2.0),
@@ -555,8 +758,7 @@ impl EditorApp {
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let text_x = pos.x - rect.left() - self.text_x_offset();
-                let max_col = line.text().chars().count() as u32;
-                let col = ((text_x / CHAR_WIDTH).max(0.0) as u32).min(max_col);
+                let col = column_at_x(ui, &line.text(), text_x);
                 self.pending_cursor = Some(Point::new(index as u32, col));
             }
         }
@@ -586,7 +788,58 @@ impl EditorApp {
     }
 }
 
-/// 把一行的样式片段拼成一个 `LayoutJob`（单控件渲染，保持等宽对齐）。
+/// 取前 count 个字符。
+fn prefix_chars(text: &str, count: usize) -> String {
+    text.chars().take(count).collect()
+}
+
+/// 用真实字体布局测量文本宽度，支持中文等宽字符。
+fn measure_text(ui: &egui::Ui, text: &str) -> f32 {
+    ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                text.to_string(),
+                FontId::monospace(FONT_SIZE),
+                Color32::WHITE,
+            )
+            .rect
+            .width()
+    })
+}
+
+/// 把横向点击位置换算为最近的字符列。
+fn column_at_x(ui: &egui::Ui, text: &str, x: f32) -> u32 {
+    let len = text.chars().count();
+    let mut low = 0usize;
+    let mut high = len;
+
+    while low < high {
+        let mid = (low + high) / 2;
+        let width = measure_text(ui, &prefix_chars(text, mid));
+        if width < x {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+
+    if low == 0 {
+        return 0;
+    }
+    if low >= len {
+        return len as u32;
+    }
+
+    let left = measure_text(ui, &prefix_chars(text, low - 1));
+    let right = measure_text(ui, &prefix_chars(text, low));
+    if x - left < right - x {
+        (low - 1) as u32
+    } else {
+        low as u32
+    }
+}
+
+/// 把一行的样式片段拼成单个 LayoutJob，保持等宽对齐。
 fn build_line_job(line: &rc_ui::Line, theme: &Theme) -> LayoutJob {
     let mut job = LayoutJob::default();
     let normal = TextFormat {
@@ -639,12 +892,111 @@ fn build_preedit_job(line: &rc_ui::Line, preedit: &str, cursor: Point, theme: &T
     job
 }
 
+/// 查找面板内的一次动作。
+enum FindAction {
+    Refresh,
+    Next,
+    Previous,
+    ReplaceCurrent,
+    ReplaceAll,
+}
+
+impl EditorApp {
+    fn render_find_panel(&mut self, ctx: &egui::Context) {
+        if !self.find.visible {
+            return;
+        }
+
+        let mut action = None;
+        egui::Window::new(if self.find.replace_visible {
+            "查找 / 替换"
+        } else {
+            "查找"
+        })
+        .collapsible(false)
+        .resizable(false)
+        .default_width(560.0)
+        .anchor(egui::Align2::RIGHT_TOP, [-20.0, 40.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.find.query)
+                        .desired_width(300.0)
+                        .hint_text("查找内容"),
+                );
+                if self.focus_find_query {
+                    response.request_focus();
+                    self.focus_find_query = false;
+                }
+                if response.changed() {
+                    action = Some(FindAction::Refresh);
+                }
+                if ui.button("上一个").clicked() {
+                    action = Some(FindAction::Previous);
+                }
+                if ui.button("下一个").clicked() {
+                    action = Some(FindAction::Next);
+                }
+            });
+
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut self.find.case_insensitive, "忽略大小写")
+                    .changed()
+                {
+                    action = Some(FindAction::Refresh);
+                }
+                if ui.checkbox(&mut self.find.whole_word, "全词匹配").changed() {
+                    action = Some(FindAction::Refresh);
+                }
+                ui.label(format!(
+                    "{} / {}",
+                    self.find.selected_index().map(|i| i + 1).unwrap_or(0),
+                    self.find.matches().len()
+                ));
+            });
+
+            if self.find.replace_visible {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find.replacement)
+                            .desired_width(260.0)
+                            .hint_text("替换为"),
+                    );
+                    if ui.button("替换当前").clicked() {
+                        action = Some(FindAction::ReplaceCurrent);
+                    }
+                    if ui.button("全部替换").clicked() {
+                        action = Some(FindAction::ReplaceAll);
+                    }
+                });
+            }
+            ui.label("Enter/F3 下一个 · Shift+Enter 上一个 · Ctrl+Enter 全部替换 · Esc 关闭");
+        });
+
+        match action {
+            Some(FindAction::Refresh) => {
+                let cursor = self.buffer.point_to_char(self.cursor);
+                self.find.refresh(&self.buffer, cursor);
+                if let Some(range) = self.find.selected_range() {
+                    self.select_match(range);
+                }
+            }
+            Some(FindAction::Next) => self.find_next(),
+            Some(FindAction::Previous) => self.find_previous(),
+            Some(FindAction::ReplaceCurrent) => self.replace_current(),
+            Some(FindAction::ReplaceAll) => self.replace_all(),
+            None => {}
+        }
+    }
+}
+
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // 没有其他控件持有焦点时，把焦点交给编辑器（IME 归属依赖焦点）。
-        if ctx.memory(|m| m.focused().is_none()) {
+        // 面板关闭后立即恢复编辑器焦点，否则 IME 仍会归属已销毁的输入框。
+        if !self.palette_open && !self.find.visible && !ctx.memory(|m| m.has_focus(editor_id())) {
             ctx.memory_mut(|m| m.request_focus(editor_id()));
         }
 
@@ -708,6 +1060,8 @@ impl eframe::App for EditorApp {
                 });
             });
 
+        self.render_find_panel(&ctx);
+
         // 命令面板
         if self.palette_open {
             let selected = self.palette_selected;
@@ -753,11 +1107,11 @@ impl eframe::App for EditorApp {
         // 告知系统输入法候选窗的位置（仅当编辑器持有焦点时）
         if ctx.memory(|m| m.has_focus(editor_id())) {
             let area = self.last_cursor_rect.unwrap_or(ui.max_rect());
+            let line_text = self.buffer.line_text(self.cursor.line as usize);
+            let prefix = prefix_chars(&line_text, self.cursor.column as usize);
+            let cursor_x = measure_text(ui, &prefix);
             let cursor_rect = egui::Rect::from_min_size(
-                egui::pos2(
-                    area.left() + self.text_x_offset() + self.cursor.column as f32 * CHAR_WIDTH,
-                    area.top(),
-                ),
+                egui::pos2(area.left() + self.text_x_offset() + cursor_x, area.top()),
                 egui::vec2(2.0, LINE_HEIGHT),
             );
             ctx.output_mut(|o| {
@@ -769,6 +1123,17 @@ impl eframe::App for EditorApp {
                 });
             });
         }
+    }
+}
+
+/// 根据文件语言返回行注释前缀。
+fn comment_prefix_for_path(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "cc" | "hpp" | "java" | "go"
+        | "css" | "json" | "jsonc" => Some("//"),
+        "py" | "sh" | "toml" | "yaml" | "yml" | "ini" | "conf" => Some("#"),
+        _ => None,
     }
 }
 
@@ -957,6 +1322,61 @@ mod tests {
         assert!(!app.has_selection());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_pair_overtypes_instead_of_duplicating() {
+        let dir = std::env::temp_dir().join(format!("rc-gui-close-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pair.txt");
+        std::fs::write(&path, "abc\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.type_char('(');
+        app.type_char(')');
+        assert_eq!(app.buffer.to_string(), "()abc\n");
+        assert_eq!(app.cursor, Point::new(0, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pair_wraps_existing_selection() {
+        let dir = std::env::temp_dir().join(format!("rc-gui-wrap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wrap.txt");
+        std::fs::write(&path, "abc\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.anchor = Point::new(0, 0);
+        app.cursor = Point::new(0, 3);
+        app.insert_pair('[', ']');
+        assert_eq!(app.buffer.to_string(), "[abc]\n");
+        assert_eq!(app.anchor, Point::new(0, 1));
+        assert_eq!(app.cursor, Point::new(0, 4));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn horizontal_cursor_crosses_lines() {
+        let dir = std::env::temp_dir().join(format!("rc-gui-lines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lines.txt");
+        std::fs::write(&path, "ab\ncd\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.cursor = Point::new(0, 2);
+        app.move_cursor(1, 0, false);
+        assert_eq!(app.cursor, Point::new(1, 0));
+        app.move_cursor(-1, 0, false);
+        assert_eq!(app.cursor, Point::new(0, 2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn comment_prefix_follows_language() {
+        assert_eq!(comment_prefix_for_path(Path::new("a.rs")), Some("//"));
+        assert_eq!(comment_prefix_for_path(Path::new("a.py")), Some("#"));
+        assert_eq!(comment_prefix_for_path(Path::new("README.md")), None);
     }
 
     #[test]

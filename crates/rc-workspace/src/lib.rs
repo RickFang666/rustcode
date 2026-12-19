@@ -12,15 +12,18 @@ pub use watcher::{FileEvent, Watcher};
 
 /// 去掉 JSONC 中的注释与尾逗号，得到可被 `serde_json` 解析的纯 JSON。
 pub mod jsonc {
-    /// 解析 JSONC 文本为 [`serde_json::Value`]。
+    /// 解析 JSONC 文本为 serde_json::Value。
     pub fn parse(input: &str) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::from_str(&strip(input))
     }
 
-    /// 去除 `//`、`/* */` 注释与尾逗号。
+    /// 去除注释与尾逗号。
+    ///
+    /// 直接复制 UTF-8 字节，且只在字符串外处理语法，
+    /// 因而不会破坏中文，也不会误改字符串内容。
     pub fn strip(input: &str) -> String {
         let bytes = input.as_bytes();
-        let mut out = String::with_capacity(input.len());
+        let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
         let mut in_string = false;
         let mut escaped = false;
@@ -29,7 +32,7 @@ pub mod jsonc {
             let b = bytes[i];
 
             if in_string {
-                out.push(b as char);
+                out.push(b);
                 if escaped {
                     escaped = false;
                 } else if b == b'\\' {
@@ -41,21 +44,58 @@ pub mod jsonc {
                 continue;
             }
 
-            if b == b'"' {
-                in_string = true;
-                out.push('"');
-                i += 1;
-                continue;
+            match b {
+                b'"' => {
+                    in_string = true;
+                    out.push(b);
+                    i += 1;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    i += 2;
+                    while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/'))
+                    {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                }
+                b',' => {
+                    if matches!(next_code_byte(bytes, i + 1), Some(b']' | b'}')) {
+                        i += 1;
+                    } else {
+                        out.push(b);
+                        i += 1;
+                    }
+                }
+                _ => {
+                    out.push(b);
+                    i += 1;
+                }
             }
+        }
 
-            if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        String::from_utf8(out).expect("stripping JSONC preserves valid UTF-8")
+    }
+
+    /// 跳过空白和注释，返回下一个有效 token 的首字节。
+    fn next_code_byte(bytes: &[u8], mut i: usize) -> Option<u8> {
+        loop {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
                 continue;
             }
-
-            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
                 i += 2;
                 while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
                     i += 1;
@@ -63,41 +103,8 @@ pub mod jsonc {
                 i = (i + 2).min(bytes.len());
                 continue;
             }
-
-            out.push(b as char);
-            i += 1;
+            return bytes.get(i).copied();
         }
-
-        strip_trailing_commas(&out)
-    }
-
-    /// 删除 `]`、`}` 之前的尾逗号。
-    fn strip_trailing_commas(json: &str) -> String {
-        let bytes = json.as_bytes();
-        let mut out = String::with_capacity(json.len());
-        let mut pending_comma = false;
-
-        for &b in bytes {
-            match b {
-                b',' => pending_comma = true,
-                b' ' | b'\t' | b'\r' | b'\n' if pending_comma => {}
-                b']' | b'}' => {
-                    pending_comma = false;
-                    out.push(b as char);
-                }
-                _ => {
-                    if pending_comma {
-                        out.push(',');
-                        pending_comma = false;
-                    }
-                    out.push(b as char);
-                }
-            }
-        }
-        if pending_comma {
-            out.push(',');
-        }
-        out
     }
 }
 
@@ -116,6 +123,19 @@ mod tests {
         let value = jsonc::parse(src).unwrap();
         assert_eq!(value["editor"]["fontSize"], json!(14));
         assert_eq!(value["workbench"]["colorTheme"], json!("Dark+"));
+    }
+
+    #[test]
+    fn preserves_unicode_and_commas_inside_strings() {
+        let src = r#"{
+            "workbench": { "colorTheme": "中文 深色", },
+            "note": "a,} // 仍属于字符串",
+            "array": [1, 2, /* 尾逗号前的注释 */],
+        }"#;
+        let value = jsonc::parse(src).unwrap();
+        assert_eq!(value["workbench"]["colorTheme"], json!("中文 深色"));
+        assert_eq!(value["note"], json!("a,} // 仍属于字符串"));
+        assert_eq!(value["array"], json!([1, 2]));
     }
 
     #[test]
