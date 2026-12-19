@@ -10,6 +10,7 @@ use rc_core::{Edit, Merge, Point, TextBuffer, Transaction};
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
+use rc_workspace::{ConditionContext, Keymap, Settings};
 
 use crate::document::DocumentState;
 
@@ -18,12 +19,8 @@ use crate::find::FindReplaceState;
 use crate::tabs::TabManager;
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 
-/// 行高（逻辑像素）。
-const LINE_HEIGHT: f32 = 22.0;
-/// 字号。
-const FONT_SIZE: f32 = 15.0;
-/// 行号栏宽度。
-const GUTTER_WIDTH: f32 = 56.0;
+/// 默认字号；可通过 settings.json 的 editor.fontSize 覆盖。
+const DEFAULT_FONT_SIZE: f32 = 15.0;
 
 /// 内置命令表（id 与 VSCode 命名保持一致，便于后续接入扩展命令）。
 const COMMANDS: &[(&str, &str)] = &[
@@ -40,6 +37,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.replace", "替换"),
     ("edit.toggleComment", "切换行注释"),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
+    ("rustcode.reloadConfig", "重新加载设置与快捷键"),
     ("workbench.action.quit", "退出"),
 ];
 
@@ -80,6 +78,8 @@ pub struct EditorApp {
     palette_selected: usize,
     /// 是否显示行号。
     show_line_numbers: bool,
+    settings: Settings,
+    keymap: Keymap,
     /// 查找/替换面板状态。
     find: FindReplaceState,
     /// 打开查找面板后只请求一次输入框焦点。
@@ -97,6 +97,9 @@ impl EditorApp {
         let workspace_files =
             list_files(&workspace_root, &SearchOptions::default()).unwrap_or_default();
         let explorer = FileTree::new(workspace_root.clone());
+        let settings = Settings::load_for_workspace(&workspace_root);
+        let keymap = Keymap::load_for_workspace(&workspace_root);
+        let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
 
         Self {
             tabs: TabManager::new(document.path.clone()),
@@ -106,6 +109,8 @@ impl EditorApp {
             explorer,
             explorer_open: true,
             palette_mode: PaletteMode::Commands,
+            settings,
+            keymap,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -113,7 +118,7 @@ impl EditorApp {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
-            show_line_numbers: true,
+            show_line_numbers,
             find: FindReplaceState::default(),
             focus_find_query: false,
             ensure_cursor_visible: false,
@@ -130,10 +135,37 @@ impl EditorApp {
         self.document.dirty
     }
 
+    fn font_size(&self) -> f32 {
+        self.settings
+            .editor
+            .font_size
+            .unwrap_or(DEFAULT_FONT_SIZE)
+            .clamp(8.0, 48.0)
+    }
+
+    fn line_height(&self) -> f32 {
+        let font = self.font_size();
+        (font * self.settings.editor.line_height.unwrap_or(1.5))
+            .round()
+            .max(font + 4.0)
+    }
+
+    fn gutter_width(&self) -> f32 {
+        (self.font_size() * 3.8).max(48.0)
+    }
+
+    fn tab_stop(&self) -> String {
+        if self.settings.editor.insert_spaces.unwrap_or(true) {
+            " ".repeat(self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize)
+        } else {
+            "\t".into()
+        }
+    }
+
     /// 文本区左侧偏移（行号栏隐藏时为 0）。
     fn text_x_offset(&self) -> f32 {
         if self.show_line_numbers {
-            GUTTER_WIDTH
+            self.gutter_width()
         } else {
             8.0
         }
@@ -516,6 +548,16 @@ impl EditorApp {
         self.status = "已替换全部匹配".into();
     }
 
+    fn keybinding_command(&self, key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
+        let chord = key_chord(key, modifiers)?;
+        let context = ConditionContext::new()
+            .with("editorTextFocus", true)
+            .with("inputFocus", false);
+        self.keymap
+            .resolve_best(&chord, &context)
+            .map(|binding| binding.command.clone())
+    }
+
     fn open_palette(&mut self, mode: PaletteMode) {
         self.find.close();
         self.palette_mode = mode;
@@ -577,8 +619,23 @@ impl EditorApp {
     /// 执行一条内置命令。
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
         match id {
-            "workbench.action.save" => self.save(),
+            "workbench.action.save" | "workbench.action.files.save" => self.save(),
             "workbench.action.quickOpen" => self.open_palette(PaletteMode::Files),
+            "workbench.action.showCommands" => self.open_palette(PaletteMode::Commands),
+            "workbench.action.search" => self.open_find(false),
+            "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
+            "rustcode.reloadConfig" => {
+                self.settings = Settings::load_for_workspace(&self.workspace_root);
+                self.keymap = Keymap::load_for_workspace(&self.workspace_root);
+                self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
+                self.explorer.refresh();
+                self.workspace_files =
+                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.status = "已重新加载设置与快捷键".into();
+            }
+            "workbench.action.terminal.toggle" => self.status = "集成终端尚未接入（阶段 C）".into(),
+            "workbench.action.debug.start" => self.status = "调试适配器尚未接入（阶段 C）".into(),
+            "edit.addSelectionToNextFindMatch" => self.status = "多光标编辑尚未接入".into(),
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
             "workbench.action.closeTab" => {
                 let index = self.tabs.active_index();
@@ -729,6 +786,17 @@ impl EditorApp {
                     ..
                 } => {
                     let shift = modifiers.shift;
+                    let command_chord = modifiers.ctrl
+                        || modifiers.command
+                        || modifiers.alt
+                        || (key as u32) >= (egui::Key::F1 as u32);
+
+                    if command_chord {
+                        if let Some(command) = self.keybinding_command(key, &modifiers) {
+                            self.execute_command(&command, ctx);
+                            continue;
+                        }
+                    }
 
                     if modifiers.ctrl || modifiers.command {
                         match key {
@@ -806,14 +874,18 @@ impl EditorApp {
                         egui::Key::Backspace => self.backspace(),
                         egui::Key::Delete => self.delete_forward(),
                         egui::Key::Enter => {
+                            let tab_stop = self.tab_stop();
                             let indent = self
                                 .document
                                 .buffer
-                                .indent_for_newline(self.document.cursor.line as usize, "    ");
+                                .indent_for_newline(self.document.cursor.line as usize, &tab_stop);
                             let text = format!("{}{}", self.document.buffer.newline(), indent);
                             self.insert_text(&text);
                         }
-                        egui::Key::Tab => self.insert_text("    "),
+                        egui::Key::Tab => {
+                            let tab_stop = self.tab_stop();
+                            self.insert_text(&tab_stop);
+                        }
                         egui::Key::Space => self.insert_text(" "),
                         _ => {
                             if let Some(ch) = key_to_char(key, shift) {
@@ -847,6 +919,7 @@ impl EditorApp {
     #[allow(deprecated)]
     fn render_line(&mut self, ui: &mut egui::Ui, index: usize) {
         let theme = self.document.view.theme().clone();
+        let font_size = self.font_size();
         let line = self.document.view.render_line(index);
 
         let rect = ui.available_rect_before_wrap();
@@ -866,8 +939,8 @@ impl EditorApp {
         // 选区背景
         if let Some((start_col, end_col)) = self.selection_columns_for_line(index) {
             let text = line.text();
-            let start_x = measure_text(ui, &prefix_chars(&text, start_col));
-            let end_x = measure_text(ui, &prefix_chars(&text, end_col));
+            let start_x = measure_text(ui, &prefix_chars(&text, start_col), font_size);
+            let end_x = measure_text(ui, &prefix_chars(&text, end_col), font_size);
             let x = rect.left() + self.text_x_offset() + start_x;
             let w = end_x - start_x;
             let selection_rect = egui::Rect::from_min_max(
@@ -890,30 +963,36 @@ impl EditorApp {
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let text_x = pos.x - rect.left() - self.text_x_offset();
-                let col = column_at_x(ui, &line.text(), text_x);
+                let col = column_at_x(ui, &line.text(), text_x, font_size);
                 self.pending_cursor = Some(Point::new(index as u32, col));
             }
         }
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.set_height(LINE_HEIGHT);
+            ui.set_height(self.line_height());
 
             ui.add_space(8.0);
             if self.show_line_numbers {
                 ui.label(
                     RichText::new(format!("{}", line.number))
                         .monospace()
-                        .size(FONT_SIZE)
+                        .size(self.font_size())
                         .color(theme.gutter_fg.into_color32()),
                 );
-                ui.add_space(GUTTER_WIDTH - 8.0 - 24.0);
+                ui.add_space(self.gutter_width() - 8.0 - 24.0);
             }
 
             let job = if !self.preedit.is_empty() && self.document.cursor.line as usize == index {
-                build_preedit_job(&line, &self.preedit, self.document.cursor, &theme)
+                build_preedit_job(
+                    &line,
+                    &self.preedit,
+                    self.document.cursor,
+                    &theme,
+                    font_size,
+                )
             } else {
-                build_line_job(&line, &theme)
+                build_line_job(&line, &theme, self.font_size())
             };
             ui.label(job);
         });
@@ -926,12 +1005,12 @@ fn prefix_chars(text: &str, count: usize) -> String {
 }
 
 /// 用真实字体布局测量文本宽度，支持中文等宽字符。
-fn measure_text(ui: &egui::Ui, text: &str) -> f32 {
+fn measure_text(ui: &egui::Ui, text: &str, font_size: f32) -> f32 {
     ui.fonts_mut(|fonts| {
         fonts
             .layout_no_wrap(
                 text.to_string(),
-                FontId::monospace(FONT_SIZE),
+                FontId::monospace(font_size),
                 Color32::WHITE,
             )
             .rect
@@ -940,14 +1019,14 @@ fn measure_text(ui: &egui::Ui, text: &str) -> f32 {
 }
 
 /// 把横向点击位置换算为最近的字符列。
-fn column_at_x(ui: &egui::Ui, text: &str, x: f32) -> u32 {
+fn column_at_x(ui: &egui::Ui, text: &str, x: f32, font_size: f32) -> u32 {
     let len = text.chars().count();
     let mut low = 0usize;
     let mut high = len;
 
     while low < high {
         let mid = (low + high) / 2;
-        let width = measure_text(ui, &prefix_chars(text, mid));
+        let width = measure_text(ui, &prefix_chars(text, mid), font_size);
         if width < x {
             low = mid + 1;
         } else {
@@ -962,8 +1041,8 @@ fn column_at_x(ui: &egui::Ui, text: &str, x: f32) -> u32 {
         return len as u32;
     }
 
-    let left = measure_text(ui, &prefix_chars(text, low - 1));
-    let right = measure_text(ui, &prefix_chars(text, low));
+    let left = measure_text(ui, &prefix_chars(text, low - 1), font_size);
+    let right = measure_text(ui, &prefix_chars(text, low), font_size);
     if x - left < right - x {
         (low - 1) as u32
     } else {
@@ -972,10 +1051,10 @@ fn column_at_x(ui: &egui::Ui, text: &str, x: f32) -> u32 {
 }
 
 /// 把一行的样式片段拼成单个 LayoutJob，保持等宽对齐。
-fn build_line_job(line: &rc_ui::Line, theme: &Theme) -> LayoutJob {
+fn build_line_job(line: &rc_ui::Line, theme: &Theme, font_size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
     let normal = TextFormat {
-        font_id: FontId::monospace(FONT_SIZE),
+        font_id: FontId::monospace(font_size),
         color: theme.default_fg.into_color32(),
         ..Default::default()
     };
@@ -986,7 +1065,7 @@ fn build_line_job(line: &rc_ui::Line, theme: &Theme) -> LayoutJob {
             &span.text,
             0.0,
             TextFormat {
-                font_id: FontId::monospace(FONT_SIZE),
+                font_id: FontId::monospace(font_size),
                 color,
                 ..Default::default()
             },
@@ -999,7 +1078,13 @@ fn build_line_job(line: &rc_ui::Line, theme: &Theme) -> LayoutJob {
 }
 
 /// 构造带输入法预编辑文本的行（组合期显示下划线，不写入缓冲）。
-fn build_preedit_job(line: &rc_ui::Line, preedit: &str, cursor: Point, theme: &Theme) -> LayoutJob {
+fn build_preedit_job(
+    line: &rc_ui::Line,
+    preedit: &str,
+    cursor: Point,
+    theme: &Theme,
+    font_size: f32,
+) -> LayoutJob {
     let text = line.text();
     let col = (cursor.column as usize).min(text.chars().count());
     let prefix: String = text.chars().take(col).collect();
@@ -1007,12 +1092,12 @@ fn build_preedit_job(line: &rc_ui::Line, preedit: &str, cursor: Point, theme: &T
 
     let mut job = LayoutJob::default();
     let normal = TextFormat {
-        font_id: FontId::monospace(FONT_SIZE),
+        font_id: FontId::monospace(font_size),
         color: theme.default_fg.into_color32(),
         ..Default::default()
     };
     let composing = TextFormat {
-        font_id: FontId::monospace(FONT_SIZE),
+        font_id: FontId::monospace(font_size),
         color: theme.default_fg.into_color32(),
         underline: Stroke::new(1.0, theme.cursor_line_bg.into_color32()),
         ..Default::default()
@@ -1231,7 +1316,7 @@ impl eframe::App for EditorApp {
                     .auto_shrink([false, false])
                     .show_rows(
                         ui,
-                        LINE_HEIGHT,
+                        self.line_height(),
                         self.document.view.line_count(),
                         |ui, range| {
                             for index in range {
@@ -1372,10 +1457,11 @@ impl eframe::App for EditorApp {
                 .buffer
                 .line_text(self.document.cursor.line as usize);
             let prefix = prefix_chars(&line_text, self.document.cursor.column as usize);
-            let cursor_x = measure_text(ui, &prefix);
+            let font_size = self.font_size();
+            let cursor_x = measure_text(ui, &prefix, font_size);
             let cursor_rect = egui::Rect::from_min_size(
                 egui::pos2(area.left() + self.text_x_offset() + cursor_x, area.top()),
-                egui::vec2(2.0, LINE_HEIGHT),
+                egui::vec2(2.0, self.line_height()),
             );
             ctx.output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
@@ -1412,6 +1498,99 @@ fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str)> {
                 || title.to_lowercase().contains(&query)
         })
         .collect()
+}
+
+/// 将 egui 按键与修饰键转换为 keybindings.json 风格的组合键。
+fn key_chord(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
+    use egui::Key;
+    let name = match key {
+        Key::A => "a",
+        Key::B => "b",
+        Key::C => "c",
+        Key::D => "d",
+        Key::E => "e",
+        Key::F => "f",
+        Key::G => "g",
+        Key::H => "h",
+        Key::I => "i",
+        Key::J => "j",
+        Key::K => "k",
+        Key::L => "l",
+        Key::M => "m",
+        Key::N => "n",
+        Key::O => "o",
+        Key::P => "p",
+        Key::Q => "q",
+        Key::R => "r",
+        Key::S => "s",
+        Key::T => "t",
+        Key::U => "u",
+        Key::V => "v",
+        Key::W => "w",
+        Key::X => "x",
+        Key::Y => "y",
+        Key::Z => "z",
+        Key::Num0 => "0",
+        Key::Num1 => "1",
+        Key::Num2 => "2",
+        Key::Num3 => "3",
+        Key::Num4 => "4",
+        Key::Num5 => "5",
+        Key::Num6 => "6",
+        Key::Num7 => "7",
+        Key::Num8 => "8",
+        Key::Num9 => "9",
+        Key::F1 => "f1",
+        Key::F2 => "f2",
+        Key::F3 => "f3",
+        Key::F4 => "f4",
+        Key::F5 => "f5",
+        Key::F6 => "f6",
+        Key::F7 => "f7",
+        Key::F8 => "f8",
+        Key::F9 => "f9",
+        Key::F10 => "f10",
+        Key::F11 => "f11",
+        Key::F12 => "f12",
+        Key::Slash => "/",
+        Key::Backtick => "`",
+        Key::Minus => "-",
+        Key::Equals => "=",
+        Key::Comma => ",",
+        Key::Period => ".",
+        Key::Semicolon => ";",
+        Key::Quote => "'",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
+        Key::Backslash => "\\",
+        Key::Space => "space",
+        Key::Enter => "enter",
+        Key::Tab => "tab",
+        Key::Escape => "escape",
+        Key::Backspace => "backspace",
+        Key::Delete => "delete",
+        Key::ArrowUp => "up",
+        Key::ArrowDown => "down",
+        Key::ArrowLeft => "left",
+        Key::ArrowRight => "right",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::PageUp => "pageup",
+        Key::PageDown => "pagedown",
+        _ => return None,
+    };
+    let mut chord = String::new();
+    if modifiers.ctrl || modifiers.command {
+        chord.push_str("ctrl+");
+    }
+    if modifiers.alt {
+        chord.push_str("alt+");
+    }
+    if modifiers.shift {
+        chord.push_str("shift+");
+    }
+    chord.push_str(name);
+    Some(chord)
 }
 
 /// 把路径规范化为绝对路径，便于标签页去重。
@@ -1577,7 +1756,7 @@ mod tests {
             spans: vec![rc_ui::StyledSpan::new("fn", rc_ui::Style::default())],
             is_cursor_line: true,
         };
-        let job = build_line_job(&line, &Theme::dark_default());
+        let job = build_line_job(&line, &Theme::dark_default(), DEFAULT_FONT_SIZE);
         assert_eq!(job.text, "fn");
     }
 
@@ -1646,6 +1825,54 @@ mod tests {
     }
 
     #[test]
+    fn workspace_settings_change_font_tabs_and_line_numbers() {
+        let root = std::env::temp_dir().join(format!("rc-gui-settings-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/settings.json"),
+            r#"{"editor":{"fontSize":20,"tabSize":2,"insertSpaces":true,"lineNumbers":false}}"#,
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}").unwrap();
+
+        let app = EditorApp::new(path);
+        assert_eq!(app.font_size(), 20.0);
+        assert_eq!(app.tab_stop(), "  ");
+        assert!(!app.show_line_numbers);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_keybinding_overrides_command_resolution() {
+        let root = std::env::temp_dir().join(format!("rc-gui-keys-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/keybindings.json"),
+            r#"[{"key":"ctrl+alt+k","command":"workbench.action.quickOpen"}]"#,
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}").unwrap();
+
+        let app = EditorApp::new(path);
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app.keybinding_command(egui::Key::K, &modifiers).as_deref(),
+            Some("workbench.action.quickOpen")
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn comment_prefix_follows_language() {
         assert_eq!(comment_prefix_for_path(Path::new("a.rs")), Some("//"));
         assert_eq!(comment_prefix_for_path(Path::new("a.py")), Some("#"));
@@ -1694,7 +1921,13 @@ mod tests {
             spans: vec![rc_ui::StyledSpan::new("ab", rc_ui::Style::default())],
             is_cursor_line: true,
         };
-        let job = build_preedit_job(&line, "中文", Point::new(0, 1), &Theme::dark_default());
+        let job = build_preedit_job(
+            &line,
+            "中文",
+            Point::new(0, 1),
+            &Theme::dark_default(),
+            DEFAULT_FONT_SIZE,
+        );
         assert_eq!(job.text, "a中文b");
     }
 }

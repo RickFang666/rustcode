@@ -6,7 +6,7 @@ pub mod keybindings;
 pub mod settings;
 pub mod watcher;
 
-pub use keybindings::{Keybinding, Keymap};
+pub use keybindings::{ConditionContext, Keybinding, Keymap};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
 pub use watcher::{FileEvent, Watcher};
 

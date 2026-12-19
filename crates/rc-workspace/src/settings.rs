@@ -21,6 +21,7 @@ pub struct EditorSettings {
     pub line_height: Option<f32>,
     pub format_on_save: Option<bool>,
     pub auto_indent: Option<String>,
+    pub line_numbers: Option<bool>,
 }
 
 /// 工作台设置。
@@ -59,6 +60,7 @@ impl Settings {
                 line_height: Some(1.5),
                 format_on_save: Some(false),
                 auto_indent: Some("advanced".into()),
+                line_numbers: Some(true),
             },
             workbench: WorkbenchSettings {
                 color_theme: Some("RustCode Dark".into()),
@@ -94,6 +96,24 @@ impl Settings {
         Self::from_jsonc(&text).map_err(SettingsError::Json)
     }
 
+    /// 加载默认值 < 用户配置 < .vscode/settings.json < .rustcode/settings.json。
+    pub fn load_for_workspace(root: &Path) -> Self {
+        let mut settings = Self::default_settings();
+        let mut paths = vec![user_config_dir().join("settings.json")];
+        paths.push(root.join(".vscode").join("settings.json"));
+        paths.push(root.join(".rustcode").join("settings.json"));
+
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(layer) = Self::load(&path) {
+                settings.merge(&layer);
+            }
+        }
+        settings
+    }
+
     /// 用 `overrides` 覆盖自身（`None` 不覆盖）。
     pub fn merge(&mut self, overrides: &Self) {
         macro_rules! merge_field {
@@ -119,6 +139,7 @@ impl Settings {
         merge_field!(self.editor.line_height, overrides.editor.line_height);
         merge_field!(self.editor.format_on_save, overrides.editor.format_on_save);
         merge_field!(self.editor.auto_indent, overrides.editor.auto_indent);
+        merge_field!(self.editor.line_numbers, overrides.editor.line_numbers);
         merge_field!(self.workbench.color_theme, overrides.workbench.color_theme);
         merge_field!(self.workbench.icon_theme, overrides.workbench.icon_theme);
         merge_field!(
@@ -146,6 +167,29 @@ impl Settings {
     pub fn to_json_string(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
+}
+
+/// 用户级配置目录，可用 RUSTCODE_CONFIG_DIR 覆盖。
+pub fn user_config_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("RUSTCODE_CONFIG_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(app_data) = std::env::var_os("APPDATA") {
+            return std::path::PathBuf::from(app_data).join("rustcode");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return std::path::PathBuf::from(xdg).join("rustcode");
+    }
+    std::env::var_os("HOME")
+        .map(|home| {
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("rustcode")
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from(".rustcode"))
 }
 
 /// 设置加载错误。
@@ -193,6 +237,32 @@ mod tests {
         let overrides = Settings::from_jsonc(r#"{"custom.lint": true}"#).unwrap();
         base.merge(&overrides);
         assert_eq!(base.extra["custom.lint"], Value::Bool(true));
+    }
+
+    #[test]
+    fn workspace_settings_layer_order() {
+        let root = std::env::temp_dir().join(format!("rc-settings-ws-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/settings.json"),
+            r#"{"editor":{"fontSize":16,"tabSize":2}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".rustcode/settings.json"),
+            r#"{"editor":{"tabSize":8}}"#,
+        )
+        .unwrap();
+
+        let settings = Settings::load_for_workspace(&root);
+        assert_eq!(settings.editor.font_size, Some(16.0));
+        assert_eq!(
+            settings.editor.tab_size,
+            Some(8),
+            ".rustcode wins over .vscode"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

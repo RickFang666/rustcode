@@ -105,6 +105,27 @@ impl Keymap {
         map
     }
 
+    /// 默认快捷键 + 用户配置 + 工作区覆盖（后者优先）。
+    pub fn load_for_workspace(root: &std::path::Path) -> Self {
+        let mut map = Self::default_keymap();
+        let paths = [
+            crate::settings::user_config_dir().join("keybindings.json"),
+            root.join(".vscode").join("keybindings.json"),
+            root.join(".rustcode").join("keybindings.json"),
+        ];
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(custom) = Self::from_jsonc(&text) {
+                    map.bindings.extend(custom.bindings);
+                }
+            }
+        }
+        map
+    }
+
     /// 从 JSONC 文本解析。
     pub fn from_jsonc(input: &str) -> Result<Self, serde_json::Error> {
         let value = crate::jsonc::parse(input)?;
@@ -355,6 +376,24 @@ mod tests {
             !eval_condition("editorTextFocus &&", &ctx),
             "malformed expr must not fire"
         );
+    }
+
+    #[test]
+    fn workspace_keybinding_overrides_default() {
+        let root = std::env::temp_dir().join(format!("rc-keys-ws-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/keybindings.json"),
+            r#"[{"key":"ctrl+p","command":"custom.palette"}]"#,
+        )
+        .unwrap();
+        let map = Keymap::load_for_workspace(&root);
+        let ctx = ConditionContext::new();
+        assert_eq!(
+            map.resolve_best("ctrl+p", &ctx).unwrap().command,
+            "custom.palette"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
