@@ -1,4 +1,4 @@
-//! egui 编辑器窗口。
+﻿//! egui 编辑器窗口。
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,8 @@ pub struct EditorApp {
     history: History,
     view: EditorView,
     cursor: Point,
+    /// 鼠标点击产生的待应用光标位置（渲染阶段写入，渲染结束后应用）。
+    pending_cursor: Option<Point>,
     dirty: bool,
     status: String,
 }
@@ -43,6 +45,7 @@ impl EditorApp {
             history: History::new(),
             view,
             cursor: Point::ZERO,
+            pending_cursor: None,
             dirty: false,
             status: String::from("就绪"),
         }
@@ -220,7 +223,7 @@ impl EditorApp {
     }
 
     /// 渲染单行（行号 + 语法着色文本 + 光标行背景）。
-    fn render_line(&self, ui: &mut egui::Ui, index: usize) {
+    fn render_line(&mut self, ui: &mut egui::Ui, index: usize) {
         let theme = self.view.theme().clone();
         let line = self.view.render_line(index);
 
@@ -302,6 +305,12 @@ impl eframe::App for EditorApp {
                             self.render_line(ui, index);
                         }
                     });
+
+                if let Some(cursor) = self.pending_cursor.take() {
+                    self.cursor = cursor;
+                    self.view.set_cursor(cursor);
+                    self.status = format!("光标 {}", self.cursor);
+                }
 
                 // 状态栏
                 ui.separator();
