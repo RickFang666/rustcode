@@ -2724,6 +2724,7 @@ dependencies = [
  "eframe",
  "egui",
  "rc-core",
+ "rc-search",
  "rc-syntax",
  "rc-ui",
 ]

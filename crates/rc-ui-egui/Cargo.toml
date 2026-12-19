@@ -14,12 +14,14 @@ gui = [
     "dep:rc-core",
     "dep:rc-syntax",
     "dep:rc-ui",
+    "dep:rc-search",
 ]
 
 [dependencies]
 rc-core = { workspace = true, optional = true }
 rc-syntax = { workspace = true, optional = true }
 rc-ui = { workspace = true, optional = true }
+rc-search = { workspace = true, optional = true }
 eframe = { version = "0.38", optional = true }
 egui = { version = "0.38", optional = true }
 

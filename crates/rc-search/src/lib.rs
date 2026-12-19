@@ -68,6 +68,16 @@ pub struct SearchHit {
     pub text: String,
 }
 
+/// 枚举工作区文件（不读取内容），供 Quick Open / 文件树使用。
+pub fn list_files(
+    root: impl AsRef<Path>,
+    opts: &SearchOptions,
+) -> Result<Vec<PathBuf>, SearchError> {
+    let mut files = walker::collect_files(root.as_ref(), opts)?;
+    files.sort();
+    Ok(files)
+}
+
 /// 搜索错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {

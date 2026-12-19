@@ -17,9 +17,13 @@ pub mod app;
 #[cfg(feature = "gui")]
 pub mod document;
 #[cfg(feature = "gui")]
+pub mod explorer;
+#[cfg(feature = "gui")]
 pub mod find;
 #[cfg(feature = "gui")]
 pub mod tabs;
+#[cfg(feature = "gui")]
+pub mod workspace;
 
 #[cfg(feature = "gui")]
 pub use find::FindReplaceState;

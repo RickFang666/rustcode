@@ -7,13 +7,16 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, RichText, Stroke, TextFormat};
 
 use rc_core::{Edit, Merge, Point, TextBuffer, Transaction};
+use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
 
 use crate::document::DocumentState;
 
+use crate::explorer::FileTree;
 use crate::find::FindReplaceState;
 use crate::tabs::TabManager;
+use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 
 /// 行高（逻辑像素）。
 const LINE_HEIGHT: f32 = 22.0;
@@ -25,6 +28,8 @@ const GUTTER_WIDTH: f32 = 56.0;
 /// 内置命令表（id 与 VSCode 命名保持一致，便于后续接入扩展命令）。
 const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.save", "保存文件"),
+    ("workbench.action.quickOpen", "快速打开文件"),
+    ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
     ("workbench.action.nextTab", "下一个标签页"),
     ("workbench.action.previousTab", "上一个标签页"),
@@ -38,6 +43,13 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.quit", "退出"),
 ];
 
+/// 命令面板的两种模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteMode {
+    Commands,
+    Files,
+}
+
 /// 编辑器控件 id（用于焦点与 IME 归属）。
 #[allow(deprecated)] // Id::new 仍是稳定来源；egui 0.38 的替代 API 尚在变动
 fn editor_id() -> egui::Id {
@@ -48,6 +60,11 @@ fn editor_id() -> egui::Id {
 pub struct EditorApp {
     document: DocumentState,
     tabs: TabManager,
+    workspace_root: PathBuf,
+    workspace_files: Vec<PathBuf>,
+    explorer: FileTree,
+    explorer_open: bool,
+    palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
     /// 输入法组合中的预编辑文本。
@@ -74,11 +91,21 @@ pub struct EditorApp {
 impl EditorApp {
     /// 打开文件（不存在时创建空缓冲）。
     pub fn new(path: PathBuf) -> Self {
+        let path = absolutize(path);
         let (document, status) = DocumentState::open(path);
+        let workspace_root = discover_workspace_root(&document.path);
+        let workspace_files =
+            list_files(&workspace_root, &SearchOptions::default()).unwrap_or_default();
+        let explorer = FileTree::new(workspace_root.clone());
 
         Self {
             tabs: TabManager::new(document.path.clone()),
             document,
+            workspace_root,
+            workspace_files,
+            explorer,
+            explorer_open: true,
+            palette_mode: PaletteMode::Commands,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -489,6 +516,26 @@ impl EditorApp {
         self.status = "已替换全部匹配".into();
     }
 
+    fn open_palette(&mut self, mode: PaletteMode) {
+        self.find.close();
+        self.palette_mode = mode;
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        if mode == PaletteMode::Files {
+            self.workspace_files =
+                list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        }
+    }
+
+    fn palette_file_candidates(&self) -> Vec<PathBuf> {
+        filter_files(
+            &self.palette_query,
+            &self.workspace_files,
+            &self.workspace_root,
+        )
+    }
+
     /// 重置与文档相关的临时 UI 状态。
     fn reset_document_ui(&mut self) {
         self.pending_cursor = None;
@@ -531,6 +578,8 @@ impl EditorApp {
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
         match id {
             "workbench.action.save" => self.save(),
+            "workbench.action.quickOpen" => self.open_palette(PaletteMode::Files),
+            "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
             "workbench.action.closeTab" => {
                 let index = self.tabs.active_index();
                 self.close_tab(index);
@@ -598,8 +647,13 @@ impl EditorApp {
                 } = event
                 {
                     if modifiers.ctrl || modifiers.command {
-                        if *key == egui::Key::P && modifiers.shift {
-                            self.palette_open = false;
+                        if *key == egui::Key::P {
+                            let mode = if modifiers.shift {
+                                PaletteMode::Commands
+                            } else {
+                                PaletteMode::Files
+                            };
+                            self.open_palette(mode);
                         }
                         continue;
                     }
@@ -611,14 +665,26 @@ impl EditorApp {
                         egui::Key::ArrowUp => {
                             self.palette_selected = self.palette_selected.saturating_sub(1);
                         }
-                        egui::Key::Enter => {
-                            let commands = filtered_commands(&self.palette_query);
-                            if let Some((id, _)) = commands.get(self.palette_selected) {
-                                let id = *id;
-                                self.palette_open = false;
-                                self.execute_command(id, ctx);
+                        egui::Key::Enter => match self.palette_mode {
+                            PaletteMode::Commands => {
+                                let commands = filtered_commands(&self.palette_query);
+                                if let Some((id, _)) = commands.get(self.palette_selected) {
+                                    let id = *id;
+                                    self.palette_open = false;
+                                    self.execute_command(id, ctx);
+                                }
                             }
-                        }
+                            PaletteMode::Files => {
+                                if let Some(path) = self
+                                    .palette_file_candidates()
+                                    .get(self.palette_selected)
+                                    .cloned()
+                                {
+                                    self.palette_open = false;
+                                    self.open_path(path);
+                                }
+                            }
+                        },
                         _ => {}
                     }
                 }
@@ -700,11 +766,10 @@ impl EditorApp {
                             egui::Key::F => self.open_find(false),
                             egui::Key::H => self.open_find(true),
                             egui::Key::P if modifiers.shift => {
-                                self.find.close();
-                                self.palette_open = true;
-                                self.palette_query.clear();
-                                self.palette_selected = 0;
+                                self.open_palette(PaletteMode::Commands)
                             }
+                            egui::Key::P => self.open_palette(PaletteMode::Files),
+                            egui::Key::B => self.explorer_open = !self.explorer_open,
                             egui::Key::Q => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             _ => {}
                         }
@@ -1101,6 +1166,64 @@ impl eframe::App for EditorApp {
             self.close_tab(index);
         }
 
+        // 工作区资源管理器
+        let mut open_from_tree: Option<PathBuf> = None;
+        let mut toggle_directory: Option<PathBuf> = None;
+        let mut refresh_tree = false;
+        if self.explorer_open {
+            egui::Panel::left("workspace-explorer")
+                .resizable(true)
+                .default_size(240.0)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("资源管理器");
+                        if ui.small_button("刷新").clicked() {
+                            refresh_tree = true;
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let entries = self.explorer.entries();
+                            for entry in entries {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(6.0 + entry.depth as f32 * 14.0);
+                                    let marker = if entry.is_dir {
+                                        if entry.expanded {
+                                            "▾"
+                                        } else {
+                                            "▸"
+                                        }
+                                    } else {
+                                        "·"
+                                    };
+                                    let label = format!("{marker} {}", entry.name);
+                                    let selected = self.document.path == entry.path;
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        if entry.is_dir {
+                                            toggle_directory = Some(entry.path.clone());
+                                        } else {
+                                            open_from_tree = Some(entry.path.clone());
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+        }
+        if refresh_tree {
+            self.explorer.refresh();
+            self.workspace_files =
+                list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        }
+        if let Some(path) = toggle_directory {
+            self.explorer.toggle(&path);
+        }
+        if let Some(path) = open_from_tree {
+            self.open_path(path);
+        }
+
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -1163,45 +1286,81 @@ impl eframe::App for EditorApp {
 
         self.render_find_panel(&ctx);
 
-        // 命令面板
+        // 命令 / 文件快速打开面板
         if self.palette_open {
             let selected = self.palette_selected;
-            let mut action: Option<&'static str> = None;
+            let mode = self.palette_mode;
+            let mut command_action: Option<&'static str> = None;
+            let mut file_action: Option<PathBuf> = None;
 
-            egui::Window::new("命令面板")
-                .collapsible(false)
-                .resizable(false)
-                .default_width(520.0)
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
-                .show(&ctx, |ui| {
-                    let response = ui.add(
-                        egui::TextEdit::singleline(&mut self.palette_query)
-                            .desired_width(f32::INFINITY)
-                            .font(egui::FontId::proportional(16.0))
-                            .hint_text("输入命令名或 id…"),
-                    );
-                    response.request_focus();
+            egui::Window::new(match mode {
+                PaletteMode::Commands => "命令面板",
+                PaletteMode::Files => "快速打开文件",
+            })
+            .collapsible(false)
+            .resizable(false)
+            .default_width(560.0)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
+            .show(&ctx, |ui| {
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::proportional(16.0))
+                        .hint_text(match mode {
+                            PaletteMode::Commands => "输入命令名或 id…",
+                            PaletteMode::Files => "输入文件名或路径…",
+                        }),
+                );
+                response.request_focus();
 
-                    let commands = filtered_commands(&self.palette_query.clone());
-                    let current = selected.min(commands.len().saturating_sub(1));
-                    egui::ScrollArea::vertical()
-                        .max_height(300.0)
-                        .show(ui, |ui| {
-                            for (index, (id, title)) in commands.iter().enumerate() {
-                                let label = format!("{title}    {id}");
-                                if ui.selectable_label(index == current, label).clicked() {
-                                    action = Some(id);
+                match mode {
+                    PaletteMode::Commands => {
+                        let commands = filtered_commands(&self.palette_query);
+                        let current = selected.min(commands.len().saturating_sub(1));
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for (index, (id, title)) in commands.iter().enumerate() {
+                                    let label = format!("{title}    {id}");
+                                    if ui.selectable_label(index == current, label).clicked() {
+                                        command_action = Some(id);
+                                    }
                                 }
-                            }
-                        });
-                    if commands.is_empty() {
-                        ui.label("无匹配命令");
+                            });
+                        if commands.is_empty() {
+                            ui.label("无匹配命令");
+                        }
                     }
-                });
+                    PaletteMode::Files => {
+                        let files = filter_files(
+                            &self.palette_query,
+                            &self.workspace_files,
+                            &self.workspace_root,
+                        );
+                        let current = selected.min(files.len().saturating_sub(1));
+                        egui::ScrollArea::vertical()
+                            .max_height(300.0)
+                            .show(ui, |ui| {
+                                for (index, path) in files.iter().enumerate() {
+                                    let label = relative_display(path, &self.workspace_root);
+                                    if ui.selectable_label(index == current, label).clicked() {
+                                        file_action = Some(path.clone());
+                                    }
+                                }
+                            });
+                        if files.is_empty() {
+                            ui.label("没有匹配的文件");
+                        }
+                    }
+                }
+            });
 
-            if let Some(id) = action {
+            if let Some(id) = command_action {
                 self.palette_open = false;
                 self.execute_command(id, &ctx);
+            } else if let Some(path) = file_action {
+                self.palette_open = false;
+                self.open_path(path);
             }
         }
 
@@ -1253,6 +1412,16 @@ fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str)> {
                 || title.to_lowercase().contains(&query)
         })
         .collect()
+}
+
+/// 把路径规范化为绝对路径，便于标签页去重。
+fn absolutize(path: PathBuf) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    std::fs::canonicalize(&absolute).unwrap_or(absolute)
 }
 
 /// 解析文档生成视图所需的语法数据。
