@@ -13,6 +13,7 @@ use rc_ui::{EditorView, Theme};
 use crate::document::DocumentState;
 
 use crate::find::FindReplaceState;
+use crate::tabs::TabManager;
 
 /// 行高（逻辑像素）。
 const LINE_HEIGHT: f32 = 22.0;
@@ -24,6 +25,9 @@ const GUTTER_WIDTH: f32 = 56.0;
 /// 内置命令表（id 与 VSCode 命名保持一致，便于后续接入扩展命令）。
 const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.save", "保存文件"),
+    ("workbench.action.closeTab", "关闭标签页"),
+    ("workbench.action.nextTab", "下一个标签页"),
+    ("workbench.action.previousTab", "上一个标签页"),
     ("edit.undo", "撤销"),
     ("edit.redo", "重做"),
     ("edit.selectAll", "全选"),
@@ -43,6 +47,7 @@ fn editor_id() -> egui::Id {
 /// 编辑器应用状态。
 pub struct EditorApp {
     document: DocumentState,
+    tabs: TabManager,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
     /// 输入法组合中的预编辑文本。
@@ -72,6 +77,7 @@ impl EditorApp {
         let (document, status) = DocumentState::open(path);
 
         Self {
+            tabs: TabManager::new(document.path.clone()),
             document,
             status,
             pending_cursor: None,
@@ -483,10 +489,54 @@ impl EditorApp {
         self.status = "已替换全部匹配".into();
     }
 
+    /// 重置与文档相关的临时 UI 状态。
+    fn reset_document_ui(&mut self) {
+        self.pending_cursor = None;
+        self.preedit.clear();
+        self.last_cursor_rect = None;
+        self.find.close();
+        self.ensure_cursor_visible = false;
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        let absolute = if path.is_absolute() {
+            path
+        } else {
+            std::env::current_dir().unwrap_or_default().join(path)
+        };
+        let absolute = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        if let Some(status) = self.tabs.open(absolute, &mut self.document) {
+            self.status = status;
+        }
+        self.reset_document_ui();
+    }
+
+    fn activate_tab(&mut self, index: usize) {
+        self.tabs.activate(index, &mut self.document);
+        self.reset_document_ui();
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if self.tabs.close(index, &mut self.document) {
+            self.reset_document_ui();
+            self.status = "已关闭标签页".into();
+        } else if self.tabs.is_dirty(index, &self.document) {
+            self.status = "标签页有未保存修改，请先保存".into();
+        } else {
+            self.status = "至少保留一个标签页".into();
+        }
+    }
+
     /// 执行一条内置命令。
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
         match id {
             "workbench.action.save" => self.save(),
+            "workbench.action.closeTab" => {
+                let index = self.tabs.active_index();
+                self.close_tab(index);
+            }
+            "workbench.action.nextTab" => self.tabs.next(&mut self.document),
+            "workbench.action.previousTab" => self.tabs.previous(&mut self.document),
             "edit.undo" => {
                 if let Some(tx) = self.document.history.undo(&mut self.document.buffer) {
                     self.document.cursor = self.cursor_after_undo(&tx);
@@ -617,6 +667,13 @@ impl EditorApp {
                     if modifiers.ctrl || modifiers.command {
                         match key {
                             egui::Key::S => self.save(),
+                            egui::Key::W => {
+                                let index = self.tabs.active_index();
+                                self.close_tab(index);
+                            }
+                            egui::Key::Tab => self.tabs.next(&mut self.document),
+                            egui::Key::PageDown => self.tabs.next(&mut self.document),
+                            egui::Key::PageUp => self.tabs.previous(&mut self.document),
                             egui::Key::Z => {
                                 if let Some(tx) =
                                     self.document.history.undo(&mut self.document.buffer)
@@ -1018,6 +1075,31 @@ impl eframe::App for EditorApp {
             egui::CornerRadius::ZERO,
             theme.editor_bg.into_color32(),
         );
+
+        let mut activate_tab = None;
+        let mut close_tab = None;
+        egui::Panel::top("document-tabs").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for index in 0..self.tabs.len() {
+                    let title = self.tabs.title(index).unwrap_or_else(|| "untitled".into());
+                    let dirty = self.tabs.is_dirty(index, &self.document);
+                    let active = index == self.tabs.active_index();
+                    let label = format!("{}{}", title, if dirty { " *" } else { "" });
+                    if ui.selectable_label(active, label).clicked() {
+                        activate_tab = Some(index);
+                    }
+                    if ui.small_button("×").clicked() {
+                        close_tab = Some(index);
+                    }
+                }
+            });
+        });
+        if let Some(index) = activate_tab {
+            self.activate_tab(index);
+        }
+        if let Some(index) = close_tab {
+            self.close_tab(index);
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
