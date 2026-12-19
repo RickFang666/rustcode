@@ -59,11 +59,11 @@ impl Theme {
         put(HighlightKind::Text, 0xD4D4D4, false, false);
 
         Self {
-            name: "RustCode Dark".into(),
-            editor_bg: Color::rgb(30, 30, 30),
-            default_fg: Color::rgb(212, 212, 212),
+            name: "RustCode Dark Modern".into(),
+            editor_bg: Color::rgb(31, 31, 31),
+            default_fg: Color::rgb(204, 204, 204),
             gutter_fg: Color::rgb(133, 133, 133),
-            cursor_line_bg: Color::rgb(40, 40, 40),
+            cursor_line_bg: Color::rgb(42, 45, 46),
             selection_bg: Color::rgb(38, 79, 120),
             styles,
         }

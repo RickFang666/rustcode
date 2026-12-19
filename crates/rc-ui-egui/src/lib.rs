@@ -26,6 +26,8 @@ pub mod lsp_client;
 pub mod tabs;
 #[cfg(feature = "gui")]
 pub mod workspace;
+#[cfg(feature = "gui")]
+pub mod workspace_search;
 
 #[cfg(feature = "gui")]
 pub use find::FindReplaceState;

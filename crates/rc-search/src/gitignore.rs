@@ -37,6 +37,7 @@ impl Gitignore {
     pub fn parse(content: &str, base: impl Into<PathBuf>) -> Self {
         let base = base.into();
         let mut rules = Vec::new();
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
 
         for line in content.lines() {
             let line = line.trim();
@@ -181,6 +182,12 @@ mod tests {
 
     fn rel(p: &str) -> PathBuf {
         PathBuf::from(p)
+    }
+
+    #[test]
+    fn strips_utf8_bom_before_first_rule() {
+        let gi = Gitignore::parse("\u{feff}/target\n", root());
+        assert!(gi.is_ignored(&root(), &rel("target"), true));
     }
 
     #[test]

@@ -1,0 +1,1537 @@
+//! VSCode Dark Modern 风格的工作台外壳。
+//!
+//! 只负责布局、配色与交互入口；文本事务、搜索、LSP 都调用父模块已有能力。
+#![allow(deprecated)] // egui 0.38 的 Id::new 仍是稳定用法，替代 API 尚在调整
+
+use super::*;
+use egui::{
+    vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
+    Stroke, TextEdit, TextStyle,
+};
+
+const H_TITLE: f32 = 28.0;
+const H_STATUS: f32 = 22.0;
+const H_TAB: f32 = 35.0;
+const H_BREADCRUMB: f32 = 24.0;
+const W_ACTIVITY: f32 = 48.0;
+const W_SIDEBAR: f32 = 280.0;
+const H_ROW: f32 = 24.0;
+
+fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb(
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
+}
+
+fn bg_title() -> Color32 {
+    rgb(0x181818)
+}
+fn bg_sidebar() -> Color32 {
+    rgb(0x181818)
+}
+fn bg_editor() -> Color32 {
+    rgb(0x1f1f1f)
+}
+fn bg_tab_inactive() -> Color32 {
+    rgb(0x181818)
+}
+fn bg_border() -> Color32 {
+    rgb(0x2b2b2b)
+}
+fn bg_hover() -> Color32 {
+    rgb(0x2a2d2e)
+}
+fn bg_selected() -> Color32 {
+    rgb(0x37373d)
+}
+fn bg_input() -> Color32 {
+    rgb(0x3c3c3c)
+}
+fn bg_popup() -> Color32 {
+    rgb(0x252526)
+}
+fn fg_primary() -> Color32 {
+    rgb(0xcccccc)
+}
+fn fg_bright() -> Color32 {
+    rgb(0xffffff)
+}
+fn fg_muted() -> Color32 {
+    rgb(0x9d9d9d)
+}
+fn fg_icon() -> Color32 {
+    rgb(0x858585)
+}
+fn accent() -> Color32 {
+    rgb(0x0078d4)
+}
+fn accent_light() -> Color32 {
+    rgb(0x75beff)
+}
+fn error_red() -> Color32 {
+    rgb(0xf14c4c)
+}
+fn warning_orange() -> Color32 {
+    rgb(0xcca700)
+}
+
+/// 设置 egui 的基础 Visuals 与字体层级，使其接近 VSCode Dark Modern。
+pub(super) fn configure_style(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = bg_editor();
+    visuals.window_fill = bg_popup();
+    visuals.extreme_bg_color = bg_input();
+    visuals.faint_bg_color = rgb(0x2a2d2e);
+    visuals.window_stroke = Stroke::new(1.0, rgb(0x454545));
+    visuals.window_corner_radius = CornerRadius::same(6);
+    visuals.selection.bg_fill = rgb(0x264f78);
+    visuals.selection.stroke = Stroke::new(1.0, accent_light());
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, fg_primary());
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, fg_primary());
+    visuals.widgets.inactive.bg_fill = rgb(0x333333);
+    visuals.widgets.inactive.weak_bg_fill = rgb(0x333333);
+    visuals.widgets.hovered.bg_fill = rgb(0x3c3c3c);
+    visuals.widgets.hovered.weak_bg_fill = rgb(0x3c3c3c);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, fg_bright());
+    visuals.widgets.active.bg_fill = rgb(0x094771);
+    visuals.widgets.active.weak_bg_fill = rgb(0x094771);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, fg_bright());
+    ctx.set_visuals(visuals);
+
+    ctx.global_style_mut(|style| {
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::proportional(11.0));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::monospace(13.0));
+        style.spacing.item_spacing = vec2(6.0, 4.0);
+        style.spacing.button_padding = vec2(6.0, 3.0);
+    });
+}
+
+fn frame_fill(fill: Color32) -> egui::Frame {
+    egui::Frame::NONE.fill(fill)
+}
+
+/// 工作台入口，每帧由 eframe 调用。
+pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    app.poll_lsp();
+    if app.workspace_search.poll() {
+        app.status = format!(
+            "工作区搜索完成：{} 个结果",
+            app.workspace_search.results.len()
+        );
+    }
+    if app.lsp.busy() || app.workspace_search.searching {
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+    }
+
+    let query_id = egui::Id::new("vscode-search-query");
+    let replace_id = egui::Id::new("vscode-search-replace");
+    let overlay_open = app.palette_open || app.find.visible;
+    let focused = ctx.memory(|m| m.focused());
+    let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
+
+    if overlay_open {
+        app.overlay_was_open = true;
+    } else if app.overlay_was_open || focused.is_none() {
+        if !search_focused {
+            ctx.memory_mut(|m| m.request_focus(editor_id()));
+        }
+        app.overlay_was_open = false;
+    }
+
+    app.handle_input(&ctx);
+
+    ui.painter()
+        .rect_filled(ui.max_rect(), CornerRadius::ZERO, rgb(0x181818));
+
+    render_title_bar(app, ui, &ctx);
+    render_status_bar(app, ui, &ctx);
+    render_activity_bar(app, ui, &ctx);
+    if app.explorer_open {
+        render_sidebar(app, ui, &ctx);
+    }
+    render_tabs(app, ui, &ctx);
+    render_breadcrumb(app, ui);
+    render_editor(app, ui, &ctx);
+
+    render_find_widget(app, &ctx);
+    render_palette(app, &ctx);
+    render_lsp_popups(app, &ctx);
+}
+
+fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let mut action: Option<&'static str> = None;
+    egui::Panel::top("vscode-titlebar")
+        .exact_size(H_TITLE)
+        .frame(frame_fill(bg_title()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let title_rect = ui.max_rect();
+            let drag_response = ui.interact(
+                egui::Rect::from_min_max(
+                    title_rect.left_top(),
+                    egui::pos2(title_rect.right() - 138.0, title_rect.bottom()),
+                ),
+                egui::Id::new("vscode-titlebar-drag"),
+                Sense::click_and_drag(),
+            );
+            if drag_response.drag_started() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag_response.double_clicked() {
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+            {
+                let widgets = &mut ui.visuals_mut().widgets;
+                widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                widgets.hovered.weak_bg_fill = bg_hover();
+                widgets.hovered.bg_fill = bg_hover();
+                widgets.active.weak_bg_fill = bg_selected();
+            }
+            ui.horizontal_centered(|ui| {
+                ui.add_space(4.0);
+                ui.menu_button(
+                    RichText::new("文件").size(13.0).color(fg_primary()),
+                    |ui| {
+                        menu_item(ui, "保存", "workbench.action.files.save", &mut action);
+                        menu_item(ui, "关闭编辑器", "workbench.action.closeTab", &mut action);
+                        ui.separator();
+                        menu_item(ui, "退出", "workbench.action.quit", &mut action);
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("编辑").size(13.0).color(fg_primary()),
+                    |ui| {
+                        menu_item(ui, "撤销", "edit.undo", &mut action);
+                        menu_item(ui, "重做", "edit.redo", &mut action);
+                        ui.separator();
+                        menu_item(ui, "查找", "workbench.action.find", &mut action);
+                        menu_item(ui, "替换", "workbench.action.replace", &mut action);
+                        menu_item(ui, "在文件中查找", "workbench.action.search", &mut action);
+                        menu_item(
+                            ui,
+                            "在文件中替换",
+                            "workbench.action.globalReplace",
+                            &mut action,
+                        );
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("选择").size(13.0).color(fg_primary()),
+                    |ui| {
+                        menu_item(ui, "全选", "edit.selectAll", &mut action);
+                        menu_item(
+                            ui,
+                            "添加下一个匹配项",
+                            "edit.addSelectionToNextFindMatch",
+                            &mut action,
+                        );
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("查看").size(13.0).color(fg_primary()),
+                    |ui| {
+                        menu_item(
+                            ui,
+                            "命令面板…",
+                            "workbench.action.showCommands",
+                            &mut action,
+                        );
+                        menu_item(ui, "快速打开…", "workbench.action.quickOpen", &mut action);
+                        ui.separator();
+                        menu_item(
+                            ui,
+                            "资源管理器",
+                            "workbench.action.showExplorer",
+                            &mut action,
+                        );
+                        menu_item(
+                            ui,
+                            "切换主侧边栏",
+                            "workbench.action.toggleSidebar",
+                            &mut action,
+                        );
+                        menu_item(ui, "显示/隐藏行号", "view.toggleLineNumbers", &mut action);
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("转到").size(13.0).color(fg_primary()),
+                    |ui| {
+                        menu_item(ui, "转到定义", "rustcode.lsp.definition", &mut action);
+                        menu_item(ui, "显示悬停信息", "rustcode.lsp.hover", &mut action);
+                        menu_item(ui, "触发建议", "rustcode.lsp.completion", &mut action);
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("运行").size(13.0).color(fg_primary()),
+                    |ui| {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("运行任务（任务系统将在阶段 C 接入）"),
+                        );
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("终端").size(13.0).color(fg_primary()),
+                    |ui| {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("新建终端（ConPTY 将在阶段 C 接入）"),
+                        );
+                    },
+                );
+                ui.menu_button(
+                    RichText::new("帮助").size(13.0).color(fg_primary()),
+                    |ui| {
+                        ui.label(
+                            RichText::new("RustCode 0.1.0 · Rust 编写的代码编辑器").size(12.0),
+                        );
+                    },
+                );
+            });
+
+            let title = format!("{} — RustCode", app.document.title());
+            ui.painter().text(
+                ui.max_rect().center(),
+                Align2::CENTER_CENTER,
+                title,
+                FontId::proportional(12.0),
+                fg_muted(),
+            );
+            // 自定义窗口按钮（无边框窗口）
+            let controls = ui.max_rect();
+            let close_rect = egui::Rect::from_min_max(
+                egui::pos2(controls.right() - 46.0, controls.top()),
+                controls.right_bottom(),
+            );
+            let max_rect = egui::Rect::from_min_max(
+                egui::pos2(controls.right() - 92.0, controls.top()),
+                egui::pos2(controls.right() - 46.0, controls.bottom()),
+            );
+            let min_rect = egui::Rect::from_min_max(
+                egui::pos2(controls.right() - 138.0, controls.top()),
+                egui::pos2(controls.right() - 92.0, controls.bottom()),
+            );
+            for (id, rect, icon, is_close) in [
+                ("vscode-win-close", close_rect, "×", true),
+                ("vscode-win-max", max_rect, "□", false),
+                ("vscode-win-min", min_rect, "—", false),
+            ] {
+                let response = ui.interact(rect, egui::Id::new(id), Sense::click());
+                if response.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        CornerRadius::ZERO,
+                        if is_close {
+                            rgb(0xc42b1c)
+                        } else {
+                            rgb(0x2a2d2e)
+                        },
+                    );
+                }
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    icon,
+                    FontId::proportional(if is_close { 18.0 } else { 14.0 }),
+                    if response.hovered() {
+                        fg_bright()
+                    } else {
+                        fg_primary()
+                    },
+                );
+                if response.clicked() {
+                    match id {
+                        "vscode-win-close" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                        "vscode-win-max" => {
+                            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                        }
+                        _ => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    }
+                }
+            }
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                ui.max_rect().bottom(),
+                Stroke::new(1.0, bg_border()),
+            );
+        });
+    if let Some(command) = action {
+        app.execute_command(command, ctx);
+    }
+}
+
+fn menu_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    command: &'static str,
+    action: &mut Option<&'static str>,
+) {
+    if ui.button(label).clicked() {
+        *action = Some(command);
+        ui.close();
+    }
+}
+
+fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    egui::Panel::bottom("vscode-statusbar")
+        .exact_size(H_STATUS)
+        .frame(frame_fill(rgb(0x181818)))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .hline(rect.x_range(), rect.top(), Stroke::new(1.0, bg_border()));
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal_centered(|ui| {
+                let (remote_rect, _) = ui.allocate_exact_size(vec2(26.0, H_STATUS), Sense::hover());
+                ui.painter()
+                    .rect_filled(remote_rect, CornerRadius::ZERO, accent());
+                ui.painter().text(
+                    remote_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "><",
+                    FontId::monospace(11.0),
+                    fg_bright(),
+                );
+                ui.add_space(8.0);
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(14.0, H_STATUS), Sense::hover());
+                ui.painter().text(
+                    dot_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "●",
+                    FontId::proportional(10.0),
+                    accent_light(),
+                );
+                status_item(ui, &format!("LSP: {}", app.lsp.status));
+                ui.add_space(10.0);
+                let diagnostics = app
+                    .lsp
+                    .diagnostics
+                    .get(&app.document.path)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let errors = diagnostics.iter().filter(|d| d.severity == 1).count();
+                let warnings = diagnostics.iter().filter(|d| d.severity == 2).count();
+                ui.label(
+                    RichText::new(format!("⊗ {errors}  ⚠ {warnings}"))
+                        .size(11.0)
+                        .color(fg_primary()),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(if app.status.is_empty() {
+                        "准备就绪"
+                    } else {
+                        &app.status
+                    })
+                    .size(11.0)
+                    .color(fg_primary()),
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("🔔").size(11.0).color(fg_primary()));
+                    ui.add_space(10.0);
+                    let language =
+                        rc_syntax::language_for_path(&app.document.path).unwrap_or("Plain Text");
+                    let language_label = match language {
+                        "rust" => "Rust",
+                        "python" => "Python",
+                        "javascript" => "JavaScript",
+                        "typescript" => "TypeScript",
+                        "markdown" => "Markdown",
+                        "json" => "JSON",
+                        "plain" => "Plain Text",
+                        other => other,
+                    };
+                    status_item(ui, language_label);
+                    status_item(
+                        ui,
+                        if app.document.buffer.newline() == "\r\n" {
+                            "CRLF"
+                        } else {
+                            "LF"
+                        },
+                    );
+                    status_item(ui, "UTF-8");
+                    let spaces = if app.settings.editor.insert_spaces.unwrap_or(true) {
+                        "Spaces"
+                    } else {
+                        "Tab Size"
+                    };
+                    status_item(
+                        ui,
+                        &format!("{spaces}: {}", app.settings.editor.tab_size.unwrap_or(4)),
+                    );
+                    ui.add_space(8.0);
+                    let dirty = if app.document.dirty { " ●" } else { "" };
+                    status_item(
+                        ui,
+                        &format!(
+                            "行 {}, 列 {}{}",
+                            app.document.cursor.line + 1,
+                            app.document.cursor.column + 1,
+                            dirty
+                        ),
+                    );
+                });
+            });
+        });
+}
+
+fn status_item(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(text).size(11.0).color(fg_primary()));
+    ui.add_space(8.0);
+}
+
+fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let mut activate: Option<SidebarView> = None;
+    let mut toggle_settings = false;
+    egui::Panel::left("vscode-activitybar")
+        .exact_size(W_ACTIVITY)
+        .resizable(false)
+        .frame(frame_fill(bg_title()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            let explorer_active = app.explorer_open && app.sidebar_view == SidebarView::Explorer;
+            if activity_button(ui, "▤", explorer_active, "资源管理器 (Ctrl+Shift+E)").clicked()
+            {
+                activate = Some(SidebarView::Explorer);
+            }
+            let search_active = app.explorer_open && app.sidebar_view == SidebarView::Search;
+            if activity_button(ui, "⌕", search_active, "搜索 (Ctrl+Shift+F)").clicked() {
+                app.open_workspace_search(false);
+            }
+            activity_button(ui, "⑂", false, "源代码管理（Git 将在阶段 C 接入）");
+            activity_button(ui, "▷", false, "运行和调试（阶段 C 接入）");
+            activity_button(ui, "▦", false, "扩展（阶段 C 接入）");
+
+            let remaining = ui.available_height();
+            if remaining > 96.0 {
+                ui.add_space(remaining - 96.0);
+            }
+            if activity_button(ui, "◉", false, "账户").clicked() {
+                app.status = "RustCode 本地模式".into();
+            }
+            if activity_button(ui, "⚙", false, "管理设置").clicked() {
+                toggle_settings = true;
+            }
+        });
+    if let Some(view) = activate {
+        app.explorer_open = true;
+        app.sidebar_view = view;
+        if view == SidebarView::Search {
+            app.workspace_search.request_focus = true;
+        }
+    }
+    if toggle_settings {
+        app.open_palette(PaletteMode::Commands);
+        app.palette_query = "设置".into();
+    }
+    let _ = ctx;
+}
+
+fn activity_button(ui: &mut egui::Ui, icon: &str, active: bool, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(W_ACTIVITY, 48.0), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, rgb(0x1f1f1f));
+        let stripe = egui::Rect::from_min_size(rect.left_top(), vec2(2.0, rect.height()));
+        ui.painter()
+            .rect_filled(stripe, CornerRadius::ZERO, accent());
+    } else if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, rgb(0x232323));
+    }
+    let color = if active {
+        fg_bright()
+    } else if response.hovered() {
+        fg_primary()
+    } else {
+        fg_icon()
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(24.0),
+        color,
+    );
+    response.on_hover_text(tooltip)
+}
+
+fn render_sidebar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    match app.sidebar_view {
+        SidebarView::Explorer => render_explorer(app, ui, ctx),
+        SidebarView::Search => render_workspace_search(app, ui, ctx),
+    }
+}
+
+fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
+    let mut refresh = false;
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.label(RichText::new(title).size(11.0).color(fg_muted()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("⟳").size(14.0).color(fg_primary()))
+                        .frame(false),
+                )
+                .on_hover_text("刷新")
+                .clicked()
+            {
+                refresh = true;
+            }
+        });
+    });
+    ui.add_space(4.0);
+    refresh
+}
+
+fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    let mut open_file: Option<PathBuf> = None;
+    let mut toggle_dir: Option<PathBuf> = None;
+    let mut refresh = false;
+    egui::Panel::left("vscode-sidebar")
+        .resizable(true)
+        .default_size(W_SIDEBAR)
+        .size_range(180.0..=520.0)
+        .frame(frame_fill(bg_sidebar()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
+            refresh = sidebar_header(ui, "资源管理器");
+            let root_name = app
+                .workspace_root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_uppercase())
+                .unwrap_or_else(|| "WORKSPACE".into());
+            let (row_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), H_ROW), Sense::hover());
+            ui.painter().text(
+                egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
+                Align2::LEFT_CENTER,
+                format!("⌄  {root_name}"),
+                FontId::proportional(12.0),
+                fg_primary(),
+            );
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for entry in app.explorer.entries() {
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(260.0), H_ROW),
+                            Sense::click(),
+                        );
+                        let selected = app.document.path == entry.path;
+                        if selected {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::ZERO, bg_selected());
+                        } else if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+                        }
+                        let x = rect.left() + 10.0 + entry.depth as f32 * 12.0;
+                        let marker = if entry.is_dir {
+                            if entry.expanded {
+                                "⌄"
+                            } else {
+                                "›"
+                            }
+                        } else {
+                            "·"
+                        };
+                        ui.painter().text(
+                            egui::pos2(x, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            marker,
+                            FontId::monospace(13.0),
+                            fg_muted(),
+                        );
+                        let icon = if entry.is_dir { "▰" } else { "▫" };
+                        ui.painter().text(
+                            egui::pos2(x + 14.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            icon,
+                            FontId::proportional(11.0),
+                            if entry.is_dir {
+                                accent_light()
+                            } else {
+                                fg_muted()
+                            },
+                        );
+                        let text_color = if selected { fg_bright() } else { fg_primary() };
+                        ui.painter().text(
+                            egui::pos2(x + 30.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &entry.name,
+                            FontId::proportional(13.0),
+                            text_color,
+                        );
+                        let response = response
+                            .on_hover_text(relative_display(&entry.path, &app.workspace_root));
+                        if response.clicked() {
+                            if entry.is_dir {
+                                toggle_dir = Some(entry.path.clone());
+                            } else {
+                                open_file = Some(entry.path.clone());
+                            }
+                        }
+                    }
+                });
+        });
+    if refresh {
+        app.explorer.refresh();
+        app.workspace_files =
+            list_files(&app.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        app.status = "资源管理器已刷新".into();
+    }
+    if let Some(path) = toggle_dir {
+        app.explorer.toggle(&path);
+    }
+    if let Some(path) = open_file {
+        app.open_path(path);
+    }
+}
+
+fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    let mut start_search = false;
+    let mut hit_clicked: Option<usize> = None;
+    let mut replace_all = false;
+    let mut close_search = false;
+    let root = app.workspace_root.clone();
+
+    egui::Panel::left("vscode-sidebar")
+        .resizable(true)
+        .default_size(300.0)
+        .size_range(220.0..=560.0)
+        .frame(frame_fill(bg_sidebar()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(16.0);
+                ui.label(RichText::new("搜索").size(11.0).color(fg_muted()));
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if app.workspace_search.replace_visible {
+                                "⌄"
+                            } else {
+                                "›"
+                            })
+                            .size(16.0)
+                            .color(fg_primary()),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("切换替换")
+                    .clicked()
+                {
+                    app.workspace_search.replace_visible = !app.workspace_search.replace_visible;
+                }
+                let response = ui.add(
+                    TextEdit::singleline(&mut app.workspace_search.query)
+                        .id(egui::Id::new("vscode-search-query"))
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(8, 5))
+                        .background_color(bg_input())
+                        .text_color(fg_primary())
+                        .hint_text("在文件中搜索"),
+                );
+                if app.workspace_search.request_focus {
+                    response.request_focus();
+                    app.workspace_search.request_focus = false;
+                }
+                if response.changed() {
+                    start_search = true;
+                }
+                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    start_search = true;
+                }
+                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close_search = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(48.0);
+                for (label, tip, active, which) in [
+                    (
+                        "Aa",
+                        "区分大小写（忽略大小写切换）",
+                        app.workspace_search.case_insensitive,
+                        0u8,
+                    ),
+                    ("ab", "全词匹配", app.workspace_search.whole_word, 1u8),
+                ] {
+                    let button = egui::Button::new(
+                        RichText::new(label)
+                            .size(11.0)
+                            .monospace()
+                            .color(if active { fg_bright() } else { fg_muted() }),
+                    )
+                    .fill(if active {
+                        rgb(0x04395e)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        Stroke::new(1.0, accent())
+                    } else {
+                        Stroke::NONE
+                    });
+                    if ui.add(button).on_hover_text(tip).clicked() {
+                        match which {
+                            0 => {
+                                app.workspace_search.case_insensitive =
+                                    !app.workspace_search.case_insensitive
+                            }
+                            _ => app.workspace_search.whole_word = !app.workspace_search.whole_word,
+                        }
+                        start_search = true;
+                    }
+                }
+                ui.add_space(6.0);
+                if app.workspace_search.searching {
+                    ui.spinner();
+                } else if let Some(error) = &app.workspace_search.error {
+                    ui.label(RichText::new("!").color(error_red()))
+                        .on_hover_text(error);
+                }
+                let summary = if app.workspace_search.truncated {
+                    format!("{} 个结果（已截断）", app.workspace_search.results.len())
+                } else if app.workspace_search.results.is_empty()
+                    && !app.workspace_search.query.is_empty()
+                    && !app.workspace_search.searching
+                {
+                    "无结果".into()
+                } else {
+                    format!("{} 个结果", app.workspace_search.results.len())
+                };
+                ui.label(RichText::new(summary).size(11.0).color(fg_muted()));
+            });
+
+            if app.workspace_search.replace_visible {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0);
+                    ui.add(
+                        TextEdit::singleline(&mut app.workspace_search.replacement)
+                            .id(egui::Id::new("vscode-search-replace"))
+                            .desired_width(170.0)
+                            .margin(Margin::symmetric(8, 5))
+                            .background_color(bg_input())
+                            .text_color(fg_primary())
+                            .hint_text("替换"),
+                    );
+                    if ui
+                        .add(egui::Button::new(
+                            RichText::new("全部替换").size(11.0).color(fg_primary()),
+                        ))
+                        .clicked()
+                    {
+                        replace_all = true;
+                    }
+                });
+            }
+            ui.add_space(6.0);
+            ui.separator();
+
+            if let Some(error) = &app.workspace_search.error {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(error).size(12.0).color(error_red()));
+                });
+            }
+
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut last_path: Option<&std::path::Path> = None;
+                    for (index, hit) in app.workspace_search.results.iter().enumerate() {
+                        if last_path != Some(hit.path.as_path()) {
+                            last_path = Some(hit.path.as_path());
+                            let display = relative_display(&hit.path, &root);
+                            let (header_rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(280.0), 26.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                header_rect,
+                                CornerRadius::ZERO,
+                                rgb(0x202020),
+                            );
+                            ui.painter().text(
+                                egui::pos2(header_rect.left() + 10.0, header_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                "⌄ ▰",
+                                FontId::proportional(11.0),
+                                accent_light(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(header_rect.left() + 38.0, header_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                display,
+                                FontId::proportional(12.0),
+                                fg_bright(),
+                            );
+                        }
+                        let (row_rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width().max(280.0), 34.0),
+                            Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::ZERO, bg_hover());
+                        }
+                        let excerpt: String = hit.text.trim().chars().take(120).collect();
+                        ui.painter().text(
+                            egui::pos2(row_rect.left() + 22.0, row_rect.top() + 9.0),
+                            Align2::LEFT_CENTER,
+                            excerpt,
+                            FontId::monospace(12.0),
+                            fg_primary(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(row_rect.left() + 22.0, row_rect.top() + 24.0),
+                            Align2::LEFT_CENTER,
+                            format!("第 {} 行，第 {} 列", hit.line, hit.column),
+                            FontId::proportional(10.0),
+                            fg_muted(),
+                        );
+                        if response.clicked() {
+                            hit_clicked = Some(index);
+                        }
+                    }
+                });
+
+            // 未命中结果但输入了无效正则等情况由 error 行提示。
+            let _ = _ctx;
+        });
+
+    if close_search {
+        app.sidebar_view = SidebarView::Explorer;
+        _ctx.memory_mut(|m| m.request_focus(editor_id()));
+    }
+    if start_search {
+        app.workspace_search.start(&root);
+        _ctx.request_repaint_after(std::time::Duration::from_millis(30));
+    }
+    if let Some(index) = hit_clicked {
+        if let Some(hit) = app.workspace_search.results.get(index).cloned() {
+            app.open_search_hit(&hit);
+        }
+    }
+    if replace_all {
+        app.replace_all_workspace();
+    }
+}
+
+fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let mut activate: Option<usize> = None;
+    let mut close: Option<usize> = None;
+    egui::Panel::top("vscode-tabs")
+        .exact_size(H_TAB)
+        .frame(frame_fill(bg_tab_inactive()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal_centered(|ui| {
+                for index in 0..app.tabs.len() {
+                    let title = app.tabs.title(index).unwrap_or_else(|| "untitled".into());
+                    let active = index == app.tabs.active_index();
+                    let dirty = app.tabs.is_dirty(index, &app.document);
+                    let width = (title.chars().count() as f32 * 7.5 + 78.0).clamp(120.0, 250.0);
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(width, H_TAB), Sense::click());
+                    if active {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::ZERO, bg_editor());
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(rect.left_top(), vec2(rect.width(), 1.0)),
+                            CornerRadius::ZERO,
+                            accent(),
+                        );
+                    } else if response.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, CornerRadius::ZERO, rgb(0x1f1f1f));
+                    }
+                    ui.painter()
+                        .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
+                    let icon_color = file_icon_color(&title);
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 12.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        "▫",
+                        FontId::proportional(11.0),
+                        icon_color,
+                    );
+                    let text_color = if active { fg_bright() } else { fg_muted() };
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 28.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &title,
+                        FontId::proportional(13.0),
+                        text_color,
+                    );
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - 28.0, rect.top() + 7.0),
+                        vec2(20.0, 20.0),
+                    );
+                    let close_response = ui.interact(
+                        close_rect,
+                        ui.make_persistent_id(("vscode-tab-close", index)),
+                        Sense::click(),
+                    );
+                    let symbol = if dirty { "●" } else { "×" };
+                    let symbol_color = if close_response.hovered() {
+                        fg_bright()
+                    } else {
+                        fg_muted()
+                    };
+                    ui.painter().text(
+                        close_rect.center(),
+                        Align2::CENTER_CENTER,
+                        symbol,
+                        FontId::proportional(if dirty { 10.0 } else { 17.0 }),
+                        symbol_color,
+                    );
+                    if close_response.clicked() {
+                        close = Some(index);
+                    } else if response.clicked() {
+                        activate = Some(index);
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("⋯").size(18.0).color(fg_muted()));
+                    ui.add_space(8.0);
+                });
+            });
+            ui.painter().hline(
+                ui.max_rect().x_range(),
+                ui.max_rect().bottom(),
+                Stroke::new(1.0, bg_border()),
+            );
+        });
+    if let Some(index) = activate {
+        app.activate_tab(index);
+    }
+    if let Some(index) = close {
+        app.close_tab(index);
+    }
+    let _ = ctx;
+}
+
+fn file_icon_color(name: &str) -> Color32 {
+    if name.ends_with(".rs") {
+        rgb(0xd7ba7d)
+    } else if name.ends_with(".md") {
+        accent_light()
+    } else if name.ends_with(".json") || name.ends_with(".toml") {
+        warning_orange()
+    } else {
+        fg_muted()
+    }
+}
+
+fn render_breadcrumb(app: &mut EditorApp, ui: &mut egui::Ui) {
+    egui::Panel::top("vscode-breadcrumb")
+        .exact_size(H_BREADCRUMB)
+        .frame(frame_fill(bg_editor()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.horizontal_centered(|ui| {
+                ui.add_space(16.0);
+                let display = relative_display(&app.document.path, &app.workspace_root);
+                let parts: Vec<&str> = display.split('/').filter(|part| !part.is_empty()).collect();
+                for (index, part) in parts.iter().enumerate() {
+                    let last = index + 1 == parts.len();
+                    let color = if last { fg_primary() } else { fg_muted() };
+                    ui.label(RichText::new(*part).size(11.5).color(color));
+                    if !last {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("›").size(11.0).color(fg_icon()));
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+        });
+}
+
+fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(bg_editor()))
+        .show(ui, |ui| {
+            let editor_rect = ui.max_rect();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(
+                    ui,
+                    app.line_height(),
+                    app.document.view.line_count(),
+                    |ui, range| {
+                        for index in range {
+                            app.render_line(ui, index);
+                        }
+                    },
+                );
+            if let Some(cursor) = app.pending_cursor.take() {
+                app.document.cursor = cursor;
+                app.document.anchor = cursor;
+                app.document.extra_selections.clear();
+                app.document.view.set_cursor(cursor);
+                app.ensure_cursor_visible = true;
+                app.status = format!("光标 {cursor}");
+                ctx.memory_mut(|m| m.request_focus(editor_id()));
+            }
+            if ctx.input(|i| i.pointer.any_click()) {
+                if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if editor_rect.contains(pointer) {
+                        ctx.memory_mut(|m| m.request_focus(editor_id()));
+                    }
+                }
+            }
+        });
+}
+
+fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
+    if !app.find.visible {
+        return;
+    }
+    let mut action: Option<u8> = None;
+    egui::Area::new(egui::Id::new("vscode-find-widget"))
+        .order(Order::Foreground)
+        .anchor(Align2::RIGHT_TOP, [-30.0, 94.0])
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg_popup())
+                .stroke(Stroke::new(1.0, rgb(0x3c3c3c)))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(390.0);
+                    ui.horizontal(|ui| {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut app.find.query)
+                                .id(egui::Id::new("vscode-find-query"))
+                                .desired_width(210.0)
+                                .margin(Margin::symmetric(6, 4))
+                                .background_color(rgb(0x3c3c3c))
+                                .text_color(fg_primary())
+                                .hint_text("查找"),
+                        );
+                        if app.focus_find_query {
+                            response.request_focus();
+                            app.focus_find_query = false;
+                        }
+                        if response.changed() {
+                            action = Some(0);
+                        }
+                        let count = format!(
+                            "{} / {}",
+                            app.find.selected_index().map(|i| i + 1).unwrap_or(0),
+                            app.find.matches().len()
+                        );
+                        ui.label(RichText::new(count).size(11.0).color(fg_muted()));
+                        if small_icon_button(ui, "↑", "上一个匹配 (Shift+Enter)").clicked() {
+                            action = Some(2);
+                        }
+                        if small_icon_button(ui, "↓", "下一个匹配 (Enter)").clicked() {
+                            action = Some(1);
+                        }
+                        if small_icon_button(ui, "×", "关闭 (Esc)").clicked() {
+                            action = Some(5);
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if toggle_chip(ui, "Aa", "忽略大小写", app.find.case_insensitive).clicked()
+                        {
+                            app.find.case_insensitive = !app.find.case_insensitive;
+                            action = Some(0);
+                        }
+                        if toggle_chip(ui, "ab", "全词匹配", app.find.whole_word).clicked() {
+                            app.find.whole_word = !app.find.whole_word;
+                            action = Some(0);
+                        }
+                    });
+                    if app.find.replace_visible {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut app.find.replacement)
+                                    .id(egui::Id::new("vscode-find-replace"))
+                                    .desired_width(210.0)
+                                    .margin(Margin::symmetric(6, 4))
+                                    .background_color(rgb(0x3c3c3c))
+                                    .text_color(fg_primary())
+                                    .hint_text("替换"),
+                            );
+                            if ui
+                                .add(egui::Button::new(RichText::new("替换").size(11.0)))
+                                .clicked()
+                            {
+                                action = Some(3);
+                            }
+                            if ui
+                                .add(egui::Button::new(RichText::new("全部替换").size(11.0)))
+                                .clicked()
+                            {
+                                action = Some(4);
+                            }
+                        });
+                    }
+                });
+        });
+    match action {
+        Some(0) => {
+            let cursor = app.document.buffer.point_to_char(app.document.cursor);
+            app.find.refresh(&app.document.buffer, cursor);
+            if let Some(range) = app.find.selected_range() {
+                app.select_match(range);
+            }
+        }
+        Some(1) => app.find_next(),
+        Some(2) => app.find_previous(),
+        Some(3) => app.replace_current(),
+        Some(4) => app.replace_all(),
+        Some(5) => app.find.close(),
+        _ => {}
+    }
+}
+
+fn small_icon_button(ui: &mut egui::Ui, icon: &str, tooltip: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(icon).size(14.0).color(fg_primary())).frame(false))
+        .on_hover_text(tooltip)
+}
+
+fn toggle_chip(ui: &mut egui::Ui, label: &str, tooltip: &str, active: bool) -> egui::Response {
+    let button = egui::Button::new(
+        RichText::new(label)
+            .size(11.0)
+            .monospace()
+            .color(if active { fg_bright() } else { fg_muted() }),
+    )
+    .fill(if active {
+        rgb(0x04395e)
+    } else {
+        Color32::TRANSPARENT
+    })
+    .stroke(if active {
+        Stroke::new(1.0, accent())
+    } else {
+        Stroke::NONE
+    });
+    ui.add(button).on_hover_text(tooltip)
+}
+
+fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
+    if !app.palette_open {
+        return;
+    }
+    let mode = app.palette_mode;
+    let mut command_action: Option<&'static str> = None;
+    let mut file_action: Option<PathBuf> = None;
+    egui::Area::new(egui::Id::new("vscode-command-center"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_TOP, [0.0, 36.0])
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg_popup())
+                .stroke(Stroke::new(1.0, rgb(0x454545)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(600.0);
+                    let response = ui.add(
+                        TextEdit::singleline(&mut app.palette_query)
+                            .id(egui::Id::new("vscode-palette-input"))
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(8, 6))
+                            .background_color(rgb(0x3c3c3c))
+                            .text_color(fg_bright())
+                            .hint_text(match mode {
+                                PaletteMode::Commands => "输入命令名称",
+                                PaletteMode::Files => "按名称搜索文件",
+                            }),
+                    );
+                    response.request_focus();
+                    ui.add_space(4.0);
+                    match mode {
+                        PaletteMode::Commands => {
+                            let commands = filtered_commands(&app.palette_query);
+                            let current =
+                                app.palette_selected.min(commands.len().saturating_sub(1));
+                            egui::ScrollArea::vertical()
+                                .max_height(340.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for (index, (id, title)) in commands.iter().enumerate() {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 28.0),
+                                            Sense::click(),
+                                        );
+                                        if index == current {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                rgb(0x04395e),
+                                            );
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                bg_hover(),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 40.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            *title,
+                                            FontId::proportional(13.0),
+                                            fg_bright(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.right() - 10.0, rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            *id,
+                                            FontId::proportional(11.0),
+                                            fg_muted(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 10.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            "›",
+                                            FontId::proportional(15.0),
+                                            fg_muted(),
+                                        );
+                                        if response.clicked() {
+                                            command_action = Some(id);
+                                        }
+                                    }
+                                });
+                        }
+                        PaletteMode::Files => {
+                            let files = filter_files(
+                                &app.palette_query,
+                                &app.workspace_files,
+                                &app.workspace_root,
+                            );
+                            let current = app.palette_selected.min(files.len().saturating_sub(1));
+                            egui::ScrollArea::vertical()
+                                .max_height(340.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for (index, path) in files.iter().enumerate() {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 28.0),
+                                            Sense::click(),
+                                        );
+                                        if index == current {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                rgb(0x04395e),
+                                            );
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                bg_hover(),
+                                            );
+                                        }
+                                        let display = relative_display(path, &app.workspace_root);
+                                        let name = path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default();
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 12.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            "▫",
+                                            FontId::proportional(11.0),
+                                            file_icon_color(&name),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 30.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            name,
+                                            FontId::proportional(13.0),
+                                            fg_bright(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.right() - 10.0, rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            display,
+                                            FontId::proportional(11.0),
+                                            fg_muted(),
+                                        );
+                                        if response.clicked() {
+                                            file_action = Some(path.clone());
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                });
+        });
+    if let Some(id) = command_action {
+        app.palette_open = false;
+        app.execute_command(id, ctx);
+    } else if let Some(path) = file_action {
+        app.palette_open = false;
+        app.open_path(path);
+    }
+}
+
+fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    let cursor_rect = app.last_cursor_rect;
+    if let Some(hover) = app.lsp.hover.clone() {
+        let proposed = cursor_rect
+            .map(|rect| egui::pos2(rect.left(), rect.bottom() + 4.0))
+            .unwrap_or_else(|| egui::pos2(screen.left() + 120.0, screen.top() + 120.0));
+        let pos = egui::pos2(
+            proposed
+                .x
+                .min(screen.right() - 500.0)
+                .max(screen.left() + 60.0),
+            proposed
+                .y
+                .min(screen.bottom() - 140.0)
+                .max(screen.top() + 80.0),
+        );
+        egui::Area::new(egui::Id::new("vscode-hover"))
+            .order(Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(rgb(0x252526))
+                    .stroke(Stroke::new(1.0, rgb(0x454545)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.label(
+                            RichText::new(hover)
+                                .monospace()
+                                .size(12.0)
+                                .color(fg_primary()),
+                        );
+                    });
+            });
+    }
+
+    let Some(state) = app.lsp.completions.clone() else {
+        return;
+    };
+    let mut accept: Option<usize> = None;
+    let proposed = cursor_rect
+        .map(|rect| egui::pos2(rect.left(), rect.bottom() + 2.0))
+        .unwrap_or_else(|| egui::pos2(screen.left() + 140.0, screen.top() + 140.0));
+    let pos = egui::pos2(
+        proposed
+            .x
+            .min(screen.right() - 480.0)
+            .max(screen.left() + 60.0),
+        proposed
+            .y
+            .min(screen.bottom() - 240.0)
+            .max(screen.top() + 80.0),
+    );
+    egui::Area::new(egui::Id::new("vscode-completion"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(rgb(0x252526))
+                .stroke(Stroke::new(1.0, rgb(0x454545)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.set_width(440.0);
+                    let page_start = (state.selected / 12) * 12;
+                    let page_end = (page_start + 12).min(state.items.len());
+                    for index in page_start..page_end {
+                        let item = &state.items[index];
+                        let (rect, response) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                        if index == state.selected {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(3), rgb(0x04395e));
+                        } else if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(3), bg_hover());
+                        }
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 8.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            completion_kind_icon(item.kind),
+                            FontId::proportional(12.0),
+                            accent_light(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 26.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            &item.label,
+                            FontId::proportional(13.0),
+                            fg_bright(),
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.right() - 8.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            &item.detail,
+                            FontId::proportional(11.0),
+                            fg_muted(),
+                        );
+                        if response.clicked() {
+                            accept = Some(index);
+                        }
+                    }
+                });
+        });
+    if let Some(index) = accept {
+        if let Some(state) = app.lsp.completions.as_mut() {
+            state.selected = index;
+        }
+        app.accept_completion();
+    }
+}

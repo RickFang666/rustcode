@@ -29,6 +29,8 @@ pub struct SearchOptions {
     pub case_insensitive: bool,
     /// 全词匹配。
     pub whole_word: bool,
+    /// 把查询当作字面量（默认 true）；false 时按正则表达式解释。
+    pub literal: bool,
     /// 最多返回多少条结果（`None` 表示不限制）。
     pub max_results: Option<usize>,
     /// 是否搜索隐藏文件（默认跳过）。
@@ -46,6 +48,7 @@ impl Default for SearchOptions {
         Self {
             case_insensitive: false,
             whole_word: false,
+            literal: true,
             max_results: None,
             hidden: false,
             follow_links: false,
@@ -98,10 +101,15 @@ pub fn search(
     opts: &SearchOptions,
 ) -> Result<Vec<SearchHit>, SearchError> {
     let root = root.as_ref();
-    let pattern = if opts.whole_word {
-        format!(r"\b(?:{pattern})\b")
+    let raw = if opts.literal {
+        regex::escape(pattern)
     } else {
         pattern.to_string()
+    };
+    let pattern = if opts.whole_word {
+        format!(r"\b(?:{raw})\b")
+    } else {
+        raw
     };
     let re = RegexBuilder::new(&pattern)
         .case_insensitive(opts.case_insensitive)
@@ -422,6 +430,17 @@ mod tests {
         let dir = temp_tree("single-file");
         let path = dir.join("src/main.rs");
         let hits = search(&path, "fn main", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_search_handles_regex_metacharacters() {
+        let dir = temp_tree("literal");
+        fs::write(dir.join("meta.txt"), "a (b) [c]\n").unwrap();
+        let hits = search(&dir, "(b)", &SearchOptions::default()).unwrap();
+        assert_eq!(hits.len(), 1);
+        let hits = search(&dir, "(b", &SearchOptions::default()).unwrap();
         assert_eq!(hits.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }

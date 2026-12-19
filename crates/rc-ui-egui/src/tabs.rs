@@ -121,6 +121,35 @@ impl TabManager {
         true
     }
 
+    /// 任一标签（包括当前活动页）存在未保存修改。
+    pub fn any_dirty(&self, current: &DocumentState) -> bool {
+        (0..self.slots.len()).any(|index| self.is_dirty(index, current))
+    }
+
+    /// 磁盘上的文件被外部替换后重新加载对应标签；返回活动文档是否被重载。
+    pub fn reload_paths(&mut self, paths: &[PathBuf], current: &mut DocumentState) -> bool {
+        let mut active_reloaded = false;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let affected = paths.iter().any(|changed| changed == &slot.path)
+                || slot.path.canonicalize().ok().is_some_and(|canonical| {
+                    paths
+                        .iter()
+                        .any(|changed| changed.canonicalize().ok().as_ref() == Some(&canonical))
+                });
+            if !affected {
+                continue;
+            }
+            let (reloaded, _) = DocumentState::open(slot.path.clone());
+            if index == self.active {
+                *current = reloaded;
+                active_reloaded = true;
+            } else {
+                slot.state = Some(reloaded);
+            }
+        }
+        active_reloaded
+    }
+
     pub fn next(&mut self, current: &mut DocumentState) {
         let next = (self.active + 1) % self.slots.len();
         self.activate(next, current);

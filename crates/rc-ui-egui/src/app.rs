@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use egui::text::LayoutJob;
-use egui::{Color32, FontId, RichText, Stroke, TextFormat};
+use egui::{Color32, FontId, Stroke, TextFormat};
 
 use rc_core::{
     delete_backward, delete_forward, normalize_selections, replace_selections, word_range,
@@ -22,6 +22,10 @@ use crate::find::FindReplaceState;
 use crate::lsp_client::{char_column_from_utf16, utf16_column, LspAction, LspManager};
 use crate::tabs::TabManager;
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
+use crate::workspace_search::WorkspaceSearchState;
+
+#[path = "shell.rs"]
+mod shell;
 
 /// 默认字号；可通过 settings.json 的 editor.fontSize 覆盖。
 const DEFAULT_FONT_SIZE: f32 = 15.0;
@@ -30,6 +34,9 @@ const DEFAULT_FONT_SIZE: f32 = 15.0;
 const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.save", "保存文件"),
     ("workbench.action.quickOpen", "快速打开文件"),
+    ("workbench.action.globalSearch", "在工作区中搜索"),
+    ("workbench.action.globalReplace", "在工作区中替换"),
+    ("workbench.action.showExplorer", "显示资源管理器"),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
     ("workbench.action.nextTab", "下一个标签页"),
@@ -55,6 +62,13 @@ enum PaletteMode {
     Files,
 }
 
+/// 左侧主侧边栏当前视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidebarView {
+    Explorer,
+    Search,
+}
+
 /// 编辑器控件 id（用于焦点与 IME 归属）。
 #[allow(deprecated)] // Id::new 仍是稳定来源；egui 0.38 的替代 API 尚在变动
 fn editor_id() -> egui::Id {
@@ -69,6 +83,8 @@ pub struct EditorApp {
     workspace_files: Vec<PathBuf>,
     explorer: FileTree,
     explorer_open: bool,
+    pub(super) sidebar_view: SidebarView,
+    pub(super) workspace_search: WorkspaceSearchState,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
@@ -94,6 +110,8 @@ pub struct EditorApp {
     focus_find_query: bool,
     /// 光标移动后需要滚动到可见区域。
     ensure_cursor_visible: bool,
+    /// 上一帧是否有浮层打开，用于在浮层关闭后恢复编辑器焦点。
+    pub(super) overlay_was_open: bool,
 }
 
 impl EditorApp {
@@ -117,6 +135,8 @@ impl EditorApp {
             workspace_files,
             explorer,
             explorer_open: true,
+            sidebar_view: SidebarView::Explorer,
+            workspace_search: WorkspaceSearchState::default(),
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
@@ -132,6 +152,7 @@ impl EditorApp {
             find: FindReplaceState::default(),
             focus_find_query: false,
             ensure_cursor_visible: false,
+            overlay_was_open: false,
         }
     }
 
@@ -644,6 +665,57 @@ impl EditorApp {
             .map(|binding| binding.command.clone())
     }
 
+    fn open_workspace_search(&mut self, replace: bool) {
+        self.explorer_open = true;
+        self.sidebar_view = SidebarView::Search;
+        self.workspace_search.open(replace);
+        self.palette_open = false;
+        self.find.close();
+    }
+
+    fn show_explorer(&mut self) {
+        self.explorer_open = true;
+        self.sidebar_view = SidebarView::Explorer;
+    }
+
+    fn open_search_hit(&mut self, hit: &rc_search::SearchHit) {
+        self.open_path(hit.path.clone());
+        let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
+        let line = (hit.line.saturating_sub(1) as u32).min(last_line);
+        let column = hit.column.saturating_sub(1) as u32;
+        let point = Point::new(line, column);
+        self.document.anchor = point;
+        self.document.cursor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.status = format!("{}:{}:{}", hit.path.display(), hit.line, hit.column);
+    }
+
+    fn replace_all_workspace(&mut self) {
+        if self.tabs.any_dirty(&self.document) {
+            self.workspace_search.error = Some("请先保存所有打开的文件，再执行工作区替换".into());
+            return;
+        }
+        let replaced = self.workspace_search.results.len();
+        match self.workspace_search.replace_all() {
+            Ok(changed) => {
+                let active_reloaded = self.tabs.reload_paths(&changed, &mut self.document);
+                if active_reloaded {
+                    self.reset_document_ui();
+                    self.refresh_view();
+                }
+                self.explorer.refresh();
+                self.workspace_files =
+                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.workspace_search.error = None;
+                self.status = format!("已在 {} 个文件中替换 {} 处", changed.len(), replaced);
+                self.workspace_search.start(&self.workspace_root);
+            }
+            Err(error) => self.workspace_search.error = Some(error),
+        }
+    }
+
     fn open_palette(&mut self, mode: PaletteMode) {
         self.find.close();
         self.palette_mode = mode;
@@ -855,7 +927,11 @@ impl EditorApp {
             "workbench.action.save" | "workbench.action.files.save" => self.save(),
             "workbench.action.quickOpen" => self.open_palette(PaletteMode::Files),
             "workbench.action.showCommands" => self.open_palette(PaletteMode::Commands),
-            "workbench.action.search" => self.open_find(false),
+            "workbench.action.search" | "workbench.action.globalSearch" => {
+                self.open_workspace_search(false)
+            }
+            "workbench.action.globalReplace" => self.open_workspace_search(true),
+            "workbench.action.showExplorer" => self.show_explorer(),
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),
@@ -1012,6 +1088,11 @@ impl EditorApp {
                     }
                 }
             }
+            return;
+        }
+
+        // 侧边栏输入框等非编辑器控件持有焦点时，不把按键写进文本缓冲。
+        if !ctx.memory(|m| m.has_focus(editor_id())) {
             return;
         }
 
@@ -1260,6 +1341,22 @@ impl EditorApp {
             );
         }
 
+        // 光标（细竖线，位于真实字符边界）
+        if line.is_cursor_line {
+            let text = line.text();
+            let prefix = prefix_chars(&text, self.document.cursor.column as usize);
+            let caret_x = rect.left() + self.text_x_offset() + measure_text(ui, &prefix, font_size);
+            let caret_rect = egui::Rect::from_min_size(
+                egui::pos2(caret_x, rect.top() + 3.0),
+                egui::vec2(2.0, (self.line_height() - 6.0).max(8.0)),
+            );
+            ui.painter().rect_filled(
+                caret_rect,
+                egui::CornerRadius::ZERO,
+                theme.default_fg.into_color32(),
+            );
+        }
+
         // 鼠标点击定位：把点击位置换算为字符列
         let response = ui.interact(
             rect,
@@ -1278,15 +1375,20 @@ impl EditorApp {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.set_height(self.line_height());
 
-            ui.add_space(8.0);
             if self.show_line_numbers {
-                ui.label(
-                    RichText::new(format!("{}", line.number))
-                        .monospace()
-                        .size(self.font_size())
-                        .color(theme.gutter_fg.into_color32()),
+                let (gutter_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(self.gutter_width(), self.line_height()),
+                    egui::Sense::hover(),
                 );
-                ui.add_space(self.gutter_width() - 8.0 - 24.0);
+                ui.painter().text(
+                    egui::pos2(gutter_rect.right() - 14.0, gutter_rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{}", line.number),
+                    FontId::monospace(self.font_size()),
+                    theme.gutter_fg.into_color32(),
+                );
+            } else {
+                ui.add_space(8.0);
             }
 
             let job = if !self.preedit.is_empty() && self.document.cursor.line as usize == index {
@@ -1415,161 +1517,6 @@ fn build_preedit_job(
     job
 }
 
-/// 查找面板内的一次动作。
-enum FindAction {
-    Refresh,
-    Next,
-    Previous,
-    ReplaceCurrent,
-    ReplaceAll,
-}
-
-impl EditorApp {
-    fn render_find_panel(&mut self, ctx: &egui::Context) {
-        if !self.find.visible {
-            return;
-        }
-
-        let mut action = None;
-        egui::Window::new(if self.find.replace_visible {
-            "查找 / 替换"
-        } else {
-            "查找"
-        })
-        .collapsible(false)
-        .resizable(false)
-        .default_width(560.0)
-        .anchor(egui::Align2::RIGHT_TOP, [-20.0, 40.0])
-        .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.find.query)
-                        .desired_width(300.0)
-                        .hint_text("查找内容"),
-                );
-                if self.focus_find_query {
-                    response.request_focus();
-                    self.focus_find_query = false;
-                }
-                if response.changed() {
-                    action = Some(FindAction::Refresh);
-                }
-                if ui.button("上一个").clicked() {
-                    action = Some(FindAction::Previous);
-                }
-                if ui.button("下一个").clicked() {
-                    action = Some(FindAction::Next);
-                }
-            });
-
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut self.find.case_insensitive, "忽略大小写")
-                    .changed()
-                {
-                    action = Some(FindAction::Refresh);
-                }
-                if ui.checkbox(&mut self.find.whole_word, "全词匹配").changed() {
-                    action = Some(FindAction::Refresh);
-                }
-                ui.label(format!(
-                    "{} / {}",
-                    self.find.selected_index().map(|i| i + 1).unwrap_or(0),
-                    self.find.matches().len()
-                ));
-            });
-
-            if self.find.replace_visible {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.find.replacement)
-                            .desired_width(260.0)
-                            .hint_text("替换为"),
-                    );
-                    if ui.button("替换当前").clicked() {
-                        action = Some(FindAction::ReplaceCurrent);
-                    }
-                    if ui.button("全部替换").clicked() {
-                        action = Some(FindAction::ReplaceAll);
-                    }
-                });
-            }
-            ui.label("Enter/F3 下一个 · Shift+Enter 上一个 · Ctrl+Enter 全部替换 · Esc 关闭");
-        });
-
-        match action {
-            Some(FindAction::Refresh) => {
-                let cursor = self.document.buffer.point_to_char(self.document.cursor);
-                self.find.refresh(&self.document.buffer, cursor);
-                if let Some(range) = self.find.selected_range() {
-                    self.select_match(range);
-                }
-            }
-            Some(FindAction::Next) => self.find_next(),
-            Some(FindAction::Previous) => self.find_previous(),
-            Some(FindAction::ReplaceCurrent) => self.replace_current(),
-            Some(FindAction::ReplaceAll) => self.replace_all(),
-            None => {}
-        }
-    }
-}
-
-impl EditorApp {
-    fn render_lsp_popups(&mut self, ctx: &egui::Context) {
-        if let Some(hover) = self.lsp.hover.clone() {
-            egui::Window::new("悬停信息")
-                .collapsible(false)
-                .resizable(false)
-                .default_width(420.0)
-                .anchor(egui::Align2::RIGHT_TOP, [-20.0, 190.0])
-                .show(ctx, |ui| {
-                    ui.label(RichText::new(hover).monospace().size(13.0));
-                });
-        }
-
-        let Some(state) = self.lsp.completions.clone() else {
-            return;
-        };
-        let mut accept = None;
-        egui::Window::new("补全建议")
-            .collapsible(false)
-            .resizable(false)
-            .default_width(460.0)
-            .anchor(egui::Align2::RIGHT_TOP, [-20.0, 40.0])
-            .show(ctx, |ui| {
-                let page_start = (state.selected / 12) * 12;
-                let page_end = (page_start + 12).min(state.items.len());
-                for index in page_start..page_end {
-                    let item = &state.items[index];
-                    let detail = if item.detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!("    {}", item.detail)
-                    };
-                    let label = format!(
-                        "{}  {}{}",
-                        completion_kind_icon(item.kind),
-                        item.label,
-                        detail
-                    );
-                    if ui
-                        .selectable_label(index == state.selected, label)
-                        .clicked()
-                    {
-                        accept = Some(index);
-                    }
-                }
-                ui.label("↑/↓ 选择 · Enter/Tab 接受 · Esc 关闭");
-            });
-        if let Some(index) = accept {
-            if let Some(state) = self.lsp.completions.as_mut() {
-                state.selected = index;
-            }
-            self.accept_completion();
-        }
-    }
-}
-
 fn completion_kind_icon(kind: i64) -> &'static str {
     match kind {
         2 | 3 => "ƒ",
@@ -1588,274 +1535,7 @@ fn completion_kind_icon(kind: i64) -> &'static str {
 
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.poll_lsp();
-        if self.lsp.busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
-        }
-
-        // 面板关闭后立即恢复编辑器焦点，否则 IME 仍会归属已销毁的输入框。
-        if !self.palette_open && !self.find.visible && !ctx.memory(|m| m.has_focus(editor_id())) {
-            ctx.memory_mut(|m| m.request_focus(editor_id()));
-        }
-
-        self.handle_input(&ctx);
-
-        let theme = self.document.view.theme().clone();
-        ui.painter().rect_filled(
-            ui.max_rect(),
-            egui::CornerRadius::ZERO,
-            theme.editor_bg.into_color32(),
-        );
-
-        let mut activate_tab = None;
-        let mut close_tab = None;
-        egui::Panel::top("document-tabs").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for index in 0..self.tabs.len() {
-                    let title = self.tabs.title(index).unwrap_or_else(|| "untitled".into());
-                    let dirty = self.tabs.is_dirty(index, &self.document);
-                    let active = index == self.tabs.active_index();
-                    let label = format!("{}{}", title, if dirty { " *" } else { "" });
-                    if ui.selectable_label(active, label).clicked() {
-                        activate_tab = Some(index);
-                    }
-                    if ui.small_button("×").clicked() {
-                        close_tab = Some(index);
-                    }
-                }
-            });
-        });
-        if let Some(index) = activate_tab {
-            self.activate_tab(index);
-        }
-        if let Some(index) = close_tab {
-            self.close_tab(index);
-        }
-
-        // 工作区资源管理器
-        let mut open_from_tree: Option<PathBuf> = None;
-        let mut toggle_directory: Option<PathBuf> = None;
-        let mut refresh_tree = false;
-        if self.explorer_open {
-            egui::Panel::left("workspace-explorer")
-                .resizable(true)
-                .default_size(240.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("资源管理器");
-                        if ui.small_button("刷新").clicked() {
-                            refresh_tree = true;
-                        }
-                    });
-                    ui.separator();
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let entries = self.explorer.entries();
-                            for entry in entries {
-                                ui.horizontal(|ui| {
-                                    ui.add_space(6.0 + entry.depth as f32 * 14.0);
-                                    let marker = if entry.is_dir {
-                                        if entry.expanded {
-                                            "▾"
-                                        } else {
-                                            "▸"
-                                        }
-                                    } else {
-                                        "·"
-                                    };
-                                    let label = format!("{marker} {}", entry.name);
-                                    let selected = self.document.path == entry.path;
-                                    if ui.selectable_label(selected, label).clicked() {
-                                        if entry.is_dir {
-                                            toggle_directory = Some(entry.path.clone());
-                                        } else {
-                                            open_from_tree = Some(entry.path.clone());
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                });
-        }
-        if refresh_tree {
-            self.explorer.refresh();
-            self.workspace_files =
-                list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
-        }
-        if let Some(path) = toggle_directory {
-            self.explorer.toggle(&path);
-        }
-        if let Some(path) = open_from_tree {
-            self.open_path(path);
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(
-                        ui,
-                        self.line_height(),
-                        self.document.view.line_count(),
-                        |ui, range| {
-                            for index in range {
-                                self.render_line(ui, index);
-                            }
-                        },
-                    );
-
-                if let Some(cursor) = self.pending_cursor.take() {
-                    self.document.cursor = cursor;
-                    self.document.anchor = cursor;
-                    self.document.extra_selections.clear();
-                    self.document.view.set_cursor(cursor);
-                    self.status = format!("光标 {cursor}");
-                }
-
-                // 状态栏
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    let selection = if self.has_selection() {
-                        "  ·  有选区"
-                    } else {
-                        ""
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  行 {}, 列 {}  ·  {}{}",
-                            self.document.path.display(),
-                            self.document.cursor.line + 1,
-                            self.document.cursor.column + 1,
-                            if self.document.dirty {
-                                "未保存"
-                            } else {
-                                "已保存"
-                            },
-                            selection
-                        ))
-                        .monospace()
-                        .size(12.0)
-                        .color(theme.gutter_fg.into_color32()),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(&self.status)
-                                .monospace()
-                                .size(12.0)
-                                .color(theme.gutter_fg.into_color32()),
-                        );
-                    });
-                });
-            });
-
-        self.render_lsp_popups(&ctx);
-        self.render_find_panel(&ctx);
-
-        // 命令 / 文件快速打开面板
-        if self.palette_open {
-            let selected = self.palette_selected;
-            let mode = self.palette_mode;
-            let mut command_action: Option<&'static str> = None;
-            let mut file_action: Option<PathBuf> = None;
-
-            egui::Window::new(match mode {
-                PaletteMode::Commands => "命令面板",
-                PaletteMode::Files => "快速打开文件",
-            })
-            .collapsible(false)
-            .resizable(false)
-            .default_width(560.0)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 40.0])
-            .show(&ctx, |ui| {
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.palette_query)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::FontId::proportional(16.0))
-                        .hint_text(match mode {
-                            PaletteMode::Commands => "输入命令名或 id…",
-                            PaletteMode::Files => "输入文件名或路径…",
-                        }),
-                );
-                response.request_focus();
-
-                match mode {
-                    PaletteMode::Commands => {
-                        let commands = filtered_commands(&self.palette_query);
-                        let current = selected.min(commands.len().saturating_sub(1));
-                        egui::ScrollArea::vertical()
-                            .max_height(300.0)
-                            .show(ui, |ui| {
-                                for (index, (id, title)) in commands.iter().enumerate() {
-                                    let label = format!("{title}    {id}");
-                                    if ui.selectable_label(index == current, label).clicked() {
-                                        command_action = Some(id);
-                                    }
-                                }
-                            });
-                        if commands.is_empty() {
-                            ui.label("无匹配命令");
-                        }
-                    }
-                    PaletteMode::Files => {
-                        let files = filter_files(
-                            &self.palette_query,
-                            &self.workspace_files,
-                            &self.workspace_root,
-                        );
-                        let current = selected.min(files.len().saturating_sub(1));
-                        egui::ScrollArea::vertical()
-                            .max_height(300.0)
-                            .show(ui, |ui| {
-                                for (index, path) in files.iter().enumerate() {
-                                    let label = relative_display(path, &self.workspace_root);
-                                    if ui.selectable_label(index == current, label).clicked() {
-                                        file_action = Some(path.clone());
-                                    }
-                                }
-                            });
-                        if files.is_empty() {
-                            ui.label("没有匹配的文件");
-                        }
-                    }
-                }
-            });
-
-            if let Some(id) = command_action {
-                self.palette_open = false;
-                self.execute_command(id, &ctx);
-            } else if let Some(path) = file_action {
-                self.palette_open = false;
-                self.open_path(path);
-            }
-        }
-
-        // 告知系统输入法候选窗的位置（仅当编辑器持有焦点时）
-        if ctx.memory(|m| m.has_focus(editor_id())) {
-            let area = self.last_cursor_rect.unwrap_or(ui.max_rect());
-            let line_text = self
-                .document
-                .buffer
-                .line_text(self.document.cursor.line as usize);
-            let prefix = prefix_chars(&line_text, self.document.cursor.column as usize);
-            let font_size = self.font_size();
-            let cursor_x = measure_text(ui, &prefix, font_size);
-            let cursor_rect = egui::Rect::from_min_size(
-                egui::pos2(area.left() + self.text_x_offset() + cursor_x, area.top()),
-                egui::vec2(2.0, self.line_height()),
-            );
-            ctx.output_mut(|o| {
-                o.ime = Some(egui::output::IMEOutput {
-                    purpose: egui::IMEPurpose::Normal,
-                    rect: area,
-                    cursor_rect,
-                    should_interrupt_composition: false,
-                });
-            });
-        }
+        shell::render_workbench(self, ui);
     }
 }
 
@@ -2108,8 +1788,9 @@ impl IntoColor32 for rc_ui::Color {
 pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([640.0, 400.0])
+            .with_decorations(false)
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([900.0, 560.0])
             .with_title(format!("RustCode — {}", path.display())),
         ..Default::default()
     };
@@ -2117,7 +1798,10 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
     eframe::run_native(
         "RustCode",
         options,
-        Box::new(move |_cc| Ok(Box::new(EditorApp::new(path)))),
+        Box::new(move |cc| {
+            shell::configure_style(&cc.egui_ctx);
+            Ok(Box::new(EditorApp::new(path)))
+        }),
     )
 }
 
@@ -2253,6 +1937,36 @@ mod tests {
             Some("workbench.action.quickOpen")
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workbench_shell_renders_headlessly_with_search_sidebar() {
+        let root = std::env::temp_dir().join(format!("rc-gui-shell-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("sample.rs");
+        std::fs::write(&path, "fn needle() {}\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.sidebar_view = SidebarView::Search;
+        app.workspace_search.query = "needle".into();
+        app.workspace_search.start(&app.workspace_root);
+        assert!(app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(3)));
+        assert_eq!(app.workspace_search.results.len(), 1);
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -78,6 +78,8 @@ impl Keymap {
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
             ("ctrl+shift+f", "workbench.action.search", None),
+            ("ctrl+shift+h", "workbench.action.globalReplace", None),
+            ("ctrl+shift+e", "workbench.action.showExplorer", None),
             ("ctrl+b", "workbench.action.toggleSidebar", None),
             ("ctrl+`", "workbench.action.terminal.toggle", None),
             ("ctrl+s", "workbench.action.files.save", None),
