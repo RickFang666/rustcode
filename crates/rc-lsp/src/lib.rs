@@ -452,6 +452,7 @@ pub fn path_to_uri(path: &Path) -> String {
 /// 把 file URI 转回本地路径，支持 UTF-8 百分号解码。
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
+    let unc = !rest.starts_with('/');
     let bytes = rest.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -469,6 +470,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     }
 
     let mut path = String::from_utf8(decoded).ok()?;
+    if unc {
+        path.insert_str(0, "//");
+    }
     // Windows 的 file:///D:/x 需要去掉盘符前的斜杠；Unix 的 /tmp/x 必须保留。
     #[cfg(windows)]
     if path.starts_with('/')
@@ -529,6 +533,10 @@ mod tests {
         assert_eq!(
             path_to_uri(Path::new(r"\\?\UNC\server\share\a b.rs")),
             "file://server/share/a%20b.rs"
+        );
+        assert_eq!(
+            uri_to_path("file://server/share/a%20b.rs").unwrap(),
+            PathBuf::from("//server/share/a b.rs")
         );
     }
 

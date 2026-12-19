@@ -97,13 +97,12 @@ impl LspManager {
     }
 
     /// 为 Rust 工作区启动 rust-analyzer（后台线程，不阻塞 UI）。
-    pub fn start(root: &Path, active_path: &Path) -> Self {
+    pub fn start(root: &Path, _active_path: &Path) -> Self {
         if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
             return Self::disabled("LSP 已禁用");
         }
-        let rust_workspace = root.join("Cargo.toml").is_file()
-            || active_path.extension().is_some_and(|ext| ext == "rs");
-        if !rust_workspace {
+        // 目前只为 Cargo 工作区自动启动 rust-analyzer；独立文件与其它语言后续走配置映射。
+        if !root.join("Cargo.toml").is_file() {
             return Self::disabled("当前工作区没有已配置的语言服务器");
         }
 
@@ -119,7 +118,8 @@ impl LspManager {
     }
 
     pub fn busy(&self) -> bool {
-        !self.ready || !self.pending.is_empty()
+        // 没有服务时绝不请求重绘；有服务时等待初始化或待响应请求。
+        self.service.is_some() && (!self.ready || !self.pending.is_empty())
     }
 
     pub fn service_name(&self) -> Option<String> {
