@@ -19,7 +19,7 @@
 | Workspace | Lazy explorer tree, nested `.gitignore`, create/rename/safe-delete, background search and atomic replace, JSONC settings and `keybindings.json` |
 | Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
-| Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
+| Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, `dependsOn` parallel/sequence plans with cycle/missing checks, default build task `Ctrl+Shift+B`, process-tree and task-chain termination, `problemMatcher` (`$rustc`/`$gcc`/`$tsc`/`$msCompile` plus custom single-line regex) feeding Problems/status bar, and output channels |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) direct keyboard/paste/Ctrl+C input when focused, drag selection with `Ctrl+Shift+C` copy, and `Ctrl+F`/`F3` in-terminal search with match highlighting and scroll-to-match |
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager |
 | Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, condition/hit-count/logpoint breakpoint editing, debug console REPL, continue/pause/step/restart, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy smoke passes |
@@ -29,6 +29,7 @@
 
 - Full VS Code extension API, marketplace and WASM extension host
 - Advanced debugging: exception filters, inline values, multi-target/compound sessions, multi-session and exception-stop workflows; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
+- Advanced tasks: `inputs`, `background`/`watch`, custom multi-pattern `problemMatcher`
 - Git three-way merge/conflict resolution, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
 - Terminal link detection and Ctrl+Click opening

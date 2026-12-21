@@ -27,12 +27,13 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Real `debugpy` 1.8.23 smoke tests for both `DebugSession` and GUI `DebugManager`: verified breakpoint, locals, Watch, REPL, step-over and clean exit. / 真实 `debugpy` 1.8.23 冒烟同时覆盖 `DebugSession` 与 GUI `DebugManager`：断点验证、局部变量、Watch、REPL、单步与正常退出。
 - Breakpoint condition/hit-count/logpoint editor from the Breakpoints view, plus debug restart from the sidebar/toolbar and `Ctrl+Shift+F5`; real debugpy smoke now verifies a conditional breakpoint, restart and re-hit. / 断点视图支持编辑条件/命中次数/Logpoint，运行与调试侧栏、工具条及 `Ctrl+Shift+F5` 支持重启调试；真实 debugpy 冒烟验证条件断点、重启与再次命中。
 - Terminal selection/copy and search: drag selection anchored at the original press point, cross-row/Unicode `Ctrl+Shift+C` copy, `Ctrl+F`/`F3`/`Shift+F3` search over bounded scrollback+screen, match highlighting and scroll-to-match. / 终端选区复制与查找：按下点锚定的拖动选择、跨行/Unicode `Ctrl+Shift+C` 复制、覆盖有界回滚与屏幕的 `Ctrl+F`/`F3`/`Shift+F3` 查找、匹配高亮与滚动定位。
+- Task orchestration and diagnostics: `dependsOn` parallel/sequence staged plans with shared-dependency dedupe, cycle/missing detection, fail-fast chaining and whole-plan termination; `problemMatcher` streaming for `$rustc`/`$gcc`/`$tsc`/`$msCompile` and custom single-line patterns merged into source-labelled Problems/status-bar counts. / 任务编排与诊断：`dependsOn` 并行/串行阶段计划、共享依赖去重、循环/缺失检测、失败中止与整链终止；`problemMatcher` 流式解析 `$rustc`/`$gcc`/`$tsc`/`$msCompile` 与自定义单行正则并汇入带来源的 Problems/状态栏计数。
 - Workbench reliability fixes found during live debugging: UTF-8 BOM JSONC parsing for launch/settings files, standalone editor row geometry for cursor/caret/click/breakpoint hit-testing, forced egui Dark theme before styling 0.38 widgets, and maximized HiDPI-friendly startup. / 实机调试中修复的工作台问题：launch/设置 JSONC 的 UTF-8 BOM 解析、编辑器单行几何（光标/点击/断点命中）、egui 0.38 控件样式前强制 Dark 主题，以及高分屏友好的最大化启动。
 - Bilingual README and documentation, dual MIT/Apache-2.0 license files, contribution/security policies, issue/PR templates, Dependabot and expanded CI including real rust-analyzer smokes.
 
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-ui-egui` now has 68 unit/headless-render tests.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-ui-egui` now has 69 unit/headless-render tests.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

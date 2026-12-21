@@ -1,9 +1,10 @@
 //! Headless models for the bottom panel, task output channels, and Problems list.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use crate::lsp_client::Diagnostic;
+use rc_tasks::{TaskDiagnostic, TaskDiagnosticSeverity};
 
 /// Default cap for a single task output channel, in UTF-8 bytes.
 pub const OUTPUT_LIMIT_BYTES: usize = 1_000_000;
@@ -62,6 +63,21 @@ pub struct ProblemItem {
     pub utf16_column: u32,
     pub severity: i64,
     pub message: String,
+    pub source: String,
+}
+
+fn sort_problems(items: &mut [ProblemItem]) {
+    items.sort_by(|a, b| {
+        a.path
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.path.to_string_lossy().to_lowercase())
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.utf16_column.cmp(&b.utf16_column))
+            .then_with(|| a.severity.cmp(&b.severity))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.message.cmp(&b.message))
+    });
 }
 
 pub fn collect_problems(diagnostics: &HashMap<PathBuf, Vec<Diagnostic>>) -> Vec<ProblemItem> {
@@ -74,19 +90,48 @@ pub fn collect_problems(diagnostics: &HashMap<PathBuf, Vec<Diagnostic>>) -> Vec<
                 utf16_column: diagnostic.start_character,
                 severity: diagnostic.severity,
                 message: diagnostic.message.clone(),
+                source: "LSP".into(),
             });
         }
     }
-    items.sort_by(|a, b| {
-        a.path
-            .to_string_lossy()
-            .to_lowercase()
-            .cmp(&b.path.to_string_lossy().to_lowercase())
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.utf16_column.cmp(&b.utf16_column))
-            .then_with(|| a.severity.cmp(&b.severity))
-            .then_with(|| a.message.cmp(&b.message))
-    });
+    sort_problems(&mut items);
+    items
+}
+
+pub fn collect_task_problems(
+    task_problems: &BTreeMap<String, Vec<TaskDiagnostic>>,
+) -> Vec<ProblemItem> {
+    let mut items = Vec::new();
+    for (task, diagnostics) in task_problems {
+        for diagnostic in diagnostics {
+            items.push(ProblemItem {
+                path: diagnostic.path.clone(),
+                line: diagnostic.line,
+                utf16_column: diagnostic.column,
+                severity: match diagnostic.severity {
+                    TaskDiagnosticSeverity::Error => 1,
+                    TaskDiagnosticSeverity::Warning => 2,
+                    TaskDiagnosticSeverity::Info => 3,
+                },
+                message: diagnostic.message.clone(),
+                source: diagnostic
+                    .source
+                    .clone()
+                    .unwrap_or_else(|| format!("任务 {task}")),
+            });
+        }
+    }
+    sort_problems(&mut items);
+    items
+}
+
+pub fn collect_all_problems(
+    diagnostics: &HashMap<PathBuf, Vec<Diagnostic>>,
+    task_problems: &BTreeMap<String, Vec<TaskDiagnostic>>,
+) -> Vec<ProblemItem> {
+    let mut items = collect_problems(diagnostics);
+    items.extend(collect_task_problems(task_problems));
+    sort_problems(&mut items);
     items
 }
 
@@ -136,5 +181,48 @@ mod tests {
         assert_eq!(items[1].message, "error");
         assert_eq!(items[2].message, "warn");
         assert_eq!(problem_counts(&items), (2, 1));
+    }
+
+    #[test]
+    fn merges_task_diagnostics_into_problems_with_source() {
+        let lsp = HashMap::new();
+        let mut tasks = BTreeMap::new();
+        tasks.insert(
+            "build".into(),
+            vec![
+                TaskDiagnostic {
+                    path: PathBuf::from("src/main.rs"),
+                    line: 6,
+                    column: 2,
+                    severity: TaskDiagnosticSeverity::Error,
+                    message: "expected semicolon".into(),
+                    code: Some("E0001".into()),
+                    source: Some("rustc".into()),
+                    owner: "rustc".into(),
+                },
+                TaskDiagnostic {
+                    path: PathBuf::from("src/lib.rs"),
+                    line: 1,
+                    column: 0,
+                    severity: TaskDiagnosticSeverity::Warning,
+                    message: "unused".into(),
+                    code: None,
+                    source: None,
+                    owner: "custom".into(),
+                },
+            ],
+        );
+        let items = collect_all_problems(&lsp, &tasks);
+        assert_eq!(items.len(), 2);
+        let error = items
+            .iter()
+            .find(|item| item.message == "expected semicolon")
+            .unwrap();
+        assert_eq!(error.source, "rustc");
+        assert_eq!(error.severity, 1);
+        assert_eq!(error.line, 6);
+        let warning = items.iter().find(|item| item.message == "unused").unwrap();
+        assert_eq!(warning.source, "任务 build");
+        assert_eq!(problem_counts(&items), (1, 1));
     }
 }

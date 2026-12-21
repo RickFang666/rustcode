@@ -1,6 +1,6 @@
 //! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,10 @@ use rc_core::{
     BufferSearchOptions, Edit, Merge, Point, SelectionRange, TextBuffer, Transaction,
 };
 use rc_git::GitState;
-use rc_tasks::{default_build_task, resolve_task, OutputStream, TaskContext, TaskEvent, TaskRun};
+use rc_tasks::{
+    build_task_plan, default_build_task, resolve_task, OutputStream, TaskContext, TaskDiagnostic,
+    TaskEvent, TaskRun,
+};
 
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
@@ -161,6 +164,13 @@ pub(super) enum CloseTabDecision {
     Cancel,
 }
 
+#[derive(Debug)]
+pub(super) struct RunningTaskPlan {
+    pub target: String,
+    pub stages: VecDeque<Vec<TaskDefinition>>,
+    pub current_labels: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct GitStashPrompt {
     pub message: String,
@@ -246,6 +256,8 @@ pub struct EditorApp {
     pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
     pub(super) running_tasks: Vec<TaskRun>,
     pub(super) active_output_channel: Option<String>,
+    pub(super) task_problems: BTreeMap<String, Vec<TaskDiagnostic>>,
+    pub(super) task_plan: Option<RunningTaskPlan>,
     pub(super) workspace_tasks: Vec<TaskDefinition>,
     next_task_id: u64,
     palette_task_scope: Option<TaskGroup>,
@@ -341,6 +353,8 @@ impl EditorApp {
             task_outputs: BTreeMap::new(),
             running_tasks: Vec::new(),
             active_output_channel: None,
+            task_problems: BTreeMap::new(),
+            task_plan: None,
             workspace_tasks,
             next_task_id: 1,
             palette_task_scope: None,
@@ -1342,6 +1356,83 @@ impl EditorApp {
     }
 
     pub(super) fn run_task(&mut self, task: TaskDefinition) {
+        if self.task_plan.is_some() || !self.running_tasks.is_empty() {
+            self.status = "已有任务正在运行；请等待任务计划完成或先终止当前任务".into();
+            return;
+        }
+        let plan = if self
+            .workspace_tasks
+            .iter()
+            .any(|candidate| candidate.label == task.label)
+        {
+            build_task_plan(&self.workspace_tasks, &task.label)
+        } else {
+            Ok(vec![vec![task.clone()]])
+        };
+        match plan {
+            Ok(stages) if !stages.is_empty() => {
+                let target = task.label.clone();
+                self.start_task_plan(target, stages);
+            }
+            Ok(_) => {
+                self.status = format!("任务 `{}` 没有可执行阶段", task.label);
+            }
+            Err(error) => {
+                let message = format!("无法运行任务 `{}`: {error}", task.label);
+                self.status = message.clone();
+                let channel = format!("task-plan:{}", task.label);
+                let output = self
+                    .task_outputs
+                    .entry(channel.clone())
+                    .or_insert_with(|| TaskOutputState::new(channel.clone()));
+                output.running = false;
+                output.exit_code = None;
+                output.status = "任务依赖错误".into();
+                append_output_bounded(
+                    &mut output.text,
+                    &format!("{message}\r\n"),
+                    OUTPUT_LIMIT_BYTES,
+                );
+                self.active_output_channel = Some(channel);
+                self.bottom_panel = Some(BottomPanelTab::Output);
+            }
+        }
+    }
+
+    fn start_task_plan(&mut self, target: String, mut stages: Vec<Vec<TaskDefinition>>) {
+        let Some(first_stage) = stages.first().cloned() else {
+            self.status = format!("任务 `{target}` 没有可执行阶段");
+            return;
+        };
+        stages.remove(0);
+        let labels: Vec<String> = first_stage.iter().map(|task| task.label.clone()).collect();
+        self.task_plan = Some(RunningTaskPlan {
+            target: target.clone(),
+            stages: VecDeque::from(stages),
+            current_labels: labels.clone(),
+        });
+        let mut started = Vec::new();
+        for task in first_stage {
+            let label = task.label.clone();
+            if !self.spawn_task(task) {
+                for run in &self.running_tasks {
+                    if started.iter().any(|label: &String| label == run.label()) {
+                        run.terminate();
+                    }
+                }
+                self.task_plan = None;
+                self.status = format!("任务计划启动失败：{label} 无法启动");
+                return;
+            }
+            started.push(label);
+        }
+        self.status = format!(
+            "正在运行任务计划：{target}（{} 个阶段）",
+            1 + self.task_plan.as_ref().map_or(0, |plan| plan.stages.len())
+        );
+    }
+
+    fn spawn_task(&mut self, task: TaskDefinition) -> bool {
         let context = TaskContext::new(
             self.workspace_root.clone(),
             Some(self.document.path.clone()),
@@ -1353,6 +1444,7 @@ impl EditorApp {
         let command_line = resolved.command_line.clone();
         let id = self.next_task_id;
         self.next_task_id = self.next_task_id.saturating_add(1);
+        self.task_problems.remove(&label);
 
         match TaskRun::spawn(resolved, id) {
             Ok(run) => {
@@ -1375,6 +1467,7 @@ impl EditorApp {
                 self.running_tasks.push(run);
                 self.bottom_panel = Some(BottomPanelTab::Output);
                 self.status = format!("正在运行任务: {label}");
+                true
             }
             Err(error) => {
                 let output = self
@@ -1383,7 +1476,7 @@ impl EditorApp {
                     .or_insert_with(|| TaskOutputState::new(label.clone()));
                 output.running = false;
                 output.exit_code = None;
-                output.status = "正在运行".into();
+                output.status = "启动失败".into();
                 append_output_bounded(
                     &mut output.text,
                     &format!("{error}\r\n"),
@@ -1392,11 +1485,25 @@ impl EditorApp {
                 self.active_output_channel = Some(label.clone());
                 self.bottom_panel = Some(BottomPanelTab::Output);
                 self.status = error.to_string();
+                false
             }
         }
     }
 
     fn terminate_active_task(&mut self) {
+        if let Some(plan) = self.task_plan.take() {
+            let mut signalled = 0usize;
+            for run in &self.running_tasks {
+                if run.terminate() {
+                    signalled += 1;
+                }
+            }
+            self.status = format!(
+                "正在终止任务计划 `{}`（{signalled} 个运行中任务）",
+                plan.target
+            );
+            return;
+        }
         let active = self.active_output_channel.clone();
         let index = self
             .running_tasks
@@ -1409,7 +1516,7 @@ impl EditorApp {
         };
         let label = self.running_tasks[index].label().to_string();
         if self.running_tasks[index].terminate() {
-            self.status = format!("正在运行任务: {label}");
+            self.status = format!("正在终止任务: {label}");
         } else {
             self.status = format!("任务已结束: {label}");
         }
@@ -1459,6 +1566,7 @@ impl EditorApp {
                 )
             })
             .collect();
+        let mut problem_events = Vec::new();
         for (channel, events, elapsed_ms, finished) in snapshots {
             let Some(output) = self.task_outputs.get_mut(&channel) else {
                 continue;
@@ -1470,6 +1578,9 @@ impl EditorApp {
                             append_output_bounded(&mut output.text, "\n", OUTPUT_LIMIT_BYTES);
                         }
                         append_output_bounded(&mut output.text, &text, OUTPUT_LIMIT_BYTES);
+                    }
+                    TaskEvent::Problem(diagnostic) => {
+                        problem_events.push((channel.clone(), diagnostic));
                     }
                     TaskEvent::Exited {
                         code,
@@ -1500,7 +1611,77 @@ impl EditorApp {
                 }
             }
         }
+        for (channel, diagnostic) in problem_events {
+            let entries = self.task_problems.entry(channel).or_default();
+            if entries.len() < 4_000 {
+                entries.push(diagnostic);
+            }
+        }
+        let finished_labels: Vec<String> = self
+            .running_tasks
+            .iter()
+            .filter(|run| run.is_finished())
+            .map(|run| run.label().to_string())
+            .collect();
         self.running_tasks.retain(|run| !run.is_finished());
+        self.advance_task_plan(&finished_labels);
+    }
+
+    fn advance_task_plan(&mut self, finished_labels: &[String]) {
+        let Some(mut plan) = self.task_plan.take() else {
+            return;
+        };
+        let stage_finished = !plan.current_labels.is_empty()
+            && plan
+                .current_labels
+                .iter()
+                .all(|label| finished_labels.iter().any(|finished| finished == label));
+        if !stage_finished {
+            self.task_plan = Some(plan);
+            return;
+        }
+        let failed = plan
+            .current_labels
+            .iter()
+            .find(|label| {
+                self.task_outputs
+                    .get(*label)
+                    .is_none_or(|output| output.exit_code != Some(0))
+            })
+            .cloned();
+        if let Some(failed) = failed {
+            self.status = format!("任务 `{failed}` 未成功，已停止后续任务链：{}", plan.target);
+            return;
+        }
+        let Some(next_stage) = plan.stages.pop_front() else {
+            self.status = format!("任务计划完成：{}", plan.target);
+            return;
+        };
+        plan.current_labels = next_stage.iter().map(|task| task.label.clone()).collect();
+        let target = plan.target.clone();
+        self.task_plan = Some(plan);
+        let mut started = Vec::new();
+        for task in next_stage {
+            let label = task.label.clone();
+            if !self.spawn_task(task) {
+                for run in &self.running_tasks {
+                    if started
+                        .iter()
+                        .any(|started: &String| started == run.label())
+                    {
+                        run.terminate();
+                    }
+                }
+                self.task_plan = None;
+                self.status = format!("任务计划启动失败：{label} 无法启动");
+                return;
+            }
+            started.push(label);
+        }
+        self.status = format!(
+            "任务计划 `{target}` 正在运行（剩余 {} 个阶段）",
+            self.task_plan.as_ref().map_or(0, |plan| plan.stages.len())
+        );
     }
 
     pub(super) fn poll_terminal(&mut self) {
@@ -4441,13 +4622,24 @@ mod tests {
             root.join(".rustcode/tasks.json"),
             r#"{
                 "version": "2.0.0",
-                "tasks": [{
-                    "label": "build demo",
-                    "type": "shell",
-                    "command": "echo task-panel-ok",
-                    "group": { "kind": "build", "isDefault": true },
-                    "presentation": { "echo": true, "clear": true }
-                }]
+                "tasks": [
+                    {
+                        "label": "prepare demo",
+                        "type": "shell",
+                        "command": "echo prepare-ok",
+                        "presentation": { "echo": true, "clear": true }
+                    },
+                    {
+                        "label": "build demo",
+                        "type": "shell",
+                        "command": "echo task-panel-ok; echo 'src/main.rs:3:2: warning: task warning'",
+                        "dependsOn": ["prepare demo"],
+                        "dependsOrder": "sequence",
+                        "problemMatcher": "$gcc",
+                        "group": { "kind": "build", "isDefault": true },
+                        "presentation": { "echo": true, "clear": true }
+                    }
+                ]
             }"#,
         )
         .unwrap();
@@ -4455,20 +4647,27 @@ mod tests {
         std::fs::write(&path, "fn main() {}\n").unwrap();
 
         let mut app = EditorApp::new(path);
-        assert_eq!(app.workspace_tasks.len(), 1);
+        assert_eq!(app.workspace_tasks.len(), 2);
         app.run_build_task();
         assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         loop {
             app.poll_tasks();
-            let output = app.task_outputs.get("build demo").expect("output channel");
-            if !output.running && app.running_tasks.is_empty() {
+            let finished = app.task_plan.is_none()
+                && app.running_tasks.is_empty()
+                && app
+                    .task_outputs
+                    .get("build demo")
+                    .is_some_and(|output| !output.running);
+            if finished {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "task did not finish: {output:?}"
+                "task plan did not finish: plan={:?}, outputs={:?}",
+                app.task_plan,
+                app.task_outputs
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -4480,6 +4679,24 @@ mod tests {
         );
         assert_eq!(output.exit_code, Some(0));
         assert!(!output.running);
+        assert!(app.task_plan.is_none());
+        assert!(app.task_outputs["prepare demo"].text.contains("prepare-ok"));
+        let task_diagnostics = app
+            .task_problems
+            .get("build demo")
+            .unwrap_or_else(|| panic!("task problem: outputs={:?}", app.task_outputs));
+        assert_eq!(task_diagnostics.len(), 1);
+        assert_eq!(
+            task_diagnostics[0].path,
+            app.workspace_root.join("src").join("main.rs")
+        );
+        assert_eq!(task_diagnostics[0].line, 2);
+        assert_eq!(task_diagnostics[0].column, 1);
+        assert_eq!(
+            task_diagnostics[0].severity,
+            rc_tasks::TaskDiagnosticSeverity::Warning
+        );
+        assert!(task_diagnostics[0].message.contains("task warning"));
 
         let ctx = egui::Context::default();
         super::shell::configure_style(&ctx);

@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 rc-workspace = { workspace = true }
 thiserror = { workspace = true }
+regex = { workspace = true }

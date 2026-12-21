@@ -23,6 +23,13 @@ pub enum TaskExecution {
     Shell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskDependsOrder {
+    #[default]
+    Parallel,
+    Sequence,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskPresentation {
     pub reveal: Option<String>,
@@ -37,6 +44,43 @@ pub struct TaskOptions {
     pub env: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ProblemFileLocation {
+    #[default]
+    Auto,
+    Relative(Option<String>),
+    Absolute,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProblemPattern {
+    pub regexp: String,
+    pub file: Option<usize>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub severity: Option<usize>,
+    pub message: Option<usize>,
+    pub code: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomProblemMatcher {
+    pub owner: String,
+    pub source: Option<String>,
+    pub severity: Option<String>,
+    pub file_location: ProblemFileLocation,
+    /// Single-line pattern. Arrays with one entry are accepted; multi-pattern
+    /// matchers can use the built-in Rust/GCC/TypeScript/MSVC matchers.
+    pub pattern: ProblemPattern,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskProblemMatcher {
+    /// `$rustc`, `$gcc`, `$tsc` or `$msCompile`.
+    Builtin(String),
+    Custom(CustomProblemMatcher),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskDefinition {
     pub label: String,
@@ -48,6 +92,9 @@ pub struct TaskDefinition {
     pub is_default: bool,
     pub presentation: TaskPresentation,
     pub options: TaskOptions,
+    pub depends_on: Vec<String>,
+    pub depends_order: TaskDependsOrder,
+    pub problem_matcher: Vec<TaskProblemMatcher>,
     pub source: PathBuf,
 }
 
@@ -109,6 +156,9 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             .map(parse_presentation)
             .unwrap_or_default();
         let options = item.get("options").map(parse_options).unwrap_or_default();
+        let depends_on = parse_depends_on(item.get("dependsOn"));
+        let depends_order = parse_depends_order(item.get("dependsOrder"));
+        let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
         result.push(TaskDefinition {
             label,
             command,
@@ -118,6 +168,9 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             is_default,
             presentation,
             options,
+            depends_on,
+            depends_order,
+            problem_matcher,
             source: source.to_path_buf(),
         });
     }
@@ -131,6 +184,237 @@ fn value_to_string(value: &Value) -> String {
     }
 }
 
+fn parse_depends_on(value: Option<&Value>) -> Vec<String> {
+    let mut dependencies = Vec::new();
+    let mut push = |value: &Value| {
+        let label = match value {
+            Value::String(label) => Some(label.as_str()),
+            Value::Object(map) => map.get("task").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(label) = label.map(str::trim).filter(|label| !label.is_empty()) {
+            if !dependencies.iter().any(|existing| existing == label) {
+                dependencies.push(label.to_string());
+            }
+        }
+    };
+    match value {
+        Some(Value::Array(items)) => {
+            for item in items {
+                push(item);
+            }
+        }
+        Some(item) => push(item),
+        None => {}
+    }
+    dependencies
+}
+
+fn parse_depends_order(value: Option<&Value>) -> TaskDependsOrder {
+    match value.and_then(Value::as_str) {
+        Some(order) if order.eq_ignore_ascii_case("sequence") => TaskDependsOrder::Sequence,
+        _ => TaskDependsOrder::Parallel,
+    }
+}
+
+fn parse_problem_matcher(
+    value: Option<&Value>,
+    task_label: &str,
+) -> Result<Vec<TaskProblemMatcher>, TaskError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut matchers = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        match entry {
+            Value::String(name) => {
+                let lower = name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "$rustc" | "$gcc" | "$tsc" | "$mscompile") {
+                    matchers.push(TaskProblemMatcher::Builtin(lower));
+                } else {
+                    return Err(TaskError::Invalid(format!(
+                        "task `{task_label}` problemMatcher: unsupported built-in matcher `{name}`"
+                    )));
+                }
+            }
+            Value::Object(map) => matchers.push(TaskProblemMatcher::Custom(
+                parse_custom_problem_matcher(map, task_label, index)?,
+            )),
+            _ => {
+                return Err(TaskError::Invalid(format!(
+                    "task `{task_label}` problemMatcher[{index}] must be a string or object"
+                )))
+            }
+        }
+    }
+    Ok(matchers)
+}
+
+fn parse_custom_problem_matcher(
+    map: &serde_json::Map<String, Value>,
+    task_label: &str,
+    index: usize,
+) -> Result<CustomProblemMatcher, TaskError> {
+    let source = map
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let owner = map
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+        .map(str::to_string)
+        .or_else(|| source.clone())
+        .unwrap_or_else(|| "tasks".into());
+    let severity = map
+        .get("severity")
+        .and_then(Value::as_str)
+        .map(normalize_matcher_severity)
+        .transpose()
+        .map_err(|error| {
+            TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}]: {error}"
+            ))
+        })?;
+    let file_location = parse_file_location(map.get("fileLocation")).map_err(|error| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}]: {error}"
+        ))
+    })?;
+    let pattern_value = map.get("pattern").ok_or_else(|| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}] requires a pattern object"
+        ))
+    })?;
+    let pattern_map = match pattern_value {
+        Value::Object(pattern) => pattern,
+        Value::Array(items) if items.len() == 1 => items[0].as_object().ok_or_else(|| {
+            TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}].pattern[0] must be an object"
+            ))
+        })?,
+        Value::Array(_) => {
+            return Err(TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}].pattern: multiple patterns are not supported; use a built-in matcher or one custom pattern"
+            )))
+        }
+        _ => {
+            return Err(TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}].pattern must be an object"
+            )))
+        }
+    };
+    let regexp = pattern_map
+        .get("regexp")
+        .and_then(Value::as_str)
+        .filter(|regexp| !regexp.is_empty())
+        .ok_or_else(|| {
+            TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}].pattern.regexp is required"
+            ))
+        })?;
+    regex::Regex::new(regexp).map_err(|error| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}].pattern.regexp is invalid: {error}"
+        ))
+    })?;
+    let capture = |key: &str| parse_capture_index(pattern_map, key, task_label, index);
+    let file = capture("file")?;
+    let line = capture("line")?;
+    let column = capture("column")?;
+    let severity_group = capture("severity")?;
+    let message = capture("message")?.ok_or_else(|| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}].pattern.message is required"
+        ))
+    })?;
+    let code = capture("code")?;
+    if file.is_none() {
+        return Err(TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}].pattern.file is required"
+        )));
+    }
+    Ok(CustomProblemMatcher {
+        owner,
+        source,
+        severity,
+        file_location,
+        pattern: ProblemPattern {
+            regexp: regexp.to_string(),
+            file,
+            line,
+            column,
+            severity: severity_group,
+            message: Some(message),
+            code,
+        },
+    })
+}
+
+fn parse_capture_index(
+    map: &serde_json::Map<String, Value>,
+    key: &str,
+    task_label: &str,
+    index: usize,
+) -> Result<Option<usize>, TaskError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .filter(|value| *value > 0)
+            .map(|value| Some(value as usize))
+            .ok_or_else(|| {
+                TaskError::Invalid(format!(
+                    "task `{task_label}` problemMatcher[{index}].pattern.{key} must be a positive capture index"
+                ))
+            }),
+    }
+}
+
+fn parse_file_location(value: Option<&Value>) -> Result<ProblemFileLocation, String> {
+    match value {
+        None | Some(Value::Null) => Ok(ProblemFileLocation::Auto),
+        Some(Value::String(kind)) if kind.eq_ignore_ascii_case("absolute") => {
+            Ok(ProblemFileLocation::Absolute)
+        }
+        Some(Value::String(kind)) if kind.eq_ignore_ascii_case("relative") => {
+            Ok(ProblemFileLocation::Relative(None))
+        }
+        Some(Value::String(kind)) if kind.eq_ignore_ascii_case("autoDetect") => {
+            Ok(ProblemFileLocation::Auto)
+        }
+        Some(Value::Array(items)) => {
+            let kind = items
+                .first()
+                .and_then(Value::as_str)
+                .unwrap_or("autoDetect");
+            if kind.eq_ignore_ascii_case("absolute") {
+                Ok(ProblemFileLocation::Absolute)
+            } else if kind.eq_ignore_ascii_case("relative") {
+                Ok(ProblemFileLocation::Relative(
+                    items.get(1).and_then(Value::as_str).map(str::to_string),
+                ))
+            } else {
+                Ok(ProblemFileLocation::Auto)
+            }
+        }
+        _ => Err("fileLocation must be a string or [kind, base] array".into()),
+    }
+}
+
+fn normalize_matcher_severity(value: &str) -> Result<String, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "error" => Ok("error".into()),
+        "warning" | "warn" => Ok("warning".into()),
+        "info" | "information" | "note" => Ok("info".into()),
+        other => Err(format!("unsupported severity `{other}`")),
+    }
+}
 fn parse_group(value: &str) -> TaskGroup {
     match value {
         "build" => TaskGroup::Build,
@@ -248,5 +532,93 @@ mod tests {
         let tasks = load_tasks(&root).unwrap();
         assert_eq!(tasks.len(), 1);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn parses_dependencies_order_and_problem_matchers() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [{
+                    "label": "all",
+                    "command": "echo",
+                    "dependsOn": ["compile", {"task": "lint"}, {"task": "compile"}],
+                    "dependsOrder": "sequence",
+                    "problemMatcher": [
+                        "$rustc",
+                        {
+                            "owner": "custom",
+                            "source": "mytool",
+                            "severity": "warning",
+                            "fileLocation": ["relative", "${workspaceFolder}"],
+                            "pattern": {
+                                "regexp": "^(\\S+):(\\d+):(\\d+): (.*)$",
+                                "file": 1,
+                                "line": 2,
+                                "column": 3,
+                                "message": 4
+                            }
+                        }
+                    ]
+                }]
+            }"#,
+            Path::new("/repo/.vscode/tasks.json"),
+        )
+        .unwrap();
+        let task = &tasks[0];
+        assert_eq!(task.depends_on, vec!["compile", "lint"]);
+        assert_eq!(task.depends_order, TaskDependsOrder::Sequence);
+        assert_eq!(task.problem_matcher.len(), 2);
+        assert_eq!(
+            task.problem_matcher[0],
+            TaskProblemMatcher::Builtin("$rustc".into())
+        );
+        match &task.problem_matcher[1] {
+            TaskProblemMatcher::Custom(custom) => {
+                assert_eq!(custom.owner, "custom");
+                assert_eq!(custom.source.as_deref(), Some("mytool"));
+                assert_eq!(custom.severity.as_deref(), Some("warning"));
+                assert_eq!(
+                    custom.file_location,
+                    ProblemFileLocation::Relative(Some("${workspaceFolder}".into()))
+                );
+                assert_eq!(custom.pattern.file, Some(1));
+                assert_eq!(custom.pattern.line, Some(2));
+                assert_eq!(custom.pattern.column, Some(3));
+                assert_eq!(custom.pattern.message, Some(4));
+            }
+            other => panic!("expected custom matcher, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_custom_problem_matcher_regex() {
+        let error = parse_tasks(
+            r#"{
+                "tasks": [{
+                    "label": "bad",
+                    "command": "echo",
+                    "problemMatcher": {
+                        "pattern": {
+                            "regexp": "[",
+                            "file": 1,
+                            "message": 2
+                        }
+                    }
+                }]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, TaskError::Invalid(message) if message.contains("regexp is invalid"))
+        );
+
+        let unsupported = parse_tasks(
+            r#"{"tasks":[{"label":"bad","command":"echo","problemMatcher":"$unknown"}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(unsupported, TaskError::Invalid(message) if message.contains("unsupported built-in"))
+        );
     }
 }

@@ -26,14 +26,14 @@ Exit: language-server crash never affects editing/saving; tests cover timeout/ca
 
 ## Phase C — Complete developer workflow (in progress)
 
-Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/diff/stage/commit/branch checkout, background Fetch/Pull/Push/Sync with ahead/behind, stash push/apply/pop/drop management, and DAP debugging via `rc-dap` with breakpoints, call stack, variables, Watch, Debug Console REPL, stepping, `runInTerminal`, floating toolbar a real debugpy smoke for both core and GUI controller, plus condition/hit-count/logpoint editing and restart with a re-hit. Terminal selection/copy (`Ctrl+Shift+C`), in-terminal search (`Ctrl+F`/`F3`), match highlighting and scroll-to-match are also implemented.
+Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/diff/stage/commit/branch checkout, background Fetch/Pull/Push/Sync with ahead/behind, stash push/apply/pop/drop management, and DAP debugging via `rc-dap` with breakpoints, call stack, variables, Watch, Debug Console REPL, stepping, `runInTerminal`, floating toolbar a real debugpy smoke for both core and GUI controller, plus condition/hit-count/logpoint editing and restart with a re-hit. Terminal selection/copy (`Ctrl+Shift+C`), in-terminal search (`Ctrl+F`/`F3`), match highlighting and scroll-to-match are also implemented. Task `dependsOn` parallel/sequence stages with shared-dependency dedupe/cycle/missing/fail-fast handling and `problemMatcher` (`$rustc`/`$gcc`/`$tsc`/`$msCompile` plus custom single-line regex) now stream into Problems/status bar.
 
 Next, in order:
 1. Advanced debugging: exception filters, inline values, compounds, multi-session/exception stops and real LLDB/GDB/CodeLLDB validation.
 2. Terminal link detection and Ctrl+Click opening.
 3. Git conflict/three-way merge, blame and inline diff.
 4. wasmtime extension host, capability grants and a VS Code API subset.
-5. Task `dependsOn`, `problemMatcher` mapping into Problems.
+5. Advanced tasks: compound/conditional dependsOn, `inputs`, `background`/`watch`, custom multi-pattern `problemMatcher`.
 
 Exit: complete edit → task → Problems/Output → debug/terminal → Git commit/sync workflow on a real repository; Python debugging already passes a real debugpy smoke, while other adapters still need real-environment validation.
 

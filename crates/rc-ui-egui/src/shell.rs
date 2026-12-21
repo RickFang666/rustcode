@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::codicons;
-use crate::panels::{collect_problems, problem_counts};
+use crate::panels::{collect_all_problems, problem_counts};
 use egui::text::LayoutJob;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
@@ -652,7 +652,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     ui.add_space(8.0);
                 }
                 ui.add_space(10.0);
-                let problems = collect_problems(&app.lsp.diagnostics);
+                let problems = collect_all_problems(&app.lsp.diagnostics, &app.task_problems);
                 let (errors, warnings) = problem_counts(&problems);
                 ui.add_space(8.0);
                 let error_clicked = ui
@@ -3025,7 +3025,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let Some(active_tab) = app.bottom_panel else {
         return;
     };
-    let problems = collect_problems(&app.lsp.diagnostics);
+    let problems = collect_all_problems(&app.lsp.diagnostics, &app.task_problems);
     let channel_names: Vec<String> = app.task_outputs.keys().cloned().collect();
     let active_channel = app
         .active_output_channel
@@ -3189,7 +3189,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                     painter.text(
                                         egui::pos2(row.left() + 168.0, row.center().y),
                                         Align2::LEFT_CENTER,
-                                        &item.message,
+                                        format!("[{}] {}", item.source, item.message),
                                         FontId::proportional(12.0),
                                         fg_primary(),
                                     );
@@ -3206,7 +3206,8 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                         fg_muted(),
                                     );
                                     let response = response.on_hover_text(format!(
-                                        "{}\n{}:{}:{}",
+                                        "[{}] {}\n{}:{}:{}",
+                                        item.source,
                                         item.message,
                                         item.path.display(),
                                         item.line + 1,

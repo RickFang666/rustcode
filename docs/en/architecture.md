@@ -115,7 +115,11 @@ LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s 
 
 Tasks run as direct processes or via PowerShell/`sh` according to `"type"`. Child handles are shared behind a mutex so the UI can terminate a running task recursively (`taskkill /T /F` on Windows). Reader threads capture stdout/stderr; a waiter thread drains pipes before publishing `Exited` so output is never lost when the handle is dropped.
 
-The bottom panel keeps one bounded output channel per task label, shows running/exited state and duration, and flattens LSP diagnostics into a clickable Problems list. `Ctrl+Shift+B` selects an explicit default build task, a unique build task, or opens a filtered picker.
+`dependsOn` is compiled into staged plans before any process starts: parallel direct dependencies are grouped in one stage, sequence dependencies keep declaration order, shared dependencies run once, and missing tasks or cycles fail early with a visible task-plan error. The workbench runs one active plan at a time, stops the chain when a stage fails and terminates every running task in the plan on request.
+
+`problemMatcher` supports built-in `$rustc` (multi-line header + location), `$gcc`, `$tsc`, `$msCompile` and custom single-line regex patterns with capture indices, owner/source/severity and relative/absolute `fileLocation`. Reader threads parse complete lines in streaming chunks and emit structured `TaskDiagnostic` events while retaining bounded raw output.
+
+The bottom panel keeps one bounded output channel per task label, shows running/exited state and duration, and merges LSP diagnostics with task diagnostics into a source-labelled clickable Problems list and status-bar counts. `Ctrl+Shift+B` selects an explicit default build task, a unique build task, or opens a filtered picker.
 
 ## 8. Integrated terminal
 

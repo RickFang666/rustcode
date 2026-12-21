@@ -12,7 +12,8 @@ pub use file_ops::{FileOpError, FileOperations};
 pub use keybindings::{ConditionContext, Keybinding, Keymap};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
 pub use tasks::{
-    load_tasks, TaskDefinition, TaskExecution, TaskGroup, TaskOptions, TaskPresentation,
+    load_tasks, CustomProblemMatcher, ProblemFileLocation, ProblemPattern, TaskDefinition,
+    TaskDependsOrder, TaskExecution, TaskGroup, TaskOptions, TaskPresentation, TaskProblemMatcher,
 };
 pub use watcher::{FileEvent, Watcher};
 

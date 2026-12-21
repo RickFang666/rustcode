@@ -32,7 +32,7 @@
 | LSP scheduling | Debounce, cancel, stale responses, recovery | 🟡 | 120 ms sync debounce, request-family cancellation, version validation, non-blocking multiplexing, `$/cancelRequest`, exponential-backoff crash restart verified with a real process smoke; multi-language discovery pending |
 | Git | Status, diff, stage, commit, branches and remote sync | 🟡 | Background status, groups, unified diff, stage/unstage, commit, local branch picker/safe checkout, status-bar entry, ahead/behind counts, background Fetch/Pull(--ff-only)/Push/Sync, stash push (optionally including untracked)/apply/pop/drop and stash manager, dirty-tab guard before pull/stash; conflict resolution, blame and inline diff pending |
 | Terminal | PTY, VT, colors, multiple instances | 🟡 | ConPTY/portable-pty, VT screen/scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alt-screen, wide glyphs, streaming UTF-8, multi-instance tabs (new/switch/close/exit status), focused direct keyboard/paste/arrow/Ctrl+C input, drag selection with `Ctrl+Shift+C` copy, `Ctrl+F`/`F3` in-terminal search with match highlighting and scroll-to-match; link detection and Ctrl+Click opening pending |
-| Tasks / Output / Problems | tasks.json, build, output, problem list | ✅ first | Process/shell, VSCode variables, `${env:...}`, default build `Ctrl+Shift+B`, picker, process-tree termination, output channels, clickable Problems; problemMatcher diagnostics, dependsOn/compound pending |
+| Tasks / Output / Problems | tasks.json, build, output, problem list | ✅ first | Process/shell, VSCode variables, `${env:...}`, `dependsOn` parallel/sequence stages with shared-dependency dedupe, cycle/missing checks and fail-fast chaining, default build `Ctrl+Shift+B`, picker, process-tree/task-chain termination, `problemMatcher` (`$rustc`/`$gcc`/`$tsc`/`$msCompile` plus custom single-line regex) streaming into Problems/status bar; compound/conditional dependsOn, inputs, background/watch and custom multi-pattern pending |
 | Debugging | DAP, breakpoints, call stack, variables | 🟡 | `rc-dap` background framing/request multiplexing/timeouts/stale-response dropping; JSONC `launch.json`, variable expansion, explicit adapter mapping and discovery; breakpoints/execution line, call stack, scopes/variables, Watch, Debug Console REPL, continue/pause/step, reverse `runInTerminal`, debug-console panel and floating toolbar; real `debugpy` breakpoint → locals → Watch → REPL → step → exit smoke passes; condition/hit-count/logpoint editing and restart implemented; exception filters, inline values, compounds/multi-target and real LLDB/GDB/CodeLLDB validation pending |
 | Extensions | WASM sandbox, contributions, API | 🟡 | Manifest/permissions/command registry skeleton; wasmtime host and VS Code API subset pending |
 | Workspace | Multi-root, recent workspaces, cache | ⬜ | Phase D |
@@ -43,13 +43,13 @@
 
 - Workspace tests pass with tree-sitter and GUI features enabled.
 - `rc-terminal` runs a real ConPTY/portable-pty shell test.
-- `rc-tasks` verifies real stdout/stderr, exit code, shell execution and process-tree termination.
+- `rc-tasks` verifies real stdout/stderr, exit code, shell execution, process-tree termination, parallel/sequence plans, cycle/missing detection and `problemMatcher` diagnostics from real process output.
 - `rc-lsp` tests out-of-order multiplexed responses, `$/cancelRequest` and stale-response dropping.
 - `rust_analyzer_smoke`: real initialization + hover.
 - `advanced_lsp_smoke`: real references, cross-file rename edits and formatting edits.
 - `lsp_restart_smoke`: kills a real rust-analyzer process, verifies backoff restart, document resync and hover recovery.
 - `rc-dap` in-memory duplex tests cover DAP framing, Unicode, background multiplexing, timeouts, reverse requests and the full debug-session state machine; `debugpy_smoke` and `debugpy_workbench_smoke` use a real `debugpy` adapter for conditional breakpoints, locals, Watch, REPL, stepping, restart re-hit and clean exit.
-- `rc-ui-egui` includes 68 unit/headless-render tests covering Run and Debug sidebar, breakpoint gutter, conditional/log breakpoint editor, restart, floating toolbar, Debug Console, cross-row/Unicode terminal selection copy, scrollback search, shortcuts and real PTY coverage.
+- `rc-ui-egui` includes 69 unit/headless-render tests covering Run and Debug sidebar, breakpoint gutter, conditional/log breakpoint editor, restart, floating toolbar, Debug Console, cross-row/Unicode terminal selection copy, scrollback search, task plans/`problemMatcher` diagnostics in Problems, shortcuts and real PTY coverage.
 
 ## Performance position
 

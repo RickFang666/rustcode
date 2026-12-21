@@ -2787,6 +2787,7 @@ name = "rc-tasks"
 version = "0.1.0"
 dependencies = [
  "rc-workspace",
+ "regex",
  "thiserror 1.0.69",
 ]
 
@@ -2830,6 +2831,7 @@ dependencies = [
 name = "rc-workspace"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

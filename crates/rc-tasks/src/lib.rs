@@ -4,16 +4,20 @@
 //! starts process/shell tasks with captured stdout/stderr, and exposes a
 //! polling handle so the UI thread never blocks on child processes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rc_workspace::{TaskDefinition, TaskExecution, TaskGroup};
+use rc_workspace::{
+    CustomProblemMatcher, ProblemFileLocation, ProblemPattern, TaskDefinition, TaskDependsOrder,
+    TaskExecution, TaskGroup, TaskProblemMatcher,
+};
+use regex::Regex;
 
 /// Context used to expand VSCode task variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,8 +35,69 @@ impl TaskContext {
     }
 }
 
-/// Fully resolved task input, ready for process spawning and UI display.
+/// Severity of a diagnostic discovered from task output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskDiagnosticSeverity {
+    Error,
+    Warning,
+    Info,
+}
+
+/// A problem parsed from task stdout/stderr using `problemMatcher`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDiagnostic {
+    pub path: PathBuf,
+    /// 0-based line, matching LSP/Problems-panel coordinates.
+    pub line: u32,
+    /// 0-based UTF-16 column.
+    pub column: u32,
+    pub severity: TaskDiagnosticSeverity,
+    pub message: String,
+    pub code: Option<String>,
+    pub source: Option<String>,
+    pub owner: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledPattern {
+    regex: Regex,
+    file: usize,
+    line: Option<usize>,
+    column: Option<usize>,
+    severity: Option<usize>,
+    message: usize,
+    code: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct RustcPending {
+    severity: TaskDiagnosticSeverity,
+    code: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledMatcherKind {
+    Patterns(Vec<CompiledPattern>),
+    Rustc {
+        header: Regex,
+        location: Regex,
+        pending: Option<RustcPending>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct CompiledProblemMatcher {
+    owner: String,
+    source: Option<String>,
+    default_severity: TaskDiagnosticSeverity,
+    kind: CompiledMatcherKind,
+    base_dir: PathBuf,
+    absolute: bool,
+}
+
+/// Fully resolved task input, ready for process spawning and UI display.
+#[derive(Debug, Clone)]
 pub struct ResolvedTask {
     pub label: String,
     pub command: String,
@@ -43,6 +108,7 @@ pub struct ResolvedTask {
     pub echo: bool,
     pub clear: bool,
     pub command_line: String,
+    pub(crate) problem_matchers: Vec<CompiledProblemMatcher>,
 }
 
 /// Why a task could not be started.
@@ -72,6 +138,7 @@ pub enum TaskEvent {
         stream: OutputStream,
         text: String,
     },
+    Problem(TaskDiagnostic),
     Exited {
         code: Option<i32>,
         success: bool,
@@ -96,6 +163,96 @@ pub fn default_build_task(tasks: &[TaskDefinition]) -> Option<&TaskDefinition> {
         .or_else(|| (builds.len() == 1).then_some(builds[0]))
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum TaskPlanError {
+    #[error("task dependency `{0}` does not exist")]
+    MissingDependency(String),
+    #[error("task dependency cycle: {0}")]
+    Cycle(String),
+}
+
+/// Build execution stages for a task and its `dependsOn` graph.
+///
+/// `dependsOrder: "parallel"` groups direct dependencies into one stage (the UI
+/// runs them concurrently) while their own prerequisites form earlier stages.
+/// `dependsOrder: "sequence"` emits dependencies in declaration order. A shared
+/// dependency is included once, and missing tasks or cycles fail before any
+/// process starts.
+pub fn build_task_plan(
+    tasks: &[TaskDefinition],
+    target_label: &str,
+) -> Result<Vec<Vec<TaskDefinition>>, TaskPlanError> {
+    fn visit<'a>(
+        label: &'a str,
+        include_self: bool,
+        tasks: &BTreeMap<&'a str, &'a TaskDefinition>,
+        states: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+        stages: &mut Vec<Vec<TaskDefinition>>,
+    ) -> Result<(), TaskPlanError> {
+        if let Some(state) = states.get(label).copied() {
+            if state == 1 {
+                let mut cycle = stack.clone();
+                cycle.push(label);
+                return Err(TaskPlanError::Cycle(cycle.join(" -> ")));
+            }
+            if state == 2 {
+                return Ok(());
+            }
+        }
+        let Some(task) = tasks.get(label).copied() else {
+            return Err(TaskPlanError::MissingDependency(label.to_string()));
+        };
+        states.insert(label, 1);
+        stack.push(label);
+        match task.depends_order {
+            TaskDependsOrder::Sequence => {
+                for dependency in &task.depends_on {
+                    visit(dependency, true, tasks, states, stack, stages)?;
+                }
+            }
+            TaskDependsOrder::Parallel => {
+                let mut direct = Vec::new();
+                let mut seen = BTreeSet::new();
+                for dependency in &task.depends_on {
+                    if !seen.insert(dependency.as_str()) {
+                        continue;
+                    }
+                    visit(dependency, false, tasks, states, stack, stages)?;
+                    if let Some(dependency_task) = tasks.get(dependency.as_str()).copied() {
+                        direct.push(dependency_task.clone());
+                    }
+                }
+                if !direct.is_empty() {
+                    stages.push(direct);
+                }
+            }
+        }
+        if include_self {
+            stages.push(vec![task.clone()]);
+        }
+        stack.pop();
+        states.insert(label, 2);
+        Ok(())
+    }
+
+    let map: BTreeMap<&str, &TaskDefinition> = tasks
+        .iter()
+        .map(|task| (task.label.as_str(), task))
+        .collect();
+    let mut states = BTreeMap::new();
+    let mut stack = Vec::new();
+    let mut stages = Vec::new();
+    visit(
+        target_label,
+        true,
+        &map,
+        &mut states,
+        &mut stack,
+        &mut stages,
+    )?;
+    Ok(stages)
+}
 /// Resolve `${workspaceFolder}`, `${file}`, `${env:NAME}` and related VSCode
 /// variables in a parsed task definition.
 pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTask {
@@ -114,6 +271,7 @@ pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTas
         .map(|(key, value)| (key.clone(), substitute_variables(value, context)))
         .collect();
     let command_line = format_command_line(&command, &args);
+    let problem_matchers = compile_problem_matchers(&task.problem_matcher, &cwd, context);
     ResolvedTask {
         label: task.label.clone(),
         command,
@@ -124,9 +282,319 @@ pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTas
         echo: task.presentation.echo,
         clear: task.presentation.clear,
         command_line,
+        problem_matchers,
     }
 }
 
+fn compile_problem_matchers(
+    specs: &[TaskProblemMatcher],
+    cwd: &Path,
+    context: &TaskContext,
+) -> Vec<CompiledProblemMatcher> {
+    specs
+        .iter()
+        .filter_map(|spec| match spec {
+            TaskProblemMatcher::Builtin(name) => compile_builtin_matcher(name, cwd),
+            TaskProblemMatcher::Custom(custom) => compile_custom_matcher(custom, cwd, context),
+        })
+        .collect()
+}
+
+fn compile_builtin_matcher(name: &str, cwd: &Path) -> Option<CompiledProblemMatcher> {
+    let owner = name.trim_start_matches('$').to_ascii_lowercase();
+    let patterns = match name.to_ascii_lowercase().as_str() {
+        "$gcc" => vec![capture_pattern(
+            r"(?i)^(?P<file>.+?):(?P<line>\d+):(?P<column>\d+):\s*(?P<severity>fatal error|error|warning|note|info):\s*(?P<message>.+)$",
+            1,
+            Some(2),
+            Some(3),
+            Some(4),
+            5,
+            None,
+        )?],
+        "$tsc" => vec![
+            capture_pattern(
+                r"(?i)^(?P<file>.+?)\((?P<line>\d+),(?P<column>\d+)\):\s*(?P<severity>error|warning|message)\s+(?P<code>TS\d+):\s*(?P<message>.+)$",
+                1,
+                Some(2),
+                Some(3),
+                Some(4),
+                6,
+                Some(5),
+            )?,
+            capture_pattern(
+                r"(?i)^(?P<file>.+?):(?P<line>\d+):(?P<column>\d+)\s+-\s+(?P<severity>error|warning)\s+(?P<code>TS\d+):\s*(?P<message>.+)$",
+                1,
+                Some(2),
+                Some(3),
+                Some(4),
+                6,
+                Some(5),
+            )?,
+        ],
+        "$mscompile" => vec![capture_pattern(
+            r"(?i)^(?P<file>.+?)\((?P<line>\d+)(?:,(?P<column>\d+))?\):\s*(?P<severity>error|warning|fatal error)\s*(?P<code>[A-Z]+\d+)?:?\s*(?P<message>.+)$",
+            1,
+            Some(2),
+            Some(3),
+            Some(4),
+            6,
+            Some(5),
+        )?],
+        "$rustc" => {
+            let header = Regex::new(
+                r"^(?P<severity>error|warning|note|help)(?:\[(?P<code>[A-Za-z0-9_]+)\])?:\s*(?P<message>.+)$",
+            )
+            .ok()?;
+            let location =
+                Regex::new(r"^\s*-->\s*(?P<file>.+?):(?P<line>\d+):(?P<column>\d+)(?::\d+)?\s*$")
+                    .ok()?;
+            return Some(CompiledProblemMatcher {
+                owner: "rustc".into(),
+                source: Some("rustc".into()),
+                default_severity: TaskDiagnosticSeverity::Error,
+                kind: CompiledMatcherKind::Rustc {
+                    header,
+                    location,
+                    pending: None,
+                },
+                base_dir: cwd.to_path_buf(),
+                absolute: false,
+            });
+        }
+        _ => return None,
+    };
+    Some(CompiledProblemMatcher {
+        owner: owner.clone(),
+        source: Some(owner),
+        default_severity: TaskDiagnosticSeverity::Error,
+        kind: CompiledMatcherKind::Patterns(patterns),
+        base_dir: cwd.to_path_buf(),
+        absolute: false,
+    })
+}
+
+fn compile_custom_matcher(
+    custom: &CustomProblemMatcher,
+    cwd: &Path,
+    context: &TaskContext,
+) -> Option<CompiledProblemMatcher> {
+    let (base_dir, absolute) = match &custom.file_location {
+        ProblemFileLocation::Absolute => (context.workspace_root.clone(), true),
+        ProblemFileLocation::Relative(Some(template)) => {
+            let expanded = substitute_variables(template, context);
+            let base = PathBuf::from(expanded);
+            let base = if base.is_absolute() {
+                base
+            } else {
+                context.workspace_root.join(base)
+            };
+            (base, false)
+        }
+        ProblemFileLocation::Relative(None) => (context.workspace_root.clone(), false),
+        ProblemFileLocation::Auto => (cwd.to_path_buf(), false),
+    };
+    let pattern = &custom.pattern;
+    let compiled = compiled_custom_pattern(pattern)?;
+    Some(CompiledProblemMatcher {
+        owner: custom.owner.clone(),
+        source: custom.source.clone(),
+        default_severity: custom
+            .severity
+            .as_deref()
+            .map(|severity| parse_severity_name(severity, TaskDiagnosticSeverity::Error))
+            .unwrap_or(TaskDiagnosticSeverity::Error),
+        kind: CompiledMatcherKind::Patterns(vec![compiled]),
+        base_dir,
+        absolute,
+    })
+}
+
+fn compiled_custom_pattern(pattern: &ProblemPattern) -> Option<CompiledPattern> {
+    Some(CompiledPattern {
+        regex: Regex::new(&pattern.regexp).ok()?,
+        file: pattern.file.unwrap_or(1),
+        line: pattern.line,
+        column: pattern.column,
+        severity: pattern.severity,
+        message: pattern.message.unwrap_or(0),
+        code: pattern.code,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_pattern(
+    regexp: &str,
+    file: usize,
+    line: Option<usize>,
+    column: Option<usize>,
+    severity: Option<usize>,
+    message: usize,
+    code: Option<usize>,
+) -> Option<CompiledPattern> {
+    Some(CompiledPattern {
+        regex: Regex::new(regexp).ok()?,
+        file,
+        line,
+        column,
+        severity,
+        message,
+        code,
+    })
+}
+
+enum LineMatch {
+    NoMatch,
+    Pending,
+    Diagnostic(TaskDiagnostic),
+}
+
+impl CompiledProblemMatcher {
+    fn parse_line(&mut self, line: &str) -> LineMatch {
+        let base_dir = self.base_dir.clone();
+        let absolute = self.absolute;
+        let source = self.source.clone();
+        let owner = self.owner.clone();
+        match &mut self.kind {
+            CompiledMatcherKind::Patterns(patterns) => {
+                for pattern in patterns {
+                    let Some(captures) = pattern.regex.captures(line) else {
+                        continue;
+                    };
+                    let Some(file) = captures.get(pattern.file).map(|m| m.as_str()) else {
+                        continue;
+                    };
+                    let message = captures
+                        .get(pattern.message)
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
+                    if message.is_empty() {
+                        continue;
+                    }
+                    let severity = pattern
+                        .severity
+                        .and_then(|index| captures.get(index))
+                        .map(|m| parse_severity_name(m.as_str(), self.default_severity))
+                        .unwrap_or(self.default_severity);
+                    let code = pattern
+                        .code
+                        .and_then(|index| captures.get(index))
+                        .map(|m| m.as_str().to_string());
+                    return LineMatch::Diagnostic(TaskDiagnostic {
+                        path: diagnostic_path(file, &base_dir, absolute),
+                        line: capture_u32(&captures, pattern.line)
+                            .unwrap_or(1)
+                            .saturating_sub(1),
+                        column: capture_u32(&captures, pattern.column)
+                            .unwrap_or(1)
+                            .saturating_sub(1),
+                        severity,
+                        message,
+                        code,
+                        source: source.clone(),
+                        owner: owner.clone(),
+                    });
+                }
+                LineMatch::NoMatch
+            }
+            CompiledMatcherKind::Rustc {
+                header,
+                location,
+                pending,
+            } => {
+                if let Some(captures) = header.captures(line) {
+                    let severity = captures
+                        .name("severity")
+                        .map(|m| parse_severity_name(m.as_str(), TaskDiagnosticSeverity::Error))
+                        .unwrap_or(TaskDiagnosticSeverity::Error);
+                    let code = captures.name("code").map(|m| m.as_str().to_string());
+                    let message = captures
+                        .name("message")
+                        .map(|m| m.as_str().to_string())
+                        .unwrap_or_default();
+                    if !message.is_empty() {
+                        *pending = Some(RustcPending {
+                            severity,
+                            code,
+                            message,
+                        });
+                        return LineMatch::Pending;
+                    }
+                }
+                if let Some(captures) = location.captures(line) {
+                    let Some(file) = captures.name("file").map(|m| m.as_str()) else {
+                        return LineMatch::NoMatch;
+                    };
+                    let Some(pending_entry) = pending.take() else {
+                        return LineMatch::NoMatch;
+                    };
+                    return LineMatch::Diagnostic(TaskDiagnostic {
+                        path: diagnostic_path(file, &base_dir, absolute),
+                        line: captures
+                            .name("line")
+                            .and_then(|m| m.as_str().parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .saturating_sub(1),
+                        column: captures
+                            .name("column")
+                            .and_then(|m| m.as_str().parse::<u32>().ok())
+                            .unwrap_or(1)
+                            .saturating_sub(1),
+                        severity: pending_entry.severity,
+                        message: pending_entry.message,
+                        code: pending_entry.code,
+                        source: source.clone(),
+                        owner: owner.clone(),
+                    });
+                }
+                LineMatch::NoMatch
+            }
+        }
+    }
+}
+
+fn capture_u32(captures: &regex::Captures<'_>, index: Option<usize>) -> Option<u32> {
+    index
+        .and_then(|index| captures.get(index))
+        .and_then(|value| value.as_str().parse::<u32>().ok())
+}
+
+fn parse_severity_name(text: &str, default: TaskDiagnosticSeverity) -> TaskDiagnosticSeverity {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("fatal") || lower.contains("error") {
+        TaskDiagnosticSeverity::Error
+    } else if lower.starts_with("warn") {
+        TaskDiagnosticSeverity::Warning
+    } else if lower.contains("info") || lower.contains("note") || lower.contains("message") {
+        TaskDiagnosticSeverity::Info
+    } else {
+        default
+    }
+}
+
+fn diagnostic_path(file: &str, base_dir: &Path, absolute: bool) -> PathBuf {
+    let file = file.trim().trim_matches('"');
+    let path = PathBuf::from(file);
+    if path.is_absolute() || absolute {
+        path
+    } else {
+        base_dir.join(path)
+    }
+}
+
+fn parse_task_output_line(
+    line: &str,
+    matchers: &mut [CompiledProblemMatcher],
+) -> Option<TaskDiagnostic> {
+    for matcher in matchers {
+        match matcher.parse_line(line) {
+            LineMatch::NoMatch => {}
+            LineMatch::Pending => return None,
+            LineMatch::Diagnostic(diagnostic) => return Some(diagnostic),
+        }
+    }
+    None
+}
 fn default_cwd(context: &TaskContext) -> PathBuf {
     context.workspace_root.clone()
 }
@@ -359,10 +827,12 @@ impl TaskRun {
         })?;
 
         let (tx, rx) = mpsc::channel();
+        let stdout_matchers = task.problem_matchers.clone();
+        let stderr_matchers = task.problem_matchers.clone();
         let stdout_tx = tx.clone();
         let stdout_join = match std::thread::Builder::new()
             .name(format!("rc-task-stdout-{id}"))
-            .spawn(move || read_stream(stdout, OutputStream::Stdout, stdout_tx))
+            .spawn(move || read_stream(stdout, OutputStream::Stdout, stdout_tx, stdout_matchers))
         {
             Ok(handle) => handle,
             Err(source) => {
@@ -377,7 +847,7 @@ impl TaskRun {
         let stderr_tx = tx.clone();
         let stderr_join = match std::thread::Builder::new()
             .name(format!("rc-task-stderr-{id}"))
-            .spawn(move || read_stream(stderr, OutputStream::Stderr, stderr_tx))
+            .spawn(move || read_stream(stderr, OutputStream::Stderr, stderr_tx, stderr_matchers))
         {
             Ok(handle) => handle,
             Err(source) => {
@@ -522,7 +992,12 @@ impl Drop for TaskRun {
     }
 }
 
-fn read_stream<R: Read>(reader: R, stream: OutputStream, tx: mpsc::Sender<TaskEvent>) {
+fn read_stream<R: Read>(
+    reader: R,
+    stream: OutputStream,
+    tx: mpsc::Sender<TaskEvent>,
+    mut matchers: Vec<CompiledProblemMatcher>,
+) {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::with_capacity(256);
     loop {
@@ -531,8 +1006,15 @@ fn read_stream<R: Read>(reader: R, stream: OutputStream, tx: mpsc::Sender<TaskEv
             Ok(0) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&buffer).replace("\r\n", "\n");
+                let diagnostic =
+                    parse_task_output_line(text.trim_end_matches(['\r', '\n']), &mut matchers);
                 if tx.send(TaskEvent::Output { stream, text }).is_err() {
                     break;
+                }
+                if let Some(diagnostic) = diagnostic {
+                    if tx.send(TaskEvent::Problem(diagnostic)).is_err() {
+                        break;
+                    }
                 }
             }
             Err(_) => break,
@@ -582,6 +1064,9 @@ mod tests {
             is_default: false,
             presentation: Default::default(),
             options: Default::default(),
+            depends_on: Vec::new(),
+            depends_order: Default::default(),
+            problem_matcher: Vec::new(),
             source: PathBuf::from("tasks.json"),
         }
     }
@@ -772,5 +1257,147 @@ mod tests {
                 ..
             }
         )));
+    }
+    #[test]
+    fn task_plan_respects_parallel_sequence_and_reports_cycles_or_missing_dependencies() {
+        let prepare = task("prepare", "echo", &[]);
+        let mut compile = task("compile", "echo", &[]);
+        compile.depends_on = vec!["prepare".into()];
+        compile.depends_order = TaskDependsOrder::Sequence;
+        let mut lint = task("lint", "echo", &[]);
+        lint.depends_on = vec!["prepare".into()];
+        lint.depends_order = TaskDependsOrder::Sequence;
+        let mut all = task("all", "echo", &[]);
+        all.depends_on = vec!["compile".into(), "lint".into()];
+        all.depends_order = TaskDependsOrder::Parallel;
+        let tasks = vec![prepare.clone(), compile.clone(), lint.clone(), all.clone()];
+        let stages = build_task_plan(&tasks, "all").unwrap();
+        let labels: Vec<Vec<&str>> = stages
+            .iter()
+            .map(|stage| stage.iter().map(|task| task.label.as_str()).collect())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![vec!["prepare"], vec!["compile", "lint"], vec!["all"]]
+        );
+
+        all.depends_order = TaskDependsOrder::Sequence;
+        let tasks = vec![prepare, compile, lint, all];
+        let stages = build_task_plan(&tasks, "all").unwrap();
+        let labels: Vec<Vec<&str>> = stages
+            .iter()
+            .map(|stage| stage.iter().map(|task| task.label.as_str()).collect())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![vec!["prepare"], vec!["compile"], vec!["lint"], vec!["all"]]
+        );
+
+        let mut x = task("x", "echo", &[]);
+        x.depends_on = vec!["y".into()];
+        let mut y = task("y", "echo", &[]);
+        y.depends_on = vec!["x".into()];
+        assert!(matches!(
+            build_task_plan(&[x, y], "x").unwrap_err(),
+            TaskPlanError::Cycle(message) if message.contains("x -> y -> x")
+        ));
+
+        let mut broken = task("broken", "echo", &[]);
+        broken.depends_on = vec!["missing".into()];
+        assert_eq!(
+            build_task_plan(&[broken], "broken").unwrap_err(),
+            TaskPlanError::MissingDependency("missing".into())
+        );
+    }
+
+    #[test]
+    fn emits_problem_events_from_real_task_output() {
+        let root = std::env::temp_dir();
+        let context = TaskContext::new(&root, None);
+        let mut def = {
+            #[cfg(windows)]
+            {
+                task(
+                    "diagnose",
+                    "cmd.exe",
+                    &[
+                        "/D",
+                        "/C",
+                        "echo src/main.rs:7:3: error: expected semicolon",
+                    ],
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                task(
+                    "diagnose",
+                    "/bin/sh",
+                    &[
+                        "-c",
+                        "printf 'src/main.rs:7:3: error: expected semicolon\\n'",
+                    ],
+                )
+            }
+        };
+        def.problem_matcher = vec![TaskProblemMatcher::Builtin("$gcc".into())];
+        let run = TaskRun::spawn(resolve_task(&def, &context), 4).expect("spawn diagnose task");
+        let events = collect_until_exit(&run, Duration::from_secs(8));
+        let diagnostic = events
+            .iter()
+            .find_map(|event| match event {
+                TaskEvent::Problem(diagnostic) => Some(diagnostic),
+                _ => None,
+            })
+            .expect("problem event");
+        assert_eq!(diagnostic.path, root.join("src").join("main.rs"));
+        assert_eq!(diagnostic.line, 6);
+        assert_eq!(diagnostic.column, 2);
+        assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Error);
+        assert!(diagnostic.message.contains("expected semicolon"));
+        assert_eq!(diagnostic.owner, "gcc");
+    }
+
+    #[test]
+    fn rustc_and_custom_matchers_parse_multiline_and_custom_lines() {
+        let root = Path::new("/repo");
+        let context = TaskContext::new(root, None);
+        let mut rustc = compile_problem_matchers(
+            &[TaskProblemMatcher::Builtin("$rustc".into())],
+            root,
+            &context,
+        );
+        assert!(parse_task_output_line("error[E0308]: mismatched types", &mut rustc).is_none());
+        let diagnostic = parse_task_output_line(" --> src/main.rs:12:5", &mut rustc).unwrap();
+        assert_eq!(diagnostic.path, root.join("src").join("main.rs"));
+        assert_eq!(diagnostic.line, 11);
+        assert_eq!(diagnostic.column, 4);
+        assert_eq!(diagnostic.code.as_deref(), Some("E0308"));
+        assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Error);
+
+        let custom = CustomProblemMatcher {
+            owner: "lint".into(),
+            source: Some("mylint".into()),
+            severity: Some("warning".into()),
+            file_location: ProblemFileLocation::Relative(None),
+            pattern: ProblemPattern {
+                regexp: r"^LINT ([^:]+):(\d+):(\d+): (.+)$".into(),
+                file: Some(1),
+                line: Some(2),
+                column: Some(3),
+                severity: None,
+                message: Some(4),
+                code: None,
+            },
+        };
+        let mut matchers =
+            compile_problem_matchers(&[TaskProblemMatcher::Custom(custom)], root, &context);
+        let diagnostic =
+            parse_task_output_line("LINT lib.rs:4:2: remove this", &mut matchers).unwrap();
+        assert_eq!(diagnostic.path, root.join("lib.rs"));
+        assert_eq!(diagnostic.line, 3);
+        assert_eq!(diagnostic.column, 1);
+        assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Warning);
+        assert_eq!(diagnostic.owner, "lint");
+        assert_eq!(diagnostic.source.as_deref(), Some("mylint"));
     }
 }
