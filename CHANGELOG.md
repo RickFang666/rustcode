@@ -49,6 +49,8 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Startup/memory optimization: `GitState` skips discovery threads/commands outside Git repositories, and Windows `git` subprocesses use `CREATE_NO_WINDOW` to avoid console-host overhead. / 启动/内存优化：`GitState` 在非 Git 仓库中跳过探测线程与命令，Windows `git` 子进程使用 `CREATE_NO_WINDOW` 避免控制台宿主开销。
 
+- Windows GUI startup optimization: the shared CLI/GUI executable detaches its console in `gui` mode (`FreeConsole`), eliminating the otherwise persistent `conhost.exe` child from the running editor process tree. / Windows GUI 启动优化：共用 CLI/GUI 可执行文件在 `gui` 模式调用 `FreeConsole` 释放控制台，消除常驻 `conhost.exe` 子进程。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.

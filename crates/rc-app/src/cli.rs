@@ -277,6 +277,7 @@ fn cmd_gui(path: Option<&Path>) -> i32 {
                 return 2;
             }
         };
+        detach_gui_console();
         match rc_ui_egui::run(path) {
             Ok(()) => 0,
             Err(e) => {
@@ -293,6 +294,22 @@ fn cmd_gui(path: Option<&Path>) -> i32 {
         2
     }
 }
+
+#[cfg(windows)]
+fn detach_gui_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FreeConsole() -> i32;
+    }
+    // The GUI subcommand does not use stdio. Detaching lets the console host
+    // exit instead of remaining as a child process for the lifetime of the app.
+    unsafe {
+        let _ = FreeConsole();
+    }
+}
+
+#[cfg(not(windows))]
+fn detach_gui_console() {}
 
 fn cmd_demo() -> i32 {
     use rc_core::{matching_bracket, word_range, BufferSearchOptions, History, Merge, TextBuffer};

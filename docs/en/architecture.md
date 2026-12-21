@@ -30,7 +30,7 @@ UI thread (egui/eframe workbench)
   └─ rust-analyzer child process                    LSP server
 ```
 
-The UI polls background state with non-blocking `try_recv`/`Arc<AtomicBool>` checks. Repaint requests are scheduled only while work is pending; idle windows do not run a 60 Hz polling loop.
+The UI polls background state with non-blocking `try_recv`/`Arc<AtomicBool>` checks. Repaint requests are scheduled only while work is pending; idle windows do not run a 60 Hz polling loop. On Windows the shared CLI/GUI executable calls `FreeConsole` when entering `gui` mode, so no `conhost.exe` remains attached for the lifetime of the editor.
 
 ## 3. Crate boundaries
 
