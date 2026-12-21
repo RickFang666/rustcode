@@ -10,7 +10,9 @@ use std::io;
 use std::path::PathBuf;
 
 pub mod session;
+pub mod vt;
 pub use session::PtySession;
+pub use vt::{Cell, CellStyle, TerminalColor, TerminalEmulator};
 
 /// 终端窗口尺寸。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
