@@ -228,6 +228,7 @@ pub(super) struct RunningTaskPlan {
     pub target: String,
     pub stages: VecDeque<Vec<TaskDefinition>>,
     pub current_labels: Vec<String>,
+    pub owned_labels: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1495,8 +1496,12 @@ impl EditorApp {
     }
 
     pub(super) fn run_task(&mut self, task: TaskDefinition) {
-        if self.task_plan.is_some() || !self.running_tasks.is_empty() {
-            self.status = "已有任务正在运行；请等待任务计划完成或先终止当前任务".into();
+        let foreground_running = self
+            .running_tasks
+            .iter()
+            .any(|run| !run.is_background() && !run.is_finished());
+        if self.task_plan.is_some() || foreground_running {
+            self.status = "已有前台任务正在运行；请等待完成或先终止当前任务".into();
             return;
         }
         let plan = if self
@@ -1627,12 +1632,24 @@ impl EditorApp {
             return;
         };
         stages.remove(0);
-        let labels: Vec<String> = first_stage.iter().map(|task| task.label.clone()).collect();
-        self.task_plan = Some(RunningTaskPlan {
-            target: target.clone(),
-            stages: VecDeque::from(stages),
-            current_labels: labels.clone(),
-        });
+        let all_labels: Vec<String> = first_stage.iter().map(|task| task.label.clone()).collect();
+        let wait_labels: Vec<String> = first_stage
+            .iter()
+            .filter(|task| !task.is_background)
+            .map(|task| task.label.clone())
+            .collect();
+        let background_only_standalone = wait_labels.is_empty() && stages.is_empty();
+        let owned_labels: HashSet<String> = all_labels.iter().cloned().collect();
+        if !background_only_standalone {
+            self.task_plan = Some(RunningTaskPlan {
+                target: target.clone(),
+                stages: VecDeque::from(stages),
+                current_labels: wait_labels.clone(),
+                owned_labels,
+            });
+        } else {
+            self.task_plan = None;
+        }
         let mut started = Vec::new();
         for task in first_stage {
             let label = task.label.clone();
@@ -1647,6 +1664,14 @@ impl EditorApp {
                 return;
             }
             started.push(label);
+        }
+        if background_only_standalone {
+            self.status = format!("已启动后台任务：{target}");
+            return;
+        }
+        if wait_labels.is_empty() {
+            self.advance_task_plan(&[]);
+            return;
         }
         self.status = format!(
             "正在运行任务计划：{target}（{} 个阶段）",
@@ -1681,7 +1706,11 @@ impl EditorApp {
                 output.running = true;
                 output.exit_code = None;
                 output.duration_ms = None;
-                output.status = "正在运行".into();
+                output.status = if task.is_background {
+                    "后台运行中".into()
+                } else {
+                    "正在运行".into()
+                };
                 if echo {
                     let display_line = redact_secrets(&command_line, &self.task_secret_values);
                     let header = format!("> {label}: {display_line}\r\n");
@@ -1690,7 +1719,11 @@ impl EditorApp {
                 self.active_output_channel = Some(label.clone());
                 self.running_tasks.push(run);
                 self.bottom_panel = Some(BottomPanelTab::Output);
-                self.status = format!("正在运行任务: {label}");
+                self.status = if task.is_background {
+                    format!("正在运行后台任务: {label}")
+                } else {
+                    format!("正在运行任务: {label}")
+                };
                 true
             }
             Err(error) => {
@@ -1718,7 +1751,7 @@ impl EditorApp {
         if let Some(plan) = self.task_plan.take() {
             let mut signalled = 0usize;
             for run in &self.running_tasks {
-                if run.terminate() {
+                if plan.owned_labels.contains(run.label()) && run.terminate() {
                     signalled += 1;
                 }
             }
@@ -1830,7 +1863,7 @@ impl EditorApp {
             if finished && output.running {
                 output.running = false;
                 output.duration_ms = Some(elapsed_ms);
-                if output.status == "正在运行" {
+                if matches!(output.status.as_str(), "正在运行" | "后台运行中") {
                     output.status = "已结束".into();
                 }
             }
@@ -1855,8 +1888,8 @@ impl EditorApp {
         let Some(mut plan) = self.task_plan.take() else {
             return;
         };
-        let stage_finished = !plan.current_labels.is_empty()
-            && plan
+        let stage_finished = plan.current_labels.is_empty()
+            || plan
                 .current_labels
                 .iter()
                 .all(|label| finished_labels.iter().any(|finished| finished == label));
@@ -1881,9 +1914,20 @@ impl EditorApp {
             self.status = format!("任务计划完成：{}", plan.target);
             return;
         };
-        plan.current_labels = next_stage.iter().map(|task| task.label.clone()).collect();
+        let all_labels: Vec<String> = next_stage.iter().map(|task| task.label.clone()).collect();
+        let wait_labels: Vec<String> = next_stage
+            .iter()
+            .filter(|task| !task.is_background)
+            .map(|task| task.label.clone())
+            .collect();
+        plan.current_labels = wait_labels.clone();
+        plan.owned_labels.extend(all_labels.iter().cloned());
         let target = plan.target.clone();
-        self.task_plan = Some(plan);
+        let has_more_stages = !plan.stages.is_empty();
+        let background_only_standalone = wait_labels.is_empty() && !has_more_stages;
+        if !background_only_standalone {
+            self.task_plan = Some(plan);
+        }
         let mut started = Vec::new();
         for task in next_stage {
             let label = task.label.clone();
@@ -1901,6 +1945,14 @@ impl EditorApp {
                 return;
             }
             started.push(label);
+        }
+        if background_only_standalone {
+            self.status = format!("已启动后台任务：{target}");
+            return;
+        }
+        if wait_labels.is_empty() {
+            self.advance_task_plan(&[]);
+            return;
         }
         self.status = format!(
             "任务计划 `{target}` 正在运行（剩余 {} 个阶段）",
@@ -7236,5 +7288,185 @@ mod tests {
             "tool --token ****** --short ******"
         );
         assert_eq!(redact_secrets("echo ok", &[]), "echo ok");
+    }
+
+    #[test]
+    fn compound_and_background_tasks_do_not_block_following_tasks() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-task-bg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let (bg_command, bg_args, quick_command, quick_args) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    "Start-Sleep -Seconds 30",
+                ],
+                "cmd.exe",
+                vec!["/D", "/C", "echo after-bg-ok"],
+            )
+        } else {
+            (
+                "/bin/sh",
+                vec!["-c", "sleep 30"],
+                "echo",
+                vec!["after-bg-ok"],
+            )
+        };
+        let tasks = serde_json::json!({
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "watch-bg",
+                    "type": "process",
+                    "command": bg_command,
+                    "args": bg_args,
+                    "isBackground": true,
+                    "presentation": {"echo": true, "clear": true}
+                },
+                {
+                    "label": "after-bg",
+                    "type": "process",
+                    "command": quick_command,
+                    "args": quick_args,
+                    "dependsOn": ["watch-bg"],
+                    "presentation": {"echo": true, "clear": true}
+                },
+                {
+                    "label": "all",
+                    "dependsOn": ["after-bg"]
+                },
+                {
+                    "label": "quick-2",
+                    "type": "process",
+                    "command": quick_command,
+                    "args": ["/D", "/C", "echo second-ok"]
+                }
+            ]
+        });
+        // Replace the Windows-oriented quick-2 args on non-Windows.
+        #[cfg(not(windows))]
+        let tasks = {
+            let mut tasks = tasks;
+            tasks["tasks"][3]["args"] = serde_json::json!(["second-ok"]);
+            tasks
+        };
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_string_pretty(&tasks).unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        let all = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "all")
+            .cloned()
+            .expect("compound task");
+        assert_eq!(all.command, "");
+        app.run_task(all);
+        assert!(app.task_plan.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            let compound_done = app
+                .task_outputs
+                .get("after-bg")
+                .is_some_and(|output| !output.running && output.exit_code == Some(0));
+            if compound_done && app.task_plan.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "compound/background plan timed out: {} output={:?}",
+                app.status,
+                app.task_outputs.get("after-bg").map(|o| &o.text)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app
+            .task_outputs
+            .get("after-bg")
+            .is_some_and(|output| output.text.contains("after-bg-ok")));
+        assert!(app
+            .task_outputs
+            .get("watch-bg")
+            .is_some_and(|output| output.running));
+        assert!(app
+            .running_tasks
+            .iter()
+            .any(|run| run.label() == "watch-bg" && run.is_background()));
+
+        // A foreground task must still be startable while only background tasks run.
+        let quick = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "quick-2")
+            .cloned()
+            .unwrap();
+        app.run_task(quick);
+        assert_ne!(
+            app.status, "已有前台任务正在运行；请等待完成或先终止当前任务",
+            "background task should not block foreground work"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            let quick_done = app
+                .task_outputs
+                .get("quick-2")
+                .is_some_and(|output| !output.running && output.exit_code == Some(0));
+            if quick_done && app.task_plan.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "foreground task timed out while background task ran: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app.task_outputs["quick-2"].text.contains("second-ok"));
+        assert!(app
+            .running_tasks
+            .iter()
+            .any(|run| run.label() == "watch-bg"));
+
+        assert!(
+            app.task_plan.is_none(),
+            "background task should not pin a plan"
+        );
+        app.active_output_channel = Some("watch-bg".into());
+        app.terminate_active_task();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            app.poll_tasks();
+            if app.running_tasks.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background task did not terminate: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app.running_tasks.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -116,6 +116,7 @@ pub struct TaskDefinition {
     pub options: TaskOptions,
     pub depends_on: Vec<String>,
     pub depends_order: TaskDependsOrder,
+    pub is_background: bool,
     pub problem_matcher: Vec<TaskProblemMatcher>,
     pub source: PathBuf,
 }
@@ -284,12 +285,18 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             .filter(|label| !label.trim().is_empty())
             .ok_or_else(|| TaskError::Invalid("task label is required".into()))?
             .to_string();
+        let depends_on = parse_depends_on(item.get("dependsOn"));
         let command = item
             .get("command")
             .and_then(Value::as_str)
-            .filter(|command| !command.trim().is_empty())
-            .ok_or_else(|| TaskError::Invalid(format!("task {label} has no command")))?
+            .map(str::trim)
+            .unwrap_or("")
             .to_string();
+        if command.is_empty() && depends_on.is_empty() {
+            return Err(TaskError::Invalid(format!(
+                "task {label} has no command or dependsOn"
+            )));
+        }
         let args = item
             .get("args")
             .and_then(Value::as_array)
@@ -305,8 +312,11 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             .map(parse_presentation)
             .unwrap_or_default();
         let options = item.get("options").map(parse_options).unwrap_or_default();
-        let depends_on = parse_depends_on(item.get("dependsOn"));
         let depends_order = parse_depends_order(item.get("dependsOrder"));
+        let is_background = item
+            .get("isBackground")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
         result.push(TaskDefinition {
             label,
@@ -319,6 +329,7 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             options,
             depends_on,
             depends_order,
+            is_background,
             problem_matcher,
             source: source.to_path_buf(),
         });
@@ -666,6 +677,38 @@ mod tests {
     fn rejects_task_without_command() {
         let error = parse_tasks(r#"{"tasks":[{"label":"broken"}]}"#, Path::new("x")).unwrap_err();
         assert!(matches!(error, TaskError::Invalid(_)));
+    }
+
+    #[test]
+    fn parses_compound_and_background_tasks() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [
+                    {
+                        "label": "all",
+                        "dependsOn": ["compile", "watch"],
+                        "dependsOrder": "sequence"
+                    },
+                    {
+                        "label": "compile",
+                        "command": "cargo",
+                        "args": ["build"]
+                    },
+                    {
+                        "label": "watch",
+                        "command": "cargo",
+                        "args": ["watch"],
+                        "isBackground": true
+                    }
+                ]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        assert_eq!(tasks[0].command, "");
+        assert_eq!(tasks[0].depends_on, vec!["compile", "watch"]);
+        assert!(!tasks[0].is_background);
+        assert!(tasks[2].is_background);
     }
 
     #[test]

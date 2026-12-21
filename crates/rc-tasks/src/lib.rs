@@ -114,6 +114,7 @@ pub struct ResolvedTask {
     pub env: BTreeMap<String, String>,
     pub echo: bool,
     pub clear: bool,
+    pub is_background: bool,
     pub command_line: String,
     pub(crate) problem_matchers: Vec<CompiledProblemMatcher>,
 }
@@ -227,7 +228,9 @@ pub fn build_task_plan(
                     }
                     visit(dependency, false, tasks, states, stack, stages)?;
                     if let Some(dependency_task) = tasks.get(dependency.as_str()).copied() {
-                        direct.push(dependency_task.clone());
+                        if !dependency_task.command.trim().is_empty() {
+                            direct.push(dependency_task.clone());
+                        }
                     }
                 }
                 if !direct.is_empty() {
@@ -235,7 +238,7 @@ pub fn build_task_plan(
                 }
             }
         }
-        if include_self {
+        if include_self && !task.command.trim().is_empty() {
             stages.push(vec![task.clone()]);
         }
         stack.pop();
@@ -321,6 +324,7 @@ pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTas
         env,
         echo: task.presentation.echo,
         clear: task.presentation.clear,
+        is_background: task.is_background,
         command_line,
         problem_matchers,
     }
@@ -831,6 +835,7 @@ pub struct TaskRun {
     child: Arc<Mutex<Option<Child>>>,
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
+    background: bool,
 }
 
 impl std::fmt::Debug for TaskRun {
@@ -980,6 +985,7 @@ impl TaskRun {
             child,
             finished,
             cancelled,
+            background: task.is_background,
         })
     }
 
@@ -1001,6 +1007,10 @@ impl TaskRun {
 
     pub fn is_finished(&self) -> bool {
         self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn is_background(&self) -> bool {
+        self.background
     }
 
     /// Return all currently queued events without blocking.
@@ -1110,6 +1120,7 @@ mod tests {
             options: Default::default(),
             depends_on: Vec::new(),
             depends_order: Default::default(),
+            is_background: false,
             problem_matcher: Vec::new(),
             source: PathBuf::from("tasks.json"),
         }
@@ -1200,6 +1211,45 @@ mod tests {
         assert_eq!(resolved.args, vec!["--mode", "build", "${input:missing}"]);
         assert!(resolved.cwd.ends_with("build"));
         assert_eq!(resolved.env["TARGET"], "debug");
+    }
+
+    #[test]
+    fn compound_task_plan_skips_self_and_keeps_background_dependency_flag() {
+        let mut compile = task("compile", "cargo", &["build"]);
+        compile.group = TaskGroup::Build;
+        let mut watch = task("watch", "cargo", &["watch"]);
+        watch.is_background = true;
+        let mut all = task("all", "", &[]);
+        all.depends_on = vec!["compile".into(), "watch".into()];
+        all.depends_order = TaskDependsOrder::Parallel;
+        let tasks = vec![compile, watch, all];
+        let plan = build_task_plan(&tasks, "all").unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].len(), 2);
+        assert!(plan[0].iter().any(|task| task.label == "compile"));
+        assert!(plan[0]
+            .iter()
+            .any(|task| task.label == "watch" && task.is_background));
+        assert!(plan.iter().flatten().all(|task| task.label != "all"));
+
+        let mut wrapper = task("wrapper", "echo", &["done"]);
+        wrapper.depends_on = vec!["all".into()];
+        let tasks = vec![
+            tasks[0].clone(),
+            tasks[1].clone(),
+            tasks[2].clone(),
+            wrapper,
+        ];
+        let wrapper_plan = build_task_plan(&tasks, "wrapper").unwrap();
+        let labels: Vec<&str> = wrapper_plan
+            .iter()
+            .flatten()
+            .map(|task| task.label.as_str())
+            .collect();
+        assert!(labels.contains(&"compile"));
+        assert!(labels.contains(&"watch"));
+        assert!(labels.contains(&"wrapper"));
+        assert!(!labels.contains(&"all"));
     }
 
     #[test]

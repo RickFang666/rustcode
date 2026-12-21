@@ -55,9 +55,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - UI backend optimization: switched `eframe` from its default wgpu/accesskit stack to the glow OpenGL backend with explicit `default_fonts`, `clipboard`, `links`, `x11` and `wayland` features. The release executable dropped from ~15 MB to ~9.8 MB and a 5-sample smoke measured idle process-tree Working Set dropping from ~145 MB to ~76 MB; formal cross-editor rerun is tracked in the benchmark report. / UI 后端优化：将 `eframe` 从默认 wgpu/accesskit 堆栈切换为 glow OpenGL，并显式启用默认字体、剪贴板、链接及 x11/wayland；发布可执行文件约 15 MB 降至 9.8 MB，5 样本冒烟中空闲进程树 Working Set 约 145 MB 降至 76 MB，正式跨编辑器复测记录在基准报告。
 
+- Compound and background tasks: allow `dependsOn`-only compound tasks with no command, parse `isBackground`, release subsequent plan stages and new work after launching background tasks, track plan-owned tasks for termination, and cover real-process non-blocking orchestration. / 复合与后台任务：支持无 command 的 `dependsOn` 复合任务、解析 `isBackground`、后台任务启动后放行后续阶段与新任务、记录计划归属任务用于终止，并覆盖真实进程非阻塞编排测试。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 14 tests, `rc-terminal` has 14 tests, `rc-workspace` has 26 tests, `rc-tasks` has 10 tests and `rc-ui-egui` has 87 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
+- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 14 tests, `rc-terminal` has 14 tests, `rc-workspace` has 27 tests, `rc-tasks` has 11 tests and `rc-ui-egui` has 88 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.
