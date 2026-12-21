@@ -2,6 +2,7 @@
 //! external stdio language server. The same executable doubles as a minimal
 //! fake LSP server when spawned with `--fake-lsp`.
 
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -46,11 +47,73 @@ fn write_message<W: Write>(writer: &mut W, message: &Value) -> io::Result<()> {
     writer.flush()
 }
 
+fn position_to_byte(text: &str, target_line: u32, target_character: u32) -> usize {
+    let mut line = 0u32;
+    let mut character = 0u32;
+    for (byte, ch) in text.char_indices() {
+        if line == target_line && character >= target_character {
+            return byte;
+        }
+        if ch == '\n' {
+            if line == target_line {
+                return byte;
+            }
+            line = line.saturating_add(1);
+            character = 0;
+        } else {
+            character = character.saturating_add(ch.len_utf16() as u32);
+        }
+    }
+    text.len()
+}
+
+fn apply_content_changes(document: &mut String, params: &Value) -> (usize, usize) {
+    let mut incremental = 0usize;
+    let mut full = 0usize;
+    for change in params
+        .get("contentChanges")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let new_text = change.get("text").and_then(Value::as_str).unwrap_or("");
+        if let Some(range) = change.get("range") {
+            let start_line = range
+                .pointer("/start/line")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let start_character = range
+                .pointer("/start/character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let end_line = range
+                .pointer("/end/line")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let end_character = range
+                .pointer("/end/character")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let start = position_to_byte(document, start_line, start_character);
+            let end = position_to_byte(document, end_line, end_character).max(start);
+            document.replace_range(start..end, new_text);
+            incremental += 1;
+        } else {
+            *document = new_text.to_string();
+            full += 1;
+        }
+    }
+    (incremental, full)
+}
+
 fn run_fake_server() {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
+    let mut documents: HashMap<String, String> = HashMap::new();
+    let mut incremental_updates = 0usize;
+    let mut full_updates = 0usize;
     while let Some(message) = read_message(&mut reader).expect("read LSP message") {
         let id = message.get("id").cloned();
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
@@ -65,7 +128,7 @@ fn run_fake_server() {
                             "capabilities": {
                                 "completionProvider": { "resolveProvider": true },
                                 "documentRangeFormattingProvider": true,
-                                "textDocumentSync": 1
+                                "textDocumentSync": { "openClose": true, "change": 2 }
                             }
                         }
                     }),
@@ -78,12 +141,25 @@ fn run_fake_server() {
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let text = params
-                    .pointer("/textDocument/text")
-                    .or_else(|| params.pointer("/contentChanges/0/text"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+                    .unwrap_or_default()
+                    .to_string();
+                if method == "textDocument/didOpen" {
+                    let text = params
+                        .pointer("/textDocument/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    documents.insert(uri.clone(), text.to_string());
+                } else {
+                    let document = documents.entry(uri.clone()).or_default();
+                    let (incremental, full) = apply_content_changes(document, &params);
+                    if incremental > 0 {
+                        incremental_updates += 1;
+                    }
+                    if full > 0 {
+                        full_updates += 1;
+                    }
+                }
+                let text = documents.get(&uri).map(String::as_str).unwrap_or_default();
                 let first_line = text.lines().next().unwrap_or_default();
                 let end_character = first_line.encode_utf16().count() as u64;
                 write_message(
@@ -100,7 +176,10 @@ fn run_fake_server() {
                                 },
                                 "severity": 2,
                                 "source": "configured-lsp-smoke",
-                                "message": format!("{DIAGNOSTIC_MARKER} ({} bytes)", text.len())
+                                "message": format!(
+                                    "{DIAGNOSTIC_MARKER} ({} bytes, incremental={incremental_updates}, full={full_updates}, text={text:?})",
+                                    text.len()
+                                )
                             }]
                         }
                     }),
@@ -223,12 +302,13 @@ fn main() {
     );
     manager.did_change(&sample, "python", source);
 
+    assert!(manager.supports_incremental_sync());
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if manager.diagnostics.get(&sample).is_some_and(|diagnostics| {
             diagnostics
                 .iter()
-                .any(|diagnostic| diagnostic.message.contains(DIAGNOSTIC_MARKER))
+                .any(|diagnostic| diagnostic.message.contains("incremental=0, full=0"))
         }) {
             break;
         }
@@ -239,6 +319,31 @@ fn main() {
             manager.status
         );
     }
+    let updated_source = "print('configured incremental sync')\n# second line\n";
+    manager.did_change(&sample, "python", updated_source);
+    let expected_marker = format!(
+        "({} bytes, incremental=1, full=0, text={updated_source:?})",
+        updated_source.len()
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if manager.diagnostics.get(&sample).is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(&expected_marker))
+        }) {
+            break;
+        }
+        let _ = manager.recv_timeout(Duration::from_millis(200));
+        assert!(
+            Instant::now() < deadline,
+            "configured server did not reconstruct incremental document: {:?}; status={}",
+            manager.diagnostics.get(&sample),
+            manager.status
+        );
+    }
+    assert_eq!(manager.incremental_changes_sent(), 1);
+    assert_eq!(manager.full_changes_sent(), 0);
     assert!(manager.supports_range_formatting());
     let end_character = source.trim_end().chars().count() as u32;
     assert!(manager.request_range_formatting(&sample, 0, 0, 0, end_character, 4, true));
@@ -264,7 +369,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, published diagnostics and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

@@ -4131,7 +4131,7 @@ impl EditorApp {
         }
         let signature_was_open = self.lsp.signature_help.is_some();
         // Bump the expected version and cancel in-flight requests now; the
-        // full-text didChange itself is coalesced for 120 ms.
+        // incremental/full didChange itself is coalesced for 120 ms.
         self.lsp.invalidate_document(&self.document.path);
         self.lsp_sync_due = Some(Instant::now() + Duration::from_millis(120));
         if signature_was_open {

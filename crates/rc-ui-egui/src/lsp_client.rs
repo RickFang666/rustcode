@@ -14,6 +14,22 @@ use serde_json::{json, Value};
 /// instead of materializing a full semantic-token payload.
 const SEMANTIC_TOKENS_FULL_CHAR_LIMIT: usize = 400_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextDocumentSyncMode {
+    None,
+    Full,
+    Incremental,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncrementalTextChange {
+    start_line: u32,
+    start_character: u32,
+    end_line: u32,
+    end_character: u32,
+    text: String,
+}
+
 /// One LSP diagnostic (0-based line/character, UTF-16 columns).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -328,6 +344,10 @@ pub struct LspManager {
     pending: HashMap<u64, PendingRequest>,
     versions: HashMap<PathBuf, i32>,
     opened: HashSet<PathBuf>,
+    text_document_sync: TextDocumentSyncMode,
+    synced_text: HashMap<PathBuf, String>,
+    incremental_changes_sent: u64,
+    full_changes_sent: u64,
     pub ready: bool,
     pub status: String,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
@@ -384,6 +404,10 @@ impl LspManager {
             pending: HashMap::new(),
             versions: HashMap::new(),
             opened: HashSet::new(),
+            text_document_sync: TextDocumentSyncMode::Full,
+            synced_text: HashMap::new(),
+            incremental_changes_sent: 0,
+            full_changes_sent: 0,
             ready: false,
             status: status.into(),
             diagnostics: HashMap::new(),
@@ -544,6 +568,19 @@ impl LspManager {
         self.workspace_symbol_provider
     }
 
+    /// Whether the initialized server advertised incremental text sync.
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.text_document_sync == TextDocumentSyncMode::Incremental
+    }
+
+    pub fn incremental_changes_sent(&self) -> u64 {
+        self.incremental_changes_sent
+    }
+
+    pub fn full_changes_sent(&self) -> u64 {
+        self.full_changes_sent
+    }
+
     pub fn supports_formatting(&self) -> bool {
         self.document_formatting_provider
     }
@@ -685,6 +722,7 @@ impl LspManager {
                 self.ready = false;
                 self.opened.clear();
                 self.versions.clear();
+                self.synced_text.clear();
                 self.pending.clear();
                 self.hover = None;
                 self.clear_completions();
@@ -727,18 +765,22 @@ impl LspManager {
         }
         let version = 1;
         self.versions.insert(path.to_path_buf(), version);
-        if let Some(service) = &self.service {
-            service.notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": path_to_uri(path),
-                        "languageId": language_id,
-                        "version": version,
-                        "text": text,
-                    }
-                }),
-            );
+        self.synced_text
+            .insert(path.to_path_buf(), text.to_string());
+        if self.text_document_sync != TextDocumentSyncMode::None {
+            if let Some(service) = &self.service {
+                service.notify(
+                    "textDocument/didOpen",
+                    json!({
+                        "textDocument": {
+                            "uri": path_to_uri(path),
+                            "languageId": language_id,
+                            "version": version,
+                            "text": text,
+                        }
+                    }),
+                );
+            }
         }
         let use_ranges = self.configure_semantic_token_mode(path, text, false);
         self.document_symbols.remove(path);
@@ -748,7 +790,9 @@ impl LspManager {
         self.request_document_symbols(path);
     }
 
-    /// Synchronize the full document text; opens the document on first use.
+    /// Synchronize the current document text; opens the document on first use
+    /// and sends a single minimal range change when the server advertised
+    /// incremental sync. Full sync remains the compatibility fallback.
     pub fn did_change(&mut self, path: &Path, language_id: &str, text: &str) {
         if !self.ready || self.service.is_none() {
             return;
@@ -762,19 +806,54 @@ impl LspManager {
         self.clear_completions();
         self.signature_help = None;
         self.document_symbols.remove(path);
+        let previous = self
+            .synced_text
+            .insert(path.to_path_buf(), text.to_string());
+        let change = match self.text_document_sync {
+            TextDocumentSyncMode::None => None,
+            TextDocumentSyncMode::Full => Some((false, json!([{ "text": text }]))),
+            TextDocumentSyncMode::Incremental => match previous.as_deref() {
+                Some(previous) => incremental_text_change(previous, text).map(|change| {
+                    (
+                        true,
+                        json!([{
+                            "range": {
+                                "start": {
+                                    "line": change.start_line,
+                                    "character": change.start_character,
+                                },
+                                "end": {
+                                    "line": change.end_line,
+                                    "character": change.end_character,
+                                },
+                            },
+                            "text": change.text,
+                        }]),
+                    )
+                }),
+                None => Some((false, json!([{ "text": text }]))),
+            },
+        };
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         let version = *version;
-        let use_ranges = self.configure_semantic_token_mode(path, text, true);
-        if let Some(service) = &self.service {
-            service.notify(
-                "textDocument/didChange",
-                json!({
-                    "textDocument": { "uri": path_to_uri(path), "version": version },
-                    "contentChanges": [{ "text": text }],
-                }),
-            );
+        if let Some((incremental, content_changes)) = change {
+            if incremental {
+                self.incremental_changes_sent = self.incremental_changes_sent.saturating_add(1);
+            } else {
+                self.full_changes_sent = self.full_changes_sent.saturating_add(1);
+            }
+            if let Some(service) = &self.service {
+                service.notify(
+                    "textDocument/didChange",
+                    json!({
+                        "textDocument": { "uri": path_to_uri(path), "version": version },
+                        "contentChanges": content_changes,
+                    }),
+                );
+            }
         }
+        let use_ranges = self.configure_semantic_token_mode(path, text, true);
         if !use_ranges {
             self.request_semantic_tokens(path);
         }
@@ -1337,6 +1416,8 @@ impl LspManager {
     pub fn handle_event(&mut self, event: ServiceEvent) -> Option<LspAction> {
         match event {
             ServiceEvent::Initialized(Ok(capabilities)) => {
+                self.text_document_sync = parse_text_document_sync(&capabilities);
+                self.synced_text.clear();
                 self.clear_symbol_caches();
                 self.document_symbol_provider = capabilities
                     .get("documentSymbolProvider")
@@ -1386,6 +1467,8 @@ impl LspManager {
                 Some(LspAction::SyncActive)
             }
             ServiceEvent::Initialized(Err(error)) => {
+                self.text_document_sync = TextDocumentSyncMode::Full;
+                self.synced_text.clear();
                 self.completion_resolve_provider = false;
                 self.document_formatting_provider = false;
                 self.document_range_formatting_provider = false;
@@ -1821,6 +1904,87 @@ fn formatting_params(path: &Path, tab_size: u32, insert_spaces: bool) -> Value {
             "insertSpaces": insert_spaces,
         },
     })
+}
+
+fn parse_text_document_sync(capabilities: &Value) -> TextDocumentSyncMode {
+    let Some(sync) = capabilities.get("textDocumentSync") else {
+        return TextDocumentSyncMode::Full;
+    };
+    let change = sync
+        .as_u64()
+        .or_else(|| sync.get("change").and_then(Value::as_u64));
+    match change {
+        Some(0) => TextDocumentSyncMode::None,
+        Some(2) => TextDocumentSyncMode::Incremental,
+        _ => TextDocumentSyncMode::Full,
+    }
+}
+
+/// Compute one minimal UTF-16 LSP replacement from the previous synced text
+/// to the new text. Multiple edits coalesced into one debounce window become
+/// one range change; unchanged documents produce no notification.
+fn incremental_text_change(old: &str, new: &str) -> Option<IncrementalTextChange> {
+    if old == new {
+        return None;
+    }
+    let old_bytes = old.as_bytes();
+    let new_bytes = new.as_bytes();
+    let limit = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < limit && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old.is_char_boundary(prefix) || !new.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    let old_suffix_limit = old_bytes.len().saturating_sub(prefix);
+    let new_suffix_limit = new_bytes.len().saturating_sub(prefix);
+    let mut suffix = 0usize;
+    while suffix < old_suffix_limit
+        && suffix < new_suffix_limit
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old.is_char_boundary(old_bytes.len() - suffix)
+            || !new.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+
+    let old_end = old_bytes.len() - suffix;
+    let new_end = new_bytes.len() - suffix;
+    let (start, end) = lsp_range_positions(old, prefix, old_end);
+    Some(IncrementalTextChange {
+        start_line: start.0,
+        start_character: start.1,
+        end_line: end.0,
+        end_character: end.1,
+        text: new[prefix..new_end].to_string(),
+    })
+}
+
+fn lsp_range_positions(text: &str, start_byte: usize, end_byte: usize) -> ((u32, u32), (u32, u32)) {
+    let mut position = (0u32, 0u32);
+    let mut start = None;
+    let mut byte = 0usize;
+    for ch in text.chars() {
+        if byte == start_byte {
+            start = Some(position);
+        }
+        if byte >= end_byte {
+            break;
+        }
+        if ch == '\n' {
+            position = (position.0.saturating_add(1), 0);
+        } else {
+            position.1 = position.1.saturating_add(ch.len_utf16() as u32);
+        }
+        byte += ch.len_utf8();
+    }
+    (start.unwrap_or(position), position)
 }
 
 fn parse_lsp_position_range(value: &Value) -> Option<LspPositionRange> {
@@ -2710,6 +2874,84 @@ mod tests {
         assert_eq!(clamped.active_signature, 0);
         assert_eq!(clamped.active_parameter, 0);
         assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+    }
+
+    #[test]
+    fn parses_incremental_text_document_sync_modes() {
+        assert_eq!(
+            parse_text_document_sync(&json!({})),
+            TextDocumentSyncMode::Full
+        );
+        assert_eq!(
+            parse_text_document_sync(&json!({"textDocumentSync": 1})),
+            TextDocumentSyncMode::Full
+        );
+        assert_eq!(
+            parse_text_document_sync(&json!({"textDocumentSync": 2})),
+            TextDocumentSyncMode::Incremental
+        );
+        assert_eq!(
+            parse_text_document_sync(&json!({"textDocumentSync": 0})),
+            TextDocumentSyncMode::None
+        );
+        assert_eq!(
+            parse_text_document_sync(&json!({"textDocumentSync": {"change": 2}})),
+            TextDocumentSyncMode::Incremental
+        );
+        assert_eq!(
+            parse_text_document_sync(&json!({"textDocumentSync": {"change": 0}})),
+            TextDocumentSyncMode::None
+        );
+
+        let mut manager = LspManager::disabled("test");
+        let action = manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "textDocumentSync": {"openClose": true, "change": 2}
+        }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(manager.supports_incremental_sync());
+        assert_eq!(manager.incremental_changes_sent(), 0);
+        assert_eq!(manager.full_changes_sent(), 0);
+    }
+
+    #[test]
+    fn minimal_incremental_changes_use_utf16_ranges_and_noop_detection() {
+        let replace = incremental_text_change("alpha\nbeta\ngamma\n", "alpha\nBETA!\ngamma\n")
+            .expect("replacement change");
+        assert_eq!((replace.start_line, replace.start_character), (1, 0));
+        assert_eq!((replace.end_line, replace.end_character), (1, 4));
+        assert_eq!(replace.text, "BETA!");
+
+        let emoji = incremental_text_change("a😀b\n", "a😃b\n").expect("emoji change");
+        assert_eq!((emoji.start_line, emoji.start_character), (0, 1));
+        assert_eq!((emoji.end_line, emoji.end_character), (0, 3));
+        assert_eq!(emoji.text, "😃");
+
+        let after_emoji = incremental_text_change("😀\n", "😀x\n").expect("insert change");
+        assert_eq!(
+            (after_emoji.start_line, after_emoji.start_character),
+            (0, 2)
+        );
+        assert_eq!((after_emoji.end_line, after_emoji.end_character), (0, 2));
+        assert_eq!(after_emoji.text, "x");
+
+        let crlf =
+            incremental_text_change("one\r\ntwo\r\n", "one\r\ntwo!\r\n").expect("crlf change");
+        assert_eq!((crlf.start_line, crlf.start_character), (1, 3));
+        assert_eq!((crlf.end_line, crlf.end_character), (1, 3));
+        assert_eq!(crlf.text, "!");
+
+        let deletion = incremental_text_change("a\nb\nc\n", "a\nc\n").expect("delete change");
+        assert_eq!((deletion.start_line, deletion.start_character), (1, 0));
+        assert_eq!((deletion.end_line, deletion.end_character), (2, 0));
+        assert!(deletion.text.is_empty());
+
+        assert!(incremental_text_change("same", "same").is_none());
+        let append = incremental_text_change("", "hello").expect("append");
+        assert_eq!((append.start_line, append.start_character), (0, 0));
+        assert_eq!(append.text, "hello");
+        let clear = incremental_text_change("hello", "").expect("clear");
+        assert_eq!((clear.end_line, clear.end_character), (0, 5));
+        assert!(clear.text.is_empty());
     }
 
     #[test]
