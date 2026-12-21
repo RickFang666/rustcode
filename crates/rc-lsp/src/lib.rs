@@ -462,7 +462,7 @@ fn client_capabilities() -> Value {
             "implementation": {},
             "references": {},
             "documentSymbol": {},
-            "rename": {},
+            "rename": { "prepareSupport": true },
             "codeAction": {},
             "formatting": {},
             "rangeFormatting": {},
@@ -604,6 +604,10 @@ mod tests {
             .pointer("/textDocument/documentSymbol")
             .is_some());
         assert!(capabilities.pointer("/workspace/symbol").is_some());
+        assert_eq!(
+            capabilities.pointer("/textDocument/rename/prepareSupport"),
+            Some(&json!(true))
+        );
     }
 
     #[test]

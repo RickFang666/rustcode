@@ -265,6 +265,37 @@ fn main() {
     );
     let _: Vec<LspLocation> = locations;
 
+    assert!(
+        lsp.supports_prepare_rename(),
+        "rust-analyzer should advertise renameProvider.prepareProvider"
+    );
+    let prepared_rename = retry_until(
+        &mut lsp,
+        Duration::from_secs(30),
+        |lsp| {
+            assert!(
+                lsp.request_prepare_rename(&main_rs, symbol_line, symbol_column),
+                "send prepareRename request"
+            );
+        },
+        |action| matches!(action, LspAction::PrepareRename { range: Some(_), .. }),
+    );
+    let LspAction::PrepareRename {
+        path: prepared_path,
+        range: Some(prepared_range),
+        placeholder,
+    } = prepared_rename
+    else {
+        unreachable!()
+    };
+    assert_eq!(prepared_path, main_rs);
+    assert_eq!(prepared_range.start_line, symbol_line);
+    assert!(prepared_range.start_character <= symbol_column);
+    assert!(prepared_range.end_character > prepared_range.start_character);
+    if let Some(placeholder) = placeholder.as_deref() {
+        assert_eq!(placeholder, "replace_selections");
+    }
+
     let rename = retry_until(
         &mut lsp,
         Duration::from_secs(30),
@@ -549,7 +580,7 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
+        "advanced LSP smoke OK: prepareRename range, {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),

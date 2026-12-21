@@ -4769,6 +4769,18 @@ impl EditorApp {
             self.status = "LSP 尚未就绪".into();
             return;
         }
+        if self.lsp.supports_prepare_rename() {
+            let (line, character) = self.lsp_character();
+            let path = self.document.path.clone();
+            if self.lsp.request_prepare_rename(&path, line, character) {
+                self.status = "正在准备重命名…".into();
+                return;
+            }
+        }
+        self.begin_local_rename();
+    }
+
+    fn begin_local_rename(&mut self) {
         let offset = self.document.buffer.point_to_char(self.document.cursor);
         let range = word_range(self.document.buffer.rope(), offset);
         if range.is_empty() {
@@ -4787,6 +4799,40 @@ impl EditorApp {
             old_name,
             focus: true,
         });
+    }
+
+    fn open_prepared_rename(
+        &mut self,
+        path: PathBuf,
+        range: Option<LspPositionRange>,
+        placeholder: Option<String>,
+    ) {
+        if !same_file_path(&path, &self.document.path) {
+            self.status = "重命名目标已不在当前文档，已取消".into();
+            return;
+        }
+        let Some(range) = range else {
+            self.begin_local_rename();
+            return;
+        };
+        let (start, end) = lsp_range_to_char_offsets(&self.document.buffer, range);
+        let old_text = self.document.buffer.text_range(start..end);
+        let old_name = placeholder
+            .filter(|value| !value.is_empty())
+            .unwrap_or(old_text);
+        if old_name.is_empty() {
+            self.status = "服务器返回了空的重命名范围".into();
+            return;
+        }
+        self.rename_prompt = Some(RenamePrompt {
+            path,
+            line: range.start_line,
+            utf16_column: range.start_character,
+            new_name: old_name.clone(),
+            old_name,
+            focus: true,
+        });
+        self.status = "已通过 prepareRename 验证重命名范围".into();
     }
 
     pub(super) fn submit_rename(&mut self) {
@@ -4931,6 +4977,11 @@ impl EditorApp {
                     }
                 }
             }
+            LspAction::PrepareRename {
+                path,
+                range,
+                placeholder,
+            } => self.open_prepared_rename(path, range, placeholder),
             LspAction::ShowCodeActions { actions } => self.open_code_action_palette(actions),
             LspAction::ShowWorkspaceSymbols {
                 query,
@@ -14338,6 +14389,51 @@ fn main() {
             before_ratio,
             app.editor_split_ratio
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prepared_rename_uses_server_utf16_range_and_placeholder_with_local_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-prepare-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("rename.rs");
+        std::fs::write(&file, "// 😀\nfn old_name() {}\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let mut app = EditorApp::new(file.clone());
+        app.open_prepared_rename(
+            file.clone(),
+            Some(LspPositionRange {
+                start_line: 1,
+                start_character: 3,
+                end_line: 1,
+                end_character: 11,
+            }),
+            Some("server_name".into()),
+        );
+        let prompt = app.rename_prompt.as_ref().expect("prepared rename prompt");
+        assert_eq!(prompt.path, file);
+        assert_eq!(prompt.line, 1);
+        assert_eq!(prompt.utf16_column, 3);
+        assert_eq!(prompt.old_name, "server_name");
+        assert_eq!(prompt.new_name, "server_name");
+        assert!(app.status.contains("prepareRename"));
+
+        app.rename_prompt = None;
+        app.document.cursor = Point::new(1, 5);
+        app.document.anchor = app.document.cursor;
+        app.open_prepared_rename(file, None, None);
+        let prompt = app.rename_prompt.as_ref().expect("local fallback prompt");
+        assert_eq!(prompt.line, 1);
+        assert_eq!(prompt.old_name, "old_name");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

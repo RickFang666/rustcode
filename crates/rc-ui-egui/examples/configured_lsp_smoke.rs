@@ -128,6 +128,7 @@ fn run_fake_server() {
                             "capabilities": {
                                 "completionProvider": { "resolveProvider": true },
                                 "documentRangeFormattingProvider": true,
+                                "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
                         }
@@ -185,6 +186,23 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write diagnostics");
+            }
+            "textDocument/prepareRename" => {
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "range": {
+                                "start": {"line": 0, "character": 6},
+                                "end": {"line": 0, "character": 12}
+                            },
+                            "placeholder": "configured"
+                        }
+                    }),
+                )
+                .expect("write prepareRename response");
             }
             "textDocument/rangeFormatting" => {
                 let range = message
@@ -344,6 +362,25 @@ fn main() {
     }
     assert_eq!(manager.incremental_changes_sent(), 1);
     assert_eq!(manager.full_changes_sent(), 0);
+    assert!(manager.supports_prepare_rename());
+    assert!(manager.request_prepare_rename(&sample, 0, 7));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut prepared = false;
+    while Instant::now() < deadline {
+        if let Some(LspAction::PrepareRename {
+            range: Some(range),
+            placeholder,
+            ..
+        }) = manager.recv_timeout(Duration::from_millis(200))
+        {
+            assert_eq!((range.start_line, range.start_character), (0, 6));
+            assert_eq!((range.end_line, range.end_character), (0, 12));
+            assert_eq!(placeholder.as_deref(), Some("configured"));
+            prepared = true;
+            break;
+        }
+    }
+    assert!(prepared, "configured server prepareRename timed out");
     assert!(manager.supports_range_formatting());
     let end_character = source.trim_end().chars().count() as u32;
     assert!(manager.request_range_formatting(&sample, 0, 0, 0, end_character, 4, true));
@@ -369,7 +406,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange, handled prepareRename and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

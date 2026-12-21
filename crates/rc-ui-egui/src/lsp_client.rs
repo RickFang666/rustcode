@@ -247,6 +247,13 @@ pub enum LspAction {
         changes: BTreeMap<PathBuf, Vec<LspTextEdit>>,
         error: Option<String>,
     },
+    /// Server validated rename position; `None` range asks for the local
+    /// word-at-cursor fallback (`defaultBehavior: true`).
+    PrepareRename {
+        path: PathBuf,
+        range: Option<LspPositionRange>,
+        placeholder: Option<String>,
+    },
     /// Open the quick-fix picker.
     ShowCodeActions { actions: Vec<CodeActionItem> },
     /// Workspace symbol results for the matching palette query.
@@ -293,6 +300,7 @@ enum PendingKind {
     FormattingForSave,
     RangeFormatting,
     Rename,
+    PrepareRename,
     CodeActions,
     ExecuteCommand { title: String },
 }
@@ -314,7 +322,7 @@ impl PendingKind {
             PendingKind::References => RequestFamily::References,
             PendingKind::Formatting | PendingKind::FormattingForSave => RequestFamily::Formatting,
             PendingKind::RangeFormatting => RequestFamily::RangeFormatting,
-            PendingKind::Rename => RequestFamily::Rename,
+            PendingKind::Rename | PendingKind::PrepareRename => RequestFamily::Rename,
             PendingKind::CodeActions => RequestFamily::CodeAction,
             PendingKind::ExecuteCommand { .. } => RequestFamily::ExecuteCommand,
         }
@@ -357,6 +365,8 @@ pub struct LspManager {
     completion_resolve_provider: bool,
     document_formatting_provider: bool,
     document_range_formatting_provider: bool,
+    rename_provider: bool,
+    rename_prepare_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
     document_symbol_provider: bool,
@@ -417,6 +427,8 @@ impl LspManager {
             completion_resolve_provider: false,
             document_formatting_provider: false,
             document_range_formatting_provider: false,
+            rename_provider: false,
+            rename_prepare_provider: false,
             completion_path: None,
             completion_generation: 0,
             document_symbol_provider: false,
@@ -581,6 +593,14 @@ impl LspManager {
         self.full_changes_sent
     }
 
+    pub fn supports_rename(&self) -> bool {
+        self.rename_provider
+    }
+
+    pub fn supports_prepare_rename(&self) -> bool {
+        self.rename_prepare_provider
+    }
+
     pub fn supports_formatting(&self) -> bool {
         self.document_formatting_provider
     }
@@ -682,6 +702,8 @@ impl LspManager {
         self.completion_resolve_provider = false;
         self.document_formatting_provider = false;
         self.document_range_formatting_provider = false;
+        self.rename_provider = false;
+        self.rename_prepare_provider = false;
         self.probe_until = None;
         self.restart_attempt = self.restart_attempt.saturating_add(1);
         let delay = restart_backoff(self.restart_attempt);
@@ -730,6 +752,8 @@ impl LspManager {
                 self.completion_resolve_provider = false;
                 self.document_formatting_provider = false;
                 self.document_range_formatting_provider = false;
+                self.rename_provider = false;
+                self.rename_prepare_provider = false;
                 self.probe_until = None;
             }
             Err(error) => {
@@ -1318,6 +1342,23 @@ impl LspManager {
         self.cancel_family(RequestFamily::RangeFormatting);
     }
 
+    /// Ask the server to validate the rename position and return its
+    /// UTF-16 range/placeholder before showing the name input.
+    pub fn request_prepare_rename(&mut self, path: &Path, line: u32, utf16_character: u32) -> bool {
+        if !self.rename_prepare_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.send_request(
+            "textDocument/prepareRename",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+            }),
+            path,
+            PendingKind::PrepareRename,
+        )
+    }
+
     pub fn request_rename(
         &mut self,
         path: &Path,
@@ -1435,6 +1476,12 @@ impl LspManager {
                 self.document_range_formatting_provider = capabilities
                     .get("documentRangeFormattingProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.rename_provider = capabilities
+                    .get("renameProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.rename_prepare_provider = capabilities
+                    .pointer("/renameProvider/prepareProvider")
+                    .is_some_and(|value| value.as_bool() == Some(true) || value.is_object());
                 self.semantic_tokens_legend = parse_semantic_tokens_legend(&capabilities);
                 self.semantic_tokens_delta_provider =
                     parse_semantic_tokens_delta_provider(&capabilities);
@@ -1472,6 +1519,8 @@ impl LspManager {
                 self.completion_resolve_provider = false;
                 self.document_formatting_provider = false;
                 self.document_range_formatting_provider = false;
+                self.rename_provider = false;
+                self.rename_prepare_provider = false;
                 self.clear_symbol_caches();
                 self.clear_semantic_tokens();
                 self.status = format!("LSP 初始化失败: {error}");
@@ -1795,6 +1844,44 @@ impl LspManager {
                             label: "格式化选区".into(),
                         })
                     }
+                }
+            },
+            PendingKind::PrepareRename => match result {
+                Err(error) => {
+                    self.status = format!("准备重命名失败: {error}");
+                    None
+                }
+                Ok(value) if value.is_null() => {
+                    self.status = "该位置无法重命名".into();
+                    None
+                }
+                Ok(value) => {
+                    if value
+                        .get("defaultBehavior")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        return Some(LspAction::PrepareRename {
+                            path,
+                            range: None,
+                            placeholder: None,
+                        });
+                    }
+                    let range = value.get("range").unwrap_or(&value).clone();
+                    let Some(range) = parse_lsp_position_range(&range) else {
+                        self.status = "准备重命名响应缺少有效范围".into();
+                        return None;
+                    };
+                    let placeholder = value
+                        .get("placeholder")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                        .map(str::to_string);
+                    Some(LspAction::PrepareRename {
+                        path,
+                        range: Some(range),
+                        placeholder,
+                    })
                 }
             },
             PendingKind::Rename => match result {
@@ -3116,6 +3203,108 @@ mod tests {
         assert!(error.is_none());
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].name, "build");
+    }
+
+    #[test]
+    fn manager_handles_prepare_rename_range_placeholder_and_default_behavior() {
+        let path = std::env::temp_dir().join("rc-lsp-prepare-rename-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "renameProvider": { "prepareProvider": true }
+        }))));
+        assert!(manager.supports_rename());
+        assert!(manager.supports_prepare_rename());
+        manager.versions.insert(path.clone(), 3);
+
+        manager.pending.insert(
+            401,
+            PendingRequest {
+                kind: PendingKind::PrepareRename,
+                path: path.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 401,
+            result: Ok(json!({
+                "range": {
+                    "start": {"line": 2, "character": 4},
+                    "end": {"line": 2, "character": 12}
+                },
+                "placeholder": "server_name"
+            })),
+        });
+        let Some(LspAction::PrepareRename {
+            path: action_path,
+            range: Some(range),
+            placeholder,
+        }) = action
+        else {
+            panic!("expected prepareRename range action");
+        };
+        assert_eq!(action_path, path);
+        assert_eq!(range.start_line, 2);
+        assert_eq!(range.start_character, 4);
+        assert_eq!(range.end_character, 12);
+        assert_eq!(placeholder.as_deref(), Some("server_name"));
+
+        manager.pending.insert(
+            402,
+            PendingRequest {
+                kind: PendingKind::PrepareRename,
+                path: path.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 402,
+            result: Ok(json!({"defaultBehavior": true})),
+        });
+        assert!(matches!(
+            action,
+            Some(LspAction::PrepareRename {
+                range: None,
+                placeholder: None,
+                ..
+            })
+        ));
+
+        manager.pending.insert(
+            403,
+            PendingRequest {
+                kind: PendingKind::PrepareRename,
+                path: path.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 403,
+            result: Ok(Value::Null),
+        });
+        assert!(action.is_none());
+        assert!(manager.status.contains("无法重命名"));
+
+        manager.pending.insert(
+            404,
+            PendingRequest {
+                kind: PendingKind::PrepareRename,
+                path: path.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 404,
+            result: Err("rename rejected".into()),
+        });
+        assert!(action.is_none());
+        assert!(manager.status.contains("准备重命名失败"));
+
+        let mut legacy = LspManager::disabled("test");
+        legacy.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "renameProvider": true
+        }))));
+        assert!(legacy.supports_rename());
+        assert!(!legacy.supports_prepare_rename());
     }
 
     #[test]
