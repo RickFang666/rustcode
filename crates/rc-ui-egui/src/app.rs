@@ -1724,6 +1724,34 @@ impl EditorApp {
             false
         }
     }
+    pub(super) fn open_terminal_link(
+        &mut self,
+        link: &crate::terminals::TerminalLink,
+        ctx: &egui::Context,
+    ) {
+        match &link.target {
+            crate::terminals::TerminalLinkTarget::Url(url) => {
+                match crate::terminals::open_external_url(url) {
+                    Ok(()) => self.status = format!("已打开链接: {url}"),
+                    Err(error) => self.status = error,
+                }
+            }
+            crate::terminals::TerminalLinkTarget::File { path, line, column } => {
+                if !path.is_file() {
+                    self.status = format!("终端链接文件不存在: {}", path.display());
+                    return;
+                }
+                self.terminal_keyboard_active = false;
+                self.goto_location(
+                    path.clone(),
+                    line.unwrap_or(0),
+                    column.unwrap_or(0),
+                    "已打开终端链接",
+                );
+                ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            }
+        }
+    }
     fn handle_terminal_shortcut(
         &mut self,
         key: egui::Key,
@@ -4995,6 +5023,38 @@ mod tests {
         app.submit_goto_line();
         assert_eq!(app.document.cursor, Point::new(1, 2));
         assert!(!app.palette_open);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_file_link_opens_editor_at_line_and_column() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-terminal-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("linked.rs");
+        std::fs::write(&file, "fn one() {}\nfn two() {}\n").unwrap();
+        let mut app = EditorApp::new(file);
+        let path = app.document.path.clone();
+        let link = crate::terminals::TerminalLink {
+            row: 0,
+            start_col: 0,
+            end_col: 3,
+            target: crate::terminals::TerminalLinkTarget::File {
+                path,
+                line: Some(1),
+                column: Some(3),
+            },
+        };
+        app.open_terminal_link(&link, &egui::Context::default());
+        assert_eq!(app.document.cursor, Point::new(1, 3));
+        assert_eq!(app.status, "已打开终端链接");
+        assert!(crate::terminals::open_external_url("file:///not-allowed").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

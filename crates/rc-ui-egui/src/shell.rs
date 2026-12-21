@@ -3603,6 +3603,47 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         app.terminals.clear_search_scroll_flag();
                     }
                     let response = ui.interact(surface_rect, surface_id, Sense::click_and_drag());
+                    let ctrl_down = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+                    let hovered_link = if ctrl_down {
+                        response
+                            .hover_pos()
+                            .or_else(|| response.interact_pointer_pos())
+                            .and_then(|pointer| {
+                                terminal_point_from_pointer(
+                                    Some(pointer),
+                                    &row_rects,
+                                    cell_width,
+                                    terminal_cols,
+                                )
+                            })
+                            .and_then(|point| {
+                                app.terminals
+                                    .active()
+                                    .and_then(|instance| instance.link_at(point.row, point.col))
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(link) = &hovered_link {
+                        if let Some(row_rect) = row_rects.get(link.row) {
+                            let start_x = row_rect.left()
+                                + 10.0
+                                + link.start_col as f32 * cell_width;
+                            let end_x = row_rect.left()
+                                + 10.0
+                                + link.end_col as f32 * cell_width;
+                            ui.painter().hline(
+                                start_x..=end_x,
+                                row_rect.bottom() - 2.0,
+                                Stroke::new(1.0, accent_light()),
+                            );
+                        }
+                    }
+                    let response = if hovered_link.is_some() {
+                        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    } else {
+                        response
+                    };
                     if response.drag_started() {
                         // egui only reports drag_started after the pointer passes
                         // its drag threshold; anchor at the original press point so
@@ -3659,13 +3700,22 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         }
                     }
                     if response.clicked() && app.terminals.active().is_some() {
-                        if response.interact_pointer_pos().is_some() {
-                            app.terminals.clear_selection_active();
+                        let mut opened_link = false;
+                        if ctrl_down {
+                            if let Some(link) = &hovered_link {
+                                app.open_terminal_link(link, ctx);
+                                opened_link = true;
+                            }
                         }
-                        app.terminal_keyboard_active = true;
-                        app.terminal_focus = false;
-                        ctx.memory_mut(|m| m.request_focus(surface_id));
-                        app.status = "终端已聚焦：拖动选择后 Ctrl+Shift+C 复制，Ctrl+F 查找，Ctrl+C 中断".into();
+                        if !opened_link {
+                            if response.interact_pointer_pos().is_some() {
+                                app.terminals.clear_selection_active();
+                            }
+                            app.terminal_keyboard_active = true;
+                            app.terminal_focus = false;
+                            ctx.memory_mut(|m| m.request_focus(surface_id));
+                            app.status = "终端已聚焦：拖动选择后 Ctrl+Shift+C 复制，Ctrl+F 查找，Ctrl+Click 打开链接，Ctrl+C 中断".into();
+                        }
                     }
                 }
                 BottomPanelTab::DebugConsole => {

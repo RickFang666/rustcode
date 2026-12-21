@@ -67,6 +67,25 @@ pub struct TerminalSearchState {
     pub scroll_to_selected: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalLinkTarget {
+    Url(String),
+    File {
+        path: PathBuf,
+        /// 0-based line.
+        line: Option<u32>,
+        /// 0-based UTF-16 column.
+        column: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLink {
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+    pub target: TerminalLinkTarget,
+}
 impl TerminalSearchState {
     pub fn current_match(&self) -> Option<&TerminalMatch> {
         self.matches.get(self.selected)
@@ -82,6 +101,7 @@ pub struct TerminalInstance {
     pub error: Option<String>,
     pub exited: bool,
     pub exit_code: Option<u32>,
+    pub cwd: Option<PathBuf>,
     probe_tail: Vec<u8>,
     pub selection: Option<TerminalSelection>,
     pub search: TerminalSearchState,
@@ -272,6 +292,19 @@ impl TerminalInstance {
         self.search.scroll_to_selected = true;
         true
     }
+    /// Detect URL and file links in one rendered terminal row.
+    pub fn links_in_row(&self, row: usize) -> Vec<TerminalLink> {
+        let Some(cells) = self.row_cells(row) else {
+            return Vec::new();
+        };
+        detect_links_in_row(row, cells, self.cwd.as_deref())
+    }
+
+    pub fn link_at(&self, row: usize, column: usize) -> Option<TerminalLink> {
+        self.links_in_row(row)
+            .into_iter()
+            .find(|link| column >= link.start_col && column < link.end_col)
+    }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.exited {
             return Err("终端进程已退出".into());
@@ -454,6 +487,7 @@ impl TerminalManager {
             format!("{shell_name} ({id})")
         };
         let mut emulator = TerminalEmulator::new(TERMINAL_ROWS, TERMINAL_COLS);
+        let instance_cwd = config.cwd.clone();
         let (session, error) = match PtySession::spawn(&config) {
             Ok(session) => {
                 emulator.process_text(banner);
@@ -470,6 +504,7 @@ impl TerminalManager {
             error,
             exited: false,
             exit_code: None,
+            cwd: instance_cwd,
             probe_tail: Vec::new(),
             selection: None,
             search: TerminalSearchState::default(),
@@ -580,6 +615,7 @@ impl TerminalManager {
             error: None,
             exited: false,
             exit_code: None,
+            cwd: None,
             probe_tail: Vec::new(),
             selection: None,
             search: TerminalSearchState::default(),
@@ -588,6 +624,235 @@ impl TerminalManager {
     }
 }
 
+fn detect_links_in_row(row: usize, cells: &[Cell], cwd: Option<&Path>) -> Vec<TerminalLink> {
+    let mut text = String::new();
+    let mut char_cells: Vec<(usize, usize)> = Vec::new();
+    for (column, cell) in cells.iter().enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        text.push(cell.ch);
+        let width = usize::from(cell.width.max(1));
+        char_cells.push((column, column + width));
+    }
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let lower = text.to_ascii_lowercase();
+    let mut links = Vec::new();
+    let mut url_ranges: Vec<(usize, usize)> = Vec::new();
+    for scheme in ["http://", "https://"] {
+        let mut from = 0usize;
+        while from < lower.len() {
+            let Some(relative) = lower[from..].find(scheme) else {
+                break;
+            };
+            let start = from + relative;
+            let previous = text[..start].chars().next_back();
+            if previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_') {
+                from = start + scheme.len();
+                continue;
+            }
+            let mut end = start + scheme.len();
+            for ch in text[end..].chars() {
+                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            while end > start + scheme.len() {
+                let Some(last) = text[..end].chars().next_back() else {
+                    break;
+                };
+                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                    end -= last.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let char_start = text[..start].chars().count();
+            let char_end = text[..end].chars().count();
+            if char_end > char_start {
+                if let (Some(&(start_col, _)), Some(&(_, end_col))) = (
+                    char_cells.get(char_start),
+                    char_cells.get(char_end.saturating_sub(1)),
+                ) {
+                    url_ranges.push((char_start, char_end));
+                    links.push(TerminalLink {
+                        row,
+                        start_col,
+                        end_col,
+                        target: TerminalLinkTarget::Url(text[start..end].to_string()),
+                    });
+                }
+            }
+            from = end.max(start + scheme.len());
+        }
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        let start = index;
+        while index < chars.len() && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        let end = index;
+        if end <= start
+            || url_ranges
+                .iter()
+                .any(|(url_start, url_end)| start < *url_end && end > *url_start)
+        {
+            continue;
+        }
+        let raw: String = chars[start..end].iter().collect();
+        let Some((target, leading_trim, trailing_trim)) = parse_file_link_token(&raw, cwd) else {
+            continue;
+        };
+        let char_start = start + leading_trim;
+        let char_end = end.saturating_sub(trailing_trim);
+        if char_end <= char_start {
+            continue;
+        }
+        if let (Some(&(start_col, _)), Some(&(_, end_col))) = (
+            char_cells.get(char_start),
+            char_cells.get(char_end.saturating_sub(1)),
+        ) {
+            links.push(TerminalLink {
+                row,
+                start_col,
+                end_col,
+                target,
+            });
+        }
+    }
+    links.sort_by_key(|link| link.start_col);
+    links
+}
+
+fn parse_file_link_token(
+    raw: &str,
+    cwd: Option<&Path>,
+) -> Option<(TerminalLinkTarget, usize, usize)> {
+    let raw_chars: Vec<char> = raw.chars().collect();
+    if raw_chars.is_empty() {
+        return None;
+    }
+    let mut start = 0usize;
+    while start < raw_chars.len()
+        && matches!(raw_chars[start], '(' | '[' | '{' | '<' | '"' | '\'' | '`')
+    {
+        start += 1;
+    }
+    let mut end = raw_chars.len();
+    while end > start
+        && matches!(
+            raw_chars[end - 1],
+            '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\'' | '`'
+        )
+    {
+        end -= 1;
+    }
+    if end <= start {
+        return None;
+    }
+    let token: String = raw_chars[start..end].iter().collect();
+    if token.contains("://") || token.starts_with("--") {
+        return None;
+    }
+    let mut base = token.as_str();
+    let mut line = None;
+    let mut column = None;
+    let mut pieces = token.rsplitn(3, ':');
+    if let (Some(last), Some(second), Some(rest)) = (pieces.next(), pieces.next(), pieces.next()) {
+        if let (Ok(column_number), Ok(line_number)) = (last.parse::<u32>(), second.parse::<u32>()) {
+            base = rest;
+            line = Some(line_number.saturating_sub(1));
+            column = Some(column_number.saturating_sub(1));
+        }
+    }
+    if line.is_none() {
+        if let Some((left, right)) = token.rsplit_once(':') {
+            if let Ok(line_number) = right.parse::<u32>() {
+                base = left;
+                line = Some(line_number.saturating_sub(1));
+            }
+        }
+    }
+    let base = base.trim_end_matches(':');
+    if base.is_empty() || base.starts_with("--") {
+        return None;
+    }
+    let base_path = PathBuf::from(base);
+    let resolved = if base_path.is_absolute() {
+        base_path.clone()
+    } else if let Some(cwd) = cwd {
+        cwd.join(&base_path)
+    } else {
+        base_path.clone()
+    };
+    let has_path_separator = base.contains('/') || base.contains('\\');
+    let has_file_extension = base_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            (1..=10).contains(&extension.len())
+                && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
+                && base.chars().any(|ch| ch.is_alphabetic())
+        });
+    if !(has_path_separator || has_file_extension || resolved.is_file()) {
+        return None;
+    }
+    Some((
+        TerminalLinkTarget::File {
+            path: resolved,
+            line,
+            column,
+        },
+        start,
+        raw_chars.len() - end,
+    ))
+}
+
+/// Open a URL with the platform's default protocol handler without a shell.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    let (command, args) = external_open_command(url);
+    let mut child = std::process::Command::new(command)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("无法启动系统链接处理器: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn external_open_command(target: &str) -> (&'static str, Vec<String>) {
+    #[cfg(windows)]
+    {
+        (
+            "rundll32.exe",
+            vec!["url.dll,FileProtocolHandler".into(), target.to_string()],
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("open", vec![target.to_string()])
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        ("xdg-open", vec![target.to_string()])
+    }
+}
 /// Resolve a terminal working directory for a workspace root.
 pub fn terminal_cwd(workspace_root: &Path) -> PathBuf {
     workspace_root.to_path_buf()
@@ -632,6 +897,44 @@ mod tests {
             "first"
         );
     }
+    #[test]
+    fn detects_url_and_file_links_with_locations_and_trims_punctuation() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("links", TerminalEmulator::new(3, 100));
+        manager.active_mut().unwrap().cwd = Some(PathBuf::from("/repo"));
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text("see (https://example.com/a?b=1) and src/main.rs:12:3.");
+        let instance = manager.active().unwrap();
+        let links = instance.links_in_row(0);
+        assert_eq!(links.len(), 2, "links={links:?}");
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::Url("https://example.com/a?b=1".into())
+        );
+        assert_eq!(
+            links[1].target,
+            TerminalLinkTarget::File {
+                path: PathBuf::from("/repo").join("src").join("main.rs"),
+                line: Some(11),
+                column: Some(2),
+            }
+        );
+        assert_eq!(
+            instance.link_at(0, links[0].start_col).unwrap().target,
+            links[0].target
+        );
+        assert_eq!(
+            instance.link_at(0, links[1].end_col - 1).unwrap().target,
+            links[1].target
+        );
+        let (command, args) = external_open_command("https://example.com");
+        assert!(!command.is_empty());
+        assert!(args.iter().any(|arg| arg == "https://example.com"));
+    }
+
     #[test]
     fn selection_copies_unicode_text_across_rows_and_clears_with_output_model() {
         let mut manager = TerminalManager::new();
