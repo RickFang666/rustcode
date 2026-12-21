@@ -1,0 +1,35 @@
+﻿name: Feature request
+description: Propose a VS Code parity or performance feature / 提议功能或对标项
+title: "feat: "
+labels: [enhancement, triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: User workflow or problem / 用户场景或问题
+      description: Describe the editor workflow, not only the UI widget.
+    validations:
+      required: true
+  - type: textarea
+    id: vscode
+    attributes:
+      label: VS Code behavior / VSCode 对照
+      description: Command ID, shortcut, screenshot, or upstream source path if known.
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria / 验收标准
+      placeholder: "Observable behavior + tests + performance constraint"
+    validations:
+      required: true
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Suggested priority / 建议优先级
+      options:
+        - Daily workflow blocker / 阻断日常使用
+        - High / 高
+        - Medium / 中
+        - Long-term ecosystem / 长期生态
+    validations:
+      required: true

@@ -19,11 +19,9 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
       - uses: Swatinem/rust-cache@v2
 
       - name: Format
@@ -49,7 +47,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      # tree-sitter 需要 C 编译器，只在 Linux job 上验证
       - name: Test with tree-sitter
         run: cargo test --workspace --features rc-syntax/tree-sitter
 
@@ -57,15 +54,29 @@ jobs:
         run: cargo check --workspace --all-targets --features rc-syntax/tree-sitter
 
   gui:
-    name: GUI (windows-msvc)
+    name: GUI and LSP smoke (windows-msvc)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build GUI
-        run: cargo build --release -p rc-ui-egui --features gui
+      - name: Clippy (GUI + tree-sitter)
+        run: cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/gui,rc-ui-egui/gui -- -D warnings
 
       - name: Test GUI helpers
         run: cargo test -p rc-ui-egui --features gui
+
+      - name: Build GUI
+        run: cargo build --release -p rc-app --features gui
+
+      - name: Install rust-analyzer component
+        run: rustup component add rust-analyzer rustfmt
+
+      - name: Real rust-analyzer hover smoke
+        run: cargo run -q -p rc-lsp --example rust_analyzer_smoke
+
+      - name: Advanced LSP smoke
+        run: cargo run -q -p rc-ui-egui --features gui --example advanced_lsp_smoke
