@@ -199,6 +199,7 @@ pub struct ResolvedTask {
     pub echo: bool,
     pub clear: bool,
     pub is_background: bool,
+    pub prompt_on_close: bool,
     pub wait_for_background_ready: bool,
     pub command_line: String,
     pub(crate) problem_matchers: Vec<CompiledProblemMatcher>,
@@ -420,6 +421,7 @@ pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTas
         echo: task.presentation.echo,
         clear: task.presentation.clear,
         is_background: task.is_background,
+        prompt_on_close: task.prompt_on_close,
         wait_for_background_ready: task.waits_for_background_ready(),
         command_line,
         problem_matchers,
@@ -1072,6 +1074,7 @@ pub struct TaskRun {
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     background: bool,
+    prompt_on_close: bool,
     background_ready: Arc<AtomicBool>,
 }
 
@@ -1240,6 +1243,7 @@ impl TaskRun {
             finished,
             cancelled,
             background: task.is_background,
+            prompt_on_close: task.prompt_on_close,
             background_ready,
         })
     }
@@ -1266,6 +1270,10 @@ impl TaskRun {
 
     pub fn is_background(&self) -> bool {
         self.background
+    }
+
+    pub fn prompt_on_close(&self) -> bool {
+        self.prompt_on_close
     }
 
     pub fn background_ready(&self) -> bool {
@@ -1402,6 +1410,7 @@ mod tests {
             depends_on: Vec::new(),
             depends_order: Default::default(),
             is_background: false,
+            prompt_on_close: true,
             problem_matcher: Vec::new(),
             source: PathBuf::from("tasks.json"),
         }

@@ -208,7 +208,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.debug.breakpoint_editor.is_some()
         || app.debug.exception_condition_editor.is_some()
         || app.git_commit_view.is_some()
-        || app.conflict_compare.is_some();
+        || app.conflict_compare.is_some()
+        || app.task_close_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -231,6 +232,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.debug.exception_condition_editor.is_none()
         && app.git_commit_view.is_none()
         && app.conflict_compare.is_none()
+        && app.task_close_prompt.is_none()
     {
         app.handle_input(&ctx);
     }
@@ -288,6 +290,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_external_change_prompt(app, &ctx);
     render_git_stash_prompt(app, &ctx);
     render_task_input_prompt(app, &ctx);
+    render_task_close_prompt(app, &ctx);
     render_breakpoint_editor(app, &ctx);
     render_exception_condition_editor(app, &ctx);
 }
@@ -6381,6 +6384,73 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         });
     if let Some(decision) = decision {
         app.resolve_external_change_prompt(decision);
+    }
+}
+
+fn render_task_close_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.task_close_prompt.as_ref() else {
+        return;
+    };
+    let labels = prompt.labels.clone();
+    let mut decision: Option<bool> = None;
+    egui::Window::new("任务正在运行")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(
+                RichText::new(format!(
+                    "有 {} 个任务正在运行。是否终止这些任务并退出 RustCode？",
+                    labels.len()
+                ))
+                .size(13.0)
+                .color(fg_bright()),
+            );
+            ui.label(
+                RichText::new("未确认前不会关闭窗口，也不会终止任务。")
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            ui.add_space(8.0);
+            for label in labels.iter().take(8) {
+                ui.label(
+                    RichText::new(format!("• {label}"))
+                        .size(11.5)
+                        .color(fg_primary()),
+                );
+            }
+            if labels.len() > 8 {
+                ui.label(
+                    RichText::new(format!("…以及另外 {} 个任务", labels.len() - 8))
+                        .size(11.0)
+                        .color(fg_muted()),
+                );
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("终止任务并退出").color(fg_bright()))
+                            .fill(accent()),
+                    )
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                decision = Some(false);
+            }
+        });
+    match decision {
+        Some(true) => app.confirm_close_with_tasks(ctx),
+        Some(false) => app.cancel_close_with_tasks(),
+        None => {}
     }
 }
 

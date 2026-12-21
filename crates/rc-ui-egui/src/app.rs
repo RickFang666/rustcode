@@ -241,6 +241,11 @@ enum TaskProblemUpdate {
     Cleanup(TaskProblemCleanup),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TaskClosePrompt {
+    pub labels: Vec<String>,
+}
+
 #[derive(Debug)]
 pub(super) struct RunningTaskPlan {
     pub target: String,
@@ -403,6 +408,8 @@ pub struct EditorApp {
     pub(super) task_problems: BTreeMap<String, Vec<TaskDiagnostic>>,
     pub(super) task_plan: Option<RunningTaskPlan>,
     pub(super) task_input_prompt: Option<TaskInputPrompt>,
+    pub(super) task_close_prompt: Option<TaskClosePrompt>,
+    allow_close: bool,
     task_input_values: BTreeMap<String, String>,
     task_secret_values: Vec<String>,
     pub(super) workspace_tasks: Vec<TaskDefinition>,
@@ -538,6 +545,8 @@ impl EditorApp {
             task_problems: BTreeMap::new(),
             task_plan: None,
             task_input_prompt: None,
+            task_close_prompt: None,
+            allow_close: false,
             task_input_values: BTreeMap::new(),
             task_secret_values: Vec::new(),
             workspace_tasks,
@@ -1921,6 +1930,47 @@ impl EditorApp {
         }
     }
 
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let labels: Vec<String> = self
+            .running_tasks
+            .iter()
+            .filter(|run| !run.is_finished() && run.prompt_on_close())
+            .map(|run| run.label().to_string())
+            .collect();
+        if labels.is_empty() {
+            self.allow_close = true;
+            self.task_plan = None;
+            for run in &self.running_tasks {
+                if !run.is_finished() {
+                    run.terminate();
+                }
+            }
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.task_close_prompt = Some(TaskClosePrompt {
+            labels: labels.clone(),
+        });
+        self.status = format!("有 {} 个任务正在运行，等待确认退出", labels.len());
+    }
+
+    pub(super) fn confirm_close_with_tasks(&mut self, ctx: &egui::Context) {
+        self.allow_close = true;
+        self.task_close_prompt = None;
+        self.task_plan = None;
+        for run in &self.running_tasks {
+            if !run.is_finished() {
+                run.terminate();
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    pub(super) fn cancel_close_with_tasks(&mut self) {
+        self.task_close_prompt = None;
+        self.status = "已取消退出，任务继续运行".into();
+    }
+
     fn terminate_active_task(&mut self) {
         if let Some(plan) = self.task_plan.take() {
             let mut signalled = 0usize;
@@ -1985,20 +2035,42 @@ impl EditorApp {
     }
 
     pub(super) fn poll_tasks(&mut self) {
-        let snapshots: Vec<(String, Vec<TaskEvent>, u64, bool)> = self
+        let snapshots: Vec<(u64, String, Vec<TaskEvent>, u64, bool)> = self
             .running_tasks
             .iter()
             .map(|run| {
+                let mut events = run.drain_events();
+                let finished = run.is_finished();
+                if finished {
+                    // The waiter sends Exited before publishing `finished` with
+                    // release ordering. A second drain after observing finished
+                    // closes the send/drain race so completion cannot be dropped.
+                    events.extend(run.drain_events());
+                }
                 (
+                    run.id(),
                     run.label().to_string(),
-                    run.drain_events(),
+                    events,
                     run.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
-                    run.is_finished(),
+                    finished,
                 )
             })
             .collect();
-        let mut problem_events: Vec<(String, TaskProblemUpdate)> = Vec::new();
-        for (channel, events, elapsed_ms, finished) in snapshots {
+        let mut pending_problem_events: Vec<(String, TaskProblemUpdate)> = Vec::new();
+        let mut finished_ids = HashSet::new();
+        let mut finished_labels = Vec::new();
+        let mut ready_labels = Vec::new();
+        for (run_id, channel, events, elapsed_ms, finished) in snapshots {
+            if finished {
+                finished_ids.insert(run_id);
+                finished_labels.push(channel.clone());
+            }
+            if events
+                .iter()
+                .any(|event| matches!(event, TaskEvent::BackgroundReady))
+            {
+                ready_labels.push(channel.clone());
+            }
             let Some(output) = self.task_outputs.get_mut(&channel) else {
                 continue;
             };
@@ -2011,11 +2083,12 @@ impl EditorApp {
                         append_output_bounded(&mut output.text, &text, OUTPUT_LIMIT_BYTES);
                     }
                     TaskEvent::Problem(diagnostic) => {
-                        problem_events
+                        pending_problem_events
                             .push((channel.clone(), TaskProblemUpdate::Diagnostic(diagnostic)));
                     }
                     TaskEvent::ProblemCleanup(cleanup) => {
-                        problem_events.push((channel.clone(), TaskProblemUpdate::Cleanup(cleanup)));
+                        pending_problem_events
+                            .push((channel.clone(), TaskProblemUpdate::Cleanup(cleanup)));
                     }
                     TaskEvent::BackgroundReady => {
                         output.status = "后台任务就绪".into();
@@ -2052,22 +2125,13 @@ impl EditorApp {
                 }
             }
         }
-        for (channel, update) in problem_events {
+        for (channel, update) in pending_problem_events {
             self.apply_task_problem_update(&channel, update);
         }
-        let finished_labels: Vec<String> = self
-            .running_tasks
-            .iter()
-            .filter(|run| run.is_finished())
-            .map(|run| run.label().to_string())
-            .collect();
-        let ready_labels: Vec<String> = self
-            .running_tasks
-            .iter()
-            .filter(|run| run.is_background() && run.background_ready())
-            .map(|run| run.label().to_string())
-            .collect();
-        self.running_tasks.retain(|run| !run.is_finished());
+        // Only remove runs whose completion was observed in this snapshot.
+        // A run finishing after the snapshot stays until its final events are drained.
+        self.running_tasks
+            .retain(|run| !finished_ids.contains(&run.id()));
         self.advance_task_plan(&finished_labels, &ready_labels);
     }
 
@@ -5249,6 +5313,10 @@ fn build_preedit_job(
 
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
+            self.handle_close_request(&ctx);
+        }
         shell::render_workbench(self, ui);
     }
 }
@@ -9139,6 +9207,181 @@ mod tests {
             }),
         );
         assert!(!app.task_problems.contains_key("watch-task"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn close_request_prompts_for_prompted_tasks_and_terminates_on_confirm() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-task-close-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let (command, args) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    "Start-Sleep -Seconds 30",
+                ],
+            )
+        } else {
+            ("/bin/sh", vec!["-c", "sleep 30"])
+        };
+        let tasks = serde_json::json!({
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "prompt-on-close",
+                    "type": "process",
+                    "command": command,
+                    "args": args.clone(),
+                    "isBackground": true,
+                    "promptOnClose": true,
+                    "presentation": {"echo": false}
+                },
+                {
+                    "label": "silent-background",
+                    "type": "process",
+                    "command": command,
+                    "args": args,
+                    "isBackground": true,
+                    "presentation": {"echo": false}
+                }
+            ]
+        });
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_string_pretty(&tasks).unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+        let mut app = EditorApp::new(file);
+        let first = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "prompt-on-close")
+            .cloned()
+            .unwrap();
+        app.run_task(first);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_tasks();
+            if app
+                .running_tasks
+                .iter()
+                .any(|run| run.label() == "prompt-on-close")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first task did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let second = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "silent-background")
+            .cloned()
+            .unwrap();
+        app.run_task(second);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_tasks();
+            if app
+                .running_tasks
+                .iter()
+                .any(|run| run.label() == "silent-background")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second task did not start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        app.handle_close_request(&ctx);
+        let prompt = app.task_close_prompt.as_ref().expect("close prompt");
+        assert_eq!(prompt.labels, vec!["prompt-on-close"]);
+        assert!(!app.allow_close);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(
+            shapes.contains("任务正在运行"),
+            "close modal missing: {shapes}"
+        );
+        assert!(
+            shapes.contains("prompt-on-close"),
+            "task label missing: {shapes}"
+        );
+
+        app.cancel_close_with_tasks();
+        assert!(app.task_close_prompt.is_none());
+        assert_eq!(app.running_tasks.len(), 2);
+        assert!(app.running_tasks.iter().all(|run| !run.is_finished()));
+
+        app.handle_close_request(&ctx);
+        assert!(app.task_close_prompt.is_some());
+        app.confirm_close_with_tasks(&ctx);
+        assert!(app.allow_close);
+        assert!(app.task_close_prompt.is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_tasks();
+            let outputs_stopped = ["prompt-on-close", "silent-background"]
+                .iter()
+                .all(|label| {
+                    app.task_outputs
+                        .get(*label)
+                        .is_some_and(|output| !output.running)
+                });
+            if app.running_tasks.is_empty() && outputs_stopped {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tasks did not terminate after confirming close: running={:?} outputs={:?}",
+                app.running_tasks
+                    .iter()
+                    .map(|run| (run.label().to_string(), run.is_finished()))
+                    .collect::<Vec<_>>(),
+                app.task_outputs
+                    .iter()
+                    .map(|(label, output)| (label.clone(), output.running, output.status.clone()))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        for label in ["prompt-on-close", "silent-background"] {
+            let status = app.task_outputs[label].status.as_str();
+            assert!(
+                matches!(status, "已终止" | "已结束"),
+                "unexpected terminal status for {label}: {status}"
+            );
+        }
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

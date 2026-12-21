@@ -142,6 +142,10 @@ pub struct TaskDefinition {
     pub depends_on: Vec<String>,
     pub depends_order: TaskDependsOrder,
     pub is_background: bool,
+    /// Whether closing RustCode with this task still running requires
+    /// confirmation. Defaults to VSCode semantics: `!isBackground` when
+    /// `isBackground`/`isWatching` is explicitly present, otherwise `true`.
+    pub prompt_on_close: bool,
     pub problem_matcher: Vec<TaskProblemMatcher>,
     pub source: PathBuf,
 }
@@ -465,11 +469,21 @@ fn parse_task_item(
         .unwrap_or_default();
     let options = item.get("options").map(parse_options).unwrap_or_default();
     let depends_order = parse_depends_order(item.get("dependsOrder"));
-    let is_background = item
+    let is_background_value = item
         .get("isBackground")
         .and_then(Value::as_bool)
-        .or_else(|| item.get("isWatching").and_then(Value::as_bool))
-        .unwrap_or(false);
+        .or_else(|| item.get("isWatching").and_then(Value::as_bool));
+    let is_background = is_background_value.unwrap_or(false);
+    let prompt_on_close = item
+        .get("promptOnClose")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            if is_background_value.is_some() {
+                !is_background
+            } else {
+                true
+            }
+        });
     let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
     Ok(TaskDefinition {
         label,
@@ -483,6 +497,7 @@ fn parse_task_item(
         depends_on,
         depends_order,
         is_background,
+        prompt_on_close,
         problem_matcher,
         source: source.to_path_buf(),
     })
@@ -961,6 +976,37 @@ mod tests {
         );
         assert_eq!(tasks[1].group, TaskGroup::Test);
         assert_eq!(tasks[2].execution, TaskExecution::Shell);
+    }
+
+    #[test]
+    fn prompt_on_close_follows_vscode_defaults_and_explicit_overrides() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [
+                    { "label": "implicit", "command": "echo" },
+                    { "label": "background", "command": "tool", "isBackground": true },
+                    { "label": "foreground", "command": "tool", "isBackground": false },
+                    { "label": "explicit-bg", "command": "tool", "isBackground": true, "promptOnClose": true },
+                    { "label": "explicit-fg", "command": "tool", "promptOnClose": false },
+                    { "label": "legacy-watch", "command": "tool", "isWatching": true }
+                ]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        let prompt = |label: &str| {
+            tasks
+                .iter()
+                .find(|task| task.label == label)
+                .unwrap()
+                .prompt_on_close
+        };
+        assert!(prompt("implicit"));
+        assert!(!prompt("background"));
+        assert!(prompt("foreground"));
+        assert!(prompt("explicit-bg"));
+        assert!(!prompt("explicit-fg"));
+        assert!(!prompt("legacy-watch"));
     }
 
     #[test]
