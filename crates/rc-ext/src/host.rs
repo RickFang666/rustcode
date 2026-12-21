@@ -1,28 +1,69 @@
-//! 扩展宿主：加载清单、注册贡献的命令、执行并隔离失败。
-//!
-//! 当前阶段只处理「清单 + 命令占位」；WASM 模块的加载与沙箱执行在 M2 接入
-//! （见 `Cargo.toml` 的 `wasm` feature）。
+//! 扩展宿主：发现扩展、注册贡献命令、隔离执行并收集日志。
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
 use crate::command::{CommandRegistry, CommandSource};
 use crate::manifest::ExtensionManifest;
+#[cfg(feature = "wasm")]
+use crate::wasm::WasmProgram;
 use crate::ExtensionError;
+
+/// 扩展通过 `rustcode.log` 输出的一条日志。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasmLog {
+    pub extension: String,
+    /// 0 = error，1 = warning，2 = info，3 = debug。
+    pub level: i32,
+    pub message: String,
+}
+
+impl WasmLog {
+    pub fn level_label(&self) -> &'static str {
+        match self.level {
+            0 => "error",
+            1 => "warn",
+            2 => "info",
+            3 => "debug",
+            _ => "log",
+        }
+    }
+}
 
 /// 一个已加载的扩展。
 #[derive(Debug, Clone)]
 pub struct LoadedExtension {
     pub manifest: ExtensionManifest,
     /// 扩展目录。
-    pub dir: std::path::PathBuf,
+    pub dir: PathBuf,
+    /// 是否加载了清单声明的 WASM 入口。
+    pub has_wasm: bool,
+}
+
+/// 扩展目录扫描中的单项失败。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionLoadFailure {
+    pub dir: PathBuf,
+    pub message: String,
+}
+
+/// 一次扩展目录扫描的汇总。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtensionLoadReport {
+    pub loaded: usize,
+    pub failures: Vec<ExtensionLoadFailure>,
 }
 
 /// 扩展宿主。
 pub struct ExtensionHost {
     registry: CommandRegistry,
     extensions: Vec<LoadedExtension>,
+    logs: Arc<Mutex<Vec<WasmLog>>>,
 }
 
 impl Default for ExtensionHost {
@@ -36,45 +77,123 @@ impl ExtensionHost {
         Self {
             registry: CommandRegistry::new(),
             extensions: Vec::new(),
+            logs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
-    /// 从目录加载一个扩展（读取 `package.json`，注册它贡献的命令）。
+    /// 从目录加载扩展，工作区根目录默认取扩展目录的父目录。
     pub fn load_dir(
         &mut self,
         dir: &Path,
         current_version: &str,
     ) -> Result<&LoadedExtension, ExtensionError> {
+        let workspace = dir.parent().unwrap_or_else(|| Path::new("."));
+        self.load_dir_for_workspace(dir, workspace, current_version)
+    }
+
+    /// 从目录加载扩展，并把 `workspace_root` 作为 `fs.read` 的唯一可见根目录。
+    pub fn load_dir_for_workspace(
+        &mut self,
+        dir: &Path,
+        _workspace_root: &Path,
+        current_version: &str,
+    ) -> Result<&LoadedExtension, ExtensionError> {
         let manifest = ExtensionManifest::load(dir)?;
         manifest.check_compatibility(current_version)?;
 
+        #[cfg(feature = "wasm")]
+        let program = WasmProgram::load(dir, _workspace_root, &manifest, Arc::clone(&self.logs))?;
+
+        #[cfg(not(feature = "wasm"))]
+        let program = {
+            if manifest.main.is_some() {
+                return Err(ExtensionError::Invalid(format!(
+                    "extension `{}` declares a WASM `main`, but rc-ext was built without the `wasm` feature",
+                    manifest.name
+                )));
+            }
+            None::<()>
+        };
+
+        let has_wasm = program.is_some();
         let entry = LoadedExtension {
             manifest: manifest.clone(),
             dir: dir.to_path_buf(),
+            has_wasm,
         };
 
-        // 为清单声明的每个命令注册一个占位处理器；
-        // 真正的实现在 M2 由 WASM 导出函数填充。
-        for command in manifest.contributed_commands() {
-            let id = command.clone();
-            self.registry.register(
-                command,
-                format!(
-                    "{}: {}",
-                    manifest.display_name.as_deref().unwrap_or(&manifest.name),
-                    id
-                ),
-                CommandSource::Extension(manifest.name.clone()),
-                move |_| {
-                    Err(format!(
-                        "extension command `{id}` has no implementation yet"
-                    ))
-                },
-            );
+        for contribution in manifest.command_contributions() {
+            let title = contribution.display_title();
+            let id = contribution.command;
+            let source = CommandSource::Extension(manifest.name.clone());
+
+            #[cfg(feature = "wasm")]
+            if let Some(program) = program.clone() {
+                let command_id = id.clone();
+                self.registry.register(id, title, source, move |args| {
+                    program.dispatch(&command_id, args)
+                });
+                continue;
+            }
+
+            #[cfg(not(feature = "wasm"))]
+            let _ = &program;
+
+            let missing_id = id.clone();
+            self.registry.register(id, title, source, move |_| {
+                Err(format!(
+                    "extension command `{missing_id}` has no WASM implementation (manifest has no `main`)"
+                ))
+            });
         }
 
         self.extensions.push(entry);
         Ok(self.extensions.last().expect("just pushed"))
+    }
+
+    /// 扫描 `<extensions_dir>/<extension>/package.json`，跳过隐藏目录。
+    pub fn load_extensions_dir(
+        &mut self,
+        extensions_dir: &Path,
+        workspace_root: &Path,
+        current_version: &str,
+    ) -> ExtensionLoadReport {
+        let entries = match fs::read_dir(extensions_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return ExtensionLoadReport::default()
+            }
+            Err(error) => {
+                return ExtensionLoadReport {
+                    loaded: 0,
+                    failures: vec![ExtensionLoadFailure {
+                        dir: extensions_dir.to_path_buf(),
+                        message: format!("failed to read extension directory: {error}"),
+                    }],
+                }
+            }
+        };
+
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+            .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+            .map(|entry| entry.path())
+            .filter(|dir| dir.join("package.json").is_file())
+            .collect();
+        dirs.sort();
+
+        let mut report = ExtensionLoadReport::default();
+        for dir in dirs {
+            match self.load_dir_for_workspace(&dir, workspace_root, current_version) {
+                Ok(_) => report.loaded += 1,
+                Err(error) => report.failures.push(ExtensionLoadFailure {
+                    dir,
+                    message: error.to_string(),
+                }),
+            }
+        }
+        report
     }
 
     /// 命令注册表。
@@ -85,6 +204,31 @@ impl ExtensionHost {
     /// 已加载的扩展。
     pub fn extensions(&self) -> &[LoadedExtension] {
         &self.extensions
+    }
+
+    /// 扩展贡献的命令 `(id, display_title)`，用于合并进命令面板。
+    pub fn palette_commands(&self) -> Vec<(String, String)> {
+        let mut commands = BTreeMap::new();
+        for extension in &self.extensions {
+            for contribution in extension.manifest.command_contributions() {
+                commands.insert(contribution.command.clone(), contribution.display_title());
+            }
+        }
+        commands.into_iter().collect()
+    }
+
+    /// 查找贡献指定命令的扩展。
+    pub fn extension_for_command(&self, id: &str) -> Option<&LoadedExtension> {
+        self.extensions
+            .iter()
+            .rev()
+            .find(|extension| extension.manifest.has_command(id))
+    }
+
+    /// 取出并清空尚未消费的扩展日志。
+    pub fn drain_logs(&self) -> Vec<WasmLog> {
+        let mut logs = self.logs.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *logs)
     }
 
     /// 执行命令（内置或扩展贡献的）。
@@ -100,7 +244,7 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn temp_extension(name: &str) -> std::path::PathBuf {
+    fn temp_extension(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rc-ext-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -124,9 +268,14 @@ mod tests {
         host.load_dir(&dir, "0.1.0").unwrap();
 
         assert_eq!(host.extensions().len(), 1);
+        assert!(!host.extensions()[0].has_wasm);
         assert!(host.registry().contains("demo.hello"));
-        // 尚未接入 WASM，占位处理器应返回错误而不是 panic
         assert!(host.execute("demo.hello", Value::Null).is_err());
+        assert_eq!(
+            host.palette_commands(),
+            vec![("demo.hello".into(), "Hello".into())]
+        );
+        assert!(host.extension_for_command("demo.hello").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -140,5 +289,610 @@ mod tests {
             Err(ExtensionError::Incompatible(_, _))
         ));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scans_extension_directory_and_reports_bad_manifests() {
+        let root = std::env::temp_dir().join(format!("rc-ext-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let extensions = root.join(".rustcode").join("extensions");
+        let good = extensions.join("good");
+        let bad = extensions.join("bad");
+        fs::create_dir_all(&good).unwrap();
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(
+            good.join("package.json"),
+            r#"{"name":"good","version":"0.1.0","contributes":{"commands":[{"command":"good.run","title":"Run"}]}}"#,
+        )
+        .unwrap();
+        fs::write(bad.join("package.json"), "{not json").unwrap();
+
+        let mut host = ExtensionHost::new();
+        let report = host.load_extensions_dir(&extensions, &root, "0.1.0");
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].dir, bad);
+        assert!(host.registry().contains("good.run"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(all(test, feature = "wasm"))]
+mod wasm_tests {
+    use super::*;
+    use crate::wasm::{WASM_MAX_FILE_BYTES, WASM_MAX_MODULE_BYTES};
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    fn temp_workspace(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rc-ext-wasm-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn wat_data(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for byte in bytes {
+            out.push_str(&format!("\\{byte:02x}"));
+        }
+        out
+    }
+
+    fn response_wat_bytes(response: &[u8]) -> String {
+        format!(
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                i64.const 256
+                i64.const 32
+                i64.shl
+                i64.const {}
+                i64.or)
+              (data (i32.const 256) "{}"))"#,
+            response.len(),
+            wat_data(response)
+        )
+    }
+
+    fn response_wat(response: &str) -> String {
+        response_wat_bytes(response.as_bytes())
+    }
+
+    fn manifest_json(
+        name: &str,
+        main: Option<&str>,
+        permissions: &[&str],
+        command: &str,
+        title: &str,
+    ) -> String {
+        serde_json::to_string_pretty(&json!({
+            "name": name,
+            "version": "0.1.0",
+            "engines": { "rustcode": "^0.1" },
+            "activationEvents": [format!("onCommand:{command}")],
+            "contributes": {
+                "commands": [{ "command": command, "title": title, "category": "WasmDemo" }]
+            },
+            "main": main,
+            "permissions": permissions
+        }))
+        .unwrap()
+    }
+
+    fn write_extension(
+        workspace: &Path,
+        folder: &str,
+        manifest: &str,
+        wat_source: &str,
+    ) -> PathBuf {
+        let dir = workspace.join(".rustcode").join("extensions").join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("package.json"), manifest).unwrap();
+        let wasm = wat::parse_str(wat_source).unwrap();
+        fs::write(dir.join("demo.wasm"), wasm).unwrap();
+        dir
+    }
+
+    #[test]
+    fn executes_wasm_command_and_caches_compiled_module() {
+        let root = temp_workspace("execute");
+        let response = r#"{"ok":true,"result":{"pong":true,"n":7}}"#;
+        write_extension(
+            &root,
+            "demo",
+            &manifest_json("demo", Some("./demo.wasm"), &[], "demo.ping", "Ping"),
+            &response_wat(response),
+        );
+
+        let mut host = ExtensionHost::new();
+        let extensions = root.join(".rustcode").join("extensions");
+        let report = host.load_extensions_dir(&extensions, &root, "0.1.0");
+        assert_eq!(
+            report,
+            ExtensionLoadReport {
+                loaded: 1,
+                failures: vec![]
+            }
+        );
+        assert!(host.extensions()[0].has_wasm);
+        assert_eq!(
+            host.palette_commands(),
+            vec![("demo.ping".into(), "WasmDemo: Ping".into())]
+        );
+
+        let expected = json!({"pong": true, "n": 7});
+        assert_eq!(
+            host.execute("demo.ping", json!({"x": 1})).unwrap(),
+            expected
+        );
+        assert_eq!(
+            host.execute("demo.ping", json!({"x": 2})).unwrap(),
+            expected
+        );
+        assert!(host.drain_logs().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn passes_command_and_arguments_into_guest_memory() {
+        let root = temp_workspace("args");
+        let args = json!({"ok": true, "result": {"echo": "RustCode", "n": 42}});
+        let command = "demo.echo";
+        let request = serde_json::to_vec(&json!({"command": command, "args": args})).unwrap();
+        let args_bytes = serde_json::to_vec(&args).unwrap();
+        let args_offset = request
+            .windows(args_bytes.len())
+            .position(|window| window == args_bytes.as_slice())
+            .unwrap();
+        let tail_len = request.len() - args_offset - args_bytes.len();
+        let total_trim = args_offset + tail_len;
+        let source = format!(
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param $ptr i32) (param $len i32) (result i64)
+                local.get $ptr
+                i32.const {args_offset}
+                i32.add
+                i64.extend_i32_u
+                i64.const 32
+                i64.shl
+                local.get $len
+                i32.const {total_trim}
+                i32.sub
+                i64.extend_i32_u
+                i64.or))"#
+        );
+        write_extension(
+            &root,
+            "echo",
+            &manifest_json("echo", Some("./demo.wasm"), &[], command, "Echo"),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        let report =
+            host.load_extensions_dir(&root.join(".rustcode").join("extensions"), &root, "0.1.0");
+        assert_eq!(report.loaded, 1);
+
+        assert_eq!(
+            host.execute(command, args).unwrap(),
+            json!({"echo": "RustCode", "n": 42})
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captures_host_logs_and_enforces_log_status() {
+        let root = temp_workspace("logs");
+        let response = r#"{"ok":true,"result":"logged"}"#;
+        let message = "hello from guest";
+        let source = format!(
+            r#"(module
+              (import "rustcode" "log" (func $log (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (drop (call $log (i32.const 2) (i32.const 1024) (i32.const {})))
+                (drop (call $log (i32.const 9) (i32.const 1024) (i32.const {})))
+                (drop (call $log (i32.const 2) (i32.const 65530) (i32.const 20)))
+                i64.const 256
+                i64.const 32
+                i64.shl
+                i64.const {}
+                i64.or)
+              (data (i32.const 256) "{}")
+              (data (i32.const 1024) "{}"))"#,
+            message.len(),
+            message.len(),
+            response.len(),
+            wat_data(response.as_bytes()),
+            wat_data(message.as_bytes())
+        );
+        write_extension(
+            &root,
+            "logger",
+            &manifest_json("logger", Some("./demo.wasm"), &[], "logger.run", "Run"),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        host.load_extensions_dir(&root.join(".rustcode").join("extensions"), &root, "0.1.0");
+
+        assert_eq!(
+            host.execute("logger.run", Value::Null).unwrap(),
+            json!("logged")
+        );
+        let logs = host.drain_logs();
+        assert_eq!(
+            logs,
+            vec![WasmLog {
+                extension: "logger".into(),
+                level: 2,
+                message: message.into(),
+            }]
+        );
+        assert_eq!(logs[0].level_label(), "info");
+        assert!(host.drain_logs().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn fs_guest_wat(path: &str, content_len: usize, dst_cap: usize) -> String {
+        let yes = r#"{"ok":true,"result":{"read":true}}"#;
+        let no = r#"{"ok":true,"result":{"read":false}}"#;
+        format!(
+            r#"(module
+              (import "rustcode" "fs_read" (func $fs_read (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $status i32)
+                (local.set $status
+                  (call $fs_read
+                    (i32.const 1024)
+                    (i32.const {})
+                    (i32.const 2048)
+                    (i32.const {})))
+                (if (result i64)
+                  (i32.and
+                    (i32.eq (local.get $status) (i32.const {}))
+                    (i32.and
+                      (i32.eq (i32.load8_u (i32.const 2048)) (i32.const 111))
+                      (i32.eq (i32.load8_u (i32.const 2049)) (i32.const 107))))
+                  (then
+                    i64.const 256
+                    i64.const 32
+                    i64.shl
+                    i64.const {}
+                    i64.or)
+                  (else
+                    i64.const 512
+                    i64.const 32
+                    i64.shl
+                    i64.const {}
+                    i64.or)))
+              (data (i32.const 256) "{}")
+              (data (i32.const 512) "{}")
+              (data (i32.const 1024) "{}"))"#,
+            path.len(),
+            dst_cap,
+            content_len,
+            yes.len(),
+            no.len(),
+            wat_data(yes.as_bytes()),
+            wat_data(no.as_bytes()),
+            wat_data(path.as_bytes())
+        )
+    }
+
+    #[test]
+    fn fs_read_enforces_permission_root_and_buffer_bounds() {
+        let temp = temp_workspace("fs-read");
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("good.txt"), "ok").unwrap();
+        fs::write(temp.join("secret.txt"), "ok").unwrap();
+        fs::write(
+            workspace.join("large.txt"),
+            vec![b'x'; WASM_MAX_FILE_BYTES + 1],
+        )
+        .unwrap();
+
+        let absolute_secret = temp.join("secret.txt").to_string_lossy().into_owned();
+        let cases = [
+            ("allowed", vec!["fs.read"], "good.txt", 2, 64, true),
+            ("denied", vec![], "good.txt", 2, 64, false),
+            ("traversal", vec!["fs.read"], "../secret.txt", 2, 64, false),
+            (
+                "absolute",
+                vec!["fs.read"],
+                absolute_secret.as_str(),
+                2,
+                64,
+                false,
+            ),
+            ("small-buffer", vec!["fs.read"], "good.txt", 2, 1, false),
+            ("large-file", vec!["fs.read"], "large.txt", 2, 64, false),
+        ];
+
+        let mut host = ExtensionHost::new();
+        for (name, permissions, path, content_len, dst_cap, _) in &cases {
+            write_extension(
+                &workspace,
+                name,
+                &manifest_json(
+                    name,
+                    Some("./demo.wasm"),
+                    permissions,
+                    &format!("{name}.run"),
+                    "Run",
+                ),
+                &fs_guest_wat(path, *content_len, *dst_cap),
+            );
+        }
+        let report = host.load_extensions_dir(
+            &workspace.join(".rustcode").join("extensions"),
+            &workspace,
+            "0.1.0",
+        );
+        assert_eq!(report.loaded, cases.len());
+        assert!(report.failures.is_empty());
+
+        for (name, _, _, _, _, expected) in cases {
+            let value = host
+                .execute(&format!("{name}.run"), Value::Null)
+                .unwrap_or_else(|error| panic!("{name} failed: {error}"));
+            assert_eq!(value, json!({"read": expected}), "extension {name}");
+        }
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn fuel_limit_stops_an_infinite_loop() {
+        let root = temp_workspace("fuel");
+        let source = r#"(module
+          (memory (export "memory") 1)
+          (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+          (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+            (loop $forever
+              br $forever)
+            i64.const 0))"#;
+        write_extension(
+            &root,
+            "loop",
+            &manifest_json("loop", Some("./demo.wasm"), &[], "loop.run", "Loop"),
+            source,
+        );
+        let mut host = ExtensionHost::new();
+        host.load_extensions_dir(&root.join(".rustcode").join("extensions"), &root, "0.1.0");
+
+        let started = Instant::now();
+        let error = host
+            .execute("loop.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("fuel") || error.contains("trap"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "fuel limit took {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_oversized_memory_and_invalid_guest_responses() {
+        let root = temp_workspace("limits");
+        let memory_source = r#"(module
+          (memory (export "memory") 300)
+          (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+          (func (export "rustcode_dispatch") (param i32 i32) (result i64) i64.const 0))"#;
+        write_extension(
+            &root,
+            "memory",
+            &manifest_json("memory", Some("./demo.wasm"), &[], "memory.run", "Memory"),
+            memory_source,
+        );
+        write_extension(
+            &root,
+            "invalid-json",
+            &manifest_json(
+                "invalid-json",
+                Some("./demo.wasm"),
+                &[],
+                "invalid-json.run",
+                "Invalid JSON",
+            ),
+            &response_wat_bytes(&[0xff, 0xfe]),
+        );
+        write_extension(
+            &root,
+            "oob",
+            &manifest_json("oob", Some("./demo.wasm"), &[], "oob.run", "OOB"),
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                i64.const 281474976710656
+                i64.const 10
+                i64.or))"#,
+        );
+        write_extension(
+            &root,
+            "error",
+            &manifest_json("error", Some("./demo.wasm"), &[], "error.run", "Error"),
+            &response_wat(r#"{"ok":false,"error":"boom"}"#),
+        );
+        write_extension(
+            &root,
+            "no-dispatch",
+            &manifest_json(
+                "no-dispatch",
+                Some("./demo.wasm"),
+                &[],
+                "no-dispatch.run",
+                "No dispatch",
+            ),
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0))"#,
+        );
+
+        let mut host = ExtensionHost::new();
+        host.load_extensions_dir(&root.join(".rustcode").join("extensions"), &root, "0.1.0");
+
+        let memory_error = host
+            .execute("memory.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            memory_error.contains("instantiate") || memory_error.contains("memory"),
+            "{memory_error}"
+        );
+        let json_error = host
+            .execute("invalid-json.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(json_error.contains("invalid JSON"), "{json_error}");
+        let oob_error = host
+            .execute("oob.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(oob_error.contains("outside linear memory"), "{oob_error}");
+        let guest_error = host
+            .execute("error.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(guest_error.contains("boom"), "{guest_error}");
+        let export_error = host
+            .execute("no-dispatch.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(export_error.contains("rustcode_dispatch"), "{export_error}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bundled_hello_extension_example_loads_and_runs() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .to_path_buf();
+        let extension_dir = repo_root
+            .join("examples")
+            .join("extensions")
+            .join("hello-wasm");
+        let mut host = ExtensionHost::new();
+        host.load_dir_for_workspace(&extension_dir, &repo_root, "0.1.0")
+            .unwrap();
+        assert!(host.extensions()[0].has_wasm);
+        assert_eq!(
+            host.execute("hello-wasm.say", Value::Null).unwrap(),
+            json!({"message": "hello"})
+        );
+    }
+
+    #[test]
+    fn validates_entry_paths_size_and_lazy_compilation() {
+        let root = temp_workspace("entry");
+        let ext_root = root.join(".rustcode").join("extensions");
+        fs::create_dir_all(&ext_root).unwrap();
+
+        let escape = ext_root.join("escape");
+        fs::create_dir_all(&escape).unwrap();
+        fs::write(
+            root.join("outside.wasm"),
+            wat::parse_str(response_wat(r#"{"ok":true}"#)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            escape.join("package.json"),
+            manifest_json(
+                "escape",
+                Some("../outside.wasm"),
+                &[],
+                "escape.run",
+                "Escape",
+            ),
+        )
+        .unwrap();
+
+        let missing = ext_root.join("missing");
+        fs::create_dir_all(&missing).unwrap();
+        fs::write(
+            missing.join("package.json"),
+            manifest_json(
+                "missing",
+                Some("./missing.wasm"),
+                &[],
+                "missing.run",
+                "Missing",
+            ),
+        )
+        .unwrap();
+
+        let oversized = ext_root.join("oversized");
+        fs::create_dir_all(&oversized).unwrap();
+        fs::write(
+            oversized.join("package.json"),
+            manifest_json(
+                "oversized",
+                Some("./demo.wasm"),
+                &[],
+                "oversized.run",
+                "Oversized",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            oversized.join("demo.wasm"),
+            vec![0_u8; WASM_MAX_MODULE_BYTES + 1],
+        )
+        .unwrap();
+
+        let invalid = ext_root.join("invalid");
+        fs::create_dir_all(&invalid).unwrap();
+        fs::write(
+            invalid.join("package.json"),
+            manifest_json(
+                "invalid",
+                Some("./demo.wasm"),
+                &[],
+                "invalid.run",
+                "Invalid",
+            ),
+        )
+        .unwrap();
+        fs::write(invalid.join("demo.wasm"), b"not a wasm module").unwrap();
+
+        let mut host = ExtensionHost::new();
+        let report = host.load_extensions_dir(&ext_root, &root, "0.1.0");
+        assert_eq!(report.loaded, 1);
+        assert_eq!(report.failures.len(), 3);
+        let failures = report
+            .failures
+            .iter()
+            .map(|failure| failure.message.as_str())
+            .collect::<Vec<_>>();
+        assert!(failures
+            .iter()
+            .any(|message| message.contains("relative path")));
+        assert!(failures
+            .iter()
+            .any(|message| message.contains("cannot resolve WASM entry")));
+        assert!(failures.iter().any(|message| message.contains("limit")));
+        assert!(host.extensions()[0].has_wasm);
+        let compile_error = host
+            .execute("invalid.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            compile_error.contains("failed to compile WASM extension"),
+            "{compile_error}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

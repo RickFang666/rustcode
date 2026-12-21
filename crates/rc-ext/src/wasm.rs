@@ -1,0 +1,570 @@
+//! 沙箱化 WebAssembly 扩展执行器。
+//!
+//! 每次命令调用都会创建新的 Store 和实例，并施加燃料、内存、表、调用次数与
+//! 文件 I/O 预算。宿主导入目前只暴露日志和受 `fs.read` 权限约束的工作区读取。
+
+use std::fs::{self, File};
+use std::io::Read;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use serde_json::{json, Value};
+use wasmi::{
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
+
+use crate::host::WasmLog;
+use crate::manifest::{ExtensionManifest, Permission};
+use crate::ExtensionError;
+
+/// 单个扩展模块允许的最大字节数。
+pub const WASM_MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
+/// 每条命令的 JSON 请求上限。
+pub const WASM_MAX_INPUT_BYTES: usize = 1024 * 1024;
+/// 每条命令的 JSON 响应上限。
+pub const WASM_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// 单个扩展实例的线性内存上限。
+pub const WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
+/// 单次命令的指令燃料预算。
+pub const WASM_FUEL_LIMIT: u64 = 20_000_000;
+/// 单次命令最多处理的主机调用次数。
+pub const WASM_MAX_HOST_CALLS: usize = 4096;
+/// 单次命令最多读取的工作区数据总量。
+pub const WASM_MAX_TOTAL_IO_BYTES: usize = 4 * 1024 * 1024;
+/// 单个 `fs_read` 调用允许的最大文件大小。
+pub const WASM_MAX_FILE_BYTES: usize = 1024 * 1024;
+/// 单条日志消息上限。
+pub const WASM_MAX_LOG_MESSAGE_BYTES: usize = 8192;
+/// 每条命令累计日志字节上限。
+pub const WASM_MAX_LOG_TOTAL_BYTES: usize = 64 * 1024;
+
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_TABLE_ELEMENTS: usize = 10_000;
+
+const STATUS_INVALID_ARGUMENT: i32 = -1;
+const LOG_STATUS_INVALID_LEVEL: i32 = -2;
+const LOG_STATUS_INVALID_UTF8: i32 = -3;
+const LOG_STATUS_LIMIT: i32 = -4;
+
+const FS_STATUS_DENIED: i32 = -1;
+const FS_STATUS_INVALID_PATH: i32 = -2;
+const FS_STATUS_IO: i32 = -3;
+const FS_STATUS_TOO_LARGE: i32 = -4;
+const FS_STATUS_BUFFER_TOO_SMALL: i32 = -5;
+const FS_STATUS_INVALID_ARGUMENT: i32 = -6;
+
+struct HostState {
+    extension: String,
+    workspace_root: PathBuf,
+    permissions: Vec<Permission>,
+    logs: Arc<Mutex<Vec<WasmLog>>>,
+    limits: StoreLimits,
+    host_calls: usize,
+    io_bytes_read: usize,
+    log_bytes: usize,
+}
+
+/// 可复用的已编译扩展程序。模块在首次执行时惰性编译并缓存。
+#[derive(Clone)]
+pub(crate) struct WasmProgram {
+    extension: String,
+    workspace_root: PathBuf,
+    engine: Engine,
+    module_bytes: Arc<[u8]>,
+    module: Arc<OnceLock<Result<Module, String>>>,
+    permissions: Vec<Permission>,
+    logs: Arc<Mutex<Vec<WasmLog>>>,
+}
+
+impl WasmProgram {
+    /// 读取并校验清单的 `main` 入口；未声明入口时返回 `Ok(None)`。
+    pub(crate) fn load(
+        extension_dir: &Path,
+        workspace_root: &Path,
+        manifest: &ExtensionManifest,
+        logs: Arc<Mutex<Vec<WasmLog>>>,
+    ) -> Result<Option<Self>, ExtensionError> {
+        let Some(bytes) = load_entry(extension_dir, manifest)? else {
+            return Ok(None);
+        };
+        let workspace_root = canonical_workspace_root(workspace_root)?;
+
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        config.set_max_recursion_depth(128);
+        config.set_max_stack_height(256 * 1024);
+        config.set_max_cached_stacks(1);
+        let engine = Engine::new(&config);
+
+        Ok(Some(Self {
+            extension: manifest.name.clone(),
+            workspace_root,
+            engine,
+            module_bytes: Arc::from(bytes),
+            module: Arc::new(OnceLock::new()),
+            permissions: manifest.permissions.clone(),
+            logs,
+        }))
+    }
+
+    /// 执行一条扩展命令，返回响应信封中的 `result`。
+    pub(crate) fn dispatch(&self, command: &str, args: &Value) -> Result<Value, String> {
+        let request = json!({ "command": command, "args": args });
+        let input = serde_json::to_vec(&request)
+            .map_err(|error| format!("failed to serialize extension request: {error}"))?;
+        if input.len() > WASM_MAX_INPUT_BYTES {
+            return Err(format!(
+                "extension request is {} bytes, limit is {} bytes",
+                input.len(),
+                WASM_MAX_INPUT_BYTES
+            ));
+        }
+
+        let module = self.module()?.clone();
+        match catch_unwind(AssertUnwindSafe(|| self.execute_module(&module, &input))) {
+            Ok(result) => result,
+            Err(_) => Err("WASM host panicked while executing the extension command".into()),
+        }
+    }
+
+    fn module(&self) -> Result<&Module, String> {
+        let slot = self.module.get_or_init(|| {
+            match catch_unwind(AssertUnwindSafe(|| {
+                Module::new(&self.engine, &self.module_bytes)
+            })) {
+                Ok(Ok(module)) => Ok(module),
+                Ok(Err(error)) => Err(format!("failed to compile WASM extension: {error}")),
+                Err(_) => Err("WASM compiler panicked while loading the extension".into()),
+            }
+        });
+        slot.as_ref().map_err(Clone::clone)
+    }
+
+    fn execute_module(&self, module: &Module, input: &[u8]) -> Result<Value, String> {
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(WASM_MAX_MEMORY_BYTES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .instances(1)
+            .memories(1)
+            .tables(1)
+            .trap_on_grow_failure(true)
+            .build();
+        let state = HostState {
+            extension: self.extension.clone(),
+            workspace_root: self.workspace_root.clone(),
+            permissions: self.permissions.clone(),
+            logs: Arc::clone(&self.logs),
+            limits,
+            host_calls: 0,
+            io_bytes_read: 0,
+            log_bytes: 0,
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|state| &mut state.limits);
+        store
+            .set_fuel(WASM_FUEL_LIMIT)
+            .map_err(|error| format!("failed to enable WASM fuel metering: {error}"))?;
+
+        let mut linker: Linker<HostState> = Linker::new(&self.engine);
+        linker
+            .func_wrap(
+                "rustcode",
+                "log",
+                |mut caller: Caller<'_, HostState>, level: i32, ptr: i32, len: i32| -> i32 {
+                    host_log(&mut caller, level, ptr, len)
+                },
+            )
+            .map_err(|error| format!("failed to register host.log: {error}"))?;
+        linker
+            .func_wrap(
+                "rustcode",
+                "fs_read",
+                |mut caller: Caller<'_, HostState>,
+                 path_ptr: i32,
+                 path_len: i32,
+                 dst_ptr: i32,
+                 dst_cap: i32|
+                 -> i32 {
+                    host_fs_read(&mut caller, path_ptr, path_len, dst_ptr, dst_cap)
+                },
+            )
+            .map_err(|error| format!("failed to register host.fs_read: {error}"))?;
+
+        let instance = linker
+            .instantiate_and_start(&mut store, module)
+            .map_err(|error| format!("failed to instantiate WASM extension: {error}"))?;
+        let memory = instance
+            .get_memory(&store, "memory")
+            .ok_or_else(|| "WASM extension does not export linear `memory`".to_string())?;
+        let alloc = instance
+            .get_typed_func::<i32, i32>(&store, "rustcode_alloc")
+            .map_err(|error| {
+                format!("WASM export `rustcode_alloc(i32) -> i32` missing or invalid: {error}")
+            })?;
+        let dispatch = instance
+            .get_typed_func::<(i32, i32), i64>(&store, "rustcode_dispatch")
+            .map_err(|error| {
+                format!(
+                    "WASM export `rustcode_dispatch(i32, i32) -> i64` missing or invalid: {error}"
+                )
+            })?;
+
+        let input_ptr = alloc
+            .call(&mut store, input.len() as i32)
+            .map_err(|error| format!("WASM `rustcode_alloc` trapped: {error}"))?;
+        let input_ptr_usize = usize::try_from(input_ptr)
+            .map_err(|_| "WASM `rustcode_alloc` returned a negative pointer".to_string())?;
+        ensure_guest_range(
+            &memory,
+            &store,
+            input_ptr_usize,
+            input.len(),
+            "request buffer",
+        )?;
+        memory
+            .write(&mut store, input_ptr_usize, input)
+            .map_err(|error| format!("failed to write request into WASM memory: {error}"))?;
+
+        let packed = dispatch
+            .call(&mut store, (input_ptr, input.len() as i32))
+            .map_err(|error| format!("WASM command trapped: {error}"))?;
+        let bits = packed as u64;
+        let response_ptr = (bits >> 32) as u32 as usize;
+        let response_len = bits as u32 as usize;
+        if response_len == 0 {
+            return Err("WASM command returned an empty response".into());
+        }
+        if response_len > WASM_MAX_OUTPUT_BYTES {
+            return Err(format!(
+                "WASM response is {response_len} bytes, limit is {WASM_MAX_OUTPUT_BYTES} bytes"
+            ));
+        }
+        ensure_guest_range(
+            &memory,
+            &store,
+            response_ptr,
+            response_len,
+            "response buffer",
+        )?;
+        let mut response = vec![0_u8; response_len];
+        memory
+            .read(&store, response_ptr, &mut response)
+            .map_err(|error| format!("failed to read response from WASM memory: {error}"))?;
+        decode_response(&response)
+    }
+}
+
+fn canonical_workspace_root(workspace_root: &Path) -> Result<PathBuf, ExtensionError> {
+    let root = fs::canonicalize(workspace_root).map_err(|error| {
+        ExtensionError::Invalid(format!(
+            "cannot resolve workspace root `{}`: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    if !root.is_dir() {
+        return Err(ExtensionError::Invalid(format!(
+            "workspace root `{}` is not a directory",
+            root.display()
+        )));
+    }
+    Ok(root)
+}
+
+fn load_entry(
+    extension_dir: &Path,
+    manifest: &ExtensionManifest,
+) -> Result<Option<Vec<u8>>, ExtensionError> {
+    let Some(main) = manifest
+        .main
+        .as_deref()
+        .map(str::trim)
+        .filter(|main| !main.is_empty())
+    else {
+        return Ok(None);
+    };
+    let relative = Path::new(main);
+    if relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
+        return Err(ExtensionError::Invalid(format!(
+            "WASM entry `{main}` must be a relative path inside the extension directory"
+        )));
+    }
+
+    let extension_root = fs::canonicalize(extension_dir).map_err(|error| {
+        ExtensionError::Invalid(format!(
+            "cannot resolve extension directory `{}`: {error}",
+            extension_dir.display()
+        ))
+    })?;
+    let entry = extension_root.join(relative);
+    let entry = fs::canonicalize(&entry).map_err(|error| {
+        ExtensionError::Invalid(format!(
+            "cannot resolve WASM entry `{main}` in `{}`: {error}",
+            extension_root.display()
+        ))
+    })?;
+    if !entry.starts_with(&extension_root) {
+        return Err(ExtensionError::Invalid(format!(
+            "WASM entry `{main}` escapes the extension directory"
+        )));
+    }
+    let metadata = fs::metadata(&entry).map_err(|error| {
+        ExtensionError::Invalid(format!(
+            "cannot inspect WASM entry `{}`: {error}",
+            entry.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(ExtensionError::Invalid(format!(
+            "WASM entry `{}` is not a file",
+            entry.display()
+        )));
+    }
+    if metadata.len() > WASM_MAX_MODULE_BYTES as u64 {
+        return Err(ExtensionError::Invalid(format!(
+            "WASM entry `{main}` is {} bytes, limit is {WASM_MAX_MODULE_BYTES} bytes",
+            metadata.len()
+        )));
+    }
+
+    let file = File::open(&entry).map_err(|error| {
+        ExtensionError::Invalid(format!(
+            "cannot open WASM entry `{}`: {error}",
+            entry.display()
+        ))
+    })?;
+    let mut bytes = Vec::new();
+    file.take(WASM_MAX_MODULE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ExtensionError::Invalid(format!(
+                "cannot read WASM entry `{}`: {error}",
+                entry.display()
+            ))
+        })?;
+    if bytes.len() > WASM_MAX_MODULE_BYTES {
+        return Err(ExtensionError::Invalid(format!(
+            "WASM entry `{main}` exceeds the {WASM_MAX_MODULE_BYTES}-byte limit"
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+fn ensure_guest_range(
+    memory: &Memory,
+    store: &Store<HostState>,
+    offset: usize,
+    len: usize,
+    label: &str,
+) -> Result<(), String> {
+    let memory_size = memory.data_size(store);
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| format!("WASM {label} range overflows"))?;
+    if end > memory_size {
+        return Err(format!(
+            "WASM {label} [{offset}..{end}) is outside linear memory ({memory_size} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+fn decode_response(bytes: &[u8]) -> Result<Value, String> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|error| format!("WASM command returned invalid JSON: {error}"))?;
+    let Some(object) = value.as_object() else {
+        return Err("WASM response must be a JSON object with boolean `ok`".into());
+    };
+    match object.get("ok").and_then(Value::as_bool) {
+        Some(true) => Ok(object.get("result").cloned().unwrap_or(Value::Null)),
+        Some(false) => {
+            let message = object
+                .get("error")
+                .and_then(Value::as_str)
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("extension reported an unspecified error");
+            Err(message.to_string())
+        }
+        None => Err("WASM response must contain boolean `ok`".into()),
+    }
+}
+
+fn guest_memory(caller: &Caller<'_, HostState>) -> Option<Memory> {
+    caller.get_export("memory")?.into_memory()
+}
+
+fn read_guest(
+    caller: &Caller<'_, HostState>,
+    offset: i32,
+    len: i32,
+    max_len: usize,
+) -> Result<Vec<u8>, i32> {
+    let offset = usize::try_from(offset).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+    let len = usize::try_from(len).map_err(|_| STATUS_INVALID_ARGUMENT)?;
+    if len > max_len {
+        return Err(STATUS_INVALID_ARGUMENT);
+    }
+    let memory = guest_memory(caller).ok_or(STATUS_INVALID_ARGUMENT)?;
+    let memory_size = memory.data_size(caller);
+    let end = offset.checked_add(len).ok_or(STATUS_INVALID_ARGUMENT)?;
+    if end > memory_size {
+        return Err(STATUS_INVALID_ARGUMENT);
+    }
+    let mut buffer = vec![0_u8; len];
+    memory
+        .read(caller, offset, &mut buffer)
+        .map_err(|_| STATUS_INVALID_ARGUMENT)?;
+    Ok(buffer)
+}
+
+fn begin_host_call(caller: &mut Caller<'_, HostState>) -> bool {
+    let state = caller.data_mut();
+    if state.host_calls >= WASM_MAX_HOST_CALLS {
+        return false;
+    }
+    state.host_calls += 1;
+    true
+}
+
+fn host_log(caller: &mut Caller<'_, HostState>, level: i32, ptr: i32, len: i32) -> i32 {
+    if !(0..=3).contains(&level) {
+        return LOG_STATUS_INVALID_LEVEL;
+    }
+    if !begin_host_call(caller) {
+        return LOG_STATUS_LIMIT;
+    }
+    let bytes = match read_guest(caller, ptr, len, WASM_MAX_LOG_MESSAGE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return STATUS_INVALID_ARGUMENT,
+    };
+    let Ok(message) = String::from_utf8(bytes) else {
+        return LOG_STATUS_INVALID_UTF8;
+    };
+    let state = caller.data_mut();
+    let cost = message.len() + 64;
+    if state.log_bytes.saturating_add(cost) > WASM_MAX_LOG_TOTAL_BYTES {
+        return LOG_STATUS_LIMIT;
+    }
+    state.log_bytes += cost;
+    let log = WasmLog {
+        extension: state.extension.clone(),
+        level,
+        message,
+    };
+    let mut logs = state.logs.lock().unwrap_or_else(PoisonError::into_inner);
+    logs.push(log);
+    0
+}
+
+fn host_fs_read(
+    caller: &mut Caller<'_, HostState>,
+    path_ptr: i32,
+    path_len: i32,
+    dst_ptr: i32,
+    dst_cap: i32,
+) -> i32 {
+    if !begin_host_call(caller) {
+        return FS_STATUS_INVALID_ARGUMENT;
+    }
+    if !caller.data().permissions.contains(&Permission::FsRead) {
+        return FS_STATUS_DENIED;
+    }
+    let path_bytes = match read_guest(caller, path_ptr, path_len, MAX_PATH_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return FS_STATUS_INVALID_ARGUMENT,
+    };
+    let Ok(relative) = workspace_relative_path(&path_bytes) else {
+        return FS_STATUS_INVALID_PATH;
+    };
+    let dst_ptr_usize = match usize::try_from(dst_ptr) {
+        Ok(ptr) => ptr,
+        Err(_) => return FS_STATUS_INVALID_ARGUMENT,
+    };
+    let dst_cap_usize = match usize::try_from(dst_cap) {
+        Ok(cap) if cap <= WASM_MAX_FILE_BYTES => cap,
+        _ => return FS_STATUS_INVALID_ARGUMENT,
+    };
+    let workspace_root = caller.data().workspace_root.clone();
+    let candidate = workspace_root.join(relative);
+    let canonical = match fs::canonicalize(&candidate) {
+        Ok(path) => path,
+        Err(_) => return FS_STATUS_IO,
+    };
+    if !canonical.starts_with(&workspace_root) {
+        return FS_STATUS_INVALID_PATH;
+    }
+    let metadata = match fs::metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(_) => return FS_STATUS_IO,
+    };
+    if !metadata.is_file() {
+        return FS_STATUS_IO;
+    }
+    if metadata.len() > WASM_MAX_FILE_BYTES as u64 {
+        return FS_STATUS_TOO_LARGE;
+    }
+    let remaining_io = WASM_MAX_TOTAL_IO_BYTES.saturating_sub(caller.data().io_bytes_read);
+    let read_limit = remaining_io.min(WASM_MAX_FILE_BYTES);
+    if read_limit == 0 {
+        return FS_STATUS_TOO_LARGE;
+    }
+    let file = match File::open(&canonical) {
+        Ok(file) => file,
+        Err(_) => return FS_STATUS_IO,
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(read_limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return FS_STATUS_IO;
+    }
+    if bytes.len() > WASM_MAX_FILE_BYTES || bytes.len() > remaining_io {
+        return FS_STATUS_TOO_LARGE;
+    }
+    if bytes.len() > dst_cap_usize {
+        return FS_STATUS_BUFFER_TOO_SMALL;
+    }
+    let memory = match guest_memory(caller) {
+        Some(memory) => memory,
+        None => return FS_STATUS_INVALID_ARGUMENT,
+    };
+    if dst_ptr_usize > memory.data_size(&*caller)
+        || memory.write(&mut *caller, dst_ptr_usize, &bytes).is_err()
+    {
+        return FS_STATUS_INVALID_ARGUMENT;
+    }
+    caller.data_mut().io_bytes_read += bytes.len();
+    i32::try_from(bytes.len()).unwrap_or(FS_STATUS_TOO_LARGE)
+}
+
+fn workspace_relative_path(bytes: &[u8]) -> Result<PathBuf, ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    if text.is_empty() || text.contains('\0') {
+        return Err(());
+    }
+    let path = Path::new(text);
+    if path.is_absolute() {
+        return Err(());
+    }
+    let mut relative = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => relative.push(part),
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => return Err(()),
+        }
+    }
+    if relative.as_os_str().is_empty() {
+        return Err(());
+    }
+    Ok(relative)
+}

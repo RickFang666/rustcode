@@ -1,0 +1,229 @@
+# RustCode WASM Extension Development Guide
+
+> Status: first release of the native v0.1 WASM extension ABI. The goal is to validate the full path from a constrained manifest to contributed commands, sandboxed execution and capability grants. **This is not a runtime for existing VS Code JavaScript extensions and cannot install VS Code Marketplace extensions directly.**
+
+## 1. Quick start
+
+The repository includes a minimal runnable sample: [`examples/extensions/hello-wasm`](../../examples/extensions/hello-wasm).
+
+```powershell
+# From the RustCode repository root
+New-Item -ItemType Directory -Force .rustcode/extensions | Out-Null
+Copy-Item -Recurse examples/extensions/hello-wasm .rustcode/extensions/hello-wasm
+cargo run -p rc-app --features gui --offline -- gui README.md
+```
+
+Press `Ctrl+Shift+P`, search for `Hello WASM: Say Hello` and run it. Afterwards:
+
+- the status bar reports success or failure;
+- the bottom `Output` panel opens the `扩展: Hello WASM` channel;
+- the channel shows extension logs and the JSON result.
+
+The bundled sample uses `.wat` text input. Production extensions should ship a `.wasm` binary. `rc-ext` enables wasmi's `wat` parser, so both work during development.
+
+## 2. Discovery and manifest
+
+The host scans these extension roots in order; each child directory must contain `package.json`:
+
+1. Workspace: `<workspace>/.rustcode/extensions/<extension>/`
+2. User directory: `%APPDATA%\RustCode\extensions\<extension>\` on Windows or `$HOME/.rustcode/extensions/<extension>/` elsewhere
+3. If `RUSTCODE_EXTENSIONS` is set, it replaces the default user directory
+
+Directories starting with `.` are ignored. Later loaded extensions override command registrations with the same ID; built-in commands take precedence over extension commands in the command palette. Startup reads manifests and registers commands only. A WASM module is compiled and cached lazily on the first execution of an extension command.
+
+### Supported `package.json` subset
+
+```json
+{
+  "name": "hello-wasm",
+  "displayName": "Hello WASM",
+  "version": "0.1.0",
+  "engines": { "rustcode": "^0.1" },
+  "activationEvents": ["onCommand:hello-wasm.say"],
+  "contributes": {
+    "commands": [
+      {
+        "command": "hello-wasm.say",
+        "title": "Say Hello",
+        "category": "Hello WASM"
+      }
+    ]
+  },
+  "main": "./hello.wasm",
+  "permissions": []
+}
+```
+
+Parsed fields:
+
+| Field | Behavior |
+|---|---|
+| `name` / `version` | Extension identity and version; required |
+| `displayName` | Output channel label after execution; legacy alias `display_name` is also accepted |
+| `activationEvents` | Read and stored in VS Code naming format; activation gating is not implemented yet; legacy alias `activation_events` is accepted |
+| `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
+| `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
+| `permissions` | Capability declarations; `fs.read` is currently exposed. `fs.write`, `process.spawn` and `net` are parsed but have no host APIs yet |
+| `engines.rustcode` | Lightweight `^x.y` / `^x` compatibility check; incompatible extensions are rejected |
+
+Load failures are counted in the startup/reload status bar message. A broken manifest, missing entry or oversized entry in one folder does not prevent other extensions from loading.
+
+## 3. Execution model
+
+Every extension command invocation:
+
+1. creates a fresh wasmi `Store` and WASM instance, so **guest memory and globals do not persist between commands**;
+2. installs instruction fuel and resource limits;
+3. serializes the request, writes it into guest linear memory and calls `rustcode_dispatch`;
+4. reads the packed return value and parses the JSON response envelope;
+5. collects `rustcode.log` output and shows logs plus the result in the Output panel;
+6. drops the instance. The compiled module is cached for later calls.
+
+Execution currently runs synchronously on the editor's command-handling path, with fuel and I/O budgets bounding worst-case work; it is not yet a separate extension-host process. Long-running background work, asynchronous events, persistent state and cross-command caches belong to later phases.
+
+## 4. WASM ABI v1
+
+### Required exports
+
+| Export | Type | Meaning |
+|---|---|---|
+| `memory` | memory | Linear memory, at least one page |
+| `rustcode_alloc` | `(i32 size) -> i32` | Returns a guest pointer with at least `size` writable bytes; maximum `size` is 1 MiB; negative on failure |
+| `rustcode_dispatch` | `(i32 ptr, i32 len) -> i64` | Reads JSON request bytes from `memory[ptr..ptr+len)` and returns packed response pointer and length |
+
+Packing rule:
+
+```text
+packed = (response_ptr as u32 as u64) << 32 | (response_len as u32 as u64)
+```
+
+`response_ptr` plus `response_len` must be within current guest linear memory. Empty responses, out-of-bounds ranges, invalid UTF-8 and invalid JSON return explicit errors without crashing the editor.
+
+### Request JSON
+
+```json
+{"command":"hello-wasm.say","args":null}
+```
+
+`args` is any JSON value passed by the host; it is `null` when invoked from the command palette.
+
+### Response envelope
+
+Success:
+
+```json
+{"ok":true,"result":{"message":"hello"}}
+```
+
+Failure:
+
+```json
+{"ok":false,"error":"human readable error"}
+```
+
+A missing `result` becomes `null`. `ok:false` fails the command and displays `error` in the status bar and Output panel.
+
+### Host imports
+
+Only two imports are currently exposed, both in module `rustcode`:
+
+```wat
+(import "rustcode" "log" (func (param i32 i32 i32) (result i32)))
+(import "rustcode" "fs_read" (func (param i32 i32 i32 i32) (result i32)))
+```
+
+#### `rustcode.log(level, ptr, len) -> i32`
+
+- `level`: `0` error, `1` warn, `2` info, `3` debug; other values return `-2`.
+- `ptr..ptr+len` must contain UTF-8 text in current memory, at most 8192 bytes.
+- Return values: `0` success, `-1` invalid bounds/arguments, `-2` invalid level, `-3` invalid UTF-8, `-4` call/log budget exhausted.
+- Total log budget is 64 KiB per command; excess logs are rejected so logs cannot grow without bound.
+
+#### `rustcode.fs_read(path_ptr, path_len, dst_ptr, dst_cap) -> i32`
+
+- The manifest must declare `"permissions": ["fs.read"]`; otherwise this returns `-1`.
+- The path must be a UTF-8 relative path. Absolute paths, `..`, empty paths and NUL return `-2`.
+- The host canonicalizes both the workspace root and the target, then verifies the canonical target starts with the workspace root. Escapes through `../` and symlinks outside the workspace are rejected.
+- A file may be at most 1 MiB; cumulative reads are at most 4 MiB per command.
+- Returns: `>=0` bytes copied to `dst_ptr`; `-1` permission denied; `-2` invalid/escaping path; `-3` I/O or non-regular file; `-4` file or cumulative I/O limit exceeded; `-5` destination buffer too small; `-6` invalid pointer/arguments or host-call budget exhausted.
+
+A guest can retry with a larger destination buffer after receiving `-5`. On success, raw bytes are available at `memory[dst_ptr..dst_ptr+returned_len]`.
+
+## 5. Resource and security limits
+
+| Resource | Current limit |
+|---|---:|
+| Module entry file | 4 MiB |
+| Request / response JSON | 1 MiB each |
+| Linear memory | 16 MiB |
+| Table elements | 10,000 |
+| Instruction fuel per command | 20,000,000 |
+| Recursion depth | 128 |
+| wasmi value stack | 256 KiB |
+| Host calls per command | 4,096 |
+| Cumulative file reads per command | 4 MiB |
+| Cumulative logs per command | 64 KiB |
+
+These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn`, `net` and `fs.write` have no host implementation yet, and every future API must validate its permission and workspace boundary per call.
+
+## 6. Complete minimal example
+
+With `package.json` above, `hello.wat`:
+
+```wat
+(module
+  ;; The host writes requests at offset 1024; this sample uses a fixed buffer.
+  (memory (export "memory") 1)
+  (func (export "rustcode_alloc") (param $size i32) (result i32)
+    i32.const 1024)
+  (func (export "rustcode_dispatch") (param $ptr i32) (param $len i32) (result i64)
+    ;; Packed value (256 << 32) | 40; response data lives at offset 256.
+    i64.const 256
+    i64.const 32
+    i64.shl
+    i64.const 40
+    i64.or)
+  (data (i32.const 256) "{\"ok\":true,\"result\":{\"message\":\"hello\"}}"))
+```
+
+Use WABT `wat2wasm hello.wat -o hello.wasm` or `wasm-tools parse hello.wat -o hello.wasm` to produce a binary entry.
+
+For production extensions written in Rust:
+
+- target raw WebAssembly exports as above;
+- do not depend on WASI imports, since the host does not provide a WASI linker yet;
+- enforce explicit size limits and provide a custom allocator/exported functions;
+- until the planned `rustcode-extension-api` guest SDK exists, wire `rustcode_alloc`, `rustcode_dispatch` and host imports manually.
+
+## 7. Testing and troubleshooting
+
+```bash
+cargo test -p rc-ext --features wasm --offline
+cargo test -p rc-ui-egui --features gui --offline workspace_wasm_extension_is_listed_filtered_and_executed
+```
+
+Coverage includes:
+
+- camelCase manifest fields, command title/category, directory scanning and isolation of broken manifests;
+- real `.wasm` file loading, lazy compilation and module caching;
+- JSON command/argument transport, log collection and error envelopes;
+- `fs.read` permission denial, traversal/absolute paths, undersized buffers and oversized files;
+- infinite-loop fuel termination, memory limits, out-of-bounds responses, invalid UTF-8/JSON and missing exports;
+- command-palette filtering and Output-panel logs/results after execution.
+
+Troubleshooting:
+
+- **Palette does not show the command**: verify `<workspace>/.rustcode/extensions/<name>/package.json`, valid JSON and an `engines.rustcode` compatible with `0.1.x`.
+- **`failed to compile WASM extension`**: the entry is not valid WASM/WAT or imports APIs the host does not provide.
+- **`rustcode_dispatch` / `rustcode_alloc` missing or invalid**: check exported names and exact signatures.
+- **Fuel exhausted**: look for infinite loops or oversized work; split commands and bound inputs.
+- **`fs_read` always fails**: check `permissions: ["fs.read"]`, use a workspace-relative path and ensure `dst_cap` is large enough.
+
+## 8. Next steps
+
+1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
+2. Add persistent instances, activation-event gating, command queues and timeout management.
+3. Expose least-privilege `fs.write`, workspace editing, `process.spawn` and `net` APIs with per-call authorization.
+4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
+5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
+6. Add menus, keybindings, configuration and status-bar contributions; packaging/update and signature verification.

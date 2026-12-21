@@ -33,24 +33,47 @@ impl Permission {
     }
 }
 
+/// `contributes.commands` 中的一项命令贡献。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandContribution {
+    pub command: String,
+    pub title: String,
+    pub category: Option<String>,
+}
+
+impl CommandContribution {
+    /// 命令面板中展示的标题（带可选分类前缀）。
+    pub fn display_title(&self) -> String {
+        match self
+            .category
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            Some(category) => format!("{category}: {}", self.title),
+            None => self.title.clone(),
+        }
+    }
+}
+
 /// 扩展清单。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionManifest {
     pub name: String,
     pub version: String,
-    #[serde(default)]
+    #[serde(default, rename = "displayName", alias = "display_name")]
     pub display_name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     /// 版本约束，例如 `{"rustcode": "^0.1"}`。
     #[serde(default)]
     pub engines: Value,
-    #[serde(default)]
+    #[serde(default, rename = "activationEvents", alias = "activation_events")]
     pub activation_events: Vec<String>,
     /// 贡献点（commands、menus、languages…），原样保存以便后续解析。
     #[serde(default)]
     pub contributes: Value,
-    /// WASM 入口，例如 `./target/wasm32-wasip1/release/hello.wasm`。
+    /// WASM 入口（或开发期 `.wat`），例如 `./hello.wasm`；不允许 WASI 依赖。
     #[serde(default)]
     pub main: Option<String>,
     /// 权限声明。
@@ -73,15 +96,60 @@ impl ExtensionManifest {
 
     /// 清单中声明的命令 id 列表。
     pub fn contributed_commands(&self) -> Vec<String> {
+        self.command_contributions()
+            .into_iter()
+            .map(|command| command.command)
+            .collect()
+    }
+
+    /// 解析 `contributes.commands`，保留 VSCode 的 `title` / `category` 语义。
+    pub fn command_contributions(&self) -> Vec<CommandContribution> {
         let mut out = Vec::new();
         if let Some(commands) = self.contributes.get("commands").and_then(Value::as_array) {
             for cmd in commands {
-                if let Some(id) = cmd.get("command").and_then(Value::as_str) {
-                    out.push(id.to_string());
-                }
+                let Some(id) = cmd.get("command").and_then(Value::as_str) else {
+                    continue;
+                };
+                let title = cmd
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or(id)
+                    .to_string();
+                let category = cmd
+                    .get("category")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|category| !category.is_empty())
+                    .map(ToOwned::to_owned);
+                out.push(CommandContribution {
+                    command: id.to_string(),
+                    title,
+                    category,
+                });
             }
         }
         out
+    }
+
+    /// 检查清单是否贡献了指定命令。
+    pub fn has_command(&self, id: &str) -> bool {
+        self.contributes
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|commands| {
+                commands
+                    .iter()
+                    .any(|cmd| cmd.get("command").and_then(Value::as_str) == Some(id))
+            })
+    }
+
+    /// 指定命令在命令面板中的展示标题。
+    pub fn command_display_title(&self, id: &str) -> Option<String> {
+        self.command_contributions()
+            .into_iter()
+            .find(|command| command.command == id)
+            .map(|command| command.display_title())
     }
 
     /// 是否声明了某个权限。
@@ -183,6 +251,42 @@ mod tests {
         assert_eq!(m.contributed_commands(), vec!["hello.say"]);
         assert!(m.has_permission(Permission::FsRead));
         assert!(!m.has_permission(Permission::Net));
+        let commands = m.command_contributions();
+        assert_eq!(commands[0].display_title(), "Say Hello");
+        assert!(m.has_command("hello.say"));
+    }
+
+    #[test]
+    fn accepts_vscode_camel_case_manifest_fields() {
+        let m = ExtensionManifest::from_json(
+            r#"{
+              "name": "hello", "version": "0.1.0",
+              "displayName": "Hello Extension",
+              "activationEvents": ["onCommand:hello.say"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(m.display_name.as_deref(), Some("Hello Extension"));
+        assert_eq!(m.activation_events, vec!["onCommand:hello.say"]);
+    }
+
+    #[test]
+    fn command_category_is_used_in_display_title() {
+        let m = ExtensionManifest::from_json(
+            r#"{
+              "name": "demo", "version": "0.1.0",
+              "contributes": {
+                "commands": [
+                  { "command": "demo.run", "title": "Run", "category": "Demo" },
+                  { "command": "demo.bare" }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let commands = m.command_contributions();
+        assert_eq!(commands[0].display_title(), "Demo: Run");
+        assert_eq!(commands[1].display_title(), "demo.bare");
     }
 
     #[test]

@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "rc-ext"
-description = "Extension manifest, command registry and WASM host skeleton."
+description = "Extension manifest, command registry and sandboxed WASM extension host."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,12 @@ license.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+wasmi = { version = "2.0.6", optional = true, default-features = false, features = ["stable", "std", "wat", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+wat = "1.264.0"
 
 [features]
 default = []
-# M2 启用：wasmtime 沙箱执行 WASM 扩展
-wasm = []
+# Sandboxed WebAssembly execution via wasmi. Enabled by the GUI feature.
+wasm = ["dep:wasmi"]

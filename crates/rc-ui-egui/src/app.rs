@@ -14,6 +14,7 @@ use rc_core::{
     BufferSearchOptions, ConflictChoice, Edit, Merge, Point, SelectionRange, TextBuffer,
     Transaction,
 };
+use rc_ext::ExtensionHost;
 use rc_git::GitState;
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
@@ -427,6 +428,10 @@ pub struct EditorApp {
     ensure_cursor_visible: bool,
     /// 上一帧是否有浮层打开，用于在浮层关闭后恢复编辑器焦点。
     pub(super) overlay_was_open: bool,
+    /// 工作区与用户目录中的 WASM 扩展宿主。
+    extensions: ExtensionHost,
+    /// 启动/重载时加载失败的扩展说明。
+    extension_load_failures: Vec<String>,
 }
 
 impl EditorApp {
@@ -446,6 +451,15 @@ impl EditorApp {
             GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
         let quick_diff =
             QuickDiffState::new(workspace_root.clone(), document.path.clone(), &settings);
+        let (extensions, extension_load_failures) = load_workspace_extensions(&workspace_root);
+        let status = if extension_load_failures.is_empty() {
+            status
+        } else {
+            format!(
+                "{status} · {} 个扩展加载失败",
+                extension_load_failures.len()
+            )
+        };
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
@@ -522,6 +536,8 @@ impl EditorApp {
             focus_find_query: false,
             ensure_cursor_visible: false,
             overlay_was_open: false,
+            extensions,
+            extension_load_failures,
         }
     }
 
@@ -3645,7 +3661,80 @@ impl EditorApp {
         }
     }
 
-    /// 执行一条内置命令。
+    /// 命令面板中可见的全部命令：内置命令在前，扩展贡献命令在后。
+    fn command_palette_entries(&self) -> Vec<(String, String)> {
+        let query = self.palette_query.trim().to_lowercase();
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        for (id, title) in filtered_commands(&self.palette_query) {
+            seen.insert(id);
+            entries.push((id.to_string(), title.to_string()));
+        }
+        for (id, title) in self.extensions.palette_commands() {
+            if seen.contains(id.as_str()) {
+                continue;
+            }
+            if command_matches(&query, &id, &title) {
+                entries.push((id, title));
+            }
+        }
+        entries
+    }
+
+    /// 执行扩展贡献的命令，把日志和返回值写入 Output 面板。
+    fn execute_extension_command(&mut self, id: &str, args: serde_json::Value) {
+        let Some(extension) = self.extensions.extension_for_command(id) else {
+            self.status = format!("未知命令: {id}");
+            return;
+        };
+        let extension_name = extension
+            .manifest
+            .display_name
+            .clone()
+            .unwrap_or_else(|| extension.manifest.name.clone());
+        let channel = format!("扩展: {extension_name}");
+        // 丢弃旧命令遗留的日志，避免串到本次输出。
+        let _ = self.extensions.drain_logs();
+        let started = Instant::now();
+        let result = self.extensions.execute(id, args);
+        let elapsed = started.elapsed();
+        let logs = self.extensions.drain_logs();
+
+        let mut entry = format!("> {id}\n");
+        for log in logs {
+            entry.push_str(&format!("[{}] {}\n", log.level_label(), log.message));
+        }
+        let (status, exit_code) = match &result {
+            Ok(value) => {
+                entry.push_str(&format!("result: {value}\n"));
+                (format!("已完成 · {} ms", elapsed.as_millis()), 0)
+            }
+            Err(error) => {
+                entry.push_str(&format!("error: {error}\n"));
+                (format!("失败 · {} ms", elapsed.as_millis()), 1)
+            }
+        };
+        entry.push('\n');
+
+        let output = self
+            .task_outputs
+            .entry(channel.clone())
+            .or_insert_with(|| TaskOutputState::new(channel.clone()));
+        append_output_bounded(&mut output.text, &entry, OUTPUT_LIMIT_BYTES);
+        output.running = false;
+        output.status = status;
+        output.exit_code = Some(exit_code);
+        output.duration_ms = Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64);
+
+        self.active_output_channel = Some(channel);
+        self.bottom_panel = Some(BottomPanelTab::Output);
+        self.status = match &result {
+            Ok(_) => format!("扩展命令完成: {id}"),
+            Err(error) => format!("扩展命令失败: {error}"),
+        };
+    }
+
+    /// 执行一条内置或扩展命令。
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
         match id {
             "workbench.action.save" | "workbench.action.files.save" => self.save(),
@@ -3746,7 +3835,17 @@ impl EditorApp {
                 self.explorer.refresh();
                 self.workspace_files =
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
-                self.status = "已重新加载设置与快捷键".into();
+                let (extensions, failures) = load_workspace_extensions(&self.workspace_root);
+                self.extensions = extensions;
+                self.extension_load_failures = failures;
+                self.status = if self.extension_load_failures.is_empty() {
+                    "已重新加载设置、快捷键与扩展".into()
+                } else {
+                    format!(
+                        "已重新加载设置、快捷键与扩展（{} 个扩展加载失败）",
+                        self.extension_load_failures.len()
+                    )
+                };
             }
             "workbench.action.terminal.toggle" => self.toggle_terminal(),
             "workbench.action.terminal.new" => self.new_terminal(),
@@ -3825,6 +3924,9 @@ impl EditorApp {
             }
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
             "workbench.action.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            other if self.extensions.registry().contains(other) => {
+                self.execute_extension_command(other, serde_json::Value::Null)
+            }
             other => self.status = format!("未知命令: {other}"),
         }
     }
@@ -3879,11 +3981,11 @@ impl EditorApp {
                         }
                         egui::Key::Enter => match self.palette_mode {
                             PaletteMode::Commands => {
-                                let commands = filtered_commands(&self.palette_query);
+                                let commands = self.command_palette_entries();
                                 if let Some((id, _)) = commands.get(self.palette_selected) {
-                                    let id = *id;
+                                    let id = id.clone();
                                     self.palette_open = false;
-                                    self.execute_command(id, ctx);
+                                    self.execute_command(&id, ctx);
                                 }
                             }
                             PaletteMode::Files => {
@@ -4756,18 +4858,55 @@ fn comment_prefix_for_path(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// 按关键字过滤命令（匹配 id 或中文标题）。
+fn command_matches(query: &str, id: &str, title: &str) -> bool {
+    query.is_empty() || id.to_lowercase().contains(query) || title.to_lowercase().contains(query)
+}
+
+/// 按关键字过滤内置命令（匹配 id 或中文标题）。
 fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str)> {
     let query = query.trim().to_lowercase();
     COMMANDS
         .iter()
         .copied()
-        .filter(|(id, title)| {
-            query.is_empty()
-                || id.to_lowercase().contains(&query)
-                || title.to_lowercase().contains(&query)
-        })
+        .filter(|(id, title)| command_matches(&query, id, title))
         .collect()
+}
+
+/// 扫描工作区 `.rustcode/extensions` 与用户扩展目录。
+fn load_workspace_extensions(workspace_root: &Path) -> (ExtensionHost, Vec<String>) {
+    let mut host = ExtensionHost::new();
+    let mut failures = Vec::new();
+    let mut roots = vec![workspace_root.join(".rustcode").join("extensions")];
+    if let Some(user_root) = user_extensions_dir() {
+        if !roots.iter().any(|root| root == &user_root) {
+            roots.push(user_root);
+        }
+    }
+    for root in roots {
+        let report = host.load_extensions_dir(&root, workspace_root, env!("CARGO_PKG_VERSION"));
+        for failure in report.failures {
+            failures.push(format!("{}: {}", failure.dir.display(), failure.message));
+        }
+    }
+    (host, failures)
+}
+
+fn user_extensions_dir() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("RUSTCODE_EXTENSIONS") {
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        if !appdata.is_empty() {
+            return Some(PathBuf::from(appdata).join("RustCode").join("extensions"));
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".rustcode").join("extensions"))
 }
 
 fn filtered_symbol_indices(query: &str, symbols: &[rc_syntax::DocumentSymbol]) -> Vec<usize> {
@@ -6448,6 +6587,98 @@ mod tests {
         let by_title = filtered_commands("保存");
         assert_eq!(by_title[0].0, "workbench.action.save");
         assert!(filtered_commands("不存在的命令").is_empty());
+    }
+
+    #[test]
+    fn workspace_wasm_extension_is_listed_filtered_and_executed() {
+        let root = std::env::temp_dir().join(format!("rc-gui-wasm-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let extensions = root.join(".rustcode").join("extensions");
+        let demo = extensions.join("demo");
+        let broken = extensions.join("broken");
+        std::fs::create_dir_all(&demo).unwrap();
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(root.join("sample.txt"), "hello\n").unwrap();
+        std::fs::write(broken.join("package.json"), "{ broken json").unwrap();
+
+        let response = r#"{"ok":true,"result":{"message":"hello"}}"#;
+        let log_message = "guest ready";
+        let wat_escape =
+            |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("\\{byte:02x}")).collect() };
+        let response_escaped = wat_escape(response.as_bytes());
+        let log_escaped = wat_escape(log_message.as_bytes());
+        let wat_source = format!(
+            r#"(module
+              (import "rustcode" "log" (func $log (param i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (drop (call $log (i32.const 2) (i32.const 768) (i32.const {})))
+                i64.const 256
+                i64.const 32
+                i64.shl
+                i64.const {}
+                i64.or)
+              (data (i32.const 256) "{}")
+              (data (i32.const 768) "{}"))"#,
+            log_message.len(),
+            response.len(),
+            response_escaped,
+            log_escaped
+        );
+        std::fs::write(demo.join("demo.wasm"), wat::parse_str(&wat_source).unwrap()).unwrap();
+        std::fs::write(
+            demo.join("package.json"),
+            r#"{
+              "name": "demo",
+              "displayName": "Demo Extension",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onCommand:demo.greet"],
+              "contributes": {
+                "commands": [
+                  { "command": "demo.greet", "title": "Greet", "category": "WasmDemo" }
+                ]
+              },
+              "main": "./demo.wasm",
+              "permissions": []
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(root.join("sample.txt"));
+        assert_eq!(app.extension_load_failures.len(), 1);
+        assert!(app.extension_load_failures[0].contains("broken"));
+
+        let all = app.command_palette_entries();
+        assert!(all
+            .iter()
+            .any(|(id, title)| id == "demo.greet" && title == "WasmDemo: Greet"));
+        app.palette_query = "greet".into();
+        let filtered = app.command_palette_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, "demo.greet");
+        app.palette_query = "保存".into();
+        let filtered = app.command_palette_entries();
+        assert!(filtered.iter().any(|(id, _)| id == "workbench.action.save"));
+        assert!(!filtered.iter().any(|(id, _)| id == "demo.greet"));
+        app.palette_query.clear();
+
+        let ctx = egui::Context::default();
+        app.execute_command("demo.greet", &ctx);
+        assert!(app.status.contains("扩展命令完成"), "{}", app.status);
+        assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
+        let channel = app.active_output_channel.clone().unwrap();
+        assert_eq!(channel, "扩展: Demo Extension");
+        let output = &app.task_outputs[&channel];
+        assert!(output.text.contains("guest ready"), "{}", output.text);
+        assert!(output.text.contains("hello"), "{}", output.text);
+        assert_eq!(output.exit_code, Some(0));
+        assert!(!output.running);
+        assert!(app.extensions.drain_logs().is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

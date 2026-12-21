@@ -1,15 +1,21 @@
-﻿//! 扩展系统骨架。
+//! RustCode 扩展系统。
 //!
-//! 扩展模型：`package.json` 风格清单 + 命令注册 + 权限声明。
-//! WASM 沙箱执行（wasmtime）在 M2 接入，届时扩展只通过宿主暴露的 API 与编辑器交互。
+//! 扩展模型：`package.json` 风格清单 + 命令注册 + 显式权限声明。
+//! 启用 `wasm` feature 后，扩展命令在 wasmi 沙箱中执行，只能通过宿主导入的
+//! 有限 API 访问工作区资源。
 
 pub mod command;
 pub mod host;
 pub mod manifest;
 
+#[cfg(feature = "wasm")]
+pub mod wasm;
+
 pub use command::{CommandEntry, CommandRegistry};
-pub use host::ExtensionHost;
-pub use manifest::{ExtensionManifest, Permission};
+pub use host::{
+    ExtensionHost, ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, WasmLog,
+};
+pub use manifest::{CommandContribution, ExtensionManifest, Permission};
 
 /// 扩展宿主错误。
 #[derive(Debug, thiserror::Error)]
@@ -18,6 +24,8 @@ pub enum ExtensionError {
     Io(#[from] std::io::Error),
     #[error("invalid manifest: {0}")]
     Manifest(#[from] serde_json::Error),
+    #[error("invalid extension: {0}")]
+    Invalid(String),
     #[error("extension `{0}` is not compatible (requires rustcode {1})")]
     Incompatible(String, String),
     #[error("unknown command: {0}")]

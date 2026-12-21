@@ -1,0 +1,19 @@
+{
+  "name": "hello-wasm",
+  "displayName": "Hello WASM",
+  "description": "Minimal RustCode sandboxed WASM extension example.",
+  "version": "0.1.0",
+  "engines": { "rustcode": "^0.1" },
+  "activationEvents": ["onCommand:hello-wasm.say"],
+  "contributes": {
+    "commands": [
+      {
+        "command": "hello-wasm.say",
+        "title": "Say Hello",
+        "category": "Hello WASM"
+      }
+    ]
+  },
+  "main": "./hello.wat",
+  "permissions": []
+}

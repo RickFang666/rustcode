@@ -24,10 +24,11 @@
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支/↑↓同步状态、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏/应用/弹出/删除与管理面板、合并冲突分组与编辑器解决（两路/diff3、当前/传入/双方、采用光标所在侧、上一处/下一处、全部接受、官方 `merge-conflict.*` 命令（含并排 `merge-conflict.compare`）、单事务撤销、自动跳转设置）、未保存脏缓冲暂存保护、后台 Git Blame（当前行状态栏归属、可选编辑器装饰、模板/短哈希/忽略空白配置、`git.blame.toggle*` 命令、编辑中显示未提交、保存后刷新）、后台 Git Quick Diff（单文件 `--unified=0`、增/改/删行槽标记、`scm.diffDecorations*` 显示/宽度/hover/点击打开 diff 设置、保存/暂存/提交后刷新） |
 | 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、条件/命中次数/日志断点编辑、适配器声明的异常断点过滤器与 `setExceptionBreakpoints`、异常停驻 `exceptionInfo` 横幅/状态栏、适配器 `inlineValues` 行内值徽标、调试控制台 REPL、继续/暂停/单步/重启、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 普通/异常停驻冒烟通过 |
 | 主题 | 内置 Dark Modern，拖入 `.tmTheme` 导入 TextMate 颜色主题 |
+| 扩展宿主 | `package.json` 子集（`displayName`、`activationEvents`、带 `title`/`category` 的 `commands`、`engines.rustcode`、`permissions`）、工作区 `.rustcode/extensions` 与用户扩展目录、wasmi 沙箱命令执行、惰性编译与模块缓存、20M 燃料/16 MiB 内存/4 MiB 模块/调用与 I/O 预算、`rustcode.log` 日志、受 `fs.read` 权限约束的工作区相对路径读取、命令面板搜索执行与 Output 日志/结果展示；完整 VSCode API 与 Marketplace 尚未实现 |
 
 ## 还没有完成什么
 
-- 完整 VSCode 扩展 API、扩展市场与 WASM 扩展宿主
+- 完整 VSCode 扩展 API、扩展市场、扩展宿主进程隔离与 Rust WASM 扩展 SDK；当前仅有原生 WASM 命令 ABI 首版，不能运行现有 VSCode JavaScript 插件
 - 调试高级能力：异常过滤条件、多目标/compound、多会话、更多真实适配器 inlineValues 验收；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
 - 任务高级能力：`command` 类型输入、`watch` 选项、自定义多 pattern `problemMatcher`
 - Git 并排三方合并编辑器、内联 diff 预览/概览标尺/minimap、Blame 点击打开提交
@@ -125,7 +126,7 @@ egui/eframe 工作台（无 Electron / Chromium / Node）
   ├─ rc-terminal    portable-pty/ConPTY + 有状态 VT 仿真器
   ├─ rc-dap         DAP 分帧/请求多路复用、launch.json 与调试会话状态机
   ├─ rc-ui / rc-ui-egui  视图模型、主题、工作台和交互
-  ├─ rc-ext         扩展清单、权限与命令注册表骨架
+  ├─ rc-ext         扩展清单、权限、wasmi 沙箱、受控文件读取与日志
   └─ rc-app / rc-bench   CLI 与微基准
 ```
 
@@ -138,6 +139,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/gui,rc-ui-egui/gui -- -D warnings
 cargo test --workspace --offline
 cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
+cargo test -p rc-ext --features wasm --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
 # 安装 debugpy 后（路径按本机调整）：
 cargo run -p rc-dap --example debugpy_smoke --offline -- python <debugpy-site-packages>
@@ -158,6 +160,7 @@ cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke --offli
 - [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md) / [Feature Matrix (EN)](./docs/en/feature-matrix.md)
 - [执行计划](./docs/执行计划.md) / [Roadmap (EN)](./docs/en/roadmap.md)
 - [技术方案](./docs/技术方案.md) / [Architecture (EN)](./docs/en/architecture.md)
+- [WASM 扩展开发指南](./docs/扩展开发.md) / [WASM Extension Development Guide (EN)](./docs/en/extension-development.md)
 - [基准报告](./docs/基准报告.md) / [Benchmark Report (EN)](./docs/en/benchmark-report.md)
 - [审阅记录](./docs/审查报告.md)
 

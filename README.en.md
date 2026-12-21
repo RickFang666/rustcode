@@ -24,10 +24,11 @@
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager, merge-conflict group and in-editor resolution (two-way/diff3 markers, current/incoming/both, accept selection, previous/next, accept all, official `merge-conflict.*` commands including side-by-side `merge-conflict.compare`, transaction undo, auto-navigate setting) and dirty-buffer staging guard, and background Git Blame (current-line status-bar attribution, optional editor decoration, template/short-hash/ignore-whitespace settings, `git.blame.toggle*` commands, uncommitted state while editing and refresh after save), and background Git Quick Diff (per-file `--unified=0`, added/modified/deleted gutter markers, `scm.diffDecorations*` visibility/width/hover/click-to-open settings, refresh after save/stage/commit) |
 | Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, condition/hit-count/logpoint breakpoint editing, adapter-advertised exception filters with `setExceptionBreakpoints`, exception-stop `exceptionInfo` banner/status bar, adapter `inlineValues` inline badges, debug console REPL, continue/pause/step/restart, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy normal and exception-stop smokes pass |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
+| Extensions | `package.json` subset (`displayName`, `activationEvents`, commands with `title`/`category`, `engines.rustcode`, `permissions`), workspace `.rustcode/extensions` and user extension roots, wasmi-sandboxed command execution, lazy compilation and module cache, quotas for 20M fuel / 16 MiB memory / 4 MiB module / host calls / I/O, `rustcode.log`, `fs.read`-gated workspace-relative file reads, command-palette discovery and Output-panel logs/results; full VS Code APIs and Marketplace are not implemented yet |
 
 ## Known gaps
 
-- Full VS Code extension API, marketplace and WASM extension host
+- Full VS Code extension API, marketplace, extension-host process isolation and a Rust WASM extension SDK; the current native WASM command ABI cannot run existing VS Code JavaScript extensions
 - Advanced debugging: exception-filter conditions, multi-target/compound sessions, multi-session workflows and inline-value validation across more real adapters; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
 - Advanced tasks: `command` inputs, the background `watch` option and custom multi-pattern `problemMatcher`
 - Git side-by-side three-way merge editor, inline diff peek/overview ruler/minimap and click-to-open-commit from blame
@@ -113,7 +114,7 @@ egui/eframe workbench (no Electron, Chromium or Node)
   ├─ rc-terminal    portable-pty/ConPTY + stateful VT emulator
   ├─ rc-dap         DAP framing/multiplexing, launch.json and debug session state machine
   ├─ rc-ui / rc-ui-egui  view models, theme, workbench and interaction
-  ├─ rc-ext         extension manifest, permissions and command registry skeleton
+  ├─ rc-ext         extension manifests, permissions, wasmi sandbox, gated file reads and logs
   └─ rc-app / rc-bench  CLI and microbenchmarks
 ```
 
@@ -126,6 +127,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/gui,rc-ui-egui/gui -- -D warnings
 cargo test --workspace --offline
 cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
+cargo test -p rc-ext --features wasm --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
 # With debugpy installed (adjust paths for your machine):
 cargo run -p rc-dap --example debugpy_smoke --offline -- python <debugpy-site-packages>
@@ -146,6 +148,7 @@ cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke --offli
 - [Feature Matrix (EN)](./docs/en/feature-matrix.md) / [功能对标矩阵](./docs/VSCode功能对标矩阵.md)
 - [Roadmap (EN)](./docs/en/roadmap.md) / [执行计划](./docs/执行计划.md)
 - [Architecture (EN)](./docs/en/architecture.md)
+- [WASM Extension Development Guide (EN)](./docs/en/extension-development.md) / [中文指南](./docs/扩展开发.md)
 - [Benchmark Report (EN)](./docs/en/benchmark-report.md)
 
 ## Contributing

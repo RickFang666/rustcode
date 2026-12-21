@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = []
 # 需要在 MSVC 工具链上构建（Windows），见 docs/技术方案.md
-gui = ["dep:rc-ui-egui", "rc-ui-egui/gui"]
+gui = ["dep:rc-ui-egui", "rc-ui-egui/gui", "rc-ext/wasm"]
 
 [dependencies]
 rc-bench = { workspace = true }

@@ -4448,7 +4448,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         return;
     }
     let mode = app.palette_mode;
-    let mut command_action: Option<&'static str> = None;
+    let mut command_action: Option<String> = None;
     let mut file_action: Option<PathBuf> = None;
     let mut symbol_action: Option<usize> = None;
     let mut task_action: Option<usize> = None;
@@ -4494,7 +4494,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                     match mode {
                         PaletteMode::Commands => {
-                            let commands = filtered_commands(&app.palette_query);
+                            let commands = app.command_palette_entries();
                             let current =
                                 app.palette_selected.min(commands.len().saturating_sub(1));
                             egui::ScrollArea::vertical()
@@ -4522,14 +4522,14 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                         ui.painter().text(
                                             egui::pos2(rect.left() + 40.0, rect.center().y),
                                             Align2::LEFT_CENTER,
-                                            *title,
+                                            title.as_str(),
                                             FontId::proportional(13.0),
                                             fg_bright(),
                                         );
                                         ui.painter().text(
                                             egui::pos2(rect.right() - 10.0, rect.center().y),
                                             Align2::RIGHT_CENTER,
-                                            *id,
+                                            id.as_str(),
                                             FontId::proportional(11.0),
                                             fg_muted(),
                                         );
@@ -4541,7 +4541,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                             fg_muted(),
                                         );
                                         if response.clicked() {
-                                            command_action = Some(id);
+                                            command_action = Some(id.clone());
                                         }
                                     }
                                 });
@@ -5239,7 +5239,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         });
     if let Some(id) = command_action {
         app.palette_open = false;
-        app.execute_command(id, ctx);
+        app.execute_command(&id, ctx);
     } else if let Some(index) = symbol_action {
         let offset = app.palette_symbols[index].selection_range.start;
         let name = app.palette_symbols[index].name.clone();

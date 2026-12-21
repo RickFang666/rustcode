@@ -34,7 +34,7 @@
 | 终端 | PTY、VT、颜色、多实例 | 🟡 | ConPTY/portable-pty、VT 屏幕/回滚、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符、流式 UTF-8、多实例标签（新建/切换/关闭/退出状态）、聚焦后直接键盘输入/粘贴/方向键/Ctrl+C、拖动选区与 `Ctrl+Shift+C` 复制、`Ctrl+F`/`F3` 终端内查找与匹配高亮/滚动定位、Ctrl+悬停 URL/文件链接下划线与 Ctrl+Click 打开（文件 `:行:列` 跳转编辑器、URL 调系统处理器）；OSC 8 显式超链接（BEL/ST、`id` 与 URI 去重、有界 1024 项、宽字符/回滚/备用屏保留）、链接元数据优先于可见文本、HTTP(S) 与 `file://`（百分号解码）目标；跨行合并下划线和更多协议待补 |
 | 任务/输出/问题 | tasks.json、构建任务、输出、问题列表 | ✅ 首版 | Process/Shell、VSCode 变量、`${env:...}`、`inputs`（`promptString` 密码遮蔽与回显脱敏、`pickString` 字符串/label-value 选项、`${input:ID}` 解析到 command/args/cwd/env、按计划引用顺序提示与取消）、`dependsOn` 并行/串行阶段与共享依赖去重、循环/缺失/失败中止、无 command 的复合任务、`isBackground` 后台任务（`problemMatcher.background` 的 `beginsPattern`/`endsPattern`/`activeOnStart` 就绪门控，无 matcher 时启动即放行；不阻塞新任务，计划终止仅终止归属任务）、默认生成任务 Ctrl+Shift+B、任务选择、终止进程树与整条任务链、`problemMatcher`（`$rustc`/`$gcc`/`$tsc`/`$msCompile` 与自定义单行正则）实时汇入 Problems 与状态栏；`command` 输入、background `watch` 选项、自定义多 pattern `problemMatcher` 待补 |
 | 调试 | DAP、断点、调用栈、变量 | 🟡 | `rc-dap` 后台分帧/请求多路复用/超时与陈旧响应丢弃；JSONC `launch.json`、变量展开、适配器显式映射与发现；断点/执行行、调用栈、作用域/变量、Watch、调试控制台 REPL、继续/暂停/单步、反向 `runInTerminal`、调试控制台面板与浮动工具条；真实 `debugpy` 断点→变量→Watch→REPL→单步→退出冒烟通过；条件/命中次数/日志断点编辑与重启已实现；适配器声明的异常断点过滤器进入侧栏“异常断点”区并实时发送 `setExceptionBreakpoints`，重启保留选择；`stopped(reason=exception)` 请求 `exceptionInfo`，侧栏显示异常类型/消息横幅，状态栏切换“异常暂停”；真实 debugpy 验证 `uncaught` 过滤器、`ZeroDivisionError` 停驻、继续与退出；声明 `supportsInlineValues`，选中栈帧时请求 `inlineValues`，在对应编辑器行以徽标显示 `variableName/expression = value` 并带类型/表达式 tooltip，运行/切换帧时清理或重取（fake adapter 覆盖，真实适配器待验证）。异常过滤条件、compound/多目标、真实适配器内联值、LLDB/GDB/CodeLLDB 真实验收待补 |
-| 扩展 | WASM 沙箱、贡献点、API | 🟡 | 清单/权限/命令注册表骨架；wasmtime 宿主与 VSCode API 子集待补 |
+| 扩展 | WASM 沙箱、贡献点、API | 🟡 | `package.json` 子集（`displayName`、`activationEvents`、带 `title`/`category` 的 `commands`、`engines.rustcode`、`permissions`）；扫描工作区 `.rustcode/extensions`、用户扩展目录与 `RUSTCODE_EXTENSIONS`；wasmi 沙箱首次执行惰性编译并缓存模块，每次调用独立 Store/实例；20M 指令燃料、16 MiB 内存、4 MiB 模块、4,096 次主机调用与 4 MiB 读取预算；`rustcode.log` 日志捕获并在 Output 面板显示结果/错误；`fs.read` 权限校验、工作区规范化根目录、拒绝绝对路径/`..`/符号链接逃逸、单文件 1 MiB 上限；命令面板按标题/分类搜索执行，状态栏反馈；真实 `.wasm`/WAT、越界/非法响应、无限循环、权限与路径穿越测试通过；独立扩展宿主进程、持久状态、激活门控、`fs.write`/`process.spawn`/`net` 导入、Rust SDK 与 VSCode API 子集待补 |
 | 工作区 | 多根、最近工作区、缓存 | ⬜ | 阶段 D |
 | 远程开发 | SSH / WSL / Container | ⬜ | 阶段 D |
 | 发布 | 安装包、自动更新、跨平台打包 | ⬜ | 阶段 E |
@@ -53,7 +53,8 @@
 - `rc-terminal` 含 14 项测试，新增 OSC 8 BEL/ST、`id`/URI 复用、宽字符、滚动缓冲与超长序列保护验证。
 - `rc-core` 含 46 项测试，其中冲突模块覆盖两路/diff3、CRLF、Unicode、嵌套/未闭合标记恢复与批量单事务撤销。
 - `rc-workspace` 含 28 项测试、`rc-tasks` 含 12 项测试，覆盖 promptString/pickString、`${input:ID}`、复合任务、`isBackground` 与 begins/ends 就绪匹配。
-- `rc-ui-egui` 含 89 项单元/无窗口渲染测试，覆盖运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条与并排比较窗口无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新、Git Quick Diff 真实仓库 gutter 形状/刷新/暂存、OSC 8 显式链接元数据优先/文件 URI/不支持协议过滤、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、任务 inputs 真实进程/无窗口提示/取消/密码脱敏、复合/后台任务真实进程编排、不阻塞行为与 begins/ends 就绪门控、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
+- `rc-ext` 启用 `wasm` feature 后含 17 项测试，覆盖 camelCase 清单字段、扩展目录扫描与坏清单隔离、真实示例与临时 `.wasm` 加载、惰性编译缓存、参数/返回值 JSON、`rustcode.log`、`fs.read` 权限/路径穿越/缓冲区/大小限制、无限循环燃料终止、内存上限与非法响应；`rc-ui-egui` 无窗口测试验证扩展命令进入命令面板并在执行后写入 Output。
+- `rc-ui-egui` 含 90 项单元/无窗口渲染测试，覆盖运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条与并排比较窗口无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新、Git Quick Diff 真实仓库 gutter 形状/刷新/暂存、OSC 8 显式链接元数据优先/文件 URI/不支持协议过滤、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、任务 inputs 真实进程/无窗口提示/取消/密码脱敏、复合/后台任务真实进程编排、不阻塞行为与 begins/ends 就绪门控、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
 
 ## 性能原则与证据状态
 
@@ -66,5 +67,5 @@
 
 1. 调试高级能力（异常过滤条件、compound、多会话、更多真实适配器 inlineValues）与 LLDB/GDB/CodeLLDB 真实验收。
 2. 大文件与增量解析/视口高亮、输入 P99、滚动帧时间、AccessKit 无障碍与长会话 RSS 基准。
-3. WASM 扩展宿主、VSCode API 兼容子集、Git 并排三方合并编辑器。
+3. 扩展宿主进阶（独立进程、激活事件、持久状态、`fs.write`/`process.spawn`/`net` 与 VSCode API 子集）、Git 并排三方合并编辑器。
 4. 分屏/标签拖拽/工作区多根、Remote 开发、安装包与自动更新。
