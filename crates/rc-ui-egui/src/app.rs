@@ -86,6 +86,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.debug.start", "运行/继续调试 (F5)"),
     ("workbench.action.debug.pause", "暂停调试 (F6)"),
     ("workbench.action.debug.stop", "停止调试 (Shift+F5)"),
+    ("workbench.action.debug.restart", "重启调试 (Ctrl+Shift+F5)"),
+    ("workbench.action.debug.editBreakpoint", "编辑断点条件…"),
     ("workbench.action.debug.stepOver", "单步跳过 (F10)"),
     ("workbench.action.debug.stepInto", "单步进入 (F11)"),
     ("workbench.action.debug.stepOut", "单步跳出 (Shift+F11)"),
@@ -1134,6 +1136,30 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn restart_debug(&mut self) {
+        let active_file = self.document.path.clone();
+        match self.debug.restart(Some(&active_file)) {
+            Ok(name) => {
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::Debug;
+                self.bottom_panel = Some(BottomPanelTab::DebugConsole);
+                self.terminal_keyboard_active = false;
+                self.status = format!("正在重启调试: {name}");
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    pub(super) fn edit_debug_breakpoint_at_cursor(&mut self) {
+        let path = self.document.path.clone();
+        let line = self.document.cursor.line + 1;
+        if self.debug.open_breakpoint_editor(&path, line) {
+            self.overlay_was_open = true;
+            self.status = format!("编辑断点 {}:{line}", path.display());
+        } else {
+            self.status = self.debug.status.clone();
+        }
+    }
     fn pause_debug(&mut self) {
         if self.debug.pause() {
             self.status = self.debug.status.clone();
@@ -2845,6 +2871,8 @@ impl EditorApp {
             }
             "workbench.action.debug.pause" => self.pause_debug(),
             "workbench.action.debug.stop" => self.stop_debug(),
+            "workbench.action.debug.restart" => self.restart_debug(),
+            "workbench.action.debug.editBreakpoint" => self.edit_debug_breakpoint_at_cursor(),
             "workbench.action.debug.stepOver" => self.step_over_debug(),
             "workbench.action.debug.stepInto" => self.step_into_debug(),
             "workbench.action.debug.stepOut" => self.step_out_debug(),
@@ -4219,6 +4247,16 @@ mod tests {
                 .as_deref(),
             Some("workbench.action.debug.stepInto")
         );
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app.keybinding_command(egui::Key::F5, &ctrl_shift)
+                .as_deref(),
+            Some("workbench.action.debug.restart")
+        );
         let shift = egui::Modifiers {
             shift: true,
             ..Default::default()
@@ -4272,6 +4310,20 @@ mod tests {
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
         assert!(app.debug.has_breakpoint(&canonical_path, 2));
+
+        assert!(app.debug.open_breakpoint_editor(&canonical_path, 2));
+        app.debug.breakpoint_editor.as_mut().unwrap().condition = "answer == 42".into();
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        assert!(app.debug.save_breakpoint_editor());
+        assert_eq!(
+            app.debug
+                .breakpoint(&canonical_path, 2)
+                .and_then(|breakpoint| breakpoint.condition.as_deref()),
+            Some("answer == 42")
+        );
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
 
         let (lock, cvar) = &*gate;
         *lock.lock().unwrap() = true;

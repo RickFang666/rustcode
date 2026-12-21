@@ -193,7 +193,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.rename_prompt.is_some()
         || app.close_tab_prompt.is_some()
         || app.external_change_prompt.is_some()
-        || app.git_stash_prompt.is_some();
+        || app.git_stash_prompt.is_some()
+        || app.debug.breakpoint_editor.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -211,6 +212,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.close_tab_prompt.is_none()
         && app.external_change_prompt.is_none()
         && app.git_stash_prompt.is_none()
+        && app.debug.breakpoint_editor.is_none()
     {
         app.handle_input(&ctx);
     }
@@ -264,6 +266,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_close_tab_prompt(app, &ctx);
     render_external_change_prompt(app, &ctx);
     render_git_stash_prompt(app, &ctx);
+    render_breakpoint_editor(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -879,6 +882,7 @@ enum DebugUiAction {
     StartContinue,
     Pause,
     Stop,
+    Restart,
     StepOver,
     StepInto,
     StepOut,
@@ -890,6 +894,7 @@ enum DebugUiAction {
     AddWatch,
     RemoveWatch(usize),
     ToggleBreakpoint(PathBuf, u32),
+    EditBreakpoint(PathBuf, u32),
     OpenLocation(PathBuf, u32, u32),
 }
 
@@ -938,6 +943,7 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
             DebugUiAction::StartContinue => app.continue_or_start_debug(),
             DebugUiAction::Pause => app.pause_debug(),
             DebugUiAction::Stop => app.stop_debug(),
+            DebugUiAction::Restart => app.restart_debug(),
             DebugUiAction::StepOver => app.step_over_debug(),
             DebugUiAction::StepInto => app.step_into_debug(),
             DebugUiAction::StepOut => app.step_out_debug(),
@@ -965,6 +971,9 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
             }
             DebugUiAction::ToggleBreakpoint(path, line) => {
                 app.toggle_debug_breakpoint(path, line);
+            }
+            DebugUiAction::EditBreakpoint(path, line) => {
+                app.debug.open_breakpoint_editor(&path, line);
             }
             DebugUiAction::OpenLocation(path, line, column) => {
                 app.open_debug_location(&DebugStopLocation { path, line, column });
@@ -1083,6 +1092,11 @@ fn render_debug_controls(
                 if small_icon_button(ui, "debug-pause", "暂停 (F6)").clicked() && debug.is_running()
                 {
                     actions.push(DebugUiAction::Pause);
+                }
+                if small_icon_button(ui, "debug-restart", "重启 (Ctrl+Shift+F5)").clicked()
+                    && debug.is_active()
+                {
+                    actions.push(DebugUiAction::Restart);
                 }
                 if small_icon_button(ui, "debug-stop", "停止 (Shift+F5)").clicked()
                     && debug.is_active()
@@ -1690,35 +1704,57 @@ fn render_debug_breakpoints_section(
             FontId::proportional(12.0),
             fg_primary(),
         );
-        if let Some(condition) = &breakpoint.condition {
+        let detail = if let Some(log_message) = &breakpoint.log_message {
+            Some(format!("日志: {log_message}"))
+        } else if let Some(condition) = &breakpoint.condition {
+            Some(format!("条件: {condition}"))
+        } else {
+            breakpoint
+                .hit_condition
+                .as_ref()
+                .map(|hit| format!("命中: {hit}"))
+        };
+        if let Some(detail) = detail {
             ui.painter().with_clip_rect(rect).text(
-                egui::pos2(rect.left() + 112.0, rect.center().y),
+                egui::pos2(rect.left() + 108.0, rect.center().y),
                 Align2::LEFT_CENTER,
-                clip_ui_text(&format!("条件: {condition}"), 28),
+                clip_ui_text(&detail, 22),
                 FontId::monospace(10.5),
                 fg_muted(),
             );
         }
+        let icon_color = if response.hovered() {
+            fg_primary()
+        } else {
+            fg_muted()
+        };
+        ui.painter().text(
+            egui::pos2(rect.right() - 36.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon_glyph("edit"),
+            icon_font(11.0),
+            icon_color,
+        );
         ui.painter().text(
             egui::pos2(rect.right() - 13.0, rect.center().y),
             Align2::CENTER_CENTER,
             icon_glyph("close"),
             icon_font(11.0),
-            if response.hovered() {
-                fg_primary()
-            } else {
-                fg_muted()
-            },
+            icon_color,
         );
-        let remove_hit = response.clicked()
-            && response
-                .interact_pointer_pos()
-                .is_some_and(|pos| pos.x >= rect.right() - 24.0);
+        let pointer = response.interact_pointer_pos();
+        let remove_hit =
+            response.clicked() && pointer.is_some_and(|pos| pos.x >= rect.right() - 24.0);
+        let edit_hit = response.clicked()
+            && !remove_hit
+            && pointer.is_some_and(|pos| pos.x >= rect.right() - 49.0);
         if remove_hit {
             actions.push(DebugUiAction::ToggleBreakpoint(
                 path.clone(),
                 breakpoint.line,
             ));
+        } else if edit_hit {
+            actions.push(DebugUiAction::EditBreakpoint(path.clone(), breakpoint.line));
         } else if response
             .on_hover_text(relative_display(&path, &workspace_root))
             .clicked()
@@ -1840,6 +1876,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
         Some(DebugUiAction::StartContinue) => app.continue_or_start_debug(),
         Some(DebugUiAction::Pause) => app.pause_debug(),
         Some(DebugUiAction::Stop) => app.stop_debug(),
+        Some(DebugUiAction::Restart) => app.restart_debug(),
         Some(DebugUiAction::StepOver) => app.step_over_debug(),
         Some(DebugUiAction::StepInto) => app.step_into_debug(),
         Some(DebugUiAction::StepOut) => app.step_out_debug(),
@@ -4915,6 +4952,112 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
     }
 }
 
+fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(editor) = app.debug.breakpoint_editor.as_mut() else {
+        return;
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Window::new("编辑断点")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(500.0);
+            let display = editor
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| editor.path.display().to_string());
+            ui.label(
+                RichText::new(format!("{display}:{}", editor.line))
+                    .size(13.5)
+                    .color(fg_bright()),
+            );
+            ui.label(
+                RichText::new("条件断点仅在表达式为真时暂停；命中次数可填数字或表达式（取决于适配器）；日志消息非空时作为 Logpoint，不暂停并输出消息。")
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("条件表达式（condition）").size(11.5).color(fg_primary()));
+            let condition = ui.add(
+                TextEdit::singleline(&mut editor.condition)
+                    .id(egui::Id::new("vscode-breakpoint-condition"))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5))
+                    .background_color(bg_input())
+                    .text_color(fg_primary())
+                    .font(FontId::monospace(12.0))
+                    .hint_text("例如：a > 1 或 x == 42"),
+            );
+            if editor.focus {
+                condition.request_focus();
+                editor.focus = false;
+            }
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("命中次数（hitCondition）").size(11.5).color(fg_primary()));
+            ui.add(
+                TextEdit::singleline(&mut editor.hit_condition)
+                    .id(egui::Id::new("vscode-breakpoint-hit-condition"))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5))
+                    .background_color(bg_input())
+                    .text_color(fg_primary())
+                    .font(FontId::monospace(12.0))
+                    .hint_text("例如：5 或 >= 3"),
+            );
+            ui.add_space(6.0);
+
+            ui.label(RichText::new("日志消息（logMessage）").size(11.5).color(fg_primary()));
+            ui.add(
+                TextEdit::singleline(&mut editor.log_message)
+                    .id(egui::Id::new("vscode-breakpoint-log-message"))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5))
+                    .background_color(bg_input())
+                    .text_color(fg_primary())
+                    .font(FontId::monospace(12.0))
+                    .hint_text("例如：a = {a}, b = {b}"),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("保存并应用").color(fg_bright()))
+                            .fill(accent()),
+                    )
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Enter 保存 · Esc 取消")
+                        .size(10.5)
+                        .color(fg_muted()),
+                );
+            });
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+        });
+    if cancel {
+        app.debug.cancel_breakpoint_editor();
+        app.status = "已取消编辑断点".into();
+    } else if submit && app.debug.save_breakpoint_editor() {
+        app.status = app.debug.status.clone();
+    }
+}
 fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(prompt) = app.git_stash_prompt.as_mut() else {
         return;

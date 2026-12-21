@@ -33,7 +33,7 @@
 | Git | 状态、diff、暂存、提交、分支与远端同步 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口、ahead/behind、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏（可选含未跟踪文件）/应用/弹出/删除与管理面板、拉取/储藏前未保存保护；三方冲突解决、blame、行内 diff 待补 |
 | 终端 | PTY、VT、颜色、多实例 | 🟡 | ConPTY/portable-pty、VT 屏幕/回滚、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符、流式 UTF-8、多实例标签（新建/切换/关闭/退出状态）、聚焦后直接键盘输入/粘贴/方向键/Ctrl+C；选区复制、链接识别、终端内搜索待补 |
 | 任务/输出/问题 | tasks.json、构建任务、输出、问题列表 | ✅ 首版 | Process/Shell、VSCode 变量、`${env:...}`、默认生成任务 Ctrl+Shift+B、任务选择、终止进程树、输出通道与 Problems 跳转；problemMatcher 诊断解析、dependsOn/compound 待补 |
-| 调试 | DAP、断点、调用栈、变量 | 🟡 | `rc-dap` 后台分帧/请求多路复用/超时与陈旧响应丢弃；JSONC `launch.json`、变量展开、适配器显式映射与发现；断点/执行行、调用栈、作用域/变量、Watch、调试控制台 REPL、继续/暂停/单步、反向 `runInTerminal`、调试控制台面板与浮动工具条；真实 `debugpy` 断点→变量→Watch→REPL→单步→退出冒烟通过；条件断点 UI、异常过滤器、内联值、compound/多目标、restart、LLDB/GDB/CodeLLDB 真实验收待补 |
+| 调试 | DAP、断点、调用栈、变量 | 🟡 | `rc-dap` 后台分帧/请求多路复用/超时与陈旧响应丢弃；JSONC `launch.json`、变量展开、适配器显式映射与发现；断点/执行行、调用栈、作用域/变量、Watch、调试控制台 REPL、继续/暂停/单步、反向 `runInTerminal`、调试控制台面板与浮动工具条；真实 `debugpy` 断点→变量→Watch→REPL→单步→退出冒烟通过；条件/命中次数/日志断点编辑与重启已实现，异常过滤器、内联值、compound/多目标、LLDB/GDB/CodeLLDB 真实验收待补 |
 | 扩展 | WASM 沙箱、贡献点、API | 🟡 | 清单/权限/命令注册表骨架；wasmtime 宿主与 VSCode API 子集待补 |
 | 工作区 | 多根、最近工作区、缓存 | ⬜ | 阶段 D |
 | 远程开发 | SSH / WSL / Container | ⬜ | 阶段 D |
@@ -48,8 +48,8 @@
 - `rust_analyzer_smoke`：真实 rust-analyzer 初始化与 hover 通过。
 - `advanced_lsp_smoke`：真实 rust-analyzer 返回引用、跨文件重命名编辑与格式化编辑。
 - `lsp_restart_smoke`：强制终止真实 rust-analyzer 进程后，服务按退避策略重启、重新同步文档并恢复 hover。
-- `rc-dap` 内存双工测试覆盖 DAP 分帧、Unicode、后台多路复用、超时、反向请求和完整调试会话状态机；`debugpy_smoke` 与 `debugpy_workbench_smoke` 使用真实 `debugpy` 验证断点、变量、Watch、REPL、单步与退出。
-- `rc-ui-egui` 含 65 项单元/无窗口渲染测试，新增运行与调试侧栏、断点边栏、浮动工具条、调试控制台、快捷键与真实 PTY 调试终端启动测试。
+- `rc-dap` 内存双工测试覆盖 DAP 分帧、Unicode、后台多路复用、超时、反向请求和完整调试会话状态机；`debugpy_smoke` 与 `debugpy_workbench_smoke` 使用真实 `debugpy` 验证条件断点、变量、Watch、REPL、单步、重启后再次命中断点与退出。
+- `rc-ui-egui` 含 66 项单元/无窗口渲染测试，新增运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、快捷键与真实 PTY 调试终端启动测试。
 
 ## 性能原则与证据状态
 
@@ -60,7 +60,7 @@
 
 ## 持续推进顺序
 
-1. 调试高级能力（条件/日志断点编辑、异常过滤器、内联值、restart/compound、多会话）与 LLDB/GDB/CodeLLDB 真实验收。
+1. 调试高级能力（异常过滤器、内联值、compound、多会话）与 LLDB/GDB/CodeLLDB 真实验收。
 2. 大文件与增量解析/视口高亮、输入 P99、滚动帧时间与 RSS 正式基准。
 3. WASM 扩展宿主、VSCode API 兼容子集、Git 三方冲突与 blame。
 4. 分屏/标签拖拽/工作区多根、Remote 开发、安装包与自动更新。

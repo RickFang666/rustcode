@@ -150,6 +150,13 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                                 .as_array()
                                 .cloned()
                                 .unwrap_or_default();
+                            if let Some(first) = requested.first() {
+                                if first["line"] == json!(12) {
+                                    assert_eq!(first["condition"], json!("x > 10"));
+                                    assert_eq!(first["hitCondition"], json!("2"));
+                                    assert_eq!(first["logMessage"], json!("x = {x}"));
+                                }
+                            }
                             let breakpoints: Vec<Value> = requested
                                 .iter()
                                 .enumerate()
@@ -366,7 +373,11 @@ where
 fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown() {
     let path = PathBuf::from("D:/work/main.rs");
     let mut breakpoints = BreakpointMap::new();
-    breakpoints.insert(path.clone(), vec![Breakpoint::new(12)]);
+    let mut initial_breakpoint = Breakpoint::new(12);
+    initial_breakpoint.condition = Some("x > 10".into());
+    initial_breakpoint.hit_condition = Some("2".into());
+    initial_breakpoint.log_message = Some("x = {x}".into());
+    breakpoints.insert(path.clone(), vec![initial_breakpoint]);
     let config = LaunchConfiguration {
         name: "Debug demo".into(),
         kind: "fake".into(),

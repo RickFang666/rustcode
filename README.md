@@ -22,13 +22,13 @@
 | 任务与面板 | 兼容 `tasks.json`、变量替换、Process/Shell 任务、默认生成任务 `Ctrl+Shift+B`、终止进程树、输出通道、问题列表 |
 | 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8、多终端标签、新建/切换/关闭/退出状态、聚焦后直接键盘输入/粘贴/Ctrl+C |
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支/↑↓同步状态、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏/应用/弹出/删除与管理面板 |
-| 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、调试控制台 REPL、继续/暂停/单步、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 冒烟通过 |
+| 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、条件/命中次数/日志断点编辑、调试控制台 REPL、继续/暂停/单步/重启、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 冒烟通过 |
 | 主题 | 内置 Dark Modern，拖入 `.tmTheme` 导入 TextMate 颜色主题 |
 
 ## 还没有完成什么
 
 - 完整 VSCode 扩展 API、扩展市场与 WASM 扩展宿主
-- 调试高级能力：条件断点编辑 UI、异常过滤器、内联值、多目标/compound、restart；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
+- 调试高级能力：异常过滤器、内联值、多目标/compound、多会话与异常停驻；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
 - Git 三方合并与冲突解决、blame、行内 diff
 - 分屏编辑、标签拖拽排序、预览标签、多根工作区
 - 终端选区/复制、链接识别与终端内搜索
@@ -88,7 +88,7 @@ $env:PATH        = "D:\rust\cargo\bin;$env:PATH"
 }
 ```
 
-启动后工作台提供 VSCode 风格的运行与调试侧栏、浮动调试工具条、行号区断点、当前执行行高亮、变量/监视/调用堆栈/断点视图和“调试控制台”底部面板。`runInTerminal` 请求会在真实集成终端中启动目标进程。设置环境变量 `RUSTCODE_DAP_TRACE=1` 可输出 DAP 收发诊断日志。
+启动后工作台提供 VSCode 风格的运行与调试侧栏、浮动调试工具条、行号区断点、当前执行行高亮、变量/监视/调用堆栈/断点视图和“调试控制台”底部面板。断点视图中点击铅笔可编辑条件表达式、命中次数与日志消息（Logpoint），工具栏或 `Ctrl+Shift+F5` 可重启调试。`runInTerminal` 请求会在真实集成终端中启动目标进程。设置环境变量 `RUSTCODE_DAP_TRACE=1` 可输出 DAP 收发诊断日志。
 
 ## 常用快捷键
 
@@ -105,7 +105,7 @@ $env:PATH        = "D:\rust\cargo\bin;$env:PATH"
 | `Ctrl+Shift+B` | 运行默认生成任务 |
 | `Ctrl+Shift+M` / `Ctrl+Shift+U` / `Ctrl+\`` | 问题 / 输出 / 终端面板 |
 | `Ctrl+\`` / `Ctrl+Shift+\`` | 切换终端 / 新建终端 |
-| `F5` / `Shift+F5` / `F6` | 启动或继续 / 停止 / 暂停调试 |
+| `F5` / `Shift+F5` / `Ctrl+Shift+F5` / `F6` | 启动或继续 / 停止 / 重启 / 暂停调试 |
 | `F9` / `F10` / `F11` / `Shift+F11` | 切换断点 / 单步跳过 / 单步进入 / 单步跳出 |
 | `Ctrl+Shift+D` / `Ctrl+Shift+Y` | 运行和调试视图 / 调试控制台 |
 

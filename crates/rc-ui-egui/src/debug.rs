@@ -21,6 +21,16 @@ pub struct DebugStopLocation {
     pub column: u32,
 }
 
+/// Editable attributes for an existing source breakpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakpointEditor {
+    pub path: PathBuf,
+    pub line: u32,
+    pub condition: String,
+    pub hit_condition: String,
+    pub log_message: String,
+    pub focus: bool,
+}
 /// UI-facing state for the Run and Debug view.
 #[derive(Debug)]
 pub struct DebugManager {
@@ -40,6 +50,7 @@ pub struct DebugManager {
     pub call_stack_open: bool,
     pub breakpoints_open: bool,
     pub expanded_variables: BTreeSet<u64>,
+    pub breakpoint_editor: Option<BreakpointEditor>,
     pending_open: Option<DebugStopLocation>,
     last_opened_stop: Option<(PathBuf, u32, u64)>,
 }
@@ -63,6 +74,7 @@ impl DebugManager {
             call_stack_open: true,
             breakpoints_open: true,
             expanded_variables: BTreeSet::new(),
+            breakpoint_editor: None,
             pending_open: None,
             last_opened_stop: None,
         };
@@ -483,6 +495,82 @@ impl DebugManager {
         selected
     }
 
+    /// Open the breakpoint editor for an existing line breakpoint.
+    pub fn open_breakpoint_editor(&mut self, path: &Path, line: u32) -> bool {
+        let Some(breakpoint) = self.breakpoint(path, line).cloned() else {
+            self.status = format!("当前行没有断点：{}:{line}", path.display());
+            return false;
+        };
+        self.breakpoint_editor = Some(BreakpointEditor {
+            path: path.to_path_buf(),
+            line,
+            condition: breakpoint.condition.unwrap_or_default(),
+            hit_condition: breakpoint.hit_condition.unwrap_or_default(),
+            log_message: breakpoint.log_message.unwrap_or_default(),
+            focus: true,
+        });
+        true
+    }
+
+    pub fn cancel_breakpoint_editor(&mut self) {
+        self.breakpoint_editor = None;
+    }
+
+    /// Persist condition/hit/log attributes and resend the source breakpoint list.
+    pub fn save_breakpoint_editor(&mut self) -> bool {
+        let Some(editor) = self.breakpoint_editor.take() else {
+            return false;
+        };
+        let optional = |value: &str| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let condition = optional(&editor.condition);
+        let hit_condition = optional(&editor.hit_condition);
+        let log_message = optional(&editor.log_message);
+        let Some(entries) = self.breakpoints.get_mut(&editor.path) else {
+            return false;
+        };
+        let Some(breakpoint) = entries.iter_mut().find(|entry| entry.line == editor.line) else {
+            return false;
+        };
+        breakpoint.condition = condition;
+        breakpoint.hit_condition = hit_condition;
+        breakpoint.log_message = log_message.clone();
+        breakpoint.verified = None;
+        breakpoint.message = None;
+        breakpoint.id = None;
+        let entries = entries.clone();
+        let path = editor.path;
+        let line = editor.line;
+        if let Some(session) = self.session.as_mut() {
+            session.set_breakpoints(&path, entries.clone());
+            self.breakpoints = session.breakpoints().clone();
+        }
+        self.status = if log_message.is_some() {
+            format!("已更新日志断点：{}:{line}", path.display())
+        } else {
+            format!("已更新断点条件：{}:{line}", path.display())
+        };
+        true
+    }
+
+    /// Stop the current adapter and launch the same configuration again.
+    pub fn restart(&mut self, active_file: Option<&Path>) -> Result<String, String> {
+        if let Some(session) = self.session.as_mut() {
+            if session.is_active() {
+                session.stop();
+            }
+        }
+        // Dropping the old service sends Stop to its worker, which terminates
+        // the isolated adapter process before a fresh session starts.
+        self.session = None;
+        self.breakpoint_editor = None;
+        self.expanded_variables.clear();
+        self.pending_open = None;
+        self.last_opened_stop = None;
+        self.start(active_file)
+    }
     pub fn launch_file_path(&self) -> PathBuf {
         for relative in [".vscode/launch.json", ".rustcode/launch.json"] {
             let path = self.workspace_root.join(relative);
@@ -591,6 +679,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn breakpoint_editor_updates_condition_hit_count_and_logpoint() {
+        let root = temp_workspace("editor");
+        let path = root.join("main.py");
+        std::fs::write(&path, "x = 1\n").unwrap();
+        let mut manager = DebugManager::new(root.clone());
+        assert!(manager.toggle_breakpoint(&path, 1));
+        assert!(manager.open_breakpoint_editor(&path, 1));
+        let editor = manager.breakpoint_editor.as_mut().unwrap();
+        editor.condition = "x > 0".into();
+        editor.hit_condition = ">= 2".into();
+        editor.log_message.clear();
+        assert!(manager.save_breakpoint_editor());
+        let breakpoint = manager.breakpoint(&path, 1).unwrap();
+        assert_eq!(breakpoint.condition.as_deref(), Some("x > 0"));
+        assert_eq!(breakpoint.hit_condition.as_deref(), Some(">= 2"));
+        assert_eq!(breakpoint.log_message, None);
+        assert_eq!(breakpoint.verified, None);
+
+        assert!(manager.open_breakpoint_editor(&path, 1));
+        let editor = manager.breakpoint_editor.as_mut().unwrap();
+        editor.condition.clear();
+        editor.hit_condition.clear();
+        editor.log_message = "x = {x}".into();
+        assert!(manager.save_breakpoint_editor());
+        let breakpoint = manager.breakpoint(&path, 1).unwrap();
+        assert_eq!(breakpoint.condition, None);
+        assert_eq!(breakpoint.hit_condition, None);
+        assert_eq!(breakpoint.log_message.as_deref(), Some("x = {x}"));
+        assert!(manager.status.contains("日志断点"));
+
+        assert!(!manager.open_breakpoint_editor(&path, 99));
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn manager_reports_missing_configs_and_creates_template_without_overwriting() {
         let root = temp_workspace("template");

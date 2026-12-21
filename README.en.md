@@ -22,13 +22,13 @@
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) and direct keyboard/paste/Ctrl+C input when focused |
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager |
-| Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, debug console REPL, continue/pause/step, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy smoke passes |
+| Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, condition/hit-count/logpoint breakpoint editing, debug console REPL, continue/pause/step/restart, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy smoke passes |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
 
 ## Known gaps
 
 - Full VS Code extension API, marketplace and WASM extension host
-- Advanced debugging: conditional-breakpoint editing UI, exception filters, inline values, multi-target/compound sessions and restart; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
+- Advanced debugging: exception filters, inline values, multi-target/compound sessions, multi-session and exception-stop workflows; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
 - Git three-way merge/conflict resolution, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
 - Terminal selection/copy, link detection and in-terminal search
@@ -76,7 +76,7 @@ RustCode reads both `.vscode/launch.json` and `.rustcode/launch.json` (JSONC com
 }
 ```
 
-While debugging, the workbench provides a VS Code-style Run and Debug sidebar, floating debug toolbar, breakpoint gutter, current execution-line highlight, Variables / Watch / Call Stack / Breakpoints views, and a Debug Console bottom panel. `runInTerminal` reverse requests start the target process in a real integrated terminal. Set `RUSTCODE_DAP_TRACE=1` to print DAP send/receive diagnostics.
+While debugging, the workbench provides a VS Code-style Run and Debug sidebar, floating debug toolbar, breakpoint gutter, current execution-line highlight, Variables / Watch / Call Stack / Breakpoints views, and a Debug Console bottom panel. Clicking the pencil in the Breakpoints view edits condition, hit count and log message (Logpoint); the toolbar or `Ctrl+Shift+F5` restarts debugging. `runInTerminal` reverse requests start the target process in a real integrated terminal. Set `RUSTCODE_DAP_TRACE=1` to print DAP send/receive diagnostics.
 
 ## Shortcuts
 
@@ -93,7 +93,7 @@ While debugging, the workbench provides a VS Code-style Run and Debug sidebar, f
 | `Ctrl+Shift+B` | Run default build task |
 | `Ctrl+Shift+M` / `Ctrl+Shift+U` / `Ctrl+\`` | Problems / Output / Terminal panel |
 | `Ctrl+\`` / `Ctrl+Shift+\`` | Toggle terminal / New terminal |
-| `F5` / `Shift+F5` / `F6` | Start or continue / Stop / Pause debugging |
+| `F5` / `Shift+F5` / `Ctrl+Shift+F5` / `F6` | Start or continue / Stop / Restart / Pause debugging |
 | `F9` / `F10` / `F11` / `Shift+F11` | Toggle breakpoint / Step over / Step into / Step out |
 | `Ctrl+Shift+D` / `Ctrl+Shift+Y` | Run and Debug view / Debug Console |
 

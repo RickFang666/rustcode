@@ -6,7 +6,7 @@
 
 **Usable now:** Rust-native editor core, workspace explorer/search, multi-tab workbench, official Codicons, real rust-analyzer diagnostics/hover/completion/definition/references/formatting/rename/code actions, task runner, Problems/Output/Terminal/Debug Console panels, ConPTY + stateful VT terminal, Git status/diff/stage/commit/branch/remote sync/stash workflows, DAP debugging (`launch.json`, breakpoints, call stack, variables, Watch, REPL, stepping, with a real debugpy smoke), Outline, Go to Line and workspace symbols.
 
-**Still missing:** full VS Code extension ecosystem; advanced debugging (conditional-breakpoint editing UI, exception filters, inline values, restart/compounds, multi-session and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; Git conflict/blame workflows; non-Rust language-server discovery; crash recovery/auto-update/installers.
+**Still missing:** full VS Code extension ecosystem; advanced debugging (exception filters, inline values, compounds, multi-session/exception stops and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; Git conflict/blame workflows; non-Rust language-server discovery; crash recovery/auto-update/installers.
 
 **Performance:** only microbenchmarks exist. A same-machine comparison against VS Code/rscode is required before making any superiority claim.
 
@@ -26,10 +26,10 @@ Exit: language-server crash never affects editing/saving; tests cover timeout/ca
 
 ## Phase C — Complete developer workflow (in progress)
 
-Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/diff/stage/commit/branch checkout, background Fetch/Pull/Push/Sync with ahead/behind, stash push/apply/pop/drop management, and DAP debugging via `rc-dap` with breakpoints, call stack, variables, Watch, Debug Console REPL, stepping, `runInTerminal`, floating toolbar and a real debugpy smoke for both core and GUI controller.
+Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/diff/stage/commit/branch checkout, background Fetch/Pull/Push/Sync with ahead/behind, stash push/apply/pop/drop management, and DAP debugging via `rc-dap` with breakpoints, call stack, variables, Watch, Debug Console REPL, stepping, `runInTerminal`, floating toolbar a real debugpy smoke for both core and GUI controller, plus condition/hit-count/logpoint editing and restart with a re-hit.
 
 Next, in order:
-1. Advanced debugging: conditional/log breakpoint editing UI, exception filters, inline values, restart/compounds, multi-session and real LLDB/GDB/CodeLLDB validation.
+1. Advanced debugging: exception filters, inline values, compounds, multi-session/exception stops and real LLDB/GDB/CodeLLDB validation.
 2. Terminal selection/copy, link detection and in-terminal search.
 3. Git conflict/three-way merge, blame and inline diff.
 4. wasmtime extension host, capability grants and a VS Code API subset.

@@ -104,6 +104,15 @@ fn main() -> Result<(), String> {
         ));
     }
     assert!(manager.toggle_breakpoint(&source, 2));
+    assert!(manager.open_breakpoint_editor(&source, 2));
+    manager.breakpoint_editor.as_mut().unwrap().condition = "a == 2".into();
+    assert!(manager.save_breakpoint_editor());
+    assert_eq!(
+        manager
+            .breakpoint(&source, 2)
+            .and_then(|breakpoint| breakpoint.condition.as_deref()),
+        Some("a == 2")
+    );
     manager.start(Some(&source))?;
     manager.add_watch("a + b");
 
@@ -155,6 +164,28 @@ fn main() -> Result<(), String> {
         |manager| manager.is_stopped() && variable_value(manager, "total").as_deref() == Some("5"),
     )?;
 
+    manager.restart(Some(&source))?;
+    wait_for(
+        &mut manager,
+        Duration::from_secs(20),
+        "restarted session hits breakpoint again",
+        |manager| {
+            manager.is_stopped()
+                && variable_value(manager, "a").as_deref() == Some("2")
+                && manager
+                    .watch_result("a + b")
+                    .is_some_and(|watch| watch.value.as_deref() == Some("5"))
+        },
+    )?;
+    let restarted_stop = manager
+        .take_open_location()
+        .ok_or_else(|| "restarted session did not publish stop location".to_string())?;
+    if restarted_stop.line != 2 {
+        return Err(format!(
+            "expected restarted stop line 2, got {restarted_stop:?}"
+        ));
+    }
+
     manager.continue_or_start(Some(&source))?;
     wait_for(
         &mut manager,
@@ -172,7 +203,7 @@ fn main() -> Result<(), String> {
         return Err(format!("debug session failed: {error}"));
     }
     println!(
-        "GUI debug controller smoke ok: verified breakpoint, stop navigation, watch=5, REPL=20, step-over total=5, debuggee output=5"
+        "GUI debug controller smoke ok: verified breakpoint, stop navigation, watch=5, REPL=20, step-over total=5, restart re-hit, debuggee output=5"
     );
     drop(manager);
     let _ = std::fs::remove_dir_all(&root);

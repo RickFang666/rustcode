@@ -117,6 +117,7 @@ impl Keymap {
             ("f5", "workbench.action.debug.start", None),
             ("shift+f5", "workbench.action.debug.stop", None),
             ("f6", "workbench.action.debug.pause", None),
+            ("ctrl+shift+f5", "workbench.action.debug.restart", None),
             (
                 "f9",
                 "workbench.action.debug.toggleBreakpoint",
