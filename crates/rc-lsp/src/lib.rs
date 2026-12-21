@@ -441,7 +441,7 @@ fn client_capabilities() -> Value {
                 }
             },
             "semanticTokens": {
-                "requests": { "range": false, "full": { "delta": false } },
+                "requests": { "range": false, "full": { "delta": true } },
                 "tokenTypes": [
                     "namespace", "type", "class", "enum", "interface", "struct",
                     "typeParameter", "parameter", "variable", "property", "enumMember",
@@ -579,16 +579,13 @@ mod tests {
     }
 
     #[test]
-    fn advertises_relative_full_semantic_tokens_without_delta() {
+    fn advertises_relative_full_semantic_tokens_with_delta() {
         let capabilities = client_capabilities();
         let semantic = capabilities
             .pointer("/textDocument/semanticTokens")
             .expect("semantic tokens client capability");
         assert_eq!(semantic.pointer("/formats"), Some(&json!(["relative"])));
-        assert_eq!(
-            semantic.pointer("/requests/full/delta"),
-            Some(&json!(false))
-        );
+        assert_eq!(semantic.pointer("/requests/full/delta"), Some(&json!(true)));
         assert_eq!(
             semantic.pointer("/multilineTokenSupport"),
             Some(&json!(false))

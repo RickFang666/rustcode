@@ -388,10 +388,29 @@ fn main() {
     let initial_semantic_count =
         wait_for_semantic_tokens(&mut lsp, &main_rs, Duration::from_secs(15));
     assert!(initial_semantic_count > 0);
+    assert!(
+        lsp.semantic_tokens_delta_supported(),
+        "rust-analyzer should advertise semanticTokensProvider.full.delta after negotiation"
+    );
+    let delta_before = lsp.semantic_tokens_delta_updates();
     lsp.did_change(&main_rs, "rust", &source);
-    assert!(lsp.semantic_tokens_for(&main_rs).is_none());
+    assert!(
+        lsp.semantic_tokens_for(&main_rs).is_none(),
+        "tokens must be hidden between didChange and the refreshed result"
+    );
     let semantic_count = wait_for_semantic_tokens(&mut lsp, &main_rs, Duration::from_secs(15));
     assert!(semantic_count > 0);
+    assert!(
+        lsp.semantic_tokens_delta_updates() > delta_before,
+        "expected a semantic token delta update, fallbacks={}, status={}",
+        lsp.semantic_tokens_delta_fallbacks(),
+        lsp.status
+    );
+    assert_eq!(
+        lsp.semantic_tokens_delta_fallbacks(),
+        0,
+        "a valid rust-analyzer delta should not fall back to a full request"
+    );
     let semantic_legend = lsp
         .semantic_tokens_legend()
         .expect("semantic tokens legend");
@@ -426,13 +445,14 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} semantic tokens, documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
         signature_count,
         semantic_count,
+        lsp.semantic_tokens_delta_updates(),
         if completion_was_lazy {
             "lazy completionItem/resolve"
         } else {

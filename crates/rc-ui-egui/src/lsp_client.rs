@@ -110,6 +110,16 @@ pub struct SemanticToken {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SemanticTokensDocument {
     pub lines: BTreeMap<u32, Vec<SemanticToken>>,
+    /// Relative 5-tuples retained for LSP `full/delta` edit application.
+    pub(crate) data: Vec<u32>,
+    /// Server result id used as `previousResultId` by the next delta request.
+    pub(crate) result_id: Option<String>,
+}
+
+impl SemanticTokensDocument {
+    pub fn result_id(&self) -> Option<&str> {
+        self.result_id.as_deref()
+    }
 }
 
 /// Server's semantic token legend from `initialize`.
@@ -203,7 +213,8 @@ enum PendingKind {
     Hover,
     Completion { prefix_chars: usize },
     CompletionResolve { item_index: usize, generation: u64 },
-    SemanticTokens,
+    SemanticTokensFull,
+    SemanticTokensDelta,
     SignatureHelp,
     Definition,
     References,
@@ -219,7 +230,9 @@ impl PendingKind {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
-            PendingKind::SemanticTokens => RequestFamily::SemanticTokens,
+            PendingKind::SemanticTokensFull | PendingKind::SemanticTokensDelta => {
+                RequestFamily::SemanticTokens
+            }
             PendingKind::SignatureHelp => RequestFamily::SignatureHelp,
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
@@ -265,6 +278,10 @@ pub struct LspManager {
     completion_generation: u64,
     semantic_tokens_legend: Option<SemanticTokensLegend>,
     semantic_tokens: HashMap<PathBuf, SemanticTokensDocument>,
+    semantic_tokens_stale: HashSet<PathBuf>,
+    semantic_tokens_delta_provider: bool,
+    semantic_tokens_delta_updates: u64,
+    semantic_tokens_delta_fallbacks: u64,
     signature_trigger_characters: Vec<String>,
     signature_retrigger_characters: Vec<String>,
     stale_dropped: usize,
@@ -305,6 +322,10 @@ impl LspManager {
             completion_generation: 0,
             semantic_tokens_legend: None,
             semantic_tokens: HashMap::new(),
+            semantic_tokens_stale: HashSet::new(),
+            semantic_tokens_delta_provider: false,
+            semantic_tokens_delta_updates: 0,
+            semantic_tokens_delta_fallbacks: 0,
             signature_trigger_characters: vec!["(".into(), ",".into()],
             signature_retrigger_characters: Vec::new(),
             stale_dropped: 0,
@@ -409,11 +430,31 @@ impl LspManager {
 
     fn clear_semantic_tokens(&mut self) {
         self.semantic_tokens.clear();
+        self.semantic_tokens_stale.clear();
         self.semantic_tokens_legend = None;
+        self.semantic_tokens_delta_provider = false;
     }
 
     pub fn semantic_tokens_for(&self, path: &Path) -> Option<&SemanticTokensDocument> {
+        if self.semantic_tokens_stale.contains(path) {
+            return None;
+        }
         self.semantic_tokens.get(path)
+    }
+
+    /// Whether the initialized server advertised `semanticTokensProvider.full.delta`.
+    pub fn semantic_tokens_delta_supported(&self) -> bool {
+        self.semantic_tokens_delta_provider
+    }
+
+    /// Number of semantic-token deltas applied successfully.
+    pub fn semantic_tokens_delta_updates(&self) -> u64 {
+        self.semantic_tokens_delta_updates
+    }
+
+    /// Number of delta responses that were rejected or failed and fell back to full.
+    pub fn semantic_tokens_delta_fallbacks(&self) -> u64 {
+        self.semantic_tokens_delta_fallbacks
     }
 
     pub fn semantic_tokens_legend(&self) -> Option<&SemanticTokensLegend> {
@@ -425,6 +466,9 @@ impl LspManager {
         path: &Path,
         line: u32,
     ) -> Option<(&[SemanticToken], &SemanticTokensLegend)> {
+        if self.semantic_tokens_stale.contains(path) {
+            return None;
+        }
         let legend = self.semantic_tokens_legend.as_ref()?;
         let tokens = self.semantic_tokens.get(path)?.lines.get(&line)?.as_slice();
         Some((tokens, legend))
@@ -529,6 +573,8 @@ impl LspManager {
                 }),
             );
         }
+        self.semantic_tokens.remove(path);
+        self.semantic_tokens_stale.remove(path);
         self.request_semantic_tokens(path);
     }
 
@@ -548,7 +594,7 @@ impl LspManager {
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         let version = *version;
-        self.semantic_tokens.remove(path);
+        self.semantic_tokens_stale.insert(path.to_path_buf());
         if let Some(service) = &self.service {
             service.notify(
                 "textDocument/didChange",
@@ -574,6 +620,7 @@ impl LspManager {
         self.signature_help = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
+        self.semantic_tokens_stale.insert(path.to_path_buf());
     }
 
     fn cancel_pending_for(&mut self, path: &Path) {
@@ -752,16 +799,38 @@ impl LspManager {
         sent
     }
 
-    /// Request a complete relative-encoded semantic token set for `path`.
+    /// Request semantic tokens for `path`, using `full/delta` when the server
+    /// advertised delta support and a previous result id is cached.
     pub fn request_semantic_tokens(&mut self, path: &Path) -> bool {
         if self.semantic_tokens_legend.is_none() || !self.ready || self.service.is_none() {
             return false;
         }
+        if self.semantic_tokens_delta_provider {
+            let previous_result_id = self
+                .semantic_tokens
+                .get(path)
+                .and_then(|document| document.result_id.clone());
+            if let Some(previous_result_id) = previous_result_id {
+                return self.send_request(
+                    "textDocument/semanticTokens/full/delta",
+                    json!({
+                        "textDocument": { "uri": path_to_uri(path) },
+                        "previousResultId": previous_result_id,
+                    }),
+                    path,
+                    PendingKind::SemanticTokensDelta,
+                );
+            }
+        }
+        self.send_semantic_tokens_full(path)
+    }
+
+    fn send_semantic_tokens_full(&mut self, path: &Path) -> bool {
         self.send_request(
             "textDocument/semanticTokens/full",
             json!({ "textDocument": { "uri": path_to_uri(path) } }),
             path,
-            PendingKind::SemanticTokens,
+            PendingKind::SemanticTokensFull,
         )
     }
 
@@ -946,7 +1015,10 @@ impl LspManager {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 self.semantic_tokens_legend = parse_semantic_tokens_legend(&capabilities);
+                self.semantic_tokens_delta_provider =
+                    parse_semantic_tokens_delta_provider(&capabilities);
                 self.semantic_tokens.clear();
+                self.semantic_tokens_stale.clear();
                 if let Some(provider) = capabilities.get("signatureHelpProvider") {
                     self.signature_trigger_characters = provider
                         .get("triggerCharacters")
@@ -1078,14 +1150,53 @@ impl LspManager {
                 }
                 None
             }
-            PendingKind::SemanticTokens => {
-                if let Ok(value) = result {
-                    let parsed = self
-                        .semantic_tokens_legend
+            PendingKind::SemanticTokensFull => {
+                let parsed = result.ok().and_then(|value| {
+                    self.semantic_tokens_legend
                         .as_ref()
-                        .and_then(|legend| parse_semantic_tokens(&value, legend));
-                    if let Some(document) = parsed {
-                        self.semantic_tokens.insert(path, document);
+                        .and_then(|legend| parse_semantic_tokens(&value, legend))
+                });
+                match parsed {
+                    Some(document) => {
+                        self.semantic_tokens.insert(path.clone(), document);
+                        self.semantic_tokens_stale.remove(&path);
+                    }
+                    None => {
+                        // A failed/invalid full response invalidates the cached
+                        // result id so the next request starts from scratch.
+                        self.semantic_tokens.remove(&path);
+                        self.semantic_tokens_stale.remove(&path);
+                    }
+                }
+                None
+            }
+            PendingKind::SemanticTokensDelta => {
+                let applied = match result {
+                    Ok(value) => {
+                        let legend = self.semantic_tokens_legend.as_ref();
+                        let previous = self.semantic_tokens.get(&path);
+                        match (legend, previous) {
+                            (Some(legend), Some(previous)) => {
+                                apply_semantic_tokens_delta(previous, &value, legend)
+                            }
+                            _ => None,
+                        }
+                    }
+                    Err(_) => None,
+                };
+                match applied {
+                    Some(document) => {
+                        self.semantic_tokens.insert(path.clone(), document);
+                        self.semantic_tokens_stale.remove(&path);
+                        self.semantic_tokens_delta_updates =
+                            self.semantic_tokens_delta_updates.saturating_add(1);
+                    }
+                    None => {
+                        self.semantic_tokens_delta_fallbacks =
+                            self.semantic_tokens_delta_fallbacks.saturating_add(1);
+                        // Keep tokens marked stale until the fallback full
+                        // request succeeds, so old positions are never drawn.
+                        let _ = self.send_semantic_tokens_full(&path);
                     }
                 }
                 None
@@ -1287,23 +1398,41 @@ fn parse_semantic_tokens_legend(capabilities: &Value) -> Option<SemanticTokensLe
     })
 }
 
-fn parse_semantic_tokens(
-    value: &Value,
-    legend: &SemanticTokensLegend,
-) -> Option<SemanticTokensDocument> {
-    let data = value.get("data")?.as_array()?;
-    if data.len() % 5 != 0 {
+fn parse_semantic_tokens_delta_provider(capabilities: &Value) -> bool {
+    capabilities
+        .pointer("/semanticTokensProvider/full/delta")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn parse_semantic_token_data(value: &Value) -> Option<Vec<u32>> {
+    let items = value.as_array()?;
+    if !items.len().is_multiple_of(5) {
         return None;
     }
-    let mut document = SemanticTokensDocument::default();
+    let mut data = Vec::with_capacity(items.len());
+    for item in items {
+        data.push(u32::try_from(item.as_u64()?).ok()?);
+    }
+    Some(data)
+}
+
+fn decode_semantic_tokens(
+    data: &[u32],
+    legend: &SemanticTokensLegend,
+) -> Option<BTreeMap<u32, Vec<SemanticToken>>> {
+    if !data.len().is_multiple_of(5) {
+        return None;
+    }
+    let mut lines: BTreeMap<u32, Vec<SemanticToken>> = BTreeMap::new();
     let mut line = 0u32;
     let mut start = 0u32;
     for chunk in data.as_chunks::<5>().0 {
-        let delta_line = u32::try_from(chunk[0].as_u64()?).ok()?;
-        let delta_start = u32::try_from(chunk[1].as_u64()?).ok()?;
-        let length = u32::try_from(chunk[2].as_u64()?).ok()?;
-        let token_type = u32::try_from(chunk[3].as_u64()?).ok()?;
-        let modifiers = u32::try_from(chunk[4].as_u64()?).ok()?;
+        let delta_line = chunk[0];
+        let delta_start = chunk[1];
+        let length = chunk[2];
+        let token_type = chunk[3];
+        let modifiers = chunk[4];
         line = line.checked_add(delta_line)?;
         start = if delta_line == 0 {
             start.checked_add(delta_start)?
@@ -1313,17 +1442,72 @@ fn parse_semantic_tokens(
         if length == 0 || token_type as usize >= legend.token_types.len() {
             continue;
         }
-        document.lines.entry(line).or_default().push(SemanticToken {
+        lines.entry(line).or_default().push(SemanticToken {
             start_utf16: start,
             length_utf16: length,
             token_type,
             modifiers,
         });
     }
-    for tokens in document.lines.values_mut() {
+    for tokens in lines.values_mut() {
         tokens.sort_by_key(|token| (token.start_utf16, token.length_utf16));
     }
-    Some(document)
+    Some(lines)
+}
+
+fn parse_semantic_tokens(
+    value: &Value,
+    legend: &SemanticTokensLegend,
+) -> Option<SemanticTokensDocument> {
+    let data = parse_semantic_token_data(value.get("data")?)?;
+    let lines = decode_semantic_tokens(&data, legend)?;
+    let result_id = value
+        .get("resultId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(SemanticTokensDocument {
+        lines,
+        data,
+        result_id,
+    })
+}
+
+fn apply_semantic_tokens_delta(
+    previous: &SemanticTokensDocument,
+    value: &Value,
+    legend: &SemanticTokensLegend,
+) -> Option<SemanticTokensDocument> {
+    // A few servers return a complete SemanticTokens payload from the delta
+    // method; accept that shape instead of treating it as a protocol error.
+    if value.get("data").is_some() && value.get("edits").is_none() {
+        return parse_semantic_tokens(value, legend);
+    }
+    let edits = value.get("edits")?.as_array()?;
+    let mut data = previous.data.clone();
+    for edit in edits {
+        let start = usize::try_from(edit.get("start")?.as_u64()?).ok()?;
+        let delete_count = usize::try_from(edit.get("deleteCount")?.as_u64()?).ok()?;
+        let end = start.checked_add(delete_count)?;
+        if end > data.len() {
+            return None;
+        }
+        let replacement = match edit.get("data") {
+            Some(value) => parse_semantic_token_data(value)?,
+            None => Vec::new(),
+        };
+        data.splice(start..end, replacement);
+    }
+    let lines = decode_semantic_tokens(&data, legend)?;
+    let result_id = value
+        .get("resultId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| previous.result_id.clone());
+    Some(SemanticTokensDocument {
+        lines,
+        data,
+        result_id,
+    })
 }
 
 fn parse_character_list(value: &Value) -> Option<Vec<String>> {
@@ -1931,18 +2115,20 @@ mod tests {
         let mut manager = LspManager::disabled("test");
         manager.handle_event(ServiceEvent::Initialized(Ok(json!({
             "semanticTokensProvider": {
-                "full": { "delta": false },
+                "full": { "delta": true },
                 "legend": {
                     "tokenTypes": ["struct", "function"],
                     "tokenModifiers": ["readonly"]
                 }
             }
         }))));
+        assert!(manager.semantic_tokens_delta_supported());
         let legend = manager.semantic_tokens_legend().expect("semantic legend");
         assert_eq!(legend.token_types, ["struct", "function"]);
         assert_eq!(legend.token_modifiers, ["readonly"]);
         let document = parse_semantic_tokens(
             &json!({
+                "resultId": "r1",
                 "data": [
                     0, 0, 3, 0, 0,
                     0, 5, 2, 1, 1,
@@ -1952,12 +2138,164 @@ mod tests {
             legend,
         )
         .expect("semantic tokens");
+        assert_eq!(document.result_id(), Some("r1"));
         assert_eq!(document.lines[&0].len(), 2);
         assert_eq!(document.lines[&0][0].start_utf16, 0);
         assert_eq!(document.lines[&0][1].start_utf16, 5);
         assert_eq!(document.lines[&0][1].modifiers, 1);
         assert_eq!(document.lines[&2][0].start_utf16, 4);
         assert!(parse_semantic_tokens(&json!({"data": [0, 0, 1]}), legend).is_none());
+    }
+
+    #[test]
+    fn applies_semantic_token_delta_edits_in_order_and_rejects_invalid_updates() {
+        let legend = SemanticTokensLegend {
+            token_types: vec!["struct".into(), "function".into()],
+            token_modifiers: vec!["readonly".into()],
+        };
+        let previous = parse_semantic_tokens(
+            &json!({
+                "resultId": "r1",
+                "data": [
+                    0, 0, 3, 0, 0,
+                    0, 5, 2, 1, 1,
+                    2, 4, 1, 1, 0
+                ]
+            }),
+            &legend,
+        )
+        .unwrap();
+        let updated = apply_semantic_tokens_delta(
+            &previous,
+            &json!({
+                "resultId": "r2",
+                "edits": [
+                    { "start": 5, "deleteCount": 5, "data": [0, 4, 3, 1, 1] },
+                    { "start": 15, "deleteCount": 0, "data": [0, 3, 1, 0, 0] }
+                ]
+            }),
+            &legend,
+        )
+        .unwrap();
+        assert_eq!(updated.result_id(), Some("r2"));
+        assert_eq!(updated.data.len(), 20);
+        let line0 = &updated.lines[&0];
+        assert_eq!(line0.len(), 2);
+        assert_eq!((line0[0].start_utf16, line0[0].length_utf16), (0, 3));
+        assert_eq!((line0[1].start_utf16, line0[1].length_utf16), (4, 3));
+        assert_eq!(line0[1].token_type, 1);
+        let line2 = &updated.lines[&2];
+        assert_eq!(line2.len(), 2);
+        assert_eq!((line2[0].start_utf16, line2[0].length_utf16), (4, 1));
+        assert_eq!((line2[1].start_utf16, line2[1].length_utf16), (7, 1));
+        assert_eq!(line2[1].token_type, 0);
+
+        assert!(apply_semantic_tokens_delta(
+            &previous,
+            &json!({"edits": [{"start": 17, "deleteCount": 4}]}),
+            &legend
+        )
+        .is_none());
+        assert!(apply_semantic_tokens_delta(
+            &previous,
+            &json!({"edits": [{"start": 0, "deleteCount": 0, "data": [0, 1]}]}),
+            &legend
+        )
+        .is_none());
+        assert!(apply_semantic_tokens_delta(&previous, &json!({}), &legend).is_none());
+        assert_eq!(previous.result_id(), Some("r1"));
+        assert_eq!(previous.data.len(), 15);
+
+        // Some servers answer the delta method with a complete payload.
+        let full_shaped = apply_semantic_tokens_delta(
+            &previous,
+            &json!({"resultId": "r3", "data": [0, 0, 2, 1, 0]}),
+            &legend,
+        )
+        .unwrap();
+        assert_eq!(full_shaped.result_id(), Some("r3"));
+        assert_eq!(full_shaped.lines[&0][0].token_type, 1);
+    }
+
+    #[test]
+    fn semantic_token_manager_hides_stale_overlays_applies_deltas_and_counts_fallbacks() {
+        let document = PathBuf::from("semantic-delta-manager.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "semanticTokensProvider": {
+                "full": { "delta": true },
+                "legend": {
+                    "tokenTypes": ["struct", "function"],
+                    "tokenModifiers": ["readonly"]
+                }
+            }
+        }))));
+        assert!(manager.semantic_tokens_delta_supported());
+        manager.versions.insert(document.clone(), 1);
+        manager.pending.insert(
+            1,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensFull,
+                path: document.clone(),
+                version: 1,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 1,
+            result: Ok(json!({
+                "resultId": "r1",
+                "data": [0, 0, 3, 0, 0, 0, 5, 2, 1, 1]
+            })),
+        });
+        assert_eq!(
+            manager.semantic_tokens_for(&document).unwrap().result_id(),
+            Some("r1")
+        );
+
+        manager.semantic_tokens_stale.insert(document.clone());
+        assert!(manager.semantic_tokens_for(&document).is_none());
+        manager.pending.insert(
+            2,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensDelta,
+                path: document.clone(),
+                version: 1,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 2,
+            result: Ok(json!({
+                "resultId": "r2",
+                "edits": [{"start": 5, "deleteCount": 5, "data": [0, 4, 3, 1, 1]}]
+            })),
+        });
+        assert_eq!(manager.semantic_tokens_delta_updates(), 1);
+        assert_eq!(manager.semantic_tokens_delta_fallbacks(), 0);
+        let visible = manager.semantic_tokens_for(&document).unwrap();
+        assert_eq!(visible.result_id(), Some("r2"));
+        assert_eq!(visible.lines[&0][1].start_utf16, 4);
+
+        manager.semantic_tokens_stale.insert(document.clone());
+        manager.pending.insert(
+            3,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensDelta,
+                path: document.clone(),
+                version: 1,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 3,
+            result: Ok(json!({
+                "resultId": "r3",
+                "edits": [{"start": 99, "deleteCount": 1}]
+            })),
+        });
+        assert_eq!(manager.semantic_tokens_delta_updates(), 1);
+        assert_eq!(manager.semantic_tokens_delta_fallbacks(), 1);
+        assert!(manager.semantic_tokens_for(&document).is_none());
+        assert_eq!(manager.semantic_tokens[&document].result_id(), Some("r2"));
     }
 
     #[test]
