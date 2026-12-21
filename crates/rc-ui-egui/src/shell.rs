@@ -173,7 +173,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let overlay_open = app.palette_open
         || app.find.visible
         || app.file_prompt.is_some()
-        || app.rename_prompt.is_some();
+        || app.rename_prompt.is_some()
+        || app.close_tab_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -186,7 +187,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.overlay_was_open = false;
     }
 
-    if app.file_prompt.is_none() && app.rename_prompt.is_none() {
+    if app.file_prompt.is_none() && app.rename_prompt.is_none() && app.close_tab_prompt.is_none() {
         app.handle_input(&ctx);
     }
 
@@ -235,6 +236,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_git_diff_window(app, &ctx);
     render_file_prompt(app, &ctx);
     render_rename_prompt(app, &ctx);
+    render_close_tab_prompt(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2843,6 +2845,64 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    }
+}
+
+fn render_close_tab_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(index) = app.close_tab_prompt else {
+        return;
+    };
+    let title = app.tabs.title(index).unwrap_or_else(|| "文档".into());
+    let path = app
+        .tabs
+        .path(index)
+        .map(|path| relative_display(path, &app.workspace_root))
+        .unwrap_or_default();
+    let mut decision: Option<CloseTabDecision> = None;
+    egui::Window::new("保存更改")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new(format!("是否保存对“{title}”的更改？"))
+                    .size(13.0)
+                    .color(fg_bright()),
+            );
+            ui.label(
+                RichText::new("如果不保存，你的更改将会丢失。")
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(path).size(10.5).color(fg_muted()));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("保存").color(fg_bright())).fill(accent()))
+                    .clicked()
+                {
+                    decision = Some(CloseTabDecision::Save);
+                }
+                if ui.button("不保存").clicked() {
+                    decision = Some(CloseTabDecision::Discard);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(CloseTabDecision::Cancel);
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                decision = Some(CloseTabDecision::Cancel);
+            }
+        });
+    if let Some(decision) = decision {
+        app.resolve_close_tab_prompt(decision);
+        if !matches!(decision, CloseTabDecision::Cancel) && app.close_tab_prompt.is_none() {
+            app.overlay_was_open = true;
+            ctx.memory_mut(|m| m.request_focus(editor_id()));
+        }
     }
 }
 

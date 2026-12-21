@@ -98,9 +98,21 @@ impl TabManager {
         Some(status)
     }
 
-    /// 关闭标签页。最后一个标签页不关闭，返回 false。
+    /// 关闭标签页。脏标签或最后一个标签页不关闭，返回 false。
     pub fn close(&mut self, index: usize, current: &mut DocumentState) -> bool {
-        if index >= self.slots.len() || self.slots.len() == 1 || self.is_dirty(index, current) {
+        self.close_impl(index, current, false)
+    }
+
+    /// 关闭标签页并丢弃未保存修改（由 UI 的“不保存”确认框调用）。
+    pub fn force_close(&mut self, index: usize, current: &mut DocumentState) -> bool {
+        self.close_impl(index, current, true)
+    }
+
+    fn close_impl(&mut self, index: usize, current: &mut DocumentState, allow_dirty: bool) -> bool {
+        if index >= self.slots.len()
+            || self.slots.len() == 1
+            || (!allow_dirty && self.is_dirty(index, current))
+        {
             return false;
         }
 
@@ -215,6 +227,22 @@ mod tests {
         let mut tabs = TabManager::new(a.clone());
         tabs.open(a, &mut current);
         assert_eq!(tabs.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn force_close_discards_dirty_tab() {
+        let (dir, a, b) = fixture("force-close");
+        let (mut current, _) = DocumentState::open(a.clone());
+        let mut tabs = TabManager::new(a);
+        tabs.open(b, &mut current);
+        current.buffer.replace_range(0..0, "dirty ");
+        current.dirty = true;
+        assert!(current.dirty);
+        assert!(!tabs.close(1, &mut current));
+        assert!(tabs.force_close(1, &mut current));
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(current.path, dir.join("a.txt"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

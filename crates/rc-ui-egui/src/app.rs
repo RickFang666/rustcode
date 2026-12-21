@@ -114,6 +114,14 @@ pub(super) struct FilePrompt {
 }
 
 /// F2 rename input anchored to a symbol position.
+/// User decision for closing a dirty editor tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloseTabDecision {
+    Save,
+    Discard,
+    Cancel,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct RenamePrompt {
     pub path: PathBuf,
@@ -153,6 +161,7 @@ pub struct EditorApp {
     pub(super) explorer_selected: Option<PathBuf>,
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
+    pub(super) close_tab_prompt: Option<usize>,
     pub(super) terminal: Option<PtySession>,
     pub(super) bottom_panel: Option<BottomPanelTab>,
     pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
@@ -231,6 +240,7 @@ impl EditorApp {
             explorer_selected: None,
             file_prompt: None,
             rename_prompt: None,
+            close_tab_prompt: None,
             terminal: None,
             bottom_panel: None,
             task_outputs: BTreeMap::new(),
@@ -1850,13 +1860,57 @@ impl EditorApp {
     }
 
     fn close_tab(&mut self, index: usize) {
-        if self.tabs.close(index, &mut self.document) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() <= 1 {
+            self.status = "至少保留一个标签页".into();
+            return;
+        }
+        if self.tabs.is_dirty(index, &self.document) {
+            self.close_tab_prompt = Some(index);
+            return;
+        }
+        self.close_tab_now(index, false);
+    }
+
+    fn close_tab_now(&mut self, index: usize, force: bool) {
+        let closed = if force {
+            self.tabs.force_close(index, &mut self.document)
+        } else {
+            self.tabs.close(index, &mut self.document)
+        };
+        if closed {
             self.reset_document_ui();
+            self.sync_lsp_document();
             self.status = "已关闭标签页".into();
         } else if self.tabs.is_dirty(index, &self.document) {
-            self.status = "标签页有未保存修改，请先保存".into();
+            self.status = "标签页有未保存修改".into();
         } else {
             self.status = "至少保留一个标签页".into();
+        }
+    }
+
+    pub(super) fn resolve_close_tab_prompt(&mut self, decision: CloseTabDecision) {
+        let Some(index) = self.close_tab_prompt.take() else {
+            return;
+        };
+        match decision {
+            CloseTabDecision::Cancel => {
+                self.status = "已取消关闭标签页".into();
+            }
+            CloseTabDecision::Save => {
+                if index != self.tabs.active_index() {
+                    self.activate_tab(index);
+                }
+                self.save();
+                if !self.document.dirty {
+                    self.close_tab_now(index, false);
+                }
+            }
+            CloseTabDecision::Discard => {
+                self.close_tab_now(index, true);
+            }
         }
     }
 
@@ -3237,6 +3291,41 @@ mod tests {
         assert!(app.status.contains("取消"), "status={}", app.status);
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "fn dirty() {}\n");
         assert_eq!(app.document.buffer.to_string(), "let old = 1;\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dirty_tab_close_prompts_then_saves_or_cancels() {
+        let root = std::env::temp_dir().join(format!("rc-gui-close-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+
+        let mut app = EditorApp::new(first.clone());
+        app.open_path(second.clone());
+        app.activate_tab(0);
+        app.insert_text("// dirty\n");
+        assert!(app.document.dirty);
+        app.close_tab(0);
+        assert_eq!(app.close_tab_prompt, Some(0));
+        app.resolve_close_tab_prompt(CloseTabDecision::Cancel);
+        assert_eq!(app.close_tab_prompt, None);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.document.dirty);
+
+        app.close_tab(0);
+        app.resolve_close_tab_prompt(CloseTabDecision::Save);
+        assert_eq!(app.close_tab_prompt, None);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.document.path, std::fs::canonicalize(&second).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&first).unwrap(),
+            "// dirty\nfirst\n"
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 
