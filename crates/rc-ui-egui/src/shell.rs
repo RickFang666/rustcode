@@ -1811,6 +1811,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mode = app.palette_mode;
     let mut command_action: Option<&'static str> = None;
     let mut file_action: Option<PathBuf> = None;
+    let mut symbol_action: Option<usize> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -1832,6 +1833,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                             .hint_text(match mode {
                                 PaletteMode::Commands => "输入命令名称",
                                 PaletteMode::Files => "按名称搜索文件",
+                                PaletteMode::Symbols => "按名称搜索符号（@）",
                             }),
                     );
                     response.request_focus();
@@ -1951,12 +1953,72 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     }
                                 });
                         }
+                        PaletteMode::Symbols => {
+                            let indices =
+                                filtered_symbol_indices(&app.palette_query, &app.palette_symbols);
+                            let current = app.palette_selected.min(indices.len().saturating_sub(1));
+                            egui::ScrollArea::vertical()
+                                .max_height(340.0)
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    for (row_index, &symbol_index) in indices.iter().enumerate() {
+                                        let symbol = &app.palette_symbols[symbol_index];
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 28.0),
+                                            Sense::click(),
+                                        );
+                                        if row_index == current {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                rgb(0x04395e),
+                                            );
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(3),
+                                                bg_hover(),
+                                            );
+                                        }
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 12.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            icon_glyph(symbol.kind.codicon()),
+                                            icon_font(13.0),
+                                            accent_light(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 32.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            &symbol.name,
+                                            FontId::proportional(13.0),
+                                            fg_bright(),
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.right() - 10.0, rect.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            format!(":{}", symbol.selection_range.start),
+                                            FontId::proportional(10.5),
+                                            fg_muted(),
+                                        );
+                                        if response.clicked() {
+                                            symbol_action = Some(symbol_index);
+                                        }
+                                    }
+                                });
+                        }
                     }
                 });
         });
     if let Some(id) = command_action {
         app.palette_open = false;
         app.execute_command(id, ctx);
+    } else if let Some(index) = symbol_action {
+        let offset = app.palette_symbols[index].selection_range.start;
+        let name = app.palette_symbols[index].name.clone();
+        app.palette_open = false;
+        app.select_match(offset..offset);
+        app.status = format!("已转到 {name}");
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.open_path(path);

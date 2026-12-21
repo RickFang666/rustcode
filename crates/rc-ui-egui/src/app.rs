@@ -49,6 +49,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.globalReplace", "在工作区中替换"),
     ("workbench.action.showExplorer", "显示资源管理器"),
     ("workbench.action.showSourceControl", "显示源代码管理"),
+    ("workbench.action.gotoSymbol", "转到文件中的符号"),
     (
         "workbench.action.importTheme",
         "导入 TextMate 主题（拖入 .tmTheme）",
@@ -77,6 +78,7 @@ const COMMANDS: &[(&str, &str)] = &[
 enum PaletteMode {
     Commands,
     Files,
+    Symbols,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -130,6 +132,7 @@ pub struct EditorApp {
     pub(super) terminal_focus: bool,
     pub(super) terminal_error: Option<String>,
     pub(super) commit_message: String,
+    pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
@@ -195,6 +198,7 @@ impl EditorApp {
             terminal_focus: false,
             terminal_error: None,
             commit_message: String::new(),
+            palette_symbols: Vec::new(),
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
@@ -1046,6 +1050,18 @@ impl EditorApp {
         }
     }
 
+    fn open_symbol_palette(&mut self) {
+        let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("rust");
+        let text = self.document.buffer.to_string();
+        self.palette_symbols = rc_syntax::document_symbols(&text, language)
+            .iter()
+            .flat_map(rc_syntax::DocumentSymbol::flatten)
+            .cloned()
+            .collect();
+        self.open_palette(PaletteMode::Symbols);
+        self.status = format!("{} 个符号", self.palette_symbols.len());
+    }
+
     fn open_palette(&mut self, mode: PaletteMode) {
         self.find.close();
         self.palette_mode = mode;
@@ -1265,6 +1281,7 @@ impl EditorApp {
             "workbench.action.importTheme" => {
                 self.status = "将 .tmTheme 文件拖入窗口即可应用主题".into();
             }
+            "workbench.action.gotoSymbol" => self.open_symbol_palette(),
             "workbench.action.showSourceControl" => {
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::SourceControl;
@@ -1394,6 +1411,19 @@ impl EditorApp {
                                 {
                                     self.palette_open = false;
                                     self.open_path(path);
+                                }
+                            }
+                            PaletteMode::Symbols => {
+                                let indices = filtered_symbol_indices(
+                                    &self.palette_query,
+                                    &self.palette_symbols,
+                                );
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    let offset = self.palette_symbols[index].selection_range.start;
+                                    self.palette_open = false;
+                                    self.select_match(offset..offset);
+                                    self.status =
+                                        format!("已转到 {}", self.palette_symbols[index].name);
                                 }
                             }
                         },
@@ -1886,6 +1916,16 @@ fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str)> {
                 || id.to_lowercase().contains(&query)
                 || title.to_lowercase().contains(&query)
         })
+        .collect()
+}
+
+fn filtered_symbol_indices(query: &str, symbols: &[rc_syntax::DocumentSymbol]) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, symbol)| query.is_empty() || symbol.name.to_lowercase().contains(&query))
+        .map(|(index, _)| index)
         .collect()
 }
 

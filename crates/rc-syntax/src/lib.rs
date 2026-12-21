@@ -8,12 +8,14 @@
 
 pub mod highlight;
 pub mod plain;
+pub mod symbols;
 
 #[cfg(feature = "tree-sitter")]
 pub mod tree_sitter_engine;
 
 pub use highlight::{Highlight, HighlightKind, ParsedDocument};
 pub use plain::PlainEngine;
+pub use symbols::{document_symbols, DocumentSymbol, SymbolKind};
 
 #[cfg(feature = "tree-sitter")]
 pub use tree_sitter_engine::{TreeSitterEngine, TS_RUST};
