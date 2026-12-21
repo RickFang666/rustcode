@@ -72,6 +72,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "workbench.action.importTheme",
         "导入 TextMate 主题（拖入 .tmTheme）",
     ),
+    ("git.checkoutBranch", "Git: 切换分支…"),
     ("git.refresh", "刷新 Git 状态"),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
@@ -102,6 +103,7 @@ enum PaletteMode {
     CodeActions,
     WorkspaceSymbols,
     GoToLine,
+    Branches,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -185,6 +187,7 @@ pub struct EditorApp {
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) palette_locations: Vec<LspLocation>,
     pub(super) palette_code_actions: Vec<CodeActionItem>,
+    pub(super) palette_branches: Vec<rc_git::Branch>,
     pub(super) workspace_symbols: WorkspaceSymbolsState,
     pub(super) outline_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) outline_collapsed: HashSet<usize>,
@@ -271,6 +274,7 @@ impl EditorApp {
             palette_symbols: Vec::new(),
             palette_locations: Vec::new(),
             palette_code_actions: Vec::new(),
+            palette_branches: Vec::new(),
             workspace_symbols: WorkspaceSymbolsState::default(),
             outline_symbols,
             outline_collapsed: HashSet::new(),
@@ -1402,6 +1406,80 @@ impl EditorApp {
         self.status = format!("第 {} 行，第 {} 列", line_index + 1, column_index + 1);
     }
 
+    fn open_branch_palette(&mut self) {
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        };
+        match rc_git::branches(&repo) {
+            Ok(branches) => {
+                self.palette_branches = branches;
+                self.find.close();
+                self.palette_mode = PaletteMode::Branches;
+                self.palette_open = true;
+                self.palette_query.clear();
+                self.palette_selected = 0;
+                self.palette_task_scope = None;
+                let local = self
+                    .palette_branches
+                    .iter()
+                    .filter(|branch| !branch.remote)
+                    .count();
+                self.status = format!("{local} 个本地分支");
+            }
+            Err(error) => self.status = format!("读取分支失败: {error}"),
+        }
+    }
+
+    pub(super) fn branch_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.palette_branches
+            .iter()
+            .enumerate()
+            .filter(|(_, branch)| !branch.remote)
+            .filter(|(_, branch)| query.is_empty() || branch.name.to_lowercase().contains(&query))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn activate_branch(&mut self, index: usize) {
+        let Some(branch) = self.palette_branches.get(index).cloned() else {
+            return;
+        };
+        if branch.current {
+            self.palette_open = false;
+            self.status = format!("已在分支 {}", branch.name);
+            return;
+        }
+        if self.tabs.any_dirty(&self.document) {
+            self.palette_open = false;
+            self.status = "切换分支已取消：存在未保存的标签页".into();
+            return;
+        }
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        };
+        match rc_git::checkout(&repo, &branch.name) {
+            Ok(()) => {
+                self.palette_open = false;
+                let open_paths = self.tabs.paths();
+                self.tabs.reload_paths(&open_paths, &mut self.document);
+                self.reset_document_ui();
+                self.sync_lsp_document();
+                self.explorer.refresh();
+                self.workspace_files =
+                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.git.refresh();
+                self.status = format!("已切换到分支 {}", branch.name);
+            }
+            Err(error) => {
+                self.palette_open = false;
+                self.status = format!("切换分支失败: {error}");
+            }
+        }
+    }
+
     fn open_workspace_symbol_palette(&mut self) {
         self.find.close();
         self.workspace_files =
@@ -2037,6 +2115,7 @@ impl EditorApp {
                 self.sidebar_view = SidebarView::SourceControl;
                 self.git.refresh();
             }
+            "git.checkoutBranch" => self.open_branch_palette(),
             "git.refresh" => self.git.refresh(),
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
@@ -2226,6 +2305,12 @@ impl EditorApp {
                                 }
                             }
                             PaletteMode::GoToLine => self.submit_goto_line(),
+                            PaletteMode::Branches => {
+                                let indices = self.branch_indices();
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    self.activate_branch(index);
+                                }
+                            }
                         },
                         _ => {}
                     }
@@ -3506,6 +3591,66 @@ mod tests {
         app.submit_goto_line();
         assert_eq!(app.document.cursor, Point::new(1, 2));
         assert!(!app.palette_open);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn branch_palette_switches_clean_workspace_and_blocks_dirty_tabs() {
+        let root = std::env::temp_dir().join(format!("rc-gui-branches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.name", "RustCode Test"]);
+        git(&["config", "user.email", "test@example.com"]);
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        git(&["add", "main.rs"]);
+        git(&["commit", "-m", "initial"]);
+        let initial = rc_git::status(&root).unwrap().branch.unwrap();
+        git(&["checkout", "-b", "feature"]);
+        git(&["checkout", &initial]);
+
+        let mut app = EditorApp::new(file);
+        app.open_branch_palette();
+        let feature_index = app
+            .palette_branches
+            .iter()
+            .position(|branch| branch.name == "feature")
+            .expect("feature branch in palette");
+        assert!(app.branch_indices().contains(&feature_index));
+        app.activate_branch(feature_index);
+        assert_eq!(
+            rc_git::status(&root).unwrap().branch.as_deref(),
+            Some("feature")
+        );
+        assert!(app.status.contains("feature"), "status={}", app.status);
+
+        app.insert_text("// dirty\n");
+        assert!(app.document.dirty);
+        app.open_branch_palette();
+        let initial_index = app
+            .palette_branches
+            .iter()
+            .position(|branch| branch.name == initial)
+            .expect("initial branch in palette");
+        app.activate_branch(initial_index);
+        assert!(app.status.contains("未保存"), "status={}", app.status);
+        assert_eq!(
+            rc_git::status(&root).unwrap().branch.as_deref(),
+            Some("feature")
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

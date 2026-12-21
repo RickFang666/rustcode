@@ -521,6 +521,7 @@ fn menu_item(
 }
 
 fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    let mut branch_clicked = false;
     egui::Panel::bottom("vscode-statusbar")
         .exact_size(H_STATUS)
         .frame(frame_fill(rgb(0x181818)))
@@ -552,7 +553,26 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                 );
                 status_item(ui, &format!("LSP: {}", app.lsp.status));
                 if let Some(branch) = app.git.status.branch.as_deref() {
-                    status_icon_item(ui, "source-control", branch);
+                    ui.add_space(8.0);
+                    let clicked = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!(
+                                    "{}  {}",
+                                    icon_glyph("source-control"),
+                                    branch
+                                ))
+                                .font(FontId::proportional(11.0))
+                                .color(fg_primary()),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("切换 Git 分支")
+                        .clicked();
+                    if clicked {
+                        branch_clicked = true;
+                    }
+                    ui.add_space(8.0);
                 }
                 ui.add_space(10.0);
                 let problems = collect_problems(&app.lsp.diagnostics);
@@ -651,22 +671,13 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                 });
             });
         });
+    if branch_clicked {
+        app.open_branch_palette();
+    }
 }
 
 fn status_item(ui: &mut egui::Ui, text: &str) {
     ui.add_space(8.0);
-    ui.label(RichText::new(text).size(11.0).color(fg_primary()));
-    ui.add_space(8.0);
-}
-
-fn status_icon_item(ui: &mut egui::Ui, icon: &str, text: &str) {
-    ui.add_space(8.0);
-    ui.label(
-        RichText::new(icon_glyph(icon))
-            .font(icon_font(12.0))
-            .color(fg_primary()),
-    );
-    ui.add_space(3.0);
     ui.label(RichText::new(text).size(11.0).color(fg_primary()));
     ui.add_space(8.0);
 }
@@ -2477,6 +2488,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut reference_action: Option<usize> = None;
     let mut code_action: Option<usize> = None;
     let mut workspace_symbol_action: Option<usize> = None;
+    let mut branch_action: Option<usize> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -2504,6 +2516,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::CodeActions => "选择代码动作",
                                 PaletteMode::WorkspaceSymbols => "按名称搜索工作区符号（Ctrl+T）",
                                 PaletteMode::GoToLine => "输入行号，例如 42 或 42:8",
+                                PaletteMode::Branches => "选择要切换到的 Git 分支",
                             }),
                     );
                     response.request_focus();
@@ -3029,6 +3042,77 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                             });
                             ui.add_space(8.0);
                         }
+                        PaletteMode::Branches => {
+                            let indices = app.branch_indices();
+                            let current = app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("没有匹配的本地分支")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-branches-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &branch_index) in indices.iter().enumerate()
+                                        {
+                                            let branch = &app.palette_branches[branch_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 28.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("source-control"),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                &branch.name,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            if branch.current {
+                                                ui.painter().text(
+                                                    egui::pos2(
+                                                        rect.right() - 12.0,
+                                                        rect.center().y,
+                                                    ),
+                                                    Align2::RIGHT_CENTER,
+                                                    format!("{} 当前", icon_glyph("check")),
+                                                    FontId::proportional(10.5),
+                                                    Color32::from_rgb(137, 209, 133),
+                                                );
+                                            }
+                                            if response.clicked() {
+                                                branch_action = Some(branch_index);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
                     }
                 });
         });
@@ -3060,6 +3144,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         app.trigger_code_action(action);
     } else if let Some(index) = workspace_symbol_action {
         app.activate_workspace_symbol(index);
+    } else if let Some(index) = branch_action {
+        app.activate_branch(index);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.open_path(path);

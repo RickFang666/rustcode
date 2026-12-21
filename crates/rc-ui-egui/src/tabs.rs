@@ -67,6 +67,11 @@ impl TabManager {
         }
     }
 
+    /// 返回所有已打开标签的路径（活动页与后台页）。
+    pub fn paths(&self) -> Vec<PathBuf> {
+        self.slots.iter().map(|slot| slot.path.clone()).collect()
+    }
+
     /// 切换标签页，保存当前文档状态并恢复目标文档。
     pub fn activate(&mut self, index: usize, current: &mut DocumentState) {
         if index == self.active || index >= self.slots.len() {
