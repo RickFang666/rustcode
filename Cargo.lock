@@ -2701,6 +2701,7 @@ dependencies = [
  "rc-ui",
  "rc-ui-egui",
  "rc-workspace",
+ "serde_json",
 ]
 
 [[package]]
@@ -2710,6 +2711,8 @@ dependencies = [
  "rc-core",
  "rc-search",
  "rc-syntax",
+ "rc-terminal",
+ "serde_json",
 ]
 
 [[package]]

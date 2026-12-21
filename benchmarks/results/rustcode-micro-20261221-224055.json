@@ -1,0 +1,232 @@
+﻿{
+    "schemaVersion":  1,
+    "generatedAt":  "2026-12-21T22:40:55.1106411+08:00",
+    "host":  {
+                 "name":  "DESKTOP-D1KIGFE",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "arch":  "x64",
+                 "cpu":  "Intel(R) Core(TM) i5-14600K",
+                 "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+                 "pwsh":  "5.1.26100.7920"
+             },
+    "runs":  [
+                 {
+                     "arch":  "x86_64",
+                     "os":  "windows",
+                     "profile":  "release",
+                     "results":  [
+                                     {
+                                         "iterations":  2000,
+                                         "meanUs":  11.215,
+                                         "name":  "buffer/edit+undo",
+                                         "opsPerSecond":  89158.74268341067,
+                                         "p50Us":  10.9,
+                                         "p95Us":  12.4,
+                                         "p99Us":  18.2,
+                                         "totalMs":  22.431900000000002
+                                     },
+                                     {
+                                         "iterations":  5,
+                                         "meanUs":  2148.2400000000002,
+                                         "name":  "buffer/open-50k-lines",
+                                         "opsPerSecond":  465.49733735523034,
+                                         "p50Us":  2080.3,
+                                         "p95Us":  2395.2999999999997,
+                                         "p99Us":  2395.2999999999997,
+                                         "totalMs":  10.7412
+                                     },
+                                     {
+                                         "iterations":  50,
+                                         "meanUs":  506.906,
+                                         "name":  "syntax/plain",
+                                         "opsPerSecond":  1972.7523446161615,
+                                         "p50Us":  503.90000000000003,
+                                         "p95Us":  540.4,
+                                         "p99Us":  611.5,
+                                         "totalMs":  25.3453
+                                     },
+                                     {
+                                         "iterations":  5,
+                                         "meanUs":  5111.84,
+                                         "name":  "search/rg-like",
+                                         "opsPerSecond":  195.62427619017808,
+                                         "p50Us":  5107.5,
+                                         "p95Us":  5229.400000000001,
+                                         "p99Us":  5229.400000000001,
+                                         "totalMs":  25.5592
+                                     },
+                                     {
+                                         "iterations":  10,
+                                         "meanUs":  6448.73,
+                                         "name":  "terminal/vt-5k-lines",
+                                         "opsPerSecond":  155.06929271344902,
+                                         "p50Us":  6444.1,
+                                         "p95Us":  6861.5,
+                                         "p99Us":  6861.5,
+                                         "totalMs":  64.48729999999999
+                                     }
+                                 ],
+                     "schemaVersion":  1,
+                     "syntaxEngine":  "plain",
+                     "tool":  "rustcode",
+                     "version":  "0.1.0",
+                     "workspace":  "D:\\ep-work\\rustcode"
+                 },
+                 {
+                     "arch":  "x86_64",
+                     "os":  "windows",
+                     "profile":  "release",
+                     "results":  [
+                                     {
+                                         "iterations":  2000,
+                                         "meanUs":  11.141,
+                                         "name":  "buffer/edit+undo",
+                                         "opsPerSecond":  89752.1046868549,
+                                         "p50Us":  10.9,
+                                         "p95Us":  11.5,
+                                         "p99Us":  13.7,
+                                         "totalMs":  22.2836
+                                     },
+                                     {
+                                         "iterations":  5,
+                                         "meanUs":  2123.16,
+                                         "name":  "buffer/open-50k-lines",
+                                         "opsPerSecond":  470.99606247291774,
+                                         "p50Us":  2071.2999999999997,
+                                         "p95Us":  2686.0,
+                                         "p99Us":  2686.0,
+                                         "totalMs":  10.6158
+                                     },
+                                     {
+                                         "iterations":  50,
+                                         "meanUs":  510.45799999999997,
+                                         "name":  "syntax/plain",
+                                         "opsPerSecond":  1959.0250324218641,
+                                         "p50Us":  504.8,
+                                         "p95Us":  563.1,
+                                         "p99Us":  592.1,
+                                         "totalMs":  25.5229
+                                     },
+                                     {
+                                         "iterations":  5,
+                                         "meanUs":  5261.08,
+                                         "name":  "search/rg-like",
+                                         "opsPerSecond":  190.0750416264341,
+                                         "p50Us":  5212.5,
+                                         "p95Us":  5528.1,
+                                         "p99Us":  5528.1,
+                                         "totalMs":  26.3054
+                                     },
+                                     {
+                                         "iterations":  10,
+                                         "meanUs":  6578.030000000001,
+                                         "name":  "terminal/vt-5k-lines",
+                                         "opsPerSecond":  152.02119783582623,
+                                         "p50Us":  6621.6,
+                                         "p95Us":  6830.9,
+                                         "p99Us":  6830.9,
+                                         "totalMs":  65.7803
+                                     }
+                                 ],
+                     "schemaVersion":  1,
+                     "syntaxEngine":  "plain",
+                     "tool":  "rustcode",
+                     "version":  "0.1.0",
+                     "workspace":  "D:\\ep-work\\rustcode"
+                 },
+                 {
+                     "arch":  "x86_64",
+                     "os":  "windows",
+                     "profile":  "release",
+                     "results":  [
+                                     {
+                                         "iterations":  2000,
+                                         "meanUs":  11.279,
+                                         "name":  "buffer/edit+undo",
+                                         "opsPerSecond":  88659.9491978491,
+                                         "p50Us":  10.9,
+                                         "p95Us":  12.700000000000001,
+                                         "p99Us":  17.8,
+                                         "totalMs":  22.5581
+                                     },
+                                     {
+                                         "iterations":  5,
+                                         "meanUs":  2382.66,
+                                         "name":  "buffer/open-50k-lines",
+                                         "opsPerSecond":  419.6989918830215,
+                                         "p50Us":  2335.2999999999997,
+                                         "p95Us":  2603.2,
+                                         "p99Us":  2603.2,
+                                         "totalMs":  11.9133
+                                     },
+                                     {
+                                         "iterations":  50,
+                                         "meanUs":  491.57400000000007,
+                                         "name":  "syntax/plain",
+                                         "opsPerSecond":  2034.2817154690852,
+                                         "p50Us":  492.5,
+                                         "p95Us":  553.8000000000001,
+                                         "p99Us":  659.6,
+                                         "totalMs":  24.578699999999998
+                                     },
+                                     {
+                                         "iterations":  5,
+                                         "meanUs":  5617.92,
+                                         "name":  "search/rg-like",
+                                         "opsPerSecond":  178.00182273866486,
+                                         "p50Us":  5556.6,
+                                         "p95Us":  6275.3,
+                                         "p99Us":  6275.3,
+                                         "totalMs":  28.0896
+                                     },
+                                     {
+                                         "iterations":  10,
+                                         "meanUs":  6956.84,
+                                         "name":  "terminal/vt-5k-lines",
+                                         "opsPerSecond":  143.74342373836396,
+                                         "p50Us":  6851.6,
+                                         "p95Us":  7645.3,
+                                         "p99Us":  7645.3,
+                                         "totalMs":  69.5684
+                                     }
+                                 ],
+                     "schemaVersion":  1,
+                     "syntaxEngine":  "plain",
+                     "tool":  "rustcode",
+                     "version":  "0.1.0",
+                     "workspace":  "D:\\ep-work\\rustcode"
+                 }
+             ],
+    "summary":  [
+                    {
+                        "name":  "buffer/edit+undo",
+                        "medianOfRunMeanUs":  11.215,
+                        "medianOfRunP99Us":  17.8,
+                        "medianOfRunOpsPerSec":  89158.742683410674
+                    },
+                    {
+                        "name":  "buffer/open-50k-lines",
+                        "medianOfRunMeanUs":  2148.24,
+                        "medianOfRunP99Us":  2603.2,
+                        "medianOfRunOpsPerSec":  465.49733735523034
+                    },
+                    {
+                        "name":  "syntax/plain",
+                        "medianOfRunMeanUs":  506.906,
+                        "medianOfRunP99Us":  611.5,
+                        "medianOfRunOpsPerSec":  1972.7523446161615
+                    },
+                    {
+                        "name":  "search/rg-like",
+                        "medianOfRunMeanUs":  5261.08,
+                        "medianOfRunP99Us":  5528.1,
+                        "medianOfRunOpsPerSec":  190.07504162643411
+                    },
+                    {
+                        "name":  "terminal/vt-5k-lines",
+                        "medianOfRunMeanUs":  6578.0300000000007,
+                        "medianOfRunP99Us":  6861.5,
+                        "medianOfRunOpsPerSec":  152.02119783582623
+                    }
+                ]
+}

@@ -23,3 +23,4 @@ rc-syntax = { workspace = true }
 rc-ui = { workspace = true }
 rc-ui-egui = { workspace = true, optional = true }
 rc-workspace = { workspace = true }
+serde_json = { workspace = true }

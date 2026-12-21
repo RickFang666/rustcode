@@ -13,3 +13,5 @@ tree-sitter = ["rc-syntax/tree-sitter"]
 rc-core = { workspace = true }
 rc-search = { workspace = true }
 rc-syntax = { workspace = true }
+rc-terminal = { workspace = true }
+serde_json = { workspace = true }

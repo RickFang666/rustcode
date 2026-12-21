@@ -20,7 +20,7 @@ COMMANDS:
     cat <file>              语法高亮输出到终端（带行号与光标行标记）
     check <file>            解析文件并打印统计信息
     search <pattern> [path] 在目录中递归搜索（尊重 .gitignore）
-    bench                   运行内置微基准（编辑 / 语法 / 搜索）
+    bench [--json]          运行内置微基准（编辑 / 大文件 / 语法 / 搜索 / 终端）
     info                    打印设置、快捷键与扩展目录信息
     demo                    演示编辑/撤销/注释切换/查找等核心能力
     gui <file>              用图形界面打开文件（需 --features gui）
@@ -44,6 +44,7 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--no-color" => opts.color = false,
+            "--json" => opts.json = true,
             "-i" | "--ignore-case" => opts.ignore_case = true,
             "-w" | "--word" => opts.whole_word = true,
             "--max" => {
@@ -97,7 +98,7 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
                 2
             }
         },
-        "bench" => cmd_bench(),
+        "bench" => cmd_bench(opts.json),
         "info" => cmd_info(),
         "demo" => cmd_demo(),
         "gui" => cmd_gui(positional.get(1).map(Path::new)),
@@ -114,6 +115,7 @@ struct Options {
     ignore_case: bool,
     whole_word: bool,
     max_results: Option<usize>,
+    json: bool,
 }
 
 impl Default for Options {
@@ -123,6 +125,7 @@ impl Default for Options {
             ignore_case: false,
             whole_word: false,
             max_results: None,
+            json: false,
         }
     }
 }
@@ -391,10 +394,22 @@ fn cmd_info() -> i32 {
     0
 }
 
-fn cmd_bench() -> i32 {
-    println!("RustCode micro benchmarks\n");
+fn cmd_bench(json_output: bool) -> i32 {
     let workspace = workspace_root();
-    for result in rc_bench::run_all(&workspace) {
+    let results = rc_bench::run_all(&workspace);
+    if json_output {
+        let suite = rc_bench::suite_json(&workspace, &results);
+        match serde_json::to_string_pretty(&suite) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("error: failed to serialize benchmark report: {error}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+    println!("RustCode micro benchmarks\n");
+    for result in &results {
         println!("{}", result.report());
     }
     0

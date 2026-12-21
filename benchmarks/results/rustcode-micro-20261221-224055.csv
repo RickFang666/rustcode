@@ -1,0 +1,6 @@
+﻿"name","medianOfRunMeanUs","medianOfRunP99Us","medianOfRunOpsPerSec"
+"buffer/edit+undo","11.215","17.8","89158.7426834107"
+"buffer/open-50k-lines","2148.24","2603.2","465.49733735523"
+"syntax/plain","506.906","611.5","1972.75234461616"
+"search/rg-like","5261.08","5528.1","190.075041626434"
+"terminal/vt-5k-lines","6578.03","6861.5","152.021197835826"

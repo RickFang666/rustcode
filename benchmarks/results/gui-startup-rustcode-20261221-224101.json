@@ -1,0 +1,69 @@
+﻿{
+    "schemaVersion":  1,
+    "generatedAt":  "2026-12-21T22:41:01.0674034+08:00",
+    "target":  {
+                   "name":  "rustcode",
+                   "executable":  "D:\\ep-work\\rustcode\\target\\release\\rustcode.exe",
+                   "arguments":  [
+                                     "gui",
+                                     "crates\\rc-ui-egui\\src\\app.rs"
+                                 ],
+                   "workingDirectory":  "D:\\ep-work\\rustcode",
+                   "timeoutSeconds":  20
+               },
+    "host":  {
+                 "name":  "DESKTOP-D1KIGFE",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "arch":  "x64"
+             },
+    "measurement":  "time to first non-zero MainWindowHandle; working set of the launched process only",
+    "summary":  {
+                    "successfulSamples":  5,
+                    "totalSamples":  5,
+                    "medianInteractiveMs":  360.71,
+                    "p95InteractiveMs":  382.84,
+                    "medianWorkingSetMb":  14.59
+                },
+    "samples":  [
+                    {
+                        "sample":  1,
+                        "ok":  true,
+                        "interactiveMs":  382.84,
+                        "workingSetMb":  15.7,
+                        "privateMemoryMb":  2.8,
+                        "exitCode":  -1
+                    },
+                    {
+                        "sample":  2,
+                        "ok":  true,
+                        "interactiveMs":  360.71,
+                        "workingSetMb":  14.59,
+                        "privateMemoryMb":  2.63,
+                        "exitCode":  -1
+                    },
+                    {
+                        "sample":  3,
+                        "ok":  true,
+                        "interactiveMs":  341.36,
+                        "workingSetMb":  14.1,
+                        "privateMemoryMb":  2.58,
+                        "exitCode":  -1
+                    },
+                    {
+                        "sample":  4,
+                        "ok":  true,
+                        "interactiveMs":  331.83,
+                        "workingSetMb":  11.26,
+                        "privateMemoryMb":  2.19,
+                        "exitCode":  -1
+                    },
+                    {
+                        "sample":  5,
+                        "ok":  true,
+                        "interactiveMs":  374.72,
+                        "workingSetMb":  19.07,
+                        "privateMemoryMb":  37.65,
+                        "exitCode":  -1
+                    }
+                ]
+}
