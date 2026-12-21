@@ -77,6 +77,8 @@ The workbench mirrors VS Code Dark Modern structure:
 - Overlays: find/replace, completion, hover, command palette, Quick Open, references, code actions, Go to Line, rename, file prompts and dirty-tab confirmation.
 - Bottom panel tabs for Problems, Output, Debug Console and Terminal.
 
+Split editing keeps at most two side-by-side groups. `EditorApp::{document,tabs}` always hold the focused group while `inactive_document`/`inactive_tabs` hold the other; `active_editor_group` records which physical side displays the active state, so focus swaps exchange logical roles without moving documents. Splitting duplicates the active document with a copy-on-write rope buffer, cloned history and a fresh syntax parser. Same-path duplicates receive each transaction plus the active history snapshot, keeping editing, undo/redo and save metadata coherent across groups. Active and inactive panes render independent tab strips and breadcrumbs around a draggable proportional separator; inactive panes use a read-only syntax-coloured line renderer and pointer clicks swap focus at the clicked line/column. Joining absorbs unique tabs while preserving dirty states, and Git/file-monitor guards cover both groups. Cross-group tab drag, 3+ groups, orthogonal splits and persisted layout remain planned.
+
 Official Codicons are embedded from `@vscode/codicons` with all 746 glyph mappings. Layout and command naming are checked against the pinned official VS Code checkout described in [VS Code Reference](./vscode-reference.md).
 
 ## 6. Language intelligence (LSP)
@@ -187,6 +189,7 @@ The test strategy combines:
 - Real WASM binary/WAT integration tests for manifest discovery, lazy compilation, JSON invocation, logs, permission/path enforcement, fuel exhaustion and output-panel integration.
 - Real process smokes for ConPTY shell output, incremental LSP `didChange` range reconstruction with a fake stdio server, task execution/termination, rust-analyzer hover/references/rename/formatting Git merge conflicts (including a two-parent merge commit) Git Blame (commit metadata, uncommitted lines, settings, toggles, headless decoration rendering, and background commit details/patch modal with bounded truncation) and Git Quick Diff (line mapping, real-repository gutter shapes, edits, save and staging refresh).
 - Headless egui frame rendering to exercise layout, palettes and bottom panels without a visible window.
+- Split-group state/focus/duplicate-sync/undo-redo/join tests plus a headless two-pane render test covering real pointer refocus and splitter dragging.
 - Inline Quick Diff layout/row/visible-range tests plus a real-Git headless render test for virtual removed rows, red backgrounds, hunk peek and dirty invalidation.
 - Minimap settings/sampling/cache/geometry/incremental-refresh tests plus a headless pointer press/release test that verifies real minimap navigation scrolls the editor and the toggle collapses it to the overview-ruler strip.
 

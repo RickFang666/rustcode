@@ -7,7 +7,7 @@ use crate::buffer::TextBuffer;
 use crate::transaction::Transaction;
 
 /// 撤销/重做栈。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct History {
     undo: Vec<Transaction>,
     redo: Vec<Transaction>,

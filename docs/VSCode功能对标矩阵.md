@@ -15,12 +15,12 @@
 | 领域 | VSCode 能力 | 状态 | RustCode 实现与剩余差距 |
 |---|---|---|---|
 | 窗口 | 自定义标题栏、菜单、窗口按钮 | ✅ 首版 | 无边框 egui 标题栏、菜单、拖拽、最小化/最大化/关闭 |
-| 布局 | 活动栏、主侧边栏、编辑器组、面板、状态栏 | 🟡 | 活动栏、资源管理器/搜索/SCM/运行和调试、顶部标签、底部问题/输出/终端/调试控制台已完成；分屏与可拖拽布局待补 |
+| 布局 | 活动栏、主侧边栏、编辑器组、面板、状态栏 | 🟡 | 活动栏、资源管理器/搜索/SCM/运行和调试、顶部标签、底部问题/输出/终端/调试控制台已完成；两个并排编辑器组、独立标签/焦点、可拖动比例分隔条与合并组已实现；三组以上/正交分屏、跨组拖标签、其他可拖拽面板布局与布局持久化待补 |
 | 图标 | Codicons 全量映射 | ✅ | 官方字体与 746 项 glyph 映射 |
 | 主题 | Dark Modern、TextMate 颜色主题 | 🟡 | 内置 Dark Modern 与拖入 `.tmTheme` 导入；完整 TextMate 语法规则与主题市场待补 |
 | 资源管理器 | 文件树、忽略规则、文件操作 | 🟡 | 惰性展开、嵌套 `.gitignore`、刷新、新建/重命名/安全删除、底部 Outline；多选、拖拽移动、reveal 待补 |
 | 编辑器 | 选区、多光标、撤销、查找替换、IME、编码 | 🟡 | Rope、事务撤销、多光标、Unicode 查找替换、BOM/UTF-16 保留、自动括号/缩进；GUI 启用真实 tree-sitter；每文档持久 `SyntaxSession` 与输入镜像，单条编辑以 UTF-8 字节偏移/行列构造 `SourceEdit`，通过 `Tree::edit` + 旧树 `Parser::parse` 增量重解析 Rust，再以 `changed_ranges` + 编辑行扩展范围、仅平移/删除重叠的字节高亮缓存并重扫受影响节点，`EditorView` 使用行索引按需取 token；多编辑/缓存不一致安全回退全量解析；`editor.formatOnSave` 按 `documentFormattingProvider` 能力在保存前请求 `textDocument/formatting`，返回编辑则单事务应用后落盘，无编辑/错误/服务重启直接保存原文并提示，编辑或切页取消等待；`editor.action.formatSelection` 格式化选区或当前行，`editor.action.format` 在有选区且服务器支持范围格式化时优先选区、否则整文档，范围请求按 `documentRangeFormattingProvider` 门控；VS Code Dark Modern 风格缩略图默认开启，支持 `editor.minimap.enabled`/`renderCharacters`/`maxColumn`/`size`/`showSlider`/`scale` 与 `editor.overviewRulerBorder`，有界语法着色采样缓存 + 视口滑块、单击居中并移动光标/拖动滚动、单行编辑增量刷新，`editor.action.toggleMinimap` 切换；概览标尺绘制 Quick Diff 与 LSP 诊断标记；代码折叠、列选择、词级命令、宏待补 |
-| 标签页 | 打开、切换、关闭、脏保护、预览与重排 | 🟡 | 状态保留多标签、保存/不保存/取消确认；预览标签（Explorer 单击/Quick Open 鼠标单击预览，干净预览原地替换，编辑、双击或 Quick Open Enter 固定，斜体标题与 tooltip）；标签栏拖拽重排并保持活动文档与预览状态；分屏编辑器待补 |
+| 标签页 | 打开、切换、关闭、脏保护、预览与重排 | 🟡 | 状态保留多标签、保存/不保存/取消确认；预览标签（Explorer 单击/Quick Open 鼠标单击预览，干净预览原地替换，编辑、双击或 Quick Open Enter 固定，斜体标题与 tooltip）；标签栏拖拽重排并保持活动文档与预览状态；两个并排编辑器组各自保留标签、光标、选区、滚动与撤销历史，`Ctrl+\` 拆分、`Ctrl+1`/`Ctrl+2` 或点击标签/编辑区聚焦、可拖动比例分隔条；同路径副本同步编辑/撤销重做/保存状态，合并组去重保留未保存文档；跨组拖拽标签、关闭最后标签自动收起组、三组以上与布局持久化待补 |
 | 导航 | Quick Open、命令面板、跳转 | ✅ 首版 | `Ctrl+P`、`Ctrl+Shift+P`、`Ctrl+G` 行/列、`Ctrl+Shift+P` 命令、`Ctrl+Shift+O` 文件符号、`Ctrl+T` 后台工作区符号（本地 Rust 索引与 LSP `workspace/symbol` 150ms 去抖查询合并去重）；最近文件排序和 `@`/`:` 组合语法待补 |
 | 外部修改 | 磁盘修改检测、自动重载、脏缓冲冲突处理 | ✅ 首版 | 后台仅轮询已打开文件；干净标签自动重载，脏标签提供从磁盘重新加载/用编辑器内容覆盖/保留内容，删除文件可提示并重新创建；并排比较视图与同长度同时间戳强制检测待补 |
 | 大纲 | Explorer 内 Outline | ✅ 首版 | `rc-syntax` Rust 分层符号作为即时/回退来源，LSP `textDocument/documentSymbol` 的分层 `DocumentSymbol[]`/扁平 `SymbolInformation[]` 到达后优先驱动；UTF-16 范围转换到当前缓冲字符偏移，支持折叠、点击跳转、编辑防抖刷新与 `Ctrl+Shift+O` 扁平导航 |

@@ -448,6 +448,16 @@ const COMMANDS: &[(&str, &str)] = &[
         "显示运行和调试视图 (Ctrl+Shift+D)",
     ),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
+    ("workbench.action.splitEditor", "拆分编辑器 (Ctrl+\\)"),
+    ("workbench.action.joinAllGroups", "合并所有编辑器组"),
+    (
+        "workbench.action.focusFirstEditorGroup",
+        "聚焦第一个编辑器组 (Ctrl+1)",
+    ),
+    (
+        "workbench.action.focusSecondEditorGroup",
+        "聚焦第二个编辑器组 (Ctrl+2)",
+    ),
     ("workbench.action.closeTab", "关闭标签页"),
     ("workbench.action.nextTab", "下一个标签页"),
     ("workbench.action.previousTab", "上一个标签页"),
@@ -647,6 +657,25 @@ pub(super) enum SidebarView {
     Debug,
 }
 
+/// Physical side of a split editor group. The active pane's state lives in
+/// `EditorApp::{document, tabs}` while the inactive pane's state lives in
+/// `inactive_document`/`inactive_tabs`; swapping these roles preserves each
+/// document on the side where the user is working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum EditorGroupSide {
+    Left,
+    Right,
+}
+
+impl EditorGroupSide {
+    pub(super) fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 /// 编辑器控件 id（用于焦点与 IME 归属）。
 #[allow(deprecated)] // Id::new 仍是稳定来源；egui 0.38 的替代 API 尚在变动
 fn editor_id() -> egui::Id {
@@ -662,6 +691,14 @@ fn terminal_id() -> egui::Id {
 pub struct EditorApp {
     document: DocumentState,
     tabs: TabManager,
+    pub(super) inactive_document: Option<DocumentState>,
+    pub(super) inactive_tabs: Option<TabManager>,
+    pub(super) active_editor_group: EditorGroupSide,
+    pub(super) editor_split_ratio: f32,
+    pub(super) inactive_scroll_offset: f32,
+    pub(super) pending_inactive_scroll: Option<f32>,
+    #[cfg(test)]
+    pub(super) last_editor_pane_rects: Option<(egui::Rect, egui::Rect)>,
     workspace_root: PathBuf,
     workspace_files: Vec<PathBuf>,
     explorer: FileTree,
@@ -872,6 +909,14 @@ impl EditorApp {
         Self {
             tabs: TabManager::new(document.path.clone()),
             document,
+            inactive_document: None,
+            inactive_tabs: None,
+            active_editor_group: EditorGroupSide::Left,
+            editor_split_ratio: 0.5,
+            inactive_scroll_offset: 0.0,
+            pending_inactive_scroll: None,
+            #[cfg(test)]
+            last_editor_pane_rects: None,
             workspace_root: workspace_root.clone(),
             workspace_files,
             explorer,
@@ -1145,6 +1190,7 @@ impl EditorApp {
         self.document
             .view
             .set_document(self.document.buffer.snapshot(), document);
+        self.sync_shared_documents(transaction);
         self.minimap.sync_after_edit(&self.document, transaction);
         if self.find.visible {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
@@ -1153,6 +1199,48 @@ impl EditorApp {
         self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_refresh_due = Some(Instant::now() + Duration::from_millis(120));
         self.schedule_lsp_sync();
+    }
+
+    fn sync_shared_documents(&mut self, transaction: Option<&Transaction>) {
+        let path = self.document.path.clone();
+        match transaction {
+            Some(transaction) => {
+                let history = self.document.history.clone();
+                if let Some(inactive) = self.inactive_document.as_mut() {
+                    if inactive.path == path {
+                        inactive.apply_shared_transaction(transaction);
+                        inactive.history = history.clone();
+                    }
+                }
+                self.tabs
+                    .apply_shared_transaction(&path, transaction, &history);
+                if let Some(tabs) = self.inactive_tabs.as_mut() {
+                    tabs.apply_shared_transaction(&path, transaction, &history);
+                }
+            }
+            None => {
+                let needs_duplicate = self
+                    .inactive_document
+                    .as_ref()
+                    .is_some_and(|inactive| inactive.path == path);
+                if needs_duplicate {
+                    let duplicate = self.document.duplicate_for_split();
+                    self.inactive_document = Some(duplicate);
+                }
+            }
+        }
+    }
+
+    fn sync_saved_state_to_duplicates(&mut self, path: &Path, stamp: Option<FileStamp>) {
+        self.tabs.mark_path_saved(path, stamp);
+        if let Some(inactive) = self.inactive_document.as_mut() {
+            if inactive.path == path {
+                inactive.mark_saved(stamp);
+            }
+        }
+        if let Some(tabs) = self.inactive_tabs.as_mut() {
+            tabs.mark_path_saved(path, stamp);
+        }
     }
 
     /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
@@ -3378,9 +3466,8 @@ impl EditorApp {
                 self.git_blame.refresh();
                 if action == rc_git::QuickDiffHunkAction::Revert && self.document.path == peek.path
                 {
-                    let active_reloaded = self
-                        .tabs
-                        .reload_paths(std::slice::from_ref(&peek.path), &mut self.document);
+                    let active_reloaded =
+                        self.reload_open_paths_all_groups(std::slice::from_ref(&peek.path));
                     if active_reloaded {
                         self.reset_document_ui();
                         self.refresh_view();
@@ -3746,8 +3833,8 @@ impl EditorApp {
     }
 
     fn reload_open_files_after_git_change(&mut self) {
-        let open_paths = self.tabs.paths();
-        let active_reloaded = self.tabs.reload_paths(&open_paths, &mut self.document);
+        let open_paths = self.all_open_paths();
+        let active_reloaded = self.reload_open_paths_all_groups(&open_paths);
         self.reset_document_ui();
         if active_reloaded {
             self.refresh_view();
@@ -3763,7 +3850,7 @@ impl EditorApp {
         if matches!(
             action,
             rc_git::GitRemoteAction::Pull | rc_git::GitRemoteAction::Sync
-        ) && self.tabs.any_dirty(&self.document)
+        ) && self.any_dirty_all_groups()
         {
             self.status = "Git 拉取/同步已取消：存在未保存的标签页".into();
             return;
@@ -3784,7 +3871,7 @@ impl EditorApp {
 
     pub(super) fn run_git_stash_action(&mut self, action: rc_git::GitStashAction) {
         let mutates_worktree = !matches!(action, rc_git::GitStashAction::Drop { .. });
-        if mutates_worktree && self.tabs.any_dirty(&self.document) {
+        if mutates_worktree && self.any_dirty_all_groups() {
             self.status = "Git 储藏操作已取消：存在未保存的标签页".into();
             return;
         }
@@ -3835,7 +3922,7 @@ impl EditorApp {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         }
-        if self.tabs.any_dirty(&self.document) {
+        if self.any_dirty_all_groups() {
             self.status = "储藏前请先保存所有未保存的标签页".into();
             return;
         }
@@ -3992,14 +4079,14 @@ impl EditorApp {
     }
 
     fn replace_all_workspace(&mut self) {
-        if self.tabs.any_dirty(&self.document) {
+        if self.any_dirty_all_groups() {
             self.workspace_search.error = Some("请先保存所有打开的文件，再执行工作区替换".into());
             return;
         }
         let replaced = self.workspace_search.results.len();
         match self.workspace_search.replace_all() {
             Ok(changed) => {
-                let active_reloaded = self.tabs.reload_paths(&changed, &mut self.document);
+                let active_reloaded = self.reload_open_paths_all_groups(&changed);
                 if active_reloaded {
                     self.reset_document_ui();
                     self.refresh_view();
@@ -4198,7 +4285,7 @@ impl EditorApp {
             self.status = format!("已在分支 {}", branch.name);
             return;
         }
-        if self.tabs.any_dirty(&self.document) {
+        if self.any_dirty_all_groups() {
             self.palette_open = false;
             self.status = "切换分支已取消：存在未保存的标签页".into();
             return;
@@ -4210,8 +4297,8 @@ impl EditorApp {
         match rc_git::checkout(&repo, &branch.name) {
             Ok(()) => {
                 self.palette_open = false;
-                let open_paths = self.tabs.paths();
-                self.tabs.reload_paths(&open_paths, &mut self.document);
+                let open_paths = self.all_open_paths();
+                self.reload_open_paths_all_groups(&open_paths);
                 self.reset_document_ui();
                 self.sync_file_monitor_with_open_tabs();
                 self.sync_lsp_document();
@@ -4984,7 +5071,7 @@ impl EditorApp {
             self.document.extra_selections.clear();
         }
         if !changed_paths.is_empty() {
-            self.tabs.reload_paths(&changed_paths, &mut self.document);
+            self.reload_open_paths_all_groups(&changed_paths);
             self.sync_file_monitor_with_open_tabs();
         }
         match applied_transaction.as_ref() {
@@ -5374,6 +5461,135 @@ impl EditorApp {
         self.sync_lsp_document();
     }
 
+    pub(super) fn has_split_editor(&self) -> bool {
+        self.inactive_document.is_some()
+    }
+
+    pub(super) fn split_editor(&mut self) {
+        if self.inactive_document.is_some() {
+            self.status = "编辑器已拆分（仅支持两个并排组）".into();
+            return;
+        }
+        let duplicate = self.document.duplicate_for_split();
+        let path = duplicate.path.clone();
+        self.inactive_document = Some(duplicate);
+        self.inactive_tabs = Some(TabManager::new(path));
+        self.active_editor_group = EditorGroupSide::Left;
+        self.editor_split_ratio = self.editor_split_ratio.clamp(0.25, 0.75);
+        self.inactive_scroll_offset = self.editor_scroll_offset;
+        self.pending_inactive_scroll = Some(self.editor_scroll_offset);
+        self.sync_file_monitor_with_open_tabs();
+        self.status = "已拆分编辑器（Ctrl+\\ 或命令面板可合并）".into();
+    }
+
+    pub(super) fn join_all_editor_groups(&mut self) {
+        let Some(tabs) = self.inactive_tabs.take() else {
+            self.status = "当前没有拆分编辑器".into();
+            return;
+        };
+        let Some(document) = self.inactive_document.take() else {
+            self.inactive_tabs = Some(tabs);
+            self.status = "当前没有拆分编辑器".into();
+            return;
+        };
+        self.tabs.absorb(tabs, document);
+        self.active_editor_group = EditorGroupSide::Left;
+        self.pending_editor_scroll = Some(self.editor_scroll_offset);
+        self.pending_inactive_scroll = None;
+        self.inactive_scroll_offset = 0.0;
+        self.sync_file_monitor_with_open_tabs();
+        self.status = "已合并所有编辑器组".into();
+    }
+
+    /// Focus a physical editor side without moving its document. The active
+    /// state and inactive-group storage swap logical roles, while
+    /// `active_editor_group` keeps each document on the same physical side.
+    pub(super) fn focus_editor_group(
+        &mut self,
+        side: EditorGroupSide,
+        cursor: Option<Point>,
+        scroll_offset: Option<f32>,
+    ) {
+        if self.inactive_document.is_none() || self.inactive_tabs.is_none() {
+            self.active_editor_group = EditorGroupSide::Left;
+            if let Some(point) = cursor {
+                self.set_active_cursor(point);
+            }
+            return;
+        }
+        if side != self.active_editor_group {
+            let previous_active_scroll = self.editor_scroll_offset;
+            let mut other_document = self
+                .inactive_document
+                .take()
+                .expect("checked split document");
+            let mut other_tabs = self.inactive_tabs.take().expect("checked split tabs");
+            std::mem::swap(&mut self.document, &mut other_document);
+            std::mem::swap(&mut self.tabs, &mut other_tabs);
+            self.inactive_document = Some(other_document);
+            self.inactive_tabs = Some(other_tabs);
+            self.active_editor_group = side;
+            self.reset_document_ui();
+            let desired_scroll = scroll_offset.unwrap_or(self.inactive_scroll_offset);
+            self.pending_editor_scroll = Some(desired_scroll);
+            self.pending_inactive_scroll = Some(previous_active_scroll);
+            self.inactive_scroll_offset = previous_active_scroll;
+            self.editor_scroll_offset = desired_scroll;
+            self.sync_lsp_document();
+            self.sync_file_monitor_with_open_tabs();
+        }
+        if let Some(point) = cursor {
+            self.set_active_cursor(point);
+        }
+        self.status = match self.active_editor_group {
+            EditorGroupSide::Left => "焦点：左侧编辑器组".into(),
+            EditorGroupSide::Right => "焦点：右侧编辑器组".into(),
+        };
+    }
+
+    fn set_active_cursor(&mut self, point: Point) {
+        let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
+        let line = point.line.min(last_line);
+        let column = point.column.min(
+            self.document
+                .buffer
+                .line_text(line as usize)
+                .chars()
+                .count() as u32,
+        );
+        let point = Point::new(line, column);
+        self.cancel_snippet_session();
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = false;
+        self.terminal_keyboard_active = false;
+    }
+
+    pub(super) fn any_dirty_all_groups(&self) -> bool {
+        self.tabs.any_dirty(&self.document)
+            || self
+                .inactive_tabs
+                .as_ref()
+                .zip(self.inactive_document.as_ref())
+                .is_some_and(|(tabs, document)| tabs.any_dirty(document))
+    }
+
+    pub(super) fn dirty_paths_all_groups(&self) -> Vec<PathBuf> {
+        let mut paths = self.tabs.dirty_paths(&self.document);
+        if let Some((tabs, document)) = self
+            .inactive_tabs
+            .as_ref()
+            .zip(self.inactive_document.as_ref())
+        {
+            paths.extend(tabs.dirty_paths(document));
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -5398,7 +5614,9 @@ impl EditorApp {
         };
         if closed {
             if let Some(path) = closing_path {
-                self.file_monitor.unwatch(&path);
+                if !self.is_path_open_any_group(&path) {
+                    self.file_monitor.unwatch(&path);
+                }
             }
             self.reset_document_ui();
             self.sync_lsp_document();
@@ -5410,9 +5628,48 @@ impl EditorApp {
         }
     }
 
+    fn all_open_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self.tabs.paths();
+        if let Some(tabs) = self.inactive_tabs.as_ref() {
+            paths.extend(tabs.paths());
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    fn is_path_open_any_group(&self, path: &Path) -> bool {
+        self.tabs.index_of(path).is_some()
+            || self
+                .inactive_tabs
+                .as_ref()
+                .is_some_and(|tabs| tabs.index_of(path).is_some())
+    }
+
+    fn reload_open_paths_all_groups(&mut self, paths: &[PathBuf]) -> bool {
+        let active_reloaded = self.tabs.reload_paths(paths, &mut self.document);
+        if let Some((tabs, document)) = self
+            .inactive_tabs
+            .as_mut()
+            .zip(self.inactive_document.as_mut())
+        {
+            tabs.reload_paths(paths, document);
+        }
+        active_reloaded
+    }
+
     fn sync_file_monitor_with_open_tabs(&self) {
         for (path, stamp) in self.tabs.open_stamps(&self.document) {
             self.file_monitor.watch(&path, stamp);
+        }
+        if let Some((tabs, document)) = self
+            .inactive_tabs
+            .as_ref()
+            .zip(self.inactive_document.as_ref())
+        {
+            for (path, stamp) in tabs.open_stamps(document) {
+                self.file_monitor.watch(&path, stamp);
+            }
         }
     }
 
@@ -5424,6 +5681,16 @@ impl EditorApp {
     }
 
     fn handle_external_change(&mut self, change: ExternalFileChange) {
+        if self.tabs.index_of(&change.path).is_none() {
+            let in_inactive = self
+                .inactive_tabs
+                .as_ref()
+                .is_some_and(|tabs| tabs.index_of(&change.path).is_some());
+            if in_inactive {
+                let side = self.active_editor_group.other();
+                self.focus_editor_group(side, None, None);
+            }
+        }
         let Some(index) = self.tabs.index_of(&change.path) else {
             self.file_monitor.unwatch(&change.path);
             return;
@@ -5440,9 +5707,8 @@ impl EditorApp {
         }
         let dirty = self.tabs.is_dirty(index, &self.document);
         if change.stamp.is_some() && !dirty {
-            let active_reloaded = self
-                .tabs
-                .reload_paths(std::slice::from_ref(&change.path), &mut self.document);
+            let active_reloaded =
+                self.reload_open_paths_all_groups(std::slice::from_ref(&change.path));
             self.file_monitor.acknowledge(&change.path, change.stamp);
             if active_reloaded {
                 self.reset_document_ui();
@@ -5487,9 +5753,8 @@ impl EditorApp {
                 self.status = format!("文件已删除，保留编辑器中的 {display}");
             }
             ExternalChangeDecision::ReloadFromDisk => {
-                let active_reloaded = self
-                    .tabs
-                    .reload_paths(std::slice::from_ref(&path), &mut self.document);
+                let active_reloaded =
+                    self.reload_open_paths_all_groups(std::slice::from_ref(&path));
                 self.file_monitor.acknowledge(&path, prompt.observed_stamp);
                 if active_reloaded {
                     self.reset_document_ui();
@@ -5888,6 +6153,14 @@ impl EditorApp {
             }
             "edit.addSelectionToNextFindMatch" => self.add_selection_to_next_match(),
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
+            "workbench.action.splitEditor" => self.split_editor(),
+            "workbench.action.joinAllGroups" => self.join_all_editor_groups(),
+            "workbench.action.focusFirstEditorGroup" => {
+                self.focus_editor_group(EditorGroupSide::Left, None, None)
+            }
+            "workbench.action.focusSecondEditorGroup" => {
+                self.focus_editor_group(EditorGroupSide::Right, None, None)
+            }
             "workbench.action.closeTab" => {
                 let index = self.tabs.active_index();
                 self.close_tab(index);
@@ -6341,6 +6614,13 @@ impl EditorApp {
                             }
                             egui::Key::P => self.open_palette(PaletteMode::Files),
                             egui::Key::B => self.explorer_open = !self.explorer_open,
+                            egui::Key::Backslash => self.split_editor(),
+                            egui::Key::Num1 => {
+                                self.focus_editor_group(EditorGroupSide::Left, None, None)
+                            }
+                            egui::Key::Num2 => {
+                                self.focus_editor_group(EditorGroupSide::Right, None, None)
+                            }
                             egui::Key::Q => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             _ => {}
                         }
@@ -6448,6 +6728,7 @@ impl EditorApp {
                 self.document.dirty = false;
                 let stamp = file_stamp(&path);
                 self.document.disk_stamp = stamp;
+                self.sync_saved_state_to_duplicates(&path, stamp);
                 self.file_monitor.acknowledge(&path, stamp);
                 self.status = format!("已保存 {}", path.display());
                 self.git_blame.refresh();
@@ -13802,6 +14083,261 @@ fn main() {
         let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         assert!(!format!("{:?}", output.shapes).contains("- two"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn split_editor_groups_sync_duplicate_documents_and_preserve_focus_state() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-split-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "beta\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        app.document.cursor = Point::new(0, 5);
+        app.document.anchor = app.document.cursor;
+        app.insert_text("!");
+        assert_eq!(app.document.buffer.to_string(), "alpha!\n");
+
+        app.split_editor();
+        assert!(app.has_split_editor());
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        let inactive = app.inactive_document.as_ref().unwrap();
+        assert_eq!(inactive.path, a);
+        assert_eq!(inactive.buffer.to_string(), "alpha!\n");
+        assert_eq!(
+            inactive.history.undo_len(),
+            app.document.history.undo_len(),
+            "split duplicate must preserve undo history"
+        );
+
+        app.focus_editor_group(EditorGroupSide::Right, Some(Point::new(0, 0)), Some(48.0));
+        assert_eq!(app.active_editor_group, EditorGroupSide::Right);
+        assert_eq!(app.pending_editor_scroll, Some(48.0));
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().cursor,
+            Point::new(0, 6)
+        );
+        app.open_path(b.clone());
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.insert_text("B ");
+        assert_eq!(app.document.buffer.to_string(), "B beta\n");
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            "alpha!\n",
+            "editing B must not touch the other group's A document"
+        );
+
+        app.focus_editor_group(EditorGroupSide::Left, Some(Point::new(0, 1)), Some(12.0));
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        assert_eq!(app.document.path, a);
+        assert_eq!(app.document.cursor, Point::new(0, 1));
+        assert_eq!(app.document.buffer.to_string(), "alpha!\n");
+        let inactive = app.inactive_document.as_ref().unwrap();
+        assert_eq!(inactive.path, b);
+        assert_eq!(inactive.buffer.to_string(), "B beta\n");
+        assert_eq!(app.inactive_scroll_offset, 48.0);
+        app.insert_text("L");
+        assert_eq!(app.document.buffer.to_string(), "aLlpha!\n");
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            "B beta\n"
+        );
+        assert!(app.any_dirty_all_groups());
+        let dirty = app.dirty_paths_all_groups();
+        assert!(dirty.contains(&a));
+        assert!(dirty.contains(&b));
+
+        app.focus_editor_group(EditorGroupSide::Right, None, None);
+        app.join_all_editor_groups();
+        assert!(!app.has_split_editor());
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        assert_eq!(app.document.path, b);
+        let paths = app.tabs.paths();
+        assert_eq!(paths.len(), 2, "joining groups must deduplicate path A");
+        assert!(paths.contains(&a));
+        assert!(paths.contains(&b));
+        assert!(app.any_dirty_all_groups());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn split_duplicate_history_tracks_undo_and_redo_across_focus_swap() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-split-history-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("history.txt");
+        std::fs::write(&file, "abc\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let mut app = EditorApp::new(file);
+        app.split_editor();
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.insert_text("X");
+        assert_eq!(app.document.buffer.to_string(), "Xabc\n");
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            "Xabc\n"
+        );
+
+        app.focus_editor_group(EditorGroupSide::Right, None, None);
+        let ctx = egui::Context::default();
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "abc\n");
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            "abc\n"
+        );
+        assert_eq!(
+            app.document.history.undo_len(),
+            app.inactive_document.as_ref().unwrap().history.undo_len()
+        );
+        app.execute_command("edit.redo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "Xabc\n");
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            "Xabc\n"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn split_editor_renders_both_panes_and_pointer_click_refocuses_left_group() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-split-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("left.txt");
+        let b = root.join("right.txt");
+        std::fs::write(&a, "alpha pane unique\n").unwrap();
+        std::fs::write(&b, "beta pane unique\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        app.split_editor();
+        app.focus_editor_group(EditorGroupSide::Right, None, None);
+        app.open_path(b.clone());
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            output.textures_delta.clear();
+        }
+        let (left_rect, right_rect) = app.last_editor_pane_rects.expect("split pane rects");
+        assert!(left_rect.width() > 300.0);
+        assert!(right_rect.width() > 300.0);
+        assert!(right_rect.left() > left_rect.right());
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(
+            shapes.contains("alpha pane unique"),
+            "left pane text missing"
+        );
+        assert!(
+            shapes.contains("beta pane unique"),
+            "right pane text missing"
+        );
+
+        let click_pos = egui::pos2(left_rect.left() + 180.0, left_rect.top() + 24.0);
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut press = frame();
+        press.events = vec![egui::Event::PointerMoved(click_pos), pointer_button(true)];
+        let mut output = ctx.run_ui(press, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let mut release = frame();
+        release.events = vec![pointer_button(false)];
+        let mut output = ctx.run_ui(release, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        assert_eq!(app.document.path, a);
+        assert_eq!(app.inactive_document.as_ref().unwrap().path, b);
+
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("alpha pane unique"));
+        assert!(shapes.contains("beta pane unique"));
+
+        let before_ratio = app.editor_split_ratio;
+        let separator = egui::pos2(
+            (left_rect.right() + right_rect.left()) * 0.5,
+            left_rect.center().y,
+        );
+        let drag_to = egui::pos2(separator.x + 80.0, separator.y);
+        let mut press = frame();
+        press.events = vec![
+            egui::Event::PointerMoved(separator),
+            egui::Event::PointerButton {
+                pos: separator,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut output = ctx.run_ui(press, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let mut drag = frame();
+        drag.events = vec![egui::Event::PointerMoved(drag_to)];
+        let mut output = ctx.run_ui(drag, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let mut release = frame();
+        release.events = vec![egui::Event::PointerButton {
+            pos: drag_to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut output = ctx.run_ui(release, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(
+            app.editor_split_ratio > before_ratio + 0.03,
+            "dragging splitter should widen the left group: {} -> {}",
+            before_ratio,
+            app.editor_split_ratio
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

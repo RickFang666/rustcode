@@ -109,6 +109,13 @@ impl Keymap {
             ("ctrl+shift+u", "workbench.action.output.toggleOutput", None),
             ("ctrl+shift+m", "workbench.action.problems.focus", None),
             ("ctrl+b", "workbench.action.toggleSidebar", None),
+            (
+                "ctrl+\\",
+                "workbench.action.splitEditor",
+                Some("editorTextFocus"),
+            ),
+            ("ctrl+1", "workbench.action.focusFirstEditorGroup", None),
+            ("ctrl+2", "workbench.action.focusSecondEditorGroup", None),
             ("ctrl+`", "workbench.action.terminal.toggle", None),
             ("ctrl+s", "workbench.action.files.save", None),
             ("ctrl+z", "edit.undo", Some("editorTextFocus")),
@@ -523,6 +530,22 @@ mod tests {
                 .unwrap()
                 .command,
             "workbench.action.showAllSymbols"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+\\", &editor).unwrap().command,
+            "workbench.action.splitEditor"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+1", &ConditionContext::new())
+                .unwrap()
+                .command,
+            "workbench.action.focusFirstEditorGroup"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+2", &ConditionContext::new())
+                .unwrap()
+                .command,
+            "workbench.action.focusSecondEditorGroup"
         );
         assert_eq!(
             map.resolve_best("ctrl+g", &ConditionContext::new())

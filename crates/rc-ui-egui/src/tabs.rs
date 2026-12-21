@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::document::DocumentState;
 use crate::file_monitor::FileStamp;
+use rc_core::Transaction;
 
 #[derive(Debug)]
 struct TabSlot {
@@ -287,6 +288,63 @@ impl TabManager {
             }
         }
         active_reloaded
+    }
+
+    /// Merge another group's tabs into this group while preserving every
+    /// unique path and unsaved DocumentState. The other group's active
+    /// document is taken by value; duplicate paths are deduplicated.
+    pub fn absorb(&mut self, other: Self, other_current: DocumentState) {
+        let TabManager {
+            slots,
+            active: other_active,
+        } = other;
+        let mut other_current = Some(other_current);
+        for (index, slot) in slots.into_iter().enumerate() {
+            if self.slots.iter().any(|existing| existing.path == slot.path) {
+                continue;
+            }
+            let state = if index == other_active {
+                other_current.take()
+            } else {
+                slot.state
+            };
+            self.slots.push(TabSlot {
+                path: slot.path,
+                state,
+                preview: slot.preview,
+            });
+        }
+    }
+
+    /// Apply an active-pane edit to background duplicate tabs of the same path
+    /// in another editor group.
+    pub fn apply_shared_transaction(
+        &mut self,
+        path: &Path,
+        transaction: &Transaction,
+        history: &rc_core::History,
+    ) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if index == self.active || slot.path != path {
+                continue;
+            }
+            if let Some(state) = slot.state.as_mut() {
+                state.apply_shared_transaction(transaction);
+                state.history = history.clone();
+            }
+        }
+    }
+
+    /// Clear dirty/disk metadata for background duplicate tabs after a save.
+    pub fn mark_path_saved(&mut self, path: &Path, stamp: Option<FileStamp>) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if index == self.active || slot.path != path {
+                continue;
+            }
+            if let Some(state) = slot.state.as_mut() {
+                state.mark_saved(stamp);
+            }
+        }
     }
 
     pub fn next(&mut self, current: &mut DocumentState) {

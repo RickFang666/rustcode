@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use rc_core::{History, Point, TextBuffer, Transaction};
+use rc_core::{History, Merge, Point, TextBuffer, Transaction};
 use rc_syntax::{
     engine_for, language_for_path, ParsedDocument, PlainEngine, SourceEdit, SyntaxEngine,
 };
@@ -151,6 +151,63 @@ impl DocumentState {
             },
             status,
         )
+    }
+
+    /// Create an independent cursor/view copy of this document for a split
+    /// editor group. Buffers share rope chunks copy-on-write and history is
+    /// cloned; a fresh syntax engine parses the snapshot without sharing
+    /// mutable parser state.
+    pub fn duplicate_for_split(&self) -> Self {
+        let mut syntax = SyntaxSession::for_path(&self.path);
+        let parsed = syntax.parse(&self.buffer);
+        let mut view = crate::app::build_view_with_document(&self.buffer, parsed);
+        view.set_theme(self.view.theme().clone());
+        view.set_cursor(self.cursor);
+        Self {
+            path: self.path.clone(),
+            buffer: self.buffer.clone(),
+            history: self.history.clone(),
+            view,
+            syntax,
+            cursor: self.cursor,
+            anchor: self.anchor,
+            extra_selections: self.extra_selections.clone(),
+            dirty: self.dirty,
+            load_error: self.load_error.clone(),
+            disk_stamp: self.disk_stamp,
+        }
+    }
+
+    /// Apply the same already-validated edit to a duplicate open document in
+    /// another editor group so both panes stay on the same text and history.
+    pub fn apply_shared_transaction(&mut self, transaction: &Transaction) {
+        if transaction.is_empty() {
+            return;
+        }
+        self.buffer.apply(transaction);
+        let parsed = self.syntax.apply_edit(&self.buffer, transaction);
+        self.view.set_document(self.buffer.snapshot(), parsed);
+        self.history.push(transaction.clone(), Merge::None);
+        self.dirty = true;
+        self.extra_selections.clear();
+        self.cursor = self.clamp_point(self.cursor);
+        self.anchor = self.clamp_point(self.anchor);
+        self.view.set_cursor(self.cursor);
+    }
+
+    fn clamp_point(&self, point: Point) -> Point {
+        let last_line = self.buffer.len_lines().saturating_sub(1) as u32;
+        let line = point.line.min(last_line);
+        let column = point
+            .column
+            .min(self.buffer.line_text(line as usize).chars().count() as u32);
+        Point::new(line, column)
+    }
+
+    /// Synchronize dirty/disk metadata after another pane saved this path.
+    pub fn mark_saved(&mut self, stamp: Option<FileStamp>) {
+        self.dirty = false;
+        self.disk_stamp = stamp;
     }
 
     /// 用于标签页的短标题。

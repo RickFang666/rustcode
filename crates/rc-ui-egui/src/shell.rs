@@ -2807,7 +2807,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     let mut git_remote_action: Option<rc_git::GitRemoteAction> = None;
     let mut stash_prompt_requested = false;
     let mut stash_palette_requested = false;
-    let dirty_paths = app.tabs.dirty_paths(&app.document);
+    let dirty_paths = app.dirty_paths_all_groups();
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(300.0)
@@ -4189,153 +4189,316 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     }
 }
 
+const EDITOR_SPLITTER_WIDTH: f32 = 5.0;
+
+#[derive(Debug, Clone)]
+struct TabStripItem {
+    title: String,
+    dirty: bool,
+    preview: bool,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct TabStripSnapshot {
+    items: Vec<TabStripItem>,
+}
+
+#[derive(Debug, Default)]
+struct TabStripActions {
+    activate: Option<usize>,
+    pin: Option<usize>,
+    close: Option<usize>,
+    drag_start: Option<usize>,
+    reorder: Option<(usize, usize)>,
+    pointer_released: bool,
+}
+
+fn split_pane_rects(
+    rect: egui::Rect,
+    ratio: f32,
+    splitter_width: f32,
+) -> (egui::Rect, egui::Rect, egui::Rect) {
+    let splitter_width = splitter_width.min(rect.width().max(0.0));
+    let usable = (rect.width() - splitter_width).max(0.0);
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(0.25, 0.75)
+    } else {
+        0.5
+    };
+    let left_width = usable * ratio;
+    let separator = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + left_width, rect.top()),
+        egui::pos2(rect.left() + left_width + splitter_width, rect.bottom()),
+    );
+    let left = egui::Rect::from_min_max(rect.min, egui::pos2(separator.left(), rect.bottom()));
+    let right = egui::Rect::from_min_max(egui::pos2(separator.right(), rect.top()), rect.max);
+    (left, right, separator)
+}
+
+fn snapshot_tab_strip(tabs: &TabManager, document: &DocumentState) -> TabStripSnapshot {
+    let active_index = tabs.active_index();
+    TabStripSnapshot {
+        items: (0..tabs.len())
+            .map(|index| TabStripItem {
+                title: tabs.title(index).unwrap_or_else(|| "untitled".into()),
+                dirty: tabs.is_dirty(index, document),
+                preview: tabs.is_preview(index),
+                active: index == active_index,
+            })
+            .collect(),
+    }
+}
+
+fn render_tab_strip_ui(
+    ui: &mut egui::Ui,
+    snapshot: &TabStripSnapshot,
+    side: EditorGroupSide,
+    group_active: bool,
+    drag_from: Option<usize>,
+    allow_drag: bool,
+) -> TabStripActions {
+    let mut actions = TabStripActions {
+        pointer_released: ui.input(|input| input.pointer.any_released()),
+        ..Default::default()
+    };
+    let rect = ui.max_rect();
+    ui.set_clip_rect(rect);
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.horizontal_centered(|ui| {
+        for (index, item) in snapshot.items.iter().enumerate() {
+            let width = (item.title.chars().count() as f32 * 7.5 + 78.0).clamp(120.0, 250.0);
+            let sense = if allow_drag {
+                Sense::click_and_drag()
+            } else {
+                Sense::click()
+            };
+            let (tab_rect, response) = ui.allocate_exact_size(vec2(width, H_TAB), sense);
+            let selected = group_active && item.active;
+            if selected {
+                ui.painter()
+                    .rect_filled(tab_rect, CornerRadius::ZERO, bg_editor());
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(tab_rect.left_top(), vec2(tab_rect.width(), 1.0)),
+                    CornerRadius::ZERO,
+                    accent(),
+                );
+            } else if response.hovered() {
+                ui.painter()
+                    .rect_filled(tab_rect, CornerRadius::ZERO, rgb(0x1f1f1f));
+            }
+            if allow_drag {
+                if let Some(from) = drag_from {
+                    if from != index && response.contains_pointer() {
+                        let indicator_x = if from < index {
+                            tab_rect.right()
+                        } else {
+                            tab_rect.left()
+                        };
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(indicator_x - 1.5, tab_rect.top()),
+                                egui::pos2(indicator_x + 1.5, tab_rect.bottom()),
+                            ),
+                            CornerRadius::ZERO,
+                            accent(),
+                        );
+                    }
+                    if actions.pointer_released && response.contains_pointer() {
+                        actions.reorder = Some((from, index));
+                    }
+                }
+            }
+            ui.painter().vline(
+                tab_rect.right(),
+                tab_rect.y_range(),
+                Stroke::new(1.0, bg_border()),
+            );
+            let icon_color = file_icon_color(&item.title);
+            ui.painter().text(
+                egui::pos2(tab_rect.left() + 12.0, tab_rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph("file"),
+                icon_font(13.0),
+                icon_color,
+            );
+            let text_color = if selected { fg_bright() } else { fg_muted() };
+            paint_tab_title(
+                ui.painter(),
+                egui::pos2(tab_rect.left() + 28.0, tab_rect.center().y),
+                &item.title,
+                text_color,
+                item.preview,
+            );
+            let close_rect = egui::Rect::from_min_size(
+                egui::pos2(tab_rect.right() - 28.0, tab_rect.top() + 7.0),
+                vec2(20.0, 20.0),
+            );
+            let close_response = ui.interact(
+                close_rect,
+                ui.make_persistent_id(("vscode-tab-close", side, index)),
+                Sense::click(),
+            );
+            let (symbol, symbol_font) = if item.dirty {
+                (icon_glyph("circle-small-filled"), icon_font(11.0))
+            } else {
+                (icon_glyph("close"), icon_font(15.0))
+            };
+            let symbol_color = if close_response.hovered() {
+                fg_bright()
+            } else {
+                fg_muted()
+            };
+            ui.painter().text(
+                close_rect.center(),
+                Align2::CENTER_CENTER,
+                symbol,
+                symbol_font,
+                symbol_color,
+            );
+            if allow_drag && response.drag_started() {
+                actions.drag_start = Some(index);
+            }
+            if close_response.clicked() {
+                actions.close = Some(index);
+            } else if response.double_clicked() {
+                actions.activate = Some(index);
+                actions.pin = Some(index);
+            } else if response.clicked() {
+                actions.activate = Some(index);
+            }
+            if item.preview {
+                response.on_hover_text("预览标签页：编辑或双击固定");
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(icon_glyph("ellipsis"))
+                    .font(icon_font(16.0))
+                    .color(fg_muted()),
+            );
+            ui.add_space(8.0);
+        });
+    });
+    actions
+}
+
+fn apply_tab_strip_actions(app: &mut EditorApp, side: EditorGroupSide, actions: TabStripActions) {
+    let split = app.has_split_editor();
+    let has_interaction = actions.activate.is_some()
+        || actions.pin.is_some()
+        || actions.close.is_some()
+        || actions.drag_start.is_some()
+        || actions.reorder.is_some();
+    if split && side != app.active_editor_group && has_interaction {
+        app.focus_editor_group(side, None, None);
+    }
+    if split && side != app.active_editor_group {
+        return;
+    }
+    if let Some(from) = actions.drag_start {
+        app.tab_drag = (!actions.pointer_released).then_some(from);
+    }
+    if let Some((from, to)) = actions.reorder {
+        app.tabs.reorder(from, to);
+        app.tab_drag = None;
+    } else if actions.pointer_released {
+        app.tab_drag = None;
+    }
+    if let Some(index) = actions.pin {
+        app.tabs.pin(index);
+    }
+    if let Some(index) = actions.activate {
+        app.activate_tab(index);
+    }
+    if let Some(index) = actions.close {
+        app.close_tab(index);
+    }
+}
+
 fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let mut activate: Option<usize> = None;
-    let mut pin: Option<usize> = None;
-    let mut close: Option<usize> = None;
-    let mut drag_start: Option<usize> = None;
-    let mut reorder: Option<(usize, usize)> = None;
-    let mut pointer_released = false;
+    let split = app.has_split_editor();
+    let active_side = app.active_editor_group;
+    let split_ratio = app.editor_split_ratio;
+    let drag_from = app.tab_drag;
+    let active_snapshot = snapshot_tab_strip(&app.tabs, &app.document);
+    let inactive_snapshot = if split {
+        app.inactive_tabs
+            .as_ref()
+            .zip(app.inactive_document.as_ref())
+            .map(|(tabs, document)| snapshot_tab_strip(tabs, document))
+    } else {
+        None
+    };
+    let mut left_actions = TabStripActions::default();
+    let mut right_actions = TabStripActions::default();
+
     egui::Panel::top("vscode-tabs")
         .exact_size(H_TAB)
         .frame(frame_fill(bg_tab_inactive()))
         .show_separator_line(false)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            pointer_released = ui.input(|input| input.pointer.any_released());
-            ui.horizontal_centered(|ui| {
-                for index in 0..app.tabs.len() {
-                    let title = app.tabs.title(index).unwrap_or_else(|| "untitled".into());
-                    let active = index == app.tabs.active_index();
-                    let dirty = app.tabs.is_dirty(index, &app.document);
-                    let preview = app.tabs.is_preview(index);
-                    let width = (title.chars().count() as f32 * 7.5 + 78.0).clamp(120.0, 250.0);
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(width, H_TAB), Sense::click_and_drag());
-                    if active {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::ZERO, bg_editor());
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(rect.left_top(), vec2(rect.width(), 1.0)),
-                            CornerRadius::ZERO,
-                            accent(),
-                        );
-                    } else if response.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, CornerRadius::ZERO, rgb(0x1f1f1f));
-                    }
-                    if let Some(from) = app.tab_drag {
-                        if from != index && response.contains_pointer() {
-                            let indicator_x = if from < index {
-                                rect.right()
-                            } else {
-                                rect.left()
-                            };
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_max(
-                                    egui::pos2(indicator_x - 1.5, rect.top()),
-                                    egui::pos2(indicator_x + 1.5, rect.bottom()),
-                                ),
-                                CornerRadius::ZERO,
-                                accent(),
-                            );
-                        }
-                        if pointer_released && response.contains_pointer() {
-                            reorder = Some((from, index));
-                        }
-                    }
-                    ui.painter()
-                        .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
-                    let icon_color = file_icon_color(&title);
-                    ui.painter().text(
-                        egui::pos2(rect.left() + 12.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        icon_glyph("file"),
-                        icon_font(13.0),
-                        icon_color,
-                    );
-                    let text_color = if active { fg_bright() } else { fg_muted() };
-                    paint_tab_title(
-                        ui.painter(),
-                        egui::pos2(rect.left() + 28.0, rect.center().y),
-                        &title,
-                        text_color,
-                        preview,
-                    );
-                    let close_rect = egui::Rect::from_min_size(
-                        egui::pos2(rect.right() - 28.0, rect.top() + 7.0),
-                        vec2(20.0, 20.0),
-                    );
-                    let close_response = ui.interact(
-                        close_rect,
-                        ui.make_persistent_id(("vscode-tab-close", index)),
-                        Sense::click(),
-                    );
-                    let (symbol, symbol_font) = if dirty {
-                        (icon_glyph("circle-small-filled"), icon_font(11.0))
-                    } else {
-                        (icon_glyph("close"), icon_font(15.0))
-                    };
-                    let symbol_color = if close_response.hovered() {
-                        fg_bright()
-                    } else {
-                        fg_muted()
-                    };
-                    ui.painter().text(
-                        close_rect.center(),
-                        Align2::CENTER_CENTER,
-                        symbol,
-                        symbol_font,
-                        symbol_color,
-                    );
-                    if response.drag_started() {
-                        drag_start = Some(index);
-                    }
-                    if close_response.clicked() {
-                        close = Some(index);
-                    } else if response.double_clicked() {
-                        activate = Some(index);
-                        pin = Some(index);
-                    } else if response.clicked() {
-                        activate = Some(index);
-                    }
-                    if preview {
-                        response.on_hover_text("预览标签页：编辑或双击固定");
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(icon_glyph("ellipsis"))
-                            .font(icon_font(16.0))
-                            .color(fg_muted()),
-                    );
-                    ui.add_space(8.0);
-                });
-            });
-            ui.painter().hline(
-                ui.max_rect().x_range(),
-                ui.max_rect().bottom(),
-                Stroke::new(1.0, bg_border()),
-            );
+            let rect = ui.max_rect();
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_tab_inactive());
+            if !split {
+                left_actions =
+                    render_tab_strip_ui(ui, &active_snapshot, active_side, true, drag_from, true);
+            } else {
+                let (left_rect, right_rect, separator) =
+                    split_pane_rects(rect, split_ratio, EDITOR_SPLITTER_WIDTH);
+                let left_group_active = active_side == EditorGroupSide::Left;
+                let left_snapshot = if left_group_active {
+                    &active_snapshot
+                } else {
+                    inactive_snapshot.as_ref().unwrap_or(&active_snapshot)
+                };
+                let right_snapshot = if left_group_active {
+                    inactive_snapshot.as_ref().unwrap_or(&active_snapshot)
+                } else {
+                    &active_snapshot
+                };
+                left_actions = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                        render_tab_strip_ui(
+                            ui,
+                            left_snapshot,
+                            EditorGroupSide::Left,
+                            left_group_active,
+                            left_group_active.then_some(drag_from).flatten(),
+                            left_group_active,
+                        )
+                    })
+                    .inner;
+                right_actions = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                        render_tab_strip_ui(
+                            ui,
+                            right_snapshot,
+                            EditorGroupSide::Right,
+                            !left_group_active,
+                            (!left_group_active).then_some(drag_from).flatten(),
+                            !left_group_active,
+                        )
+                    })
+                    .inner;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(separator.left(), rect.top()),
+                        egui::pos2(separator.right(), rect.bottom()),
+                    ),
+                    CornerRadius::ZERO,
+                    bg_border(),
+                );
+            }
+            ui.painter()
+                .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, bg_border()));
         });
-    if let Some(from) = drag_start {
-        app.tab_drag = (!pointer_released).then_some(from);
-    }
-    if let Some((from, to)) = reorder {
-        app.tabs.reorder(from, to);
-        app.tab_drag = None;
-    } else if pointer_released {
-        app.tab_drag = None;
-    }
-    if let Some(index) = pin {
-        app.tabs.pin(index);
-    }
-    if let Some(index) = activate {
-        app.activate_tab(index);
-    }
-    if let Some(index) = close {
-        app.close_tab(index);
+
+    apply_tab_strip_actions(app, EditorGroupSide::Left, left_actions);
+    if split {
+        apply_tab_strip_actions(app, EditorGroupSide::Right, right_actions);
     }
     let _ = ctx;
 }
@@ -4373,42 +4536,225 @@ fn file_icon_color(name: &str) -> Color32 {
     }
 }
 
+fn render_breadcrumb_pane(ui: &mut egui::Ui, document: &DocumentState, workspace_root: &Path) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    ui.horizontal_centered(|ui| {
+        ui.add_space(16.0);
+        let display = relative_display(&document.path, workspace_root);
+        let parts: Vec<&str> = display.split('/').filter(|part| !part.is_empty()).collect();
+        for (index, part) in parts.iter().enumerate() {
+            let last = index + 1 == parts.len();
+            let color = if last { fg_primary() } else { fg_muted() };
+            ui.label(RichText::new(*part).size(11.5).color(color));
+            if !last {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(icon_glyph("chevron-right"))
+                        .font(icon_font(12.0))
+                        .color(fg_icon()),
+                );
+                ui.add_space(4.0);
+            }
+        }
+    });
+}
+
 fn render_breadcrumb(app: &mut EditorApp, ui: &mut egui::Ui) {
+    let split = app.has_split_editor();
+    let active_side = app.active_editor_group;
+    let split_ratio = app.editor_split_ratio;
     egui::Panel::top("vscode-breadcrumb")
         .exact_size(H_BREADCRUMB)
         .frame(frame_fill(bg_editor()))
         .show_separator_line(false)
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.horizontal_centered(|ui| {
-                ui.add_space(16.0);
-                let display = relative_display(&app.document.path, &app.workspace_root);
-                let parts: Vec<&str> = display.split('/').filter(|part| !part.is_empty()).collect();
-                for (index, part) in parts.iter().enumerate() {
-                    let last = index + 1 == parts.len();
-                    let color = if last { fg_primary() } else { fg_muted() };
-                    ui.label(RichText::new(*part).size(11.5).color(color));
-                    if !last {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(icon_glyph("chevron-right"))
-                                .font(icon_font(12.0))
-                                .color(fg_icon()),
-                        );
-                        ui.add_space(4.0);
-                    }
-                }
+            let rect = ui.max_rect();
+            if !split {
+                render_breadcrumb_pane(ui, &app.document, &app.workspace_root);
+                return;
+            }
+            let (left_rect, right_rect, separator) =
+                split_pane_rects(rect, split_ratio, EDITOR_SPLITTER_WIDTH);
+            let left_document = if active_side == EditorGroupSide::Left {
+                &app.document
+            } else {
+                app.inactive_document.as_ref().unwrap_or(&app.document)
+            };
+            let right_document = if active_side == EditorGroupSide::Right {
+                &app.document
+            } else {
+                app.inactive_document.as_ref().unwrap_or(&app.document)
+            };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                ui.set_clip_rect(left_rect);
+                render_breadcrumb_pane(ui, left_document, &app.workspace_root);
             });
+            ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                ui.set_clip_rect(right_rect);
+                ui.painter()
+                    .rect_filled(right_rect, CornerRadius::ZERO, bg_editor());
+                render_breadcrumb_pane(ui, right_document, &app.workspace_root);
+            });
+            ui.painter()
+                .rect_filled(separator, CornerRadius::ZERO, bg_border());
         });
 }
 
-fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let minimap_config = MinimapConfig::from_settings(&app.settings);
+struct InactiveEditorRender {
+    scroll_offset: f32,
+    click: Option<Point>,
+}
+
+fn render_active_editor_pane(
+    app: &mut EditorApp,
+    ui: &mut egui::Ui,
+    editor_rect: egui::Rect,
+    ctx: &egui::Context,
+    minimap_config: &MinimapConfig,
+) {
     let right_reserve = if minimap_config.enabled {
         MINIMAP_WIDTH
     } else {
         OVERVIEW_RULER_WIDTH
     };
+    let content_rect = egui::Rect::from_min_max(
+        editor_rect.min,
+        egui::pos2(
+            (editor_rect.right() - right_reserve).max(editor_rect.left() + 120.0),
+            editor_rect.bottom(),
+        ),
+    );
+    let line_height = app.line_height();
+    let row_count = app.editor_row_count();
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("vscode-editor-scroll")
+        .auto_shrink([false, false]);
+    if let Some(offset) = app.pending_editor_scroll.take() {
+        scroll = scroll.vertical_scroll_offset(offset);
+    }
+    let scroll_output = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            scroll.show_rows(ui, line_height, row_count, |ui, range| {
+                let visible = app.visible_buffer_lines_for_rows(range.clone());
+                app.visible_lines = visible;
+                for index in range {
+                    app.render_editor_row(ui, index);
+                }
+            })
+        })
+        .inner;
+    app.editor_scroll_offset = scroll_output.state.offset().y;
+    if let Some(cursor) = app.pending_cursor.take() {
+        app.cancel_snippet_session();
+        app.document.cursor = cursor;
+        app.document.anchor = cursor;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(cursor);
+        app.ensure_cursor_visible = true;
+        app.status = format!("光标 {cursor}");
+        ctx.memory_mut(|m| m.request_focus(editor_id()));
+    }
+
+    render_editor_minimap(app, ui, editor_rect, minimap_config);
+
+    if ctx.input(|i| i.pointer.any_click()) {
+        if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
+            if content_rect.contains(pointer) {
+                ctx.memory_mut(|m| m.request_focus(editor_id()));
+            }
+        }
+    }
+}
+
+fn render_inactive_editor_pane(
+    ui: &mut egui::Ui,
+    pane_rect: egui::Rect,
+    document: &DocumentState,
+    show_line_numbers: bool,
+    font_size: f32,
+    line_height: f32,
+    pending_scroll: Option<f32>,
+) -> InactiveEditorRender {
+    let theme = document.view.theme().clone();
+    let line_count = document.view.line_count().max(1);
+    let gutter_width = (font_size * 3.8).max(48.0);
+    let text_x = if show_line_numbers { gutter_width } else { 8.0 };
+    let mut clicked = None;
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("vscode-editor-scroll-inactive")
+        .auto_shrink([false, false]);
+    if let Some(offset) = pending_scroll {
+        scroll = scroll.vertical_scroll_offset(offset);
+    }
+    let scroll_output = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(pane_rect), |ui| {
+            scroll.show_rows(ui, line_height, line_count, |ui, range| {
+                for index in range {
+                    let line = document.view.render_line(index);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width().max(160.0), line_height),
+                        Sense::click(),
+                    );
+                    let painter = ui.painter().with_clip_rect(pane_rect);
+                    if line.is_cursor_line {
+                        painter.rect_filled(
+                            rect,
+                            CornerRadius::ZERO,
+                            theme.cursor_line_bg.into_color32(),
+                        );
+                    }
+                    if show_line_numbers {
+                        painter.text(
+                            egui::pos2(rect.left() + gutter_width - 14.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            line.number.to_string(),
+                            FontId::monospace(font_size),
+                            theme.gutter_fg.into_color32(),
+                        );
+                    }
+                    let job = build_line_job_with_semantic_overlays(&line, &theme, font_size, &[]);
+                    let galley = painter.layout_job(job);
+                    let text_pos = egui::pos2(
+                        rect.left() + text_x,
+                        rect.center().y - galley.size().y * 0.5,
+                    );
+                    painter.galley(text_pos, galley, theme.default_fg.into_color32());
+                    if line.is_cursor_line {
+                        let text = line.text();
+                        let prefix = prefix_chars(&text, document.cursor.column as usize);
+                        let caret_x = rect.left() + text_x + measure_text(ui, &prefix, font_size);
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(caret_x, rect.top() + 3.0),
+                                vec2(2.0, (line_height - 6.0).max(8.0)),
+                            ),
+                            CornerRadius::ZERO,
+                            theme.default_fg.into_color32(),
+                        );
+                    }
+                    if response.clicked() {
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            let col = column_at_x(
+                                ui,
+                                &line.text(),
+                                pointer.x - rect.left() - text_x,
+                                font_size,
+                            );
+                            clicked = Some(Point::new(index as u32, col));
+                        }
+                    }
+                }
+            })
+        })
+        .inner;
+    InactiveEditorRender {
+        scroll_offset: scroll_output.state.offset().y,
+        click: clicked,
+    }
+}
+
+fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let minimap_config = MinimapConfig::from_settings(&app.settings);
     if minimap_config.enabled {
         app.minimap.ensure_cache(&app.document, &minimap_config);
     }
@@ -4418,52 +4764,82 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         .frame(egui::Frame::NONE.fill(bg_editor()))
         .show(ui, |ui| {
             let editor_rect = ui.max_rect();
-            let content_rect = egui::Rect::from_min_max(
-                editor_rect.min,
-                egui::pos2(
-                    (editor_rect.right() - right_reserve).max(editor_rect.left() + 120.0),
-                    editor_rect.bottom(),
-                ),
-            );
-            let line_height = app.line_height();
-            let row_count = app.editor_row_count();
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt("vscode-editor-scroll")
-                .auto_shrink([false, false]);
-            if let Some(offset) = app.pending_editor_scroll.take() {
-                scroll = scroll.vertical_scroll_offset(offset);
+            if !app.has_split_editor() {
+                #[cfg(test)]
+                {
+                    app.last_editor_pane_rects = None;
+                }
+                render_active_editor_pane(app, ui, editor_rect, ctx, &minimap_config);
+                return;
             }
-            let scroll_output = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                    scroll.show_rows(ui, line_height, row_count, |ui, range| {
-                        let visible = app.visible_buffer_lines_for_rows(range.clone());
-                        app.visible_lines = visible;
-                        for index in range {
-                            app.render_editor_row(ui, index);
-                        }
-                    })
-                })
-                .inner;
-            app.editor_scroll_offset = scroll_output.state.offset().y;
-            if let Some(cursor) = app.pending_cursor.take() {
-                app.cancel_snippet_session();
-                app.document.cursor = cursor;
-                app.document.anchor = cursor;
-                app.document.extra_selections.clear();
-                app.document.view.set_cursor(cursor);
-                app.ensure_cursor_visible = true;
-                app.status = format!("光标 {cursor}");
-                ctx.memory_mut(|m| m.request_focus(editor_id()));
+            let (left_rect, right_rect, separator) =
+                split_pane_rects(editor_rect, app.editor_split_ratio, EDITOR_SPLITTER_WIDTH);
+            ui.painter()
+                .rect_filled(left_rect, CornerRadius::ZERO, bg_editor());
+            ui.painter()
+                .rect_filled(right_rect, CornerRadius::ZERO, bg_editor());
+            #[cfg(test)]
+            {
+                app.last_editor_pane_rects = Some((left_rect, right_rect));
             }
-
-            render_editor_minimap(app, ui, editor_rect, &minimap_config);
-
-            if ctx.input(|i| i.pointer.any_click()) {
-                if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
-                    if content_rect.contains(pointer) {
-                        ctx.memory_mut(|m| m.request_focus(editor_id()));
+            let active_side = app.active_editor_group;
+            let inactive_side = active_side.other();
+            let inactive_rect = if inactive_side == EditorGroupSide::Left {
+                left_rect
+            } else {
+                right_rect
+            };
+            let active_rect = if active_side == EditorGroupSide::Left {
+                left_rect
+            } else {
+                right_rect
+            };
+            let pending_inactive = app.pending_inactive_scroll.take();
+            let inactive_result = app.inactive_document.as_ref().map(|document| {
+                render_inactive_editor_pane(
+                    ui,
+                    inactive_rect,
+                    document,
+                    app.show_line_numbers,
+                    app.font_size(),
+                    app.line_height(),
+                    pending_inactive,
+                )
+            });
+            if let Some(result) = inactive_result {
+                app.inactive_scroll_offset = result.scroll_offset;
+                render_active_editor_pane(app, ui, active_rect, ctx, &minimap_config);
+                let response = ui
+                    .interact(
+                        separator,
+                        egui::Id::new("vscode-editor-splitter"),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                ui.painter().rect_filled(
+                    separator,
+                    CornerRadius::ZERO,
+                    if response.hovered() || response.dragged() {
+                        accent()
+                    } else {
+                        bg_border()
+                    },
+                );
+                if response.dragged() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        app.editor_split_ratio = ((pointer.x - editor_rect.left())
+                            / editor_rect.width().max(1.0))
+                        .clamp(0.25, 0.75);
+                        ctx.request_repaint();
                     }
                 }
+                if let Some(click) = result.click {
+                    app.focus_editor_group(inactive_side, Some(click), Some(result.scroll_offset));
+                    ctx.memory_mut(|m| m.request_focus(editor_id()));
+                    ctx.request_repaint();
+                }
+            } else {
+                render_active_editor_pane(app, ui, active_rect, ctx, &minimap_config);
             }
         });
 }
