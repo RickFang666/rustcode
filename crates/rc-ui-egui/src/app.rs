@@ -80,7 +80,7 @@ use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp
 use crate::find::FindReplaceState;
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, Diagnostic, LspAction, LspLocation,
-    LspManager, LspTextEdit,
+    LspManager, LspTextEdit, SemanticToken, SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -4193,8 +4193,8 @@ impl EditorApp {
 
     fn poll_lsp(&mut self) {
         self.flush_lsp_sync_if_due();
-        let (actions, had_events) = self.lsp.poll();
-        if had_events {
+        let (actions, status_changed) = self.lsp.poll();
+        if status_changed {
             self.status = self.lsp.status.clone();
         }
         for action in actions {
@@ -5303,6 +5303,11 @@ impl EditorApp {
         let theme = self.document.view.theme().clone();
         let font_size = self.font_size();
         let line = self.document.view.render_line(index);
+        let semantic_overlays = self
+            .lsp
+            .semantic_tokens_for_line(&self.document.path, index as u32)
+            .map(|(tokens, legend)| semantic_overlay_spans(&line, tokens, legend))
+            .unwrap_or_default();
 
         let mut rect = ui.available_rect_before_wrap();
         rect.max.y = rect.min.y + self.line_height();
@@ -5558,7 +5563,7 @@ impl EditorApp {
                     font_size,
                 )
             } else {
-                build_line_job(&line, &theme, self.font_size())
+                build_line_job_with_semantic_overlays(&line, &theme, font_size, &semantic_overlays)
             };
             ui.label(job);
             if self.debug.is_stopped() {
@@ -5770,31 +5775,191 @@ fn column_at_x(ui: &egui::Ui, text: &str, x: f32, font_size: f32) -> u32 {
     }
 }
 
-/// 把一行的样式片段拼成单个 LayoutJob，保持等宽对齐。
-fn build_line_job(line: &rc_ui::Line, theme: &Theme, font_size: f32) -> LayoutJob {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SemanticOverlaySpan {
+    /// Character columns on this line.
+    start: usize,
+    end: usize,
+    style: rc_ui::Style,
+}
+
+fn semantic_overlay_spans(
+    line: &rc_ui::Line,
+    tokens: &[SemanticToken],
+    legend: &SemanticTokensLegend,
+) -> Vec<SemanticOverlaySpan> {
+    let text = line.text();
+    let line_len = text.chars().count();
+    let mut overlays = Vec::new();
+    for token in tokens {
+        let Some(kind) = legend.token_types.get(token.token_type as usize) else {
+            continue;
+        };
+        let Some(style) = semantic_token_style(kind, token.modifiers, legend) else {
+            continue;
+        };
+        let start = (char_column_from_utf16(&text, token.start_utf16) as usize).min(line_len);
+        let end =
+            (char_column_from_utf16(&text, token.start_utf16.saturating_add(token.length_utf16))
+                as usize)
+                .min(line_len);
+        if start < end {
+            overlays.push(SemanticOverlaySpan { start, end, style });
+        }
+    }
+    overlays.sort_by_key(|overlay| (overlay.start, std::cmp::Reverse(overlay.end)));
+    let mut normalized: Vec<SemanticOverlaySpan> = Vec::with_capacity(overlays.len());
+    for mut overlay in overlays {
+        if let Some(previous) = normalized.last() {
+            if overlay.start < previous.end {
+                if overlay.end <= previous.end {
+                    continue;
+                }
+                overlay.start = previous.end;
+            }
+        }
+        if overlay.start < overlay.end {
+            normalized.push(overlay);
+        }
+    }
+    normalized
+}
+
+fn semantic_token_style(
+    token_type: &str,
+    modifiers: u32,
+    legend: &SemanticTokensLegend,
+) -> Option<rc_ui::Style> {
+    let has_modifier = |name: &str| {
+        legend
+            .token_modifiers
+            .iter()
+            .position(|modifier| modifier == name)
+            .is_some_and(|index| index < 32 && (modifiers & (1u32 << index)) != 0)
+    };
+    let (rgb, italic) = match token_type {
+        "namespace" | "type" | "class" | "enum" | "interface" | "struct" | "typeParameter"
+        | "event" => (0x4ec9b0, false),
+        "parameter" | "variable" | "property" => (0x9cdcfe, false),
+        "enumMember" => (0x4fc1ff, false),
+        "function" | "method" | "macro" | "decorator" => (0xdcdcaa, false),
+        "keyword" | "modifier" => (0x569cd6, false),
+        "comment" => (0x6a9955, true),
+        "string" | "regexp" => (0xce9178, false),
+        "number" => (0xb5cea8, false),
+        "operator" => (0xd4d4d4, false),
+        "label" => (0xc8c8c8, false),
+        _ => return None,
+    };
+    let color = rc_ui::Color::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+    Some(rc_ui::Style {
+        fg: Some(color),
+        italic: italic || has_modifier("documentation"),
+        underline: has_modifier("deprecated"),
+        ..Default::default()
+    })
+}
+
+fn build_line_job_with_semantic_overlays(
+    line: &rc_ui::Line,
+    theme: &Theme,
+    font_size: f32,
+    overlays: &[SemanticOverlaySpan],
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     let normal = TextFormat {
         font_id: FontId::monospace(font_size),
         color: theme.default_fg.into_color32(),
         ..Default::default()
     };
-
+    if overlays.is_empty() {
+        for span in &line.spans {
+            let color = span.style.fg.unwrap_or(theme.default_fg).into_color32();
+            job.append(
+                &span.text,
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(font_size),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        if line.spans.is_empty() {
+            job.append(" ", 0.0, normal);
+        }
+        return job;
+    }
+    let mut span_start = 0usize;
     for span in &line.spans {
-        let color = span.style.fg.unwrap_or(theme.default_fg).into_color32();
-        job.append(
-            &span.text,
-            0.0,
-            TextFormat {
-                font_id: FontId::monospace(font_size),
-                color,
-                ..Default::default()
-            },
-        );
+        let span_chars = span.text.chars().count();
+        let span_end = span_start + span_chars;
+        let first_overlay = overlays.partition_point(|overlay| overlay.end <= span_start);
+        let has_overlay = overlays
+            .get(first_overlay)
+            .is_some_and(|overlay| overlay.start < span_end);
+        if !has_overlay {
+            let color = span.style.fg.unwrap_or(theme.default_fg).into_color32();
+            job.append(
+                &span.text,
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(font_size),
+                    color,
+                    ..Default::default()
+                },
+            );
+            span_start = span_end;
+            continue;
+        }
+        let chars: Vec<char> = span.text.chars().collect();
+        let mut chunk_start = span_start;
+        while chunk_start < span_end {
+            let overlay_index = overlays.partition_point(|overlay| overlay.end <= chunk_start);
+            let (chunk_end, overlay_style) = match overlays.get(overlay_index) {
+                Some(overlay) if overlay.start <= chunk_start => {
+                    (overlay.end.min(span_end), Some(overlay.style))
+                }
+                Some(overlay) => (overlay.start.min(span_end), None),
+                None => (span_end, None),
+            };
+            let chunk_end = chunk_end.max(chunk_start + 1).min(span_end);
+            let local_start = chunk_start - span_start;
+            let local_end = chunk_end - span_start;
+            let text: String = chars[local_start..local_end].iter().collect();
+            let style = overlay_style
+                .map(|overlay| span.style.merge(overlay))
+                .unwrap_or(span.style);
+            let color = style.fg.unwrap_or(theme.default_fg).into_color32();
+            job.append(
+                &text,
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(font_size),
+                    color,
+                    italics: style.italic,
+                    underline: if style.underline {
+                        Stroke::new(1.0, color)
+                    } else {
+                        Stroke::NONE
+                    },
+                    ..Default::default()
+                },
+            );
+            chunk_start = chunk_end;
+        }
+        span_start = span_end;
     }
     if line.spans.is_empty() {
         job.append(" ", 0.0, normal);
     }
     job
+}
+
+/// 把一行的样式片段拼成单个 LayoutJob，保持等宽对齐。
+#[cfg(test)]
+fn build_line_job(line: &rc_ui::Line, theme: &Theme, font_size: f32) -> LayoutJob {
+    build_line_job_with_semantic_overlays(line, theme, font_size, &[])
 }
 
 /// 构造带输入法预编辑文本的行（组合期显示下划线，不写入缓冲）。
@@ -6892,6 +7057,65 @@ mod tests {
         };
         let job = build_line_job(&line, &Theme::dark_default(), DEFAULT_FONT_SIZE);
         assert_eq!(job.text, "fn");
+    }
+
+    #[test]
+    fn semantic_overlays_split_syntax_spans_with_utf16_columns() {
+        let base_style = rc_ui::Style {
+            fg: Some(rc_ui::Color::WHITE),
+            ..Default::default()
+        };
+        let line = rc_ui::Line {
+            number: 1,
+            spans: vec![rc_ui::StyledSpan::new("let 😀value = foo();", base_style)],
+            is_cursor_line: false,
+        };
+        let legend = SemanticTokensLegend {
+            token_types: vec!["variable".into(), "function".into()],
+            token_modifiers: vec!["deprecated".into()],
+        };
+        let tokens = vec![
+            SemanticToken {
+                start_utf16: 6,
+                length_utf16: 5,
+                token_type: 0,
+                modifiers: 0,
+            },
+            SemanticToken {
+                start_utf16: 14,
+                length_utf16: 3,
+                token_type: 1,
+                modifiers: 1,
+            },
+        ];
+        let overlays = semantic_overlay_spans(&line, &tokens, &legend);
+        assert_eq!(
+            overlays
+                .iter()
+                .map(|span| (span.start, span.end))
+                .collect::<Vec<_>>(),
+            vec![(5, 10), (13, 16)]
+        );
+        let job = build_line_job_with_semantic_overlays(
+            &line,
+            &Theme::dark_default(),
+            DEFAULT_FONT_SIZE,
+            &overlays,
+        );
+        assert_eq!(job.text, "let 😀value = foo();");
+        let colored_section = |text: &str, color: Color32| {
+            job.sections.iter().any(|section| {
+                job.text
+                    .get(section.byte_range.start.0..section.byte_range.end.0)
+                    == Some(text)
+                    && section.format.color == color
+            })
+        };
+        assert!(colored_section(
+            "value",
+            Color32::from_rgb(0x9c, 0xdc, 0xfe)
+        ));
+        assert!(colored_section("foo", Color32::from_rgb(0xdc, 0xdc, 0xaa)));
     }
 
     #[test]

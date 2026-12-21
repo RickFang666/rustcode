@@ -75,6 +75,32 @@ pub struct SignatureHelpState {
     pub active_parameter: usize,
 }
 
+/// One relative-encoded LSP semantic token (0-based line/start are stored per line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticToken {
+    /// UTF-16 offset from the beginning of the line.
+    pub start_utf16: u32,
+    /// UTF-16 length; semantic tokens are requested without multiline support.
+    pub length_utf16: u32,
+    /// Index into [`SemanticTokensLegend::token_types`].
+    pub token_type: u32,
+    /// Bitmask indexed by [`SemanticTokensLegend::token_modifiers`].
+    pub modifiers: u32,
+}
+
+/// Semantic tokens grouped by line for O(log n) lookup while rendering.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticTokensDocument {
+    pub lines: BTreeMap<u32, Vec<SemanticToken>>,
+}
+
+/// Server's semantic token legend from `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticTokensLegend {
+    pub token_types: Vec<String>,
+    pub token_modifiers: Vec<String>,
+}
+
 /// A text edit using LSP's UTF-16 positions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspTextEdit {
@@ -144,6 +170,7 @@ enum RequestFamily {
     Hover,
     Completion,
     CompletionResolve,
+    SemanticTokens,
     SignatureHelp,
     Definition,
     References,
@@ -158,6 +185,7 @@ enum PendingKind {
     Hover,
     Completion { prefix_chars: usize },
     CompletionResolve { item_index: usize, generation: u64 },
+    SemanticTokens,
     SignatureHelp,
     Definition,
     References,
@@ -173,6 +201,7 @@ impl PendingKind {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
+            PendingKind::SemanticTokens => RequestFamily::SemanticTokens,
             PendingKind::SignatureHelp => RequestFamily::SignatureHelp,
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
@@ -216,6 +245,8 @@ pub struct LspManager {
     completion_resolve_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
+    semantic_tokens_legend: Option<SemanticTokensLegend>,
+    semantic_tokens: HashMap<PathBuf, SemanticTokensDocument>,
     signature_trigger_characters: Vec<String>,
     signature_retrigger_characters: Vec<String>,
     stale_dropped: usize,
@@ -254,6 +285,8 @@ impl LspManager {
             completion_resolve_provider: false,
             completion_path: None,
             completion_generation: 0,
+            semantic_tokens_legend: None,
+            semantic_tokens: HashMap::new(),
             signature_trigger_characters: vec!["(".into(), ",".into()],
             signature_retrigger_characters: Vec::new(),
             stale_dropped: 0,
@@ -356,10 +389,34 @@ impl LspManager {
         self.cancel_family(RequestFamily::CompletionResolve);
     }
 
+    fn clear_semantic_tokens(&mut self) {
+        self.semantic_tokens.clear();
+        self.semantic_tokens_legend = None;
+    }
+
+    pub fn semantic_tokens_for(&self, path: &Path) -> Option<&SemanticTokensDocument> {
+        self.semantic_tokens.get(path)
+    }
+
+    pub fn semantic_tokens_legend(&self) -> Option<&SemanticTokensLegend> {
+        self.semantic_tokens_legend.as_ref()
+    }
+
+    pub fn semantic_tokens_for_line(
+        &self,
+        path: &Path,
+        line: u32,
+    ) -> Option<(&[SemanticToken], &SemanticTokensLegend)> {
+        let legend = self.semantic_tokens_legend.as_ref()?;
+        let tokens = self.semantic_tokens.get(path)?.lines.get(&line)?.as_slice();
+        Some((tokens, legend))
+    }
+
     fn schedule_restart(&mut self, reason: Option<String>) {
         self.ready = false;
         self.pending.clear();
         self.clear_completions();
+        self.clear_semantic_tokens();
         self.completion_resolve_provider = false;
         self.probe_until = None;
         self.restart_attempt = self.restart_attempt.saturating_add(1);
@@ -404,6 +461,7 @@ impl LspManager {
                 self.pending.clear();
                 self.hover = None;
                 self.clear_completions();
+                self.clear_semantic_tokens();
                 self.completion_resolve_provider = false;
                 self.probe_until = None;
             }
@@ -453,6 +511,7 @@ impl LspManager {
                 }),
             );
         }
+        self.request_semantic_tokens(path);
     }
 
     /// Synchronize the full document text; opens the document on first use.
@@ -471,6 +530,7 @@ impl LspManager {
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         let version = *version;
+        self.semantic_tokens.remove(path);
         if let Some(service) = &self.service {
             service.notify(
                 "textDocument/didChange",
@@ -480,6 +540,7 @@ impl LspManager {
                 }),
             );
         }
+        self.request_semantic_tokens(path);
     }
 
     /// Record a local edit immediately: bump the expected version and cancel
@@ -673,6 +734,19 @@ impl LspManager {
         sent
     }
 
+    /// Request a complete relative-encoded semantic token set for `path`.
+    pub fn request_semantic_tokens(&mut self, path: &Path) -> bool {
+        if self.semantic_tokens_legend.is_none() || !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.send_request(
+            "textDocument/semanticTokens/full",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+            path,
+            PendingKind::SemanticTokens,
+        )
+    }
+
     pub fn is_signature_trigger_character(&self, ch: char) -> bool {
         character_list_contains(&self.signature_trigger_characters, ch)
     }
@@ -853,6 +927,8 @@ impl LspManager {
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.semantic_tokens_legend = parse_semantic_tokens_legend(&capabilities);
+                self.semantic_tokens.clear();
                 if let Some(provider) = capabilities.get("signatureHelpProvider") {
                     self.signature_trigger_characters = provider
                         .get("triggerCharacters")
@@ -875,6 +951,7 @@ impl LspManager {
             }
             ServiceEvent::Initialized(Err(error)) => {
                 self.completion_resolve_provider = false;
+                self.clear_semantic_tokens();
                 self.status = format!("LSP 初始化失败: {error}");
                 None
             }
@@ -980,6 +1057,18 @@ impl LspManager {
                         }
                     }
                     Err(error) => self.status = format!("补全详情获取失败: {error}"),
+                }
+                None
+            }
+            PendingKind::SemanticTokens => {
+                if let Ok(value) = result {
+                    let parsed = self
+                        .semantic_tokens_legend
+                        .as_ref()
+                        .and_then(|legend| parse_semantic_tokens(&value, legend));
+                    if let Some(document) = parsed {
+                        self.semantic_tokens.insert(path, document);
+                    }
                 }
                 None
             }
@@ -1105,11 +1194,10 @@ impl LspManager {
     }
     /// Non-blocking poll for queued events, exit detection and scheduled restarts.
     pub fn poll(&mut self) -> (Vec<LspAction>, bool) {
+        let status_before = self.status.clone();
         self.maybe_restart();
         let mut actions = Vec::new();
-        let mut changed = false;
         while let Some(event) = self.service.as_ref().and_then(|service| service.try_recv()) {
-            changed = true;
             if let Some(action) = self.handle_event(event) {
                 actions.push(action);
             }
@@ -1117,10 +1205,9 @@ impl LspManager {
         if self.service.as_ref().is_some_and(LspService::is_finished) {
             self.service.take();
             self.schedule_restart(None);
-            changed = true;
         }
         self.maybe_restart();
-        (actions, changed)
+        (actions, self.status != status_before)
     }
 
     /// Blocking wait for one event (integration tests and smokes).
@@ -1146,6 +1233,79 @@ fn position(value: &Value) -> Option<(u32, u32)> {
         value.get("line")?.as_u64()? as u32,
         value.get("character")?.as_u64()? as u32,
     ))
+}
+
+fn parse_semantic_tokens_legend(capabilities: &Value) -> Option<SemanticTokensLegend> {
+    let provider = capabilities.get("semanticTokensProvider")?;
+    let full = provider.get("full")?;
+    if full.is_null() || full == &Value::Bool(false) {
+        return None;
+    }
+    let legend = provider.get("legend")?;
+    let token_types: Vec<String> = legend
+        .get("tokenTypes")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
+    if token_types.is_empty() {
+        return None;
+    }
+    let token_modifiers = legend
+        .get("tokenModifiers")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(SemanticTokensLegend {
+        token_types,
+        token_modifiers,
+    })
+}
+
+fn parse_semantic_tokens(
+    value: &Value,
+    legend: &SemanticTokensLegend,
+) -> Option<SemanticTokensDocument> {
+    let data = value.get("data")?.as_array()?;
+    if data.len() % 5 != 0 {
+        return None;
+    }
+    let mut document = SemanticTokensDocument::default();
+    let mut line = 0u32;
+    let mut start = 0u32;
+    for chunk in data.as_chunks::<5>().0 {
+        let delta_line = u32::try_from(chunk[0].as_u64()?).ok()?;
+        let delta_start = u32::try_from(chunk[1].as_u64()?).ok()?;
+        let length = u32::try_from(chunk[2].as_u64()?).ok()?;
+        let token_type = u32::try_from(chunk[3].as_u64()?).ok()?;
+        let modifiers = u32::try_from(chunk[4].as_u64()?).ok()?;
+        line = line.checked_add(delta_line)?;
+        start = if delta_line == 0 {
+            start.checked_add(delta_start)?
+        } else {
+            delta_start
+        };
+        if length == 0 || token_type as usize >= legend.token_types.len() {
+            continue;
+        }
+        document.lines.entry(line).or_default().push(SemanticToken {
+            start_utf16: start,
+            length_utf16: length,
+            token_type,
+            modifiers,
+        });
+    }
+    for tokens in document.lines.values_mut() {
+        tokens.sort_by_key(|token| (token.start_utf16, token.length_utf16));
+    }
+    Some(document)
 }
 
 fn parse_character_list(value: &Value) -> Option<Vec<String>> {
@@ -1667,6 +1827,40 @@ mod tests {
         assert_eq!(clamped.active_signature, 0);
         assert_eq!(clamped.active_parameter, 0);
         assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+    }
+
+    #[test]
+    fn parses_semantic_tokens_legend_and_relative_data() {
+        let mut manager = LspManager::disabled("test");
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "semanticTokensProvider": {
+                "full": { "delta": false },
+                "legend": {
+                    "tokenTypes": ["struct", "function"],
+                    "tokenModifiers": ["readonly"]
+                }
+            }
+        }))));
+        let legend = manager.semantic_tokens_legend().expect("semantic legend");
+        assert_eq!(legend.token_types, ["struct", "function"]);
+        assert_eq!(legend.token_modifiers, ["readonly"]);
+        let document = parse_semantic_tokens(
+            &json!({
+                "data": [
+                    0, 0, 3, 0, 0,
+                    0, 5, 2, 1, 1,
+                    2, 4, 1, 1, 0
+                ]
+            }),
+            legend,
+        )
+        .expect("semantic tokens");
+        assert_eq!(document.lines[&0].len(), 2);
+        assert_eq!(document.lines[&0][0].start_utf16, 0);
+        assert_eq!(document.lines[&0][1].start_utf16, 5);
+        assert_eq!(document.lines[&0][1].modifiers, 1);
+        assert_eq!(document.lines[&2][0].start_utf16, 4);
+        assert!(parse_semantic_tokens(&json!({"data": [0, 0, 1]}), legend).is_none());
     }
 
     #[test]

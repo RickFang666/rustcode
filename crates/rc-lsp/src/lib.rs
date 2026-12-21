@@ -438,6 +438,22 @@ fn client_capabilities() -> Value {
                     }
                 }
             },
+            "semanticTokens": {
+                "requests": { "range": false, "full": { "delta": false } },
+                "tokenTypes": [
+                    "namespace", "type", "class", "enum", "interface", "struct",
+                    "typeParameter", "parameter", "variable", "property", "enumMember",
+                    "event", "function", "method", "macro", "keyword", "modifier",
+                    "comment", "string", "number", "regexp", "operator", "decorator"
+                ],
+                "tokenModifiers": [
+                    "declaration", "definition", "readonly", "static", "deprecated",
+                    "abstract", "async", "modification", "documentation", "defaultLibrary"
+                ],
+                "formats": ["relative"],
+                "overlappingTokenSupport": false,
+                "multilineTokenSupport": false
+            },
             "signatureHelp": {},
             "definition": { "linkSupport": true },
             "typeDefinition": {},
@@ -550,6 +566,26 @@ mod tests {
             capabilities.pointer("/textDocument/completion/completionItem/documentationFormat"),
             Some(&json!(["markdown", "plaintext"]))
         );
+    }
+
+    #[test]
+    fn advertises_relative_full_semantic_tokens_without_delta() {
+        let capabilities = client_capabilities();
+        let semantic = capabilities
+            .pointer("/textDocument/semanticTokens")
+            .expect("semantic tokens client capability");
+        assert_eq!(semantic.pointer("/formats"), Some(&json!(["relative"])));
+        assert_eq!(
+            semantic.pointer("/requests/full/delta"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            semantic.pointer("/multilineTokenSupport"),
+            Some(&json!(false))
+        );
+        let token_types = semantic["tokenTypes"].as_array().unwrap();
+        assert!(token_types.contains(&json!("struct")));
+        assert!(token_types.contains(&json!("keyword")));
     }
 
     #[test]

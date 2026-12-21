@@ -106,6 +106,21 @@ where
     }
 }
 
+fn wait_for_semantic_tokens(lsp: &mut LspManager, path: &Path, timeout: Duration) -> usize {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(document) = lsp.semantic_tokens_for(path) {
+            return document.lines.values().map(Vec::len).sum();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "semantic tokens timed out; status={}",
+            lsp.status
+        );
+        let _ = lsp.recv_timeout(Duration::from_millis(200));
+    }
+}
+
 fn workspace_root() -> PathBuf {
     if let Some(root) = std::env::var_os("RUSTCODE_SMOKE_ROOT") {
         return PathBuf::from(root)
@@ -346,6 +361,23 @@ fn main() {
         import_item.additional_edits
     );
 
+    // `didOpen` automatically requests semanticTokens/full; then `didChange`
+    // clears the overlay and requests a fresh set without an explicit caller.
+    let initial_semantic_count =
+        wait_for_semantic_tokens(&mut lsp, &main_rs, Duration::from_secs(15));
+    assert!(initial_semantic_count > 0);
+    lsp.did_change(&main_rs, "rust", &source);
+    assert!(lsp.semantic_tokens_for(&main_rs).is_none());
+    let semantic_count = wait_for_semantic_tokens(&mut lsp, &main_rs, Duration::from_secs(15));
+    assert!(semantic_count > 0);
+    let semantic_legend = lsp
+        .semantic_tokens_legend()
+        .expect("semantic tokens legend");
+    assert!(semantic_legend
+        .token_types
+        .iter()
+        .any(|kind| matches!(kind.as_str(), "function" | "method" | "struct" | "variable")));
+
     // Code actions depend on the assist context; verify the round-trip works
     // and that any returned items are valid for the UI picker.
     let _ = lsp.request_code_actions(
@@ -372,12 +404,13 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} semantic tokens, documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
         signature_count,
+        semantic_count,
         if completion_was_lazy {
             "lazy completionItem/resolve"
         } else {
