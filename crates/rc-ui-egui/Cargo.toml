@@ -62,5 +62,10 @@ name = "debugpy_workbench_smoke"
 path = "examples/debugpy_workbench_smoke.rs"
 required-features = ["gui"]
 
+[[example]]
+name = "interactive_perf"
+path = "examples/interactive_perf.rs"
+required-features = ["gui"]
+
 [dev-dependencies]
 wat = "1.264.0"

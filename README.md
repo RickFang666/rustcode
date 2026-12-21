@@ -8,7 +8,7 @@
 
 **简体中文** | [English](./README.en.md)
 
-> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（RustCode、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%。内存明显占优但启动尚未领先，冷启动/就绪时间、输入延迟、滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
+> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（RustCode、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%。另完成 RustCode-only 无窗口 CPU 侧交互基线：2,000 行键入到整帧 P50/P99 为 2.164/2.429 ms，10k 行滚轮滚动帧 P50/P99 为 1.113/1.294 ms（不含 OS 事件唤醒与 GPU 呈现）。内存明显占优但启动尚未领先，真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
 
 ## 目前能做什么
 
@@ -36,7 +36,7 @@
 - 终端跨行合并链接高亮与更多 OSC 8 协议
 - 非 Rust 语言的完整语法和语言服务器自动发现
 - Remote SSH/WSL/Container、设置 UI、AccessKit 无障碍接入、自动更新与安装包
-- 冷启动/就绪时间、输入延迟、滚动、LSP/Git 与长会话内存等完整同机基准
+- 真实桌面输入到呈现、GPU 滚动帧、冷启动/就绪时间、LSP/Git 与长会话内存，以及交互指标跨编辑器对照
 
 路线图见 [执行计划](./docs/执行计划.md)。
 

@@ -8,7 +8,7 @@
 
 **Still missing:** full VS Code extension ecosystem; advanced debugging (compounds, multi-session, exception-filter conditions and inline values across more real adapters, and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors; side-by-side Git merge editor, inline diff peek and blame commit navigation; non-Rust language-server discovery; crash recovery/auto-update/installers.
 
-**Performance:** a pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode 75.93 MB Working Set (RSCode 311.98 MB, VS Code 1737.62 MB) and 362.57 ms to first window (RSCode 330.68 ms, VS Code 296.37 ms). Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified.
+**Performance:** a pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode 75.93 MB Working Set (RSCode 311.98 MB, VS Code 1737.62 MB) and 362.57 ms to first window (RSCode 330.68 ms, VS Code 296.37 ms). Memory is clearly lower, but startup is not yet ahead. A RustCode-only headless CPU-side baseline measured key-to-frame P50/P99 at 2.164/2.429 ms on 2,000 lines and wheel-scroll frames at 1.113/1.294 ms on 10,000 lines (excluding OS wakeup and GPU presentation); real desktop input-to-present, GPU scrolling, cold start/ready time, LSP/Git, long sessions and cross-editor interaction comparisons remain incomplete, so no overall superiority claim is justified.
 
 ## Phase A — Editor core and workbench (mostly complete)
 
@@ -40,12 +40,13 @@ Exit: complete edit → task → Problems/Output → debug/terminal → Git comm
 ## Phase D — Performance and ecosystem
 
 - ✅ Reproducible startup/process-tree benchmark harness with pinned VS Code/rscode/RustCode revisions and published raw results; continue cold-start, ready-time and interaction benchmarks.
+- ✅ Headless CPU-side interactive benchmark (3 rounds × 120 samples): key-to-frame on 2,000 lines P50/P99 2.164/2.429 ms and wheel-scroll frames on 10,000 lines 1.113/1.294 ms, with emitted-edit and scroll-offset integrity checks; raw JSON/CSV published. This excludes OS wakeup and GPU presentation, so real desktop input-to-present and cross-editor comparisons remain open.
 - Metrics: startup-to-interactive, keystroke P99, scroll frame P99, RSS, large-file open, search throughput, LSP latency, Git latency and package size.
 - Incremental parsing, viewport highlighting, background index caches and priority scheduling.
 - Multi-root/recent workspaces, Remote SSH/WSL/Containers and full TextMate grammars.
 - Cross-platform packages, auto-update and opt-in diagnostics only.
 
-Exit: published scripts/raw results and regression gate (>10% regression blocks merge).
+Exit: published scripts/raw results and a regression gate (>10% regression blocks merge); startup/memory and CPU-side headless interaction data exist, while real desktop presentation, cross-editor interaction, readiness and long-session data remain open.
 
 ## Phase E — Release and community
 

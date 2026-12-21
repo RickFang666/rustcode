@@ -50,7 +50,7 @@ pub mod workspace_symbols;
 pub use find::FindReplaceState;
 
 #[cfg(feature = "gui")]
-pub use app::run;
+pub use app::{run, run_interactive_benchmarks};
 
 /// 无 GUI 特性时的占位启动函数：给出清晰的错误信息而不是编译失败。
 #[cfg(not(feature = "gui"))]

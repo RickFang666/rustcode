@@ -52,7 +52,17 @@ VS Code and RSCode are launched with isolated `--user-data-dir` / `--extensions-
 
 These are warm-cache startup and idle-memory snapshots. They are not typing latency, editing throughput, search/LSP/Git latency or long-session peak-memory measurements; keep those as separate metrics in the report.
 
-## Rules
+## 4. Headless interactive render latency
+
+`run-interactive.ps1` runs the release `interactive_perf` headless egui example for 3 rounds by default and saves raw runs plus median summaries:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.ps1 -Runs 3 -Iterations 120
+```
+
+The harness measures `RawInput Key(X) -> handle_input -> buffer/syntax/Outline refresh -> full headless workbench frame` on a 2,000-line `.txt`, and pointer+wheel scrolling through the real row-virtualized `ScrollArea` on a 10,000-line `.txt`. It verifies all synthetic typing edits reached the buffer and that the scroll offset actually moved. These are CPU-side headless frame timings; OS event-loop wakeup, GPU presentation, display refresh, real tree-sitter/LSP load and cross-editor comparison are out of scope.
+
+## 5. Rules
 
 - Compare the exact same workspace, OS power plan, display scaling and extension set.
 - Do not reuse an already-running editor instance for cold-start samples.

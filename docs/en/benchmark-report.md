@@ -67,17 +67,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-micro.ps1 -Ru
 
 Raw data: `benchmarks/results/rustcode-micro-20261222-020903.json` / `.csv`. These are RustCode-only microbenchmarks and cannot alone establish a cross-editor ranking.
 
-## 4. Metrics still required for a full performance claim
+## 4. RustCode headless interactive render latency (median of 3 runs)
+
+```powershell
+cargo build --release -p rc-ui-egui --features gui --example interactive_perf --offline
+powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.ps1 -Runs 3 -Iterations 120
+```
+
+| Scenario | Workload | Median run mean | P50 | P95 | P99 | Throughput |
+|---|---|---:|---:|---:|---:|---:|
+| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` events | 2.173 ms | 2.164 ms | 2.367 ms | 2.429 ms | 460 ops/s |
+| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 1.121 ms | 1.113 ms | 1.220 ms | 1.294 ms | 892 ops/s |
+
+- Environment: Intel Core i5-14600K, Windows 11 NT 10.0.26200 x64, `rustc 1.100.1`, release profile, 1280×800 viewport; 4 warmup frames + 120 measured samples per scenario per run, 3 runs = 360 measured samples/scenario.
+- Integrity checks: the typing scenario verified that all 120 synthetic key events changed the buffer; the scroll scenario verified real vertical offset movement with a 745.77 px maximum offset.
+- Boundary: synthetic `RawInput` key/pointer/wheel events enter the real `handle_input`, trigger buffer plus lightweight syntax/Outline refresh, and render a complete headless egui workbench frame; scrolling drives the real row-virtualized `ScrollArea`. This is **CPU-side only** and excludes OS event-loop wakeup, GPU submission/presentation and display refresh, so it is not desktop end-to-end input latency or a cross-editor ranking.
+- Interpretation: these CPU-side scenarios are well below the 8 ms interaction target, but they do not generalize to real-window input-to-present latency, tree-sitter on a large Rust file, LSP/Git load or long sessions; same-method desktop comparison against RSCode/VS Code remains pending.
+
+Raw data: `benchmarks/results/rustcode-interactive-20261222-025927.json` / `.csv` (three raw runs, summary, host and scenario metadata).
+
+## 5. Metrics still required for a full performance claim
 
 1. Cold and warm starts separately, a ready-to-work timestamp instead of only the window handle, and at least 20 samples.
-2. Typing latency P50/P99, scroll frame P99, large-file open/highlight/save, search first-result and throughput.
+2. Real-window input-to-present latency, GPU/display-side scroll frame P99, large-file open/highlight/save (including tree-sitter/incremental parsing), search first-result and throughput; only the headless CPU-side typing/scroll baseline exists so far.
 3. LSP completion/definition/references/formatting latency, Git status/diff latency, terminal throughput and long-session memory.
 4. 90-second or longer steady-state and peak memory, plus package/installer size.
 5. Multiple independent repeats and a CI regression gate (>10% regression blocks merges).
 
-## 5. Known performance risks
+## 6. Known performance risks
 
 - First-window time remains behind RSCode (~9.6%) and VS Code (~22.3%); glutin/OpenGL context creation and first-frame work need profiling.
+- The headless interactive baseline (2.164 ms typing P50 / 2.429 ms P99) covers only the CPU-side `.txt` lightweight path; it does not include real OpenGL/display presentation or RSCode/VS Code comparison yet.
 - Every local edit reparses syntax and rebuilds the Outline; large files need incremental/deferred updates.
 - Immediate-mode layout/color runs need further caching; terminal history builds up to 2,000 `LayoutJob`s per frame.
 - Disabling `accesskit` by default saves startup/memory cost, but accessibility needs a lazy or separately enabled implementation later.

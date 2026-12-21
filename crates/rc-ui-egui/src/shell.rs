@@ -4382,7 +4382,8 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         .frame(egui::Frame::NONE.fill(bg_editor()))
         .show(ui, |ui| {
             let editor_rect = ui.max_rect();
-            egui::ScrollArea::vertical()
+            let scroll_output = egui::ScrollArea::vertical()
+                .id_salt("vscode-editor-scroll")
                 .auto_shrink([false, false])
                 .show_rows(
                     ui,
@@ -4394,6 +4395,7 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         }
                     },
                 );
+            app.editor_scroll_offset = scroll_output.state.offset().y;
             if let Some(cursor) = app.pending_cursor.take() {
                 app.document.cursor = cursor;
                 app.document.anchor = cursor;

@@ -428,6 +428,8 @@ pub struct EditorApp {
     ensure_cursor_visible: bool,
     /// 上一帧是否有浮层打开，用于在浮层关闭后恢复编辑器焦点。
     pub(super) overlay_was_open: bool,
+    /// 编辑器 ScrollArea 最近一帧的纵向滚动偏移（像素），用于测试与性能观测。
+    pub(super) editor_scroll_offset: f32,
     /// 工作区与用户目录中的 WASM 扩展宿主。
     extensions: ExtensionHost,
     /// 启动/重载时加载失败的扩展说明。
@@ -538,6 +540,7 @@ impl EditorApp {
             focus_find_query: false,
             ensure_cursor_visible: false,
             overlay_was_open: false,
+            editor_scroll_offset: 0.0,
             extensions,
             extension_load_failures,
             tab_drag: None,
@@ -5418,6 +5421,225 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
     )
 }
 
+struct PerfWorkspace {
+    root: PathBuf,
+}
+
+impl PerfWorkspace {
+    fn create() -> Result<Self, String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let root = std::env::temp_dir().join(format!(
+            "rustcode-interactive-perf-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        Ok(Self { root })
+    }
+}
+
+impl Drop for PerfWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn perf_input(events: Vec<egui::Event>) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 800.0),
+        )),
+        events,
+        ..Default::default()
+    }
+}
+
+fn perf_key_event(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn perf_percentile(samples: &[Duration], fraction: f64) -> Duration {
+    if samples.is_empty() {
+        return Duration::ZERO;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort();
+    let index =
+        ((sorted.len().saturating_sub(1) as f64) * fraction.clamp(0.0, 1.0)).round() as usize;
+    sorted[index.min(sorted.len() - 1)]
+}
+
+fn latency_report(
+    name: &'static str,
+    iterations: usize,
+    samples: &[Duration],
+) -> serde_json::Value {
+    let total: Duration = samples.iter().copied().sum();
+    let iterations = iterations.max(1);
+    let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+    serde_json::json!({
+        "name": name,
+        "iterations": iterations,
+        "totalMs": ms(total),
+        "meanMs": ms(total) / iterations as f64,
+        "p50Ms": ms(perf_percentile(samples, 0.50)),
+        "p95Ms": ms(perf_percentile(samples, 0.95)),
+        "p99Ms": ms(perf_percentile(samples, 0.99)),
+        "maxMs": ms(perf_percentile(samples, 1.0)),
+        "opsPerSecond": if total.is_zero() { 0.0 } else { iterations as f64 / total.as_secs_f64() },
+    })
+}
+
+/// Headless CPU-side interactive latency benchmark.
+///
+/// Measures synthetic key input and wheel-scroll input through the real egui
+/// workbench render path. It excludes OS event-loop wakeup, display present
+/// time and GPU synchronization, so results are not a cross-editor desktop
+/// input-latency ranking on their own.
+pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value, String> {
+    let iterations = iterations.clamp(1, 2_000);
+    let workspace = PerfWorkspace::create()?;
+    let typing_path = workspace.root.join("typing.txt");
+    let scroll_path = workspace.root.join("scroll.txt");
+    let typing_source = (0..2_000)
+        .map(|i| format!("line {i:05}: the quick brown fox jumps over the lazy dog 0123456789\n"))
+        .collect::<String>();
+    let scroll_source = (0..10_000)
+        .map(|i| format!("line {i:05}: scroll virtualization row with stable text payload\n"))
+        .collect::<String>();
+    std::fs::write(&typing_path, typing_source).map_err(|error| error.to_string())?;
+    std::fs::write(&scroll_path, scroll_source).map_err(|error| error.to_string())?;
+
+    // Typing: RawInput Key(X) -> editor input handling -> rope/syntax/outline -> full workbench frame.
+    let mut typing_app = EditorApp::new(typing_path);
+    typing_app.document.cursor = Point::new(1_000, 0);
+    typing_app.document.anchor = typing_app.document.cursor;
+    typing_app
+        .document
+        .view
+        .set_cursor(typing_app.document.cursor);
+    typing_app.ensure_cursor_visible = true;
+    let typing_ctx = egui::Context::default();
+    shell::configure_style(&typing_ctx);
+    typing_ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+    for _ in 0..4 {
+        let mut output = typing_ctx.run_ui(perf_input(Vec::new()), |ui| {
+            shell::render_workbench(&mut typing_app, ui);
+        });
+        output.textures_delta.clear();
+    }
+    for _ in 0..4 {
+        let mut output = typing_ctx.run_ui(perf_input(vec![perf_key_event(egui::Key::X)]), |ui| {
+            shell::render_workbench(&mut typing_app, ui);
+        });
+        output.textures_delta.clear();
+    }
+    let before_chars = typing_app.document.buffer.len_chars();
+    let mut typing_samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let started = Instant::now();
+        let mut output = typing_ctx.run_ui(perf_input(vec![perf_key_event(egui::Key::X)]), |ui| {
+            shell::render_workbench(&mut typing_app, ui);
+        });
+        let elapsed = started.elapsed();
+        output.textures_delta.clear();
+        typing_samples.push(elapsed);
+    }
+    let inserted_chars = typing_app
+        .document
+        .buffer
+        .len_chars()
+        .saturating_sub(before_chars);
+    if inserted_chars != iterations {
+        return Err(format!(
+            "typing benchmark applied {inserted_chars}/{iterations} synthetic key events"
+        ));
+    }
+    drop(typing_app);
+
+    // Scrolling: pointer over editor + alternating mouse-wheel scroll frames on a 10k-line document.
+    let mut scroll_app = EditorApp::new(scroll_path);
+    let scroll_ctx = egui::Context::default();
+    shell::configure_style(&scroll_ctx);
+    scroll_ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+    let pointer = egui::pos2(700.0, 420.0);
+    for _ in 0..4 {
+        let mut output =
+            scroll_ctx.run_ui(perf_input(vec![egui::Event::PointerMoved(pointer)]), |ui| {
+                shell::render_workbench(&mut scroll_app, ui);
+            });
+        output.textures_delta.clear();
+    }
+    let mut scroll_samples = Vec::with_capacity(iterations);
+    let mut max_scroll_offset = 0.0_f32;
+    for iteration in 0..iterations {
+        let direction = if (iteration / 10) % 2 == 0 {
+            -90.0
+        } else {
+            90.0
+        };
+        let events = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, direction),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let started = Instant::now();
+        let mut output = scroll_ctx.run_ui(perf_input(events), |ui| {
+            shell::render_workbench(&mut scroll_app, ui);
+        });
+        let elapsed = started.elapsed();
+        output.textures_delta.clear();
+        max_scroll_offset = max_scroll_offset.max(scroll_app.editor_scroll_offset);
+        scroll_samples.push(elapsed);
+    }
+    if max_scroll_offset <= 0.5 {
+        return Err(format!(
+            "scroll benchmark did not move the editor (max offset {max_scroll_offset:.2} px)"
+        ));
+    }
+    let final_scroll_offset = scroll_app.editor_scroll_offset;
+    drop(scroll_app);
+
+    Ok(serde_json::json!({
+        "schemaVersion": 1,
+        "tool": "rustcode",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "viewport": { "width": 1280.0, "height": 800.0 },
+        "scenarios": {
+            "typingLines": 2_000,
+            "typingInsertedChars": inserted_chars,
+            "scrollLines": 10_000,
+            "scrollMaxOffsetPx": max_scroll_offset,
+            "scrollFinalOffsetPx": final_scroll_offset,
+        },
+        "measurement": {
+            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax/outline refresh -> full headless egui workbench frame; excludes OS event wakeup and GPU present",
+            "scroll": "RawInput PointerMoved + MouseWheel -> full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
+        },
+        "results": [
+            latency_report("ui/type-key-to-frame-2k-lines", iterations, &typing_samples),
+            latency_report("ui/wheel-scroll-frame-10k-lines", iterations, &scroll_samples),
+        ],
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6778,6 +7000,23 @@ mod tests {
         assert_eq!(app.document.buffer.to_string(), "cat dog cat\n");
         assert!(app.document.extra_selections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_benchmark_verifies_typing_and_scrolling_samples() {
+        let report = run_interactive_benchmarks(4).expect("interactive benchmark");
+        assert_eq!(report["schemaVersion"], 1);
+        assert_eq!(report["scenarios"]["typingInsertedChars"], 4);
+        assert!(report["scenarios"]["scrollMaxOffsetPx"].as_f64().unwrap() > 0.5);
+        let results = report["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        for result in results {
+            assert_eq!(result["iterations"], 4);
+            let p50 = result["p50Ms"].as_f64().unwrap();
+            let p99 = result["p99Ms"].as_f64().unwrap();
+            assert!(p50 > 0.0, "{result}");
+            assert!(p99 >= p50, "{result}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 [简体中文](./README.md) | **English**
 
-> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). A pinned same-machine Windows startup/idle process-tree memory comparison is complete (RustCode, RSCode 1.151.0.5, VS Code 1.151.1): RustCode's median 5-second process-tree Working Set is 75.93 MB (about 24.3% of RSCode and 4.4% of VS Code), while time to first window is 362.57 ms, still 9.6% slower than RSCode and 22.3% slower than VS Code. Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./docs/en/benchmark-report.md).
+> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). A pinned same-machine Windows startup/idle process-tree memory comparison is complete (RustCode, RSCode 1.151.0.5, VS Code 1.151.1): RustCode's median 5-second process-tree Working Set is 75.93 MB (about 24.3% of RSCode and 4.4% of VS Code), while time to first window is 362.57 ms, still 9.6% slower than RSCode and 22.3% slower than VS Code. A separate RustCode-only headless CPU-side baseline measured 2.164/2.429 ms P50/P99 for key-to-frame on a 2,000-line document and 1.113/1.294 ms for wheel-scroll frames on 10,000 lines (excluding OS wakeup and GPU presentation). Memory is clearly lower, but startup is not yet ahead; real desktop input-to-present, GPU scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./docs/en/benchmark-report.md).
 
 ## What works today
 
@@ -36,7 +36,7 @@
 - Unified cross-row terminal link highlighting and more OSC 8 URI schemes
 - Full syntax/language-server discovery for non-Rust languages
 - Remote SSH/WSL/Containers, Settings UI, AccessKit accessibility, auto-update and installers
-- Full same-machine benchmarks for cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory
+- Real desktop input-to-present, GPU scroll frames, cold start/ready time, LSP/Git and long-session memory, plus cross-editor interaction comparisons
 
 See the [Roadmap](./docs/en/roadmap.md).
 
