@@ -198,6 +198,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.close_tab_prompt.is_some()
         || app.external_change_prompt.is_some()
         || app.git_stash_prompt.is_some()
+        || app.task_input_prompt.is_some()
         || app.debug.breakpoint_editor.is_some()
         || app.conflict_compare.is_some();
     let focused = ctx.memory(|m| m.focused());
@@ -217,6 +218,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.close_tab_prompt.is_none()
         && app.external_change_prompt.is_none()
         && app.git_stash_prompt.is_none()
+        && app.task_input_prompt.is_none()
         && app.debug.breakpoint_editor.is_none()
         && app.conflict_compare.is_none()
     {
@@ -274,6 +276,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_close_tab_prompt(app, &ctx);
     render_external_change_prompt(app, &ctx);
     render_git_stash_prompt(app, &ctx);
+    render_task_input_prompt(app, &ctx);
     render_breakpoint_editor(app, &ctx);
 }
 
@@ -5704,6 +5707,110 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
         app.status = app.debug.status.clone();
     }
 }
+fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.task_input_prompt.as_mut() else {
+        return;
+    };
+    let current = prompt.current.clone();
+    let mut submit = false;
+    let mut cancel = false;
+    let step = prompt.answers.len() + 1;
+    let description = current.description.as_deref().unwrap_or(&current.id);
+    egui::Window::new("任务输入")
+        .id(egui::Id::new("vscode-task-input"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                RichText::new(format!("输入 {step} / {}", prompt.total))
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            ui.label(RichText::new(description).size(14.0).color(fg_bright()));
+            ui.add_space(8.0);
+            match &current.kind {
+                TaskInputKind::PromptString { password } => {
+                    let response = ui.add(
+                        TextEdit::singleline(&mut prompt.value)
+                            .id(egui::Id::new(("task-input-string", &current.id)))
+                            .password(*password)
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(8, 6))
+                            .background_color(bg_input())
+                            .text_color(fg_primary())
+                            .hint_text("请输入值"),
+                    );
+                    if prompt.focus {
+                        response.request_focus();
+                    }
+                    if response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        submit = true;
+                    }
+                }
+                TaskInputKind::PickString { options } => {
+                    for (index, option) in options.iter().enumerate() {
+                        let label = if option.label == option.value {
+                            option.label.clone()
+                        } else {
+                            format!("{}  ({})", option.label, option.value)
+                        };
+                        if ui
+                            .selectable_label(prompt.selected == index, label)
+                            .clicked()
+                        {
+                            prompt.selected = index;
+                        }
+                    }
+                    if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                }
+            }
+            if let Some(error) = &prompt.error {
+                ui.label(RichText::new(error).size(11.5).color(error_red()));
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let confirm_label = if prompt.remaining.is_empty() {
+                    "运行任务"
+                } else {
+                    "下一步"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(confirm_label).color(fg_bright()))
+                            .fill(accent()),
+                    )
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Enter 确认 · Esc 取消")
+                        .size(10.5)
+                        .color(fg_muted()),
+                );
+            });
+        });
+    prompt.focus = false;
+    if cancel {
+        app.cancel_task_input_prompt();
+    } else if submit {
+        app.submit_task_input_prompt();
+    }
+}
+
 fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(prompt) = app.git_stash_prompt.as_mut() else {
         return;

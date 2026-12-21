@@ -111,7 +111,7 @@ LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s 
 
 ## 7. Tasks, Output and Problems
 
-`rc-workspace::tasks` parses `.vscode/tasks.json` and `.rustcode/tasks.json` as JSONC. `rc-tasks` expands `${workspaceFolder}`, `${file}`, `${relativeFile}`, `${fileBasename}`, `${fileDirname}`, `${fileExtname}`, `${workspaceFolderBasename}`, `${pathSeparator}`, `${cwd}` and `${env:NAME}`.
+`rc-workspace::tasks` parses `.vscode/tasks.json` and `.rustcode/tasks.json` as JSONC. `rc-tasks` expands `${workspaceFolder}`, `${file}`, `${relativeFile}`, `${fileBasename}`, `${fileDirname}`, `${fileExtname}`, `${workspaceFolderBasename}`, `${pathSeparator}`, `${cwd}`, `${env:NAME}` and `${input:ID}`. Supported input definitions are `promptString` (optional password masking) and `pickString` (string or label/value options); referenced inputs are collected across the full task plan and prompted before any process starts. Password values are redacted from echoed command headers. `command` inputs remain unsupported.
 
 Tasks run as direct processes or via PowerShell/`sh` according to `"type"`. Child handles are shared behind a mutex so the UI can terminate a running task recursively (`taskkill /T /F` on Windows). Reader threads capture stdout/stderr; a waiter thread drains pipes before publishing `Exited` so output is never lost when the handle is dropped.
 

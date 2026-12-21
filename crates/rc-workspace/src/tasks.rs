@@ -1,6 +1,6 @@
 //! VSCode 兼容的 tasks.json 解析（JSONC）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -42,6 +42,28 @@ pub struct TaskPresentation {
 pub struct TaskOptions {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskInputOption {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskInputKind {
+    PromptString { password: bool },
+    PickString { options: Vec<TaskInputOption> },
+}
+
+/// A `tasks.json` `inputs` entry. `promptString` and `pickString` are
+/// supported; command-backed inputs remain a later extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskInput {
+    pub id: String,
+    pub description: Option<String>,
+    pub default: Option<String>,
+    pub kind: TaskInputKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -119,6 +141,133 @@ pub fn load_tasks(root: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
         tasks.extend(parse_tasks(&text, &path)?);
     }
     Ok(tasks)
+}
+
+/// Load `inputs` definitions from `.vscode/tasks.json` and `.rustcode/tasks.json`.
+pub fn load_task_inputs(root: &Path) -> Result<BTreeMap<String, TaskInput>, TaskError> {
+    let mut inputs = BTreeMap::new();
+    for relative in [".vscode/tasks.json", ".rustcode/tasks.json"] {
+        let path = root.join(relative);
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)?;
+        for input in parse_task_inputs(&text, &path)? {
+            inputs.insert(input.id.clone(), input);
+        }
+    }
+    Ok(inputs)
+}
+
+/// Parse supported task inputs. `command` inputs are ignored until the command
+/// input runner is available; malformed supported entries are hard errors.
+pub fn parse_task_inputs(text: &str, _source: &Path) -> Result<Vec<TaskInput>, TaskError> {
+    let value = crate::jsonc::parse(text)?;
+    let Some(items) = value.get("inputs").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(map) = item.as_object() else {
+            return Err(TaskError::Invalid(format!(
+                "task input[{index}] must be an object"
+            )));
+        };
+        let id = map
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                TaskError::Invalid(format!("task input[{index}] requires a non-empty id"))
+            })?
+            .to_string();
+        if !seen.insert(id.clone()) {
+            return Err(TaskError::Invalid(format!(
+                "duplicate task input id `{id}`"
+            )));
+        }
+        let kind_name = map
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| TaskError::Invalid(format!("task input `{id}` requires a type")))?;
+        let default = map
+            .get("default")
+            .filter(|value| !value.is_null())
+            .map(value_to_string);
+        let description = map
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let kind = match kind_name {
+            "promptString" => TaskInputKind::PromptString {
+                password: map
+                    .get("password")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+            "pickString" => {
+                let raw_options =
+                    map.get("options")
+                        .and_then(Value::as_array)
+                        .ok_or_else(|| {
+                            TaskError::Invalid(format!(
+                                "task input `{id}` pickString requires an options array"
+                            ))
+                        })?;
+                let mut options = Vec::with_capacity(raw_options.len());
+                for raw in raw_options {
+                    match raw {
+                        Value::String(value) => options.push(TaskInputOption {
+                            label: value.clone(),
+                            value: value.clone(),
+                        }),
+                        Value::Object(option) => {
+                            let value = option
+                                .get("value")
+                                .map(value_to_string)
+                                .or_else(|| option.get("label").map(value_to_string))
+                                .ok_or_else(|| {
+                                    TaskError::Invalid(format!(
+                                        "task input `{id}` option requires value or label"
+                                    ))
+                                })?;
+                            let label = option
+                                .get("label")
+                                .map(value_to_string)
+                                .unwrap_or_else(|| value.clone());
+                            options.push(TaskInputOption { label, value });
+                        }
+                        _ => {
+                            return Err(TaskError::Invalid(format!(
+                                "task input `{id}` option must be a string or object"
+                            )))
+                        }
+                    }
+                }
+                if options.is_empty() {
+                    return Err(TaskError::Invalid(format!(
+                        "task input `{id}` pickString options must not be empty"
+                    )));
+                }
+                TaskInputKind::PickString { options }
+            }
+            "command" => continue,
+            other => {
+                return Err(TaskError::Invalid(format!(
+                    "task input `{id}` has unsupported type `{other}`"
+                )))
+            }
+        };
+        result.push(TaskInput {
+            id,
+            description,
+            default,
+            kind,
+        });
+    }
+    Ok(result)
 }
 
 pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
@@ -620,5 +769,60 @@ mod tests {
         assert!(
             matches!(unsupported, TaskError::Invalid(message) if message.contains("unsupported built-in"))
         );
+    }
+
+    #[test]
+    fn parses_prompt_pick_and_skips_command_task_inputs() {
+        let inputs = parse_task_inputs(
+            r#"{
+                "inputs": [
+                    {
+                        "id": "target",
+                        "type": "promptString",
+                        "description": "Build target",
+                        "default": "release",
+                        "password": true
+                    },
+                    {
+                        "id": "mode",
+                        "type": "pickString",
+                        "options": ["check", {"label": "Build only", "value": "build"}],
+                        "default": "build"
+                    },
+                    {
+                        "id": "dynamic",
+                        "type": "command",
+                        "command": "echo",
+                        "args": ["arg"]
+                    }
+                ],
+                "tasks": []
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].id, "target");
+        assert_eq!(inputs[0].description.as_deref(), Some("Build target"));
+        assert_eq!(inputs[0].default.as_deref(), Some("release"));
+        assert!(matches!(
+            inputs[0].kind,
+            TaskInputKind::PromptString { password: true }
+        ));
+        match &inputs[1].kind {
+            TaskInputKind::PickString { options } => {
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[1].label, "Build only");
+                assert_eq!(options[1].value, "build");
+            }
+            other => panic!("expected pickString, got {other:?}"),
+        }
+
+        let duplicate = parse_task_inputs(
+            r#"{"inputs":[{"id":"x","type":"promptString"},{"id":"x","type":"promptString"}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate, TaskError::Invalid(message) if message.contains("duplicate")));
     }
 }

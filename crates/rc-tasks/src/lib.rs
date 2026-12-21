@@ -24,6 +24,7 @@ use regex::Regex;
 pub struct TaskContext {
     pub workspace_root: PathBuf,
     pub active_file: Option<PathBuf>,
+    pub inputs: BTreeMap<String, String>,
 }
 
 impl TaskContext {
@@ -31,7 +32,13 @@ impl TaskContext {
         Self {
             workspace_root: workspace_root.into(),
             active_file,
+            inputs: BTreeMap::new(),
         }
+    }
+
+    pub fn with_inputs(mut self, inputs: BTreeMap<String, String>) -> Self {
+        self.inputs = inputs;
+        self
     }
 }
 
@@ -253,6 +260,39 @@ pub fn build_task_plan(
     )?;
     Ok(stages)
 }
+/// Return `${input:ID}` references in task fields, preserving first-seen order.
+pub fn task_input_references(task: &TaskDefinition) -> Vec<String> {
+    let mut references = Vec::new();
+    let mut scan = |text: &str| {
+        let mut rest = text;
+        while let Some(start) = rest.find("${") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                break;
+            };
+            let name = &after[..end];
+            if let Some(id) = name.strip_prefix("input:") {
+                let id = id.trim();
+                if !id.is_empty() && !references.iter().any(|existing| existing == id) {
+                    references.push(id.to_string());
+                }
+            }
+            rest = &after[end + 1..];
+        }
+    };
+    scan(&task.command);
+    for arg in &task.args {
+        scan(arg);
+    }
+    if let Some(cwd) = task.options.cwd.as_deref() {
+        scan(cwd);
+    }
+    for value in task.options.env.values() {
+        scan(value);
+    }
+    references
+}
+
 /// Resolve `${workspaceFolder}`, `${file}`, `${env:NAME}` and related VSCode
 /// variables in a parsed task definition.
 pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTask {
@@ -656,6 +696,10 @@ fn variable_value(name: &str, context: &TaskContext) -> Option<String> {
             .extension()
             .map(|ext| format!(".{}", ext.to_string_lossy()))
             .unwrap_or_default(),
+        other if other.starts_with("input:") => {
+            let id = other.strip_prefix("input:")?;
+            context.inputs.get(id).cloned()?
+        }
         other if other.starts_with("env:") => {
             let key = other.strip_prefix("env:")?;
             std::env::var(key).ok()?
@@ -1125,6 +1169,37 @@ mod tests {
         assert!(!resolved.command.is_empty());
         assert_eq!(resolved.args[0], std::path::MAIN_SEPARATOR.to_string());
         assert_eq!(resolved.args[1], "${unknownVariable}");
+    }
+
+    #[test]
+    fn resolves_inputs_and_extracts_references_in_order() {
+        let context = TaskContext::new(std::env::temp_dir(), None).with_inputs(
+            [
+                ("target".to_string(), "debug".to_string()),
+                ("mode".to_string(), "build".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut def = task(
+            "input",
+            "${input:target}/tool",
+            &["--mode", "${input:mode}", "${input:missing}"],
+        );
+        def.options.cwd = Some("${workspaceFolder}/${input:mode}".into());
+        def.options
+            .env
+            .insert("TARGET".into(), "${input:target}".into());
+        def.command.push_str("${input:target}");
+        assert_eq!(
+            task_input_references(&def),
+            vec!["target", "mode", "missing"]
+        );
+        let resolved = resolve_task(&def, &context);
+        assert_eq!(resolved.command, "debug/tooldebug");
+        assert_eq!(resolved.args, vec!["--mode", "build", "${input:missing}"]);
+        assert!(resolved.cwd.ends_with("build"));
+        assert_eq!(resolved.env["TARGET"], "debug");
     }
 
     #[test]

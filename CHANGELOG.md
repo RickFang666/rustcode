@@ -41,9 +41,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - `merge-conflict.compare`: side-by-side LCS comparison window for the active conflict block, current/incoming branch labels, per-block opening from the conflict bar and command palette, bounded large-block fallback and headless render coverage. / `merge-conflict.compare`：当前冲突块的并排 LCS 比较窗口、当前/传入分支标签、冲突条与命令面板逐块打开、大块有界回退和无窗口渲染测试。
 
+- Task inputs: `promptString` (password masking and echo-header redaction) and `pickString` (string or label/value options), `${input:ID}` expansion in command/args/cwd/env, ordered plan-reference prompts, cancellation without spawning and clear errors for missing inputs. / 任务 inputs：`promptString`（密码遮蔽与回显脱敏）和 `pickString`（字符串或 label/value 选项）、`${input:ID}` 解析到 command/args/cwd/env、按计划引用顺序提示、取消不启动任务以及缺失输入明确报错。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests and `rc-ui-egui` has 85 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff and OSC 8 hyperlink workflows.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests, `rc-workspace` has 26 tests, `rc-tasks` has 10 tests and `rc-ui-egui` has 87 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

@@ -16,8 +16,8 @@ use rc_core::{
 };
 use rc_git::GitState;
 use rc_tasks::{
-    build_task_plan, default_build_task, resolve_task, OutputStream, TaskContext, TaskDiagnostic,
-    TaskEvent, TaskRun,
+    build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
+    TaskContext, TaskDiagnostic, TaskEvent, TaskRun,
 };
 
 /// Git diff 查看器状态。
@@ -56,7 +56,8 @@ use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
-    load_tasks, ConditionContext, FileOperations, Keymap, Settings, TaskDefinition, TaskGroup,
+    load_task_inputs, load_tasks, ConditionContext, FileOperations, Keymap, Settings,
+    TaskDefinition, TaskGroup, TaskInput, TaskInputKind,
 };
 
 use crate::blame::GitBlameState;
@@ -237,6 +238,66 @@ pub(super) struct GitStashPrompt {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct TaskInputPrompt {
+    pub target: String,
+    pub stages: Vec<Vec<TaskDefinition>>,
+    pub current: TaskInput,
+    pub remaining: VecDeque<TaskInput>,
+    pub answers: BTreeMap<String, String>,
+    pub secrets: Vec<String>,
+    pub value: String,
+    pub selected: usize,
+    pub total: usize,
+    pub focus: bool,
+    pub error: Option<String>,
+}
+
+impl TaskInputPrompt {
+    fn new(
+        target: String,
+        stages: Vec<Vec<TaskDefinition>>,
+        inputs: Vec<TaskInput>,
+    ) -> Option<Self> {
+        let total = inputs.len();
+        let mut remaining = VecDeque::from(inputs);
+        let current = remaining.pop_front()?;
+        let mut prompt = Self {
+            target,
+            stages,
+            current,
+            remaining,
+            answers: BTreeMap::new(),
+            secrets: Vec::new(),
+            value: String::new(),
+            selected: 0,
+            total,
+            focus: true,
+            error: None,
+        };
+        let current = prompt.current.clone();
+        prompt.set_current(current);
+        Some(prompt)
+    }
+
+    fn set_current(&mut self, input: TaskInput) {
+        self.value = input.default.clone().unwrap_or_default();
+        self.selected = match &input.kind {
+            TaskInputKind::PickString { options } => options
+                .iter()
+                .position(|option| {
+                    input.default.as_deref() == Some(option.value.as_str())
+                        || input.default.as_deref() == Some(option.label.as_str())
+                })
+                .unwrap_or(0),
+            TaskInputKind::PromptString { .. } => 0,
+        };
+        self.current = input;
+        self.focus = true;
+        self.error = None;
+    }
+}
+
+#[derive(Debug, Clone)]
 enum PendingGitOperation {
     Remote(rc_git::GitRemoteAction),
     Stash(rc_git::GitStashAction),
@@ -319,6 +380,9 @@ pub struct EditorApp {
     pub(super) active_output_channel: Option<String>,
     pub(super) task_problems: BTreeMap<String, Vec<TaskDiagnostic>>,
     pub(super) task_plan: Option<RunningTaskPlan>,
+    pub(super) task_input_prompt: Option<TaskInputPrompt>,
+    task_input_values: BTreeMap<String, String>,
+    task_secret_values: Vec<String>,
     pub(super) workspace_tasks: Vec<TaskDefinition>,
     next_task_id: u64,
     palette_task_scope: Option<TaskGroup>,
@@ -423,6 +487,9 @@ impl EditorApp {
             active_output_channel: None,
             task_problems: BTreeMap::new(),
             task_plan: None,
+            task_input_prompt: None,
+            task_input_values: BTreeMap::new(),
+            task_secret_values: Vec::new(),
             workspace_tasks,
             next_task_id: 1,
             palette_task_scope: None,
@@ -1444,7 +1511,7 @@ impl EditorApp {
         match plan {
             Ok(stages) if !stages.is_empty() => {
                 let target = task.label.clone();
-                self.start_task_plan(target, stages);
+                self.prepare_task_plan_inputs(target, stages);
             }
             Ok(_) => {
                 self.status = format!("任务 `{}` 没有可执行阶段", task.label);
@@ -1471,7 +1538,90 @@ impl EditorApp {
         }
     }
 
-    fn start_task_plan(&mut self, target: String, mut stages: Vec<Vec<TaskDefinition>>) {
+    fn prepare_task_plan_inputs(&mut self, target: String, stages: Vec<Vec<TaskDefinition>>) {
+        let mut referenced: Vec<String> = Vec::new();
+        for stage in &stages {
+            for task in stage {
+                for id in task_input_references(task) {
+                    if !referenced.iter().any(|existing| existing == &id) {
+                        referenced.push(id);
+                    }
+                }
+            }
+        }
+        if referenced.is_empty() {
+            self.start_task_plan(target, stages, BTreeMap::new(), Vec::new());
+            return;
+        }
+        let definitions = match load_task_inputs(&self.workspace_root) {
+            Ok(definitions) => definitions,
+            Err(error) => {
+                self.status = format!("读取任务 inputs 失败: {error}");
+                return;
+            }
+        };
+        let mut inputs = Vec::with_capacity(referenced.len());
+        for id in referenced {
+            let Some(input) = definitions.get(&id).cloned() else {
+                self.status = format!(
+                    "任务 `{target}` 引用了未定义或不支持的输入 `{id}`（当前支持 promptString/pickString）"
+                );
+                return;
+            };
+            inputs.push(input);
+        }
+        if let Some(prompt) = TaskInputPrompt::new(target, stages, inputs) {
+            self.task_input_prompt = Some(prompt);
+            self.status = "请填写任务输入".into();
+        }
+    }
+
+    pub(super) fn submit_task_input_prompt(&mut self) {
+        let Some(prompt) = self.task_input_prompt.as_mut() else {
+            return;
+        };
+        let answer = match &prompt.current.kind {
+            TaskInputKind::PromptString { password } => {
+                if *password && !prompt.value.is_empty() {
+                    prompt.secrets.push(prompt.value.clone());
+                }
+                prompt.value.clone()
+            }
+            TaskInputKind::PickString { options } => {
+                let Some(option) = options.get(prompt.selected) else {
+                    prompt.error = Some("请选择一个有效选项".into());
+                    return;
+                };
+                option.value.clone()
+            }
+        };
+        let id = prompt.current.id.clone();
+        prompt.answers.insert(id, answer);
+        if let Some(next) = prompt.remaining.pop_front() {
+            prompt.set_current(next);
+            return;
+        }
+        let Some(prompt) = self.task_input_prompt.take() else {
+            return;
+        };
+        self.start_task_plan(prompt.target, prompt.stages, prompt.answers, prompt.secrets);
+    }
+
+    pub(super) fn cancel_task_input_prompt(&mut self) {
+        if self.task_input_prompt.take().is_some() {
+            self.status = "已取消任务输入，未启动任务".into();
+        }
+    }
+
+    fn start_task_plan(
+        &mut self,
+        target: String,
+        mut stages: Vec<Vec<TaskDefinition>>,
+        inputs: BTreeMap<String, String>,
+        secrets: Vec<String>,
+    ) {
+        self.task_input_values = inputs;
+        self.task_secret_values = secrets;
         let Some(first_stage) = stages.first().cloned() else {
             self.status = format!("任务 `{target}` 没有可执行阶段");
             return;
@@ -1508,7 +1658,8 @@ impl EditorApp {
         let context = TaskContext::new(
             self.workspace_root.clone(),
             Some(self.document.path.clone()),
-        );
+        )
+        .with_inputs(self.task_input_values.clone());
         let resolved = resolve_task(&task, &context);
         let label = task.label.clone();
         let clear = task.presentation.clear;
@@ -1532,7 +1683,8 @@ impl EditorApp {
                 output.duration_ms = None;
                 output.status = "正在运行".into();
                 if echo {
-                    let header = format!("> {label}: {command_line}\r\n");
+                    let display_line = redact_secrets(&command_line, &self.task_secret_values);
+                    let header = format!("> {label}: {display_line}\r\n");
                     append_output_bounded(&mut output.text, &header, OUTPUT_LIMIT_BYTES);
                 }
                 self.active_output_channel = Some(label.clone());
@@ -4275,6 +4427,20 @@ impl EditorApp {
     }
 }
 
+fn redact_secrets(command_line: &str, secrets: &[String]) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    let mut redacted = command_line.to_string();
+    for secret in ordered {
+        redacted = redacted.replace(secret, "******");
+    }
+    redacted
+}
+
 const MAX_CONFLICT_COMPARE_LCS_CELLS: usize = 250_000;
 
 /// Build aligned side-by-side rows for one merge-conflict block.
@@ -6893,5 +7059,140 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task_inputs_prompt_string_and_pick_string_resolve_and_cancel() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-task-inputs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let (command, args) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                r#""/D", "/C", "echo ${input:target}:${input:mode}""#,
+            )
+        } else {
+            ("echo", r#""${input:target}:${input:mode}""#)
+        };
+        let tasks_json = format!(
+            r#"{{
+                "version": "2.0.0",
+                "inputs": [
+                    {{
+                        "id": "target",
+                        "type": "promptString",
+                        "description": "Task target",
+                        "default": "release"
+                    }},
+                    {{
+                        "id": "mode",
+                        "type": "pickString",
+                        "description": "Task mode",
+                        "options": [
+                            {{"label": "Check", "value": "check"}},
+                            {{"label": "Build", "value": "build"}}
+                        ],
+                        "default": "build"
+                    }}
+                ],
+                "tasks": [{{
+                    "label": "input-task",
+                    "type": "process",
+                    "command": "{command}",
+                    "args": [{args}],
+                    "presentation": {{ "echo": true, "clear": true }}
+                }}]
+            }}"#
+        );
+        std::fs::write(root.join(".rustcode/tasks.json"), tasks_json).unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        assert_eq!(app.workspace_tasks.len(), 1);
+        app.run_task(app.workspace_tasks[0].clone());
+        let prompt = app.task_input_prompt.as_ref().expect("task input prompt");
+        assert_eq!(prompt.total, 2);
+        assert_eq!(prompt.current.id, "target");
+        assert_eq!(prompt.value, "release");
+        assert!(app.running_tasks.is_empty());
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut pass = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            pass.textures_delta.clear();
+        }
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let debug = format!("{:?}", output.shapes);
+        assert!(debug.contains("任务输入"), "task input window missing");
+        assert!(debug.contains("Task target"), "input description missing");
+
+        app.task_input_prompt.as_mut().unwrap().value = "debug-value".into();
+        app.submit_task_input_prompt();
+        let second = app.task_input_prompt.as_ref().expect("pickString prompt");
+        assert_eq!(second.current.id, "mode");
+        assert_eq!(second.value, "build");
+        assert_eq!(second.selected, 1);
+        app.task_input_prompt.as_mut().unwrap().selected = 0;
+        app.submit_task_input_prompt();
+        assert!(app.task_input_prompt.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            if app.running_tasks.is_empty() && app.task_plan.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task input job timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = &app.task_outputs["input-task"].text;
+        assert!(
+            output.contains("debug-value:check"),
+            "resolved task output: {output:?}"
+        );
+        assert!(!output.contains("${input:"), "unresolved input: {output:?}");
+
+        app.run_task(app.workspace_tasks[0].clone());
+        assert!(app.task_input_prompt.is_some());
+        app.cancel_task_input_prompt();
+        assert!(app.task_input_prompt.is_none());
+        assert!(app.running_tasks.is_empty());
+        assert!(app.status.contains("已取消任务输入"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn task_secret_values_are_redacted_from_echo_header_longest_first() {
+        assert_eq!(
+            redact_secrets(
+                "tool --token hunter2 --short hunter",
+                &["hunter".into(), "hunter2".into()],
+            ),
+            "tool --token ****** --short ******"
+        );
+        assert_eq!(redact_secrets("echo ok", &[]), "echo ok");
     }
 }
