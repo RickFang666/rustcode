@@ -216,6 +216,8 @@ pub struct LspManager {
     completion_resolve_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
+    signature_trigger_characters: Vec<String>,
+    signature_retrigger_characters: Vec<String>,
     stale_dropped: usize,
     launch: Option<LspLaunchConfig>,
     restart_attempt: u32,
@@ -252,6 +254,8 @@ impl LspManager {
             completion_resolve_provider: false,
             completion_path: None,
             completion_generation: 0,
+            signature_trigger_characters: vec!["(".into(), ",".into()],
+            signature_retrigger_characters: Vec::new(),
             stale_dropped: 0,
             launch: None,
             restart_attempt: 0,
@@ -669,6 +673,14 @@ impl LspManager {
         sent
     }
 
+    pub fn is_signature_trigger_character(&self, ch: char) -> bool {
+        character_list_contains(&self.signature_trigger_characters, ch)
+    }
+
+    pub fn is_signature_retrigger_character(&self, ch: char) -> bool {
+        character_list_contains(&self.signature_retrigger_characters, ch)
+    }
+
     pub fn request_signature_help(
         &mut self,
         path: &Path,
@@ -676,14 +688,29 @@ impl LspManager {
         utf16_character: u32,
         trigger_character: Option<&str>,
     ) -> bool {
-        let context = match trigger_character {
-            Some(character) => json!({
-                "triggerKind": 2,
-                "triggerCharacter": character,
-                "isRetrigger": false,
-            }),
-            None => json!({ "triggerKind": 1, "isRetrigger": false }),
-        };
+        let trigger_kind = if trigger_character.is_some() { 2 } else { 1 };
+        self.request_signature_help_with_context(
+            path,
+            line,
+            utf16_character,
+            trigger_character,
+            trigger_kind,
+            false,
+        )
+    }
+
+    /// Send signature help with the full LSP trigger context (`triggerKind` 1
+    /// invoke, 2 trigger character, 3 content change).
+    pub fn request_signature_help_with_context(
+        &mut self,
+        path: &Path,
+        line: u32,
+        utf16_character: u32,
+        trigger_character: Option<&str>,
+        trigger_kind: u32,
+        is_retrigger: bool,
+    ) -> bool {
+        let context = signature_help_context(trigger_character, trigger_kind, is_retrigger);
         self.send_request(
             "textDocument/signatureHelp",
             json!({
@@ -826,6 +853,19 @@ impl LspManager {
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if let Some(provider) = capabilities.get("signatureHelpProvider") {
+                    self.signature_trigger_characters = provider
+                        .get("triggerCharacters")
+                        .and_then(parse_character_list)
+                        .unwrap_or_default();
+                    self.signature_retrigger_characters = provider
+                        .get("retriggerCharacters")
+                        .and_then(parse_character_list)
+                        .unwrap_or_default();
+                } else {
+                    self.signature_trigger_characters.clear();
+                    self.signature_retrigger_characters.clear();
+                }
                 let server_name = self.configured_server_name().to_string();
                 self.ready = true;
                 self.restart_attempt = 0;
@@ -1106,6 +1146,40 @@ fn position(value: &Value) -> Option<(u32, u32)> {
         value.get("line")?.as_u64()? as u32,
         value.get("character")?.as_u64()? as u32,
     ))
+}
+
+fn parse_character_list(value: &Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|character| character.chars().count() == 1)
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+fn character_list_contains(characters: &[String], ch: char) -> bool {
+    characters
+        .iter()
+        .any(|candidate| candidate.chars().eq(std::iter::once(ch)))
+}
+
+fn signature_help_context(
+    trigger_character: Option<&str>,
+    trigger_kind: u32,
+    is_retrigger: bool,
+) -> Value {
+    let mut context = json!({
+        "triggerKind": trigger_kind,
+        "isRetrigger": is_retrigger,
+    });
+    if let Some(character) = trigger_character {
+        context["triggerCharacter"] = json!(character);
+    }
+    context
 }
 
 fn parse_diagnostic(value: &Value) -> Option<Diagnostic> {
@@ -1593,6 +1667,30 @@ mod tests {
         assert_eq!(clamped.active_signature, 0);
         assert_eq!(clamped.active_parameter, 0);
         assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+    }
+
+    #[test]
+    fn signature_help_capabilities_and_contexts_follow_lsp_3_17() {
+        let mut manager = LspManager::disabled("test");
+        let action = manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "signatureHelpProvider": {
+                "triggerCharacters": ["<", ">"],
+                "retriggerCharacters": [","]
+            }
+        }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(manager.is_signature_trigger_character('<'));
+        assert!(!manager.is_signature_trigger_character(','));
+        assert!(manager.is_signature_retrigger_character(','));
+
+        let trigger = signature_help_context(Some(","), 2, true);
+        assert_eq!(trigger["triggerKind"], json!(2));
+        assert_eq!(trigger["triggerCharacter"], json!(","));
+        assert_eq!(trigger["isRetrigger"], json!(true));
+        let change = signature_help_context(None, 3, true);
+        assert_eq!(change["triggerKind"], json!(3));
+        assert_eq!(change["isRetrigger"], json!(true));
+        assert!(change.get("triggerCharacter").is_none());
     }
 
     #[test]

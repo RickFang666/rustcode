@@ -261,6 +261,27 @@ fn main() {
         );
         std::thread::sleep(Duration::from_millis(300));
     };
+    lsp.signature_help = None;
+    assert!(
+        lsp.request_signature_help_with_context(
+            &main_rs,
+            signature_line,
+            signature_column,
+            None,
+            3,
+            true,
+        ),
+        "send content-change signature retrigger"
+    );
+    let retrigger_deadline = Instant::now() + Duration::from_secs(15);
+    while lsp.signature_help.is_none() && Instant::now() < retrigger_deadline {
+        let _ = lsp.recv_timeout(Duration::from_millis(200));
+    }
+    let retriggered = lsp
+        .signature_help
+        .as_ref()
+        .expect("content-change signature retrigger timed out");
+    assert!(!retriggered.signatures.is_empty());
 
     let marker_prefix = "smoke_documented_";
     let (completion_line, completion_column) = source
@@ -351,7 +372,7 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),

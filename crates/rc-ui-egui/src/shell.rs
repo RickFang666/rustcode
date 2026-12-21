@@ -5447,6 +5447,7 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
     }
 
     if let Some(state) = app.lsp.signature_help.clone() {
+        let mut signature_cycle: Option<isize> = None;
         let proposed = cursor_rect
             .map(|rect| {
                 if rect.top() > screen.top() + 170.0 {
@@ -5522,6 +5523,29 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Label::new(job).wrap());
                                 if state.signatures.len() > 1 {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        let up = egui::Button::new(
+                                            RichText::new(icon_glyph("chevron-up"))
+                                                .font(icon_font(11.0))
+                                                .color(fg_muted()),
+                                        )
+                                        .frame(false)
+                                        .min_size(vec2(16.0, 13.0));
+                                        if ui.add(up).on_hover_text("上一个重载").clicked() {
+                                            signature_cycle = Some(-1);
+                                        }
+                                        let down = egui::Button::new(
+                                            RichText::new(icon_glyph("chevron-down"))
+                                                .font(icon_font(11.0))
+                                                .color(fg_muted()),
+                                        )
+                                        .frame(false)
+                                        .min_size(vec2(16.0, 13.0));
+                                        if ui.add(down).on_hover_text("下一个重载").clicked() {
+                                            signature_cycle = Some(1);
+                                        }
+                                    });
                                     ui.label(
                                         RichText::new(format!(
                                             "{}/{}",
@@ -5546,6 +5570,9 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                         }
                     });
             });
+        if let Some(delta) = signature_cycle {
+            app.cycle_signature_help(delta);
+        }
     }
 
     let Some(state) = app.lsp.completions.as_ref() else {

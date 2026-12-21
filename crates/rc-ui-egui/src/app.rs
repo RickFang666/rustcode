@@ -467,7 +467,9 @@ pub struct EditorApp {
     pub(super) lsp_sync_due: Option<Instant>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
     signature_help_due: Option<Instant>,
-    signature_help_trigger: Option<&'static str>,
+    signature_help_trigger: Option<String>,
+    signature_help_trigger_kind: u32,
+    signature_help_is_retrigger: bool,
     /// 最近一次编辑后的 Outline 重建截止时间（防抖，避免每键全量扫描）。
     pub(super) outline_refresh_due: Option<Instant>,
     /// 当前文档版本号；后台 Outline 结果只有与它一致才会被采用。
@@ -635,6 +637,8 @@ impl EditorApp {
             lsp_sync_due: None,
             signature_help_due: None,
             signature_help_trigger: None,
+            signature_help_trigger_kind: 1,
+            signature_help_is_retrigger: false,
             outline_refresh_due: None,
             outline_generation: 0,
             outline_applied_generation: 0,
@@ -861,8 +865,9 @@ impl EditorApp {
             format!("输入 {} 字符", text.chars().count())
         };
         self.refresh_view_with_transaction(&transaction);
-        if text == "," {
-            self.schedule_signature_help(Some(","));
+        let mut chars = text.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            self.maybe_schedule_signature_help(ch);
         }
     }
 
@@ -885,12 +890,24 @@ impl EditorApp {
         match ch {
             '(' => {
                 self.insert_pair('(', ')');
-                self.schedule_signature_help(Some("("));
+                self.maybe_schedule_signature_help('(');
             }
-            '[' => self.insert_pair('[', ']'),
-            '{' => self.insert_pair('{', '}'),
-            '"' => self.insert_pair('"', '"'),
-            '\'' => self.insert_pair('\'', '\''),
+            '[' => {
+                self.insert_pair('[', ']');
+                self.maybe_schedule_signature_help('[');
+            }
+            '{' => {
+                self.insert_pair('{', '}');
+                self.maybe_schedule_signature_help('{');
+            }
+            '"' => {
+                self.insert_pair('"', '"');
+                self.maybe_schedule_signature_help('"');
+            }
+            '\'' => {
+                self.insert_pair('\'', '\'');
+                self.maybe_schedule_signature_help('\'');
+            }
             other => {
                 let mut text = String::new();
                 text.push(other);
@@ -3659,16 +3676,56 @@ impl EditorApp {
         self.lsp.invalidate_document(&self.document.path);
         self.lsp_sync_due = Some(Instant::now() + Duration::from_millis(120));
         if signature_was_open {
-            self.schedule_signature_help(None);
+            self.schedule_signature_help(None, 3, true);
         }
     }
 
-    fn schedule_signature_help(&mut self, trigger: Option<&'static str>) {
+    fn schedule_signature_help(
+        &mut self,
+        trigger: Option<String>,
+        trigger_kind: u32,
+        is_retrigger: bool,
+    ) {
         if self.lsp_language_id.is_none() || !self.lsp.ready {
             return;
         }
         self.signature_help_due = Some(Instant::now() + Duration::from_millis(120));
         self.signature_help_trigger = trigger;
+        self.signature_help_trigger_kind = trigger_kind;
+        self.signature_help_is_retrigger = is_retrigger;
+    }
+
+    fn maybe_schedule_signature_help(&mut self, ch: char) {
+        let popup_open = self.lsp.signature_help.is_some();
+        let triggered = self.lsp.is_signature_trigger_character(ch);
+        let retriggered = popup_open && self.lsp.is_signature_retrigger_character(ch);
+        if triggered || retriggered {
+            self.schedule_signature_help(Some(ch.to_string()), 2, popup_open);
+        }
+    }
+
+    fn cycle_signature_help(&mut self, delta: isize) -> bool {
+        let Some(state) = self.lsp.signature_help.as_mut() else {
+            return false;
+        };
+        let count = state.signatures.len();
+        if count <= 1 {
+            return false;
+        }
+        let current = state.active_signature.min(count - 1);
+        let next = if delta < 0 {
+            (current + count - delta.unsigned_abs() % count) % count
+        } else {
+            (current + delta.unsigned_abs()) % count
+        };
+        state.active_signature = next;
+        let parameters = state.signatures[next].parameters.len();
+        state.active_parameter = if parameters == 0 {
+            0
+        } else {
+            state.active_parameter.min(parameters - 1)
+        };
+        true
     }
 
     fn flush_lsp_sync_if_due(&mut self) {
@@ -3684,8 +3741,16 @@ impl EditorApp {
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             let trigger = self.signature_help_trigger.take();
+            let trigger_kind = self.signature_help_trigger_kind;
+            let is_retrigger = self.signature_help_is_retrigger;
             self.signature_help_due = None;
-            let _ = self.request_signature_help_from_cursor(trigger);
+            self.signature_help_trigger_kind = 1;
+            self.signature_help_is_retrigger = false;
+            let _ = self.request_signature_help_from_cursor(
+                trigger.as_deref(),
+                trigger_kind,
+                is_retrigger,
+            );
         }
     }
 
@@ -3712,17 +3777,26 @@ impl EditorApp {
         self.goto_location(path, line, utf16_col, "已定位到问题");
     }
 
-    fn request_signature_help_from_cursor(&mut self, trigger_character: Option<&str>) -> bool {
+    fn request_signature_help_from_cursor(
+        &mut self,
+        trigger_character: Option<&str>,
+        trigger_kind: u32,
+        is_retrigger: bool,
+    ) -> bool {
         if self.lsp_language_id.is_none() || !self.lsp.ready {
             self.status = "LSP 尚未就绪".into();
             return false;
         }
         let (line, character) = self.lsp_character();
         let path = self.document.path.clone();
-        if self
-            .lsp
-            .request_signature_help(&path, line, character, trigger_character)
-        {
+        if self.lsp.request_signature_help_with_context(
+            &path,
+            line,
+            character,
+            trigger_character,
+            trigger_kind,
+            is_retrigger,
+        ) {
             self.status = "正在请求参数提示…".into();
             true
         } else {
@@ -3737,7 +3811,9 @@ impl EditorApp {
         }
         self.signature_help_due = None;
         self.signature_help_trigger = None;
-        let _ = self.request_signature_help_from_cursor(None);
+        self.signature_help_trigger_kind = 1;
+        self.signature_help_is_retrigger = false;
+        let _ = self.request_signature_help_from_cursor(None, 1, false);
     }
 
     fn request_hover(&mut self) {
@@ -4168,6 +4244,8 @@ impl EditorApp {
         self.lsp_sync_due = None;
         self.signature_help_due = None;
         self.signature_help_trigger = None;
+        self.signature_help_trigger_kind = 1;
+        self.signature_help_is_retrigger = false;
         self.lsp.clear_completions();
         self.lsp.signature_help = None;
         self.outline_refresh_due = None;
@@ -5035,6 +5113,40 @@ impl EditorApp {
         {
             self.lsp.signature_help = None;
             return;
+        }
+
+        if self
+            .lsp
+            .signature_help
+            .as_ref()
+            .is_some_and(|state| state.signatures.len() > 1)
+        {
+            let mut delta = 0isize;
+            let mut saw_cycle_key = false;
+            for event in &events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
+                    if !modifiers.ctrl
+                        && !modifiers.command
+                        && !modifiers.shift
+                        && matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
+                    {
+                        saw_cycle_key = true;
+                        delta += if *key == egui::Key::ArrowDown { 1 } else { -1 };
+                    }
+                }
+            }
+            if saw_cycle_key {
+                if delta != 0 {
+                    self.cycle_signature_help(delta);
+                }
+                return;
+            }
         }
 
         for event in events {
@@ -7446,12 +7558,16 @@ mod tests {
         app.document.anchor = app.document.cursor;
         app.type_char('(');
         assert!(app.signature_help_due.is_some());
-        assert_eq!(app.signature_help_trigger, Some("("));
+        assert_eq!(app.signature_help_trigger.as_deref(), Some("("));
+        assert_eq!(app.signature_help_trigger_kind, 2);
+        assert!(!app.signature_help_is_retrigger);
         app.type_char(',');
         assert!(app.signature_help_due.is_some());
-        assert_eq!(app.signature_help_trigger, Some(","));
+        assert_eq!(app.signature_help_trigger.as_deref(), Some(","));
+        assert_eq!(app.signature_help_trigger_kind, 2);
         app.signature_help_due = None;
         app.signature_help_trigger = None;
+        app.signature_help_is_retrigger = false;
 
         app.lsp.signature_help = Some(crate::lsp_client::SignatureHelpState {
             signatures: vec![
@@ -7518,6 +7634,34 @@ mod tests {
             "signature label missing: {shapes}"
         );
 
+        let cursor_before_cycle = app.document.cursor;
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.lsp.signature_help.as_ref().unwrap().active_signature, 1);
+        assert_eq!(app.document.cursor, cursor_before_cycle);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.lsp.signature_help.as_ref().unwrap().active_signature, 0);
         ctx.memory_mut(|memory| memory.request_focus(editor_id()));
         let mut output = ctx.run_ui(
             frame(vec![egui::Event::Key {
@@ -7531,6 +7675,67 @@ mod tests {
         );
         output.textures_delta.clear();
         assert!(app.lsp.signature_help.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn signature_help_uses_advertised_trigger_and_retrigger_characters() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-signature-triggers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.lsp
+            .handle_event(rc_lsp::ServiceEvent::Initialized(Ok(serde_json::json!({
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["<"],
+                    "retriggerCharacters": [","]
+                }
+            }))));
+        app.document.cursor = Point::new(0, 11);
+        app.document.anchor = app.document.cursor;
+
+        app.type_char('<');
+        assert_eq!(app.signature_help_trigger.as_deref(), Some("<"));
+        assert_eq!(app.signature_help_trigger_kind, 2);
+        assert!(!app.signature_help_is_retrigger);
+
+        app.signature_help_due = None;
+        app.signature_help_trigger = None;
+        app.signature_help_is_retrigger = false;
+        app.lsp.signature_help = Some(crate::lsp_client::SignatureHelpState {
+            signatures: vec![crate::lsp_client::SignatureItem {
+                label: "fn demo(x: i32)".into(),
+                documentation: None,
+                parameters: vec![crate::lsp_client::SignatureParameter {
+                    label: "x: i32".into(),
+                    documentation: None,
+                    highlight: Some((8, 14)),
+                }],
+            }],
+            active_signature: 0,
+            active_parameter: 0,
+        });
+        app.type_char(',');
+        assert_eq!(app.signature_help_trigger.as_deref(), Some(","));
+        assert_eq!(app.signature_help_trigger_kind, 2);
+        assert!(app.signature_help_is_retrigger);
+
+        app.signature_help_due = None;
+        app.signature_help_trigger = None;
+        app.signature_help_is_retrigger = false;
+        app.lsp.signature_help = None;
+        app.type_char('(');
+        assert!(app.signature_help_due.is_none());
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
