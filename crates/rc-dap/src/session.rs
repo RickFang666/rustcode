@@ -2063,6 +2063,8 @@ mod tests {
             adapter: crate::DebugAdapterSpec::new("fake"),
             arguments: json!({}),
             stop_on_entry: false,
+            pre_launch_task: None,
+            post_debug_task: None,
             source: PathBuf::from("launch.json"),
         };
         let service = DapService::from_streams(

@@ -236,6 +236,13 @@ pub(super) enum CloseTabDecision {
 }
 
 #[derive(Debug)]
+struct PendingDebugStart {
+    config: rc_dap::LaunchConfiguration,
+    task_label: String,
+    restarting: bool,
+}
+
+#[derive(Debug)]
 enum TaskProblemUpdate {
     Diagnostic(TaskDiagnostic),
     Cleanup(TaskProblemCleanup),
@@ -385,6 +392,7 @@ pub struct EditorApp {
     pub(super) git_blame: GitBlameState,
     pub(super) quick_diff: QuickDiffState,
     pub(super) debug: DebugManager,
+    pending_debug_start: Option<PendingDebugStart>,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
     pub(super) git_commit_view: Option<GitCommitViewState>,
@@ -523,6 +531,7 @@ impl EditorApp {
             git_blame,
             quick_diff,
             debug,
+            pending_debug_start: None,
             pending_git_action: None,
             git_diff: None,
             git_commit_view: None,
@@ -1360,9 +1369,94 @@ impl EditorApp {
     }
 
     pub(super) fn continue_or_start_debug(&mut self) {
-        let was_stopped = self.debug.is_stopped();
         let active_file = self.document.path.clone();
-        match self.debug.continue_or_start(Some(&active_file)) {
+        if self.debug.is_stopped() {
+            let result = self.debug.continue_or_start(Some(&active_file));
+            self.finish_debug_start(result, true, false);
+            return;
+        }
+        self.start_new_debug(&active_file, false);
+    }
+
+    fn start_new_debug(&mut self, active_file: &Path, restarting: bool) {
+        let config = match self.debug.prepare_start(Some(active_file)) {
+            Ok(config) => config,
+            Err(error) => {
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::Debug;
+                self.status = error;
+                return;
+            }
+        };
+        if let Some(label) = config.pre_launch_task.clone() {
+            self.begin_prelaunch_debug(config, label, restarting);
+        } else {
+            let result = self.debug.start_prepared(config);
+            self.finish_debug_start(result, false, restarting);
+        }
+    }
+
+    fn begin_prelaunch_debug(
+        &mut self,
+        config: rc_dap::LaunchConfiguration,
+        task_label: String,
+        restarting: bool,
+    ) {
+        self.explorer_open = true;
+        self.sidebar_view = SidebarView::Debug;
+        if let Err(error) = self.reload_workspace_tasks() {
+            self.status = error;
+            return;
+        }
+        let Some(task) = self
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == task_label)
+            .cloned()
+        else {
+            let message = format!(
+                "preLaunchTask `{task_label}` 未找到，无法启动调试 `{}`",
+                config.name
+            );
+            self.status = message.clone();
+            self.debug.status = message;
+            return;
+        };
+        self.pending_debug_start = Some(PendingDebugStart {
+            config,
+            task_label: task_label.clone(),
+            restarting,
+        });
+        self.status = format!("preLaunchTask 运行中: {task_label}（完成或就绪后启动调试）");
+        if !self.run_task(task) {
+            self.pending_debug_start = None;
+        }
+    }
+
+    fn launch_pending_debug(&mut self) {
+        let Some(PendingDebugStart {
+            config,
+            task_label,
+            restarting,
+        }) = self.pending_debug_start.take()
+        else {
+            return;
+        };
+        let name = config.name.clone();
+        let result = self.debug.start_prepared(config);
+        if result.is_ok() {
+            self.status = format!("preLaunchTask `{task_label}` 已完成，开始调试: {name}");
+        }
+        self.finish_debug_start(result, false, restarting);
+    }
+
+    fn finish_debug_start(
+        &mut self,
+        result: Result<String, String>,
+        was_stopped: bool,
+        restarting: bool,
+    ) {
+        match result {
             Ok(name) => {
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::Debug;
@@ -1373,7 +1467,11 @@ impl EditorApp {
                     self.debug.console_focus_requested = true;
                     self.terminal_keyboard_active = false;
                     self.overlay_was_open = true;
-                    self.status = format!("开始调试: {name}");
+                    self.status = if restarting {
+                        format!("正在重启调试: {name}")
+                    } else {
+                        format!("开始调试: {name}")
+                    };
                 }
             }
             Err(error) => {
@@ -1386,16 +1484,8 @@ impl EditorApp {
 
     pub(super) fn restart_debug(&mut self) {
         let active_file = self.document.path.clone();
-        match self.debug.restart(Some(&active_file)) {
-            Ok(name) => {
-                self.explorer_open = true;
-                self.sidebar_view = SidebarView::Debug;
-                self.bottom_panel = Some(BottomPanelTab::DebugConsole);
-                self.terminal_keyboard_active = false;
-                self.status = format!("正在重启调试: {name}");
-            }
-            Err(error) => self.status = error,
-        }
+        self.debug.reset_session();
+        self.start_new_debug(&active_file, true);
     }
 
     pub(super) fn edit_debug_breakpoint_at_cursor(&mut self) {
@@ -1509,6 +1599,9 @@ impl EditorApp {
     /// Poll the DAP worker, launch `runInTerminal` targets, and follow stop locations.
     pub(super) fn poll_debug(&mut self) {
         self.debug.poll();
+        if let Some(label) = self.debug.take_post_debug_task() {
+            self.run_post_debug_task(label);
+        }
         let requests = self.debug.take_terminal_requests();
         for request in requests {
             let Some(command) = request.args.first().cloned() else {
@@ -1545,6 +1638,27 @@ impl EditorApp {
         }
         if let Some(location) = self.debug.take_open_location() {
             self.open_debug_location(&location);
+        }
+    }
+
+    fn run_post_debug_task(&mut self, label: String) {
+        if let Err(error) = self.reload_workspace_tasks() {
+            self.status = format!("postDebugTask `{label}` 无法加载: {error}");
+            return;
+        }
+        let Some(task) = self
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == label)
+            .cloned()
+        else {
+            self.status = format!("postDebugTask `{label}` 未找到");
+            return;
+        };
+        self.status = format!("运行 postDebugTask: {label}");
+        if !self.run_task(task) {
+            let reason = self.status.clone();
+            self.status = format!("无法运行 postDebugTask `{label}`: {reason}");
         }
     }
 
@@ -1587,14 +1701,14 @@ impl EditorApp {
         }
     }
 
-    pub(super) fn run_task(&mut self, task: TaskDefinition) {
+    pub(super) fn run_task(&mut self, task: TaskDefinition) -> bool {
         let foreground_running = self
             .running_tasks
             .iter()
             .any(|run| !run.is_background() && !run.is_finished());
         if self.task_plan.is_some() || foreground_running {
             self.status = "已有前台任务正在运行；请等待完成或先终止当前任务".into();
-            return;
+            return false;
         }
         let plan = if self
             .workspace_tasks
@@ -1608,10 +1722,11 @@ impl EditorApp {
         match plan {
             Ok(stages) if !stages.is_empty() => {
                 let target = task.label.clone();
-                self.prepare_task_plan_inputs(target, stages);
+                self.prepare_task_plan_inputs(target, stages)
             }
             Ok(_) => {
                 self.status = format!("任务 `{}` 没有可执行阶段", task.label);
+                false
             }
             Err(error) => {
                 let message = format!("无法运行任务 `{}`: {error}", task.label);
@@ -1631,11 +1746,16 @@ impl EditorApp {
                 );
                 self.active_output_channel = Some(channel);
                 self.bottom_panel = Some(BottomPanelTab::Output);
+                false
             }
         }
     }
 
-    fn prepare_task_plan_inputs(&mut self, target: String, stages: Vec<Vec<TaskDefinition>>) {
+    fn prepare_task_plan_inputs(
+        &mut self,
+        target: String,
+        stages: Vec<Vec<TaskDefinition>>,
+    ) -> bool {
         let mut referenced: Vec<String> = Vec::new();
         for stage in &stages {
             for task in stage {
@@ -1647,14 +1767,13 @@ impl EditorApp {
             }
         }
         if referenced.is_empty() {
-            self.start_task_plan(target, stages, BTreeMap::new(), Vec::new());
-            return;
+            return self.start_task_plan(target, stages, BTreeMap::new(), Vec::new());
         }
         let definitions = match load_task_inputs(&self.workspace_root) {
             Ok(definitions) => definitions,
             Err(error) => {
                 self.status = format!("读取任务 inputs 失败: {error}");
-                return;
+                return false;
             }
         };
         let mut inputs = Vec::with_capacity(referenced.len());
@@ -1663,30 +1782,31 @@ impl EditorApp {
                 self.status = format!(
                     "任务 `{target}` 引用了未定义或不支持的输入 `{id}`（支持 promptString/pickString/command）"
                 );
-                return;
+                return false;
             };
             inputs.push(input);
         }
         if let Some(prompt) = TaskInputPrompt::new(target, stages, inputs) {
             self.task_input_prompt = Some(prompt);
-            self.advance_task_input_prompt();
+            return self.advance_task_input_prompt();
         }
+        false
     }
 
     /// 依次解析 command 输入，遇到 promptString/pickString 时停下交给 UI。
-    fn advance_task_input_prompt(&mut self) {
+    fn advance_task_input_prompt(&mut self) -> bool {
         loop {
             let Some(current) = self
                 .task_input_prompt
                 .as_ref()
                 .map(|prompt| prompt.current.clone())
             else {
-                return;
+                return false;
             };
             match &current.kind {
                 TaskInputKind::PromptString { .. } | TaskInputKind::PickString { .. } => {
                     self.status = "请填写任务输入".into();
-                    return;
+                    return true;
                 }
                 TaskInputKind::Command { command, args } => {
                     let command = command.clone();
@@ -1702,30 +1822,31 @@ impl EditorApp {
                                     true
                                 }
                             } else {
-                                return;
+                                return false;
                             };
                             if finished {
                                 let Some(prompt) = self.task_input_prompt.take() else {
-                                    return;
+                                    return false;
                                 };
-                                self.start_task_plan(
+                                return self.start_task_plan(
                                     prompt.target,
                                     prompt.stages,
                                     prompt.answers,
                                     prompt.secrets,
                                 );
-                                return;
                             }
                         }
                         Ok(None) => {
                             self.task_input_prompt = None;
+                            self.pending_debug_start = None;
                             self.status = "已取消任务输入，未启动任务".into();
-                            return;
+                            return false;
                         }
                         Err(error) => {
                             self.task_input_prompt = None;
+                            self.pending_debug_start = None;
                             self.status = format!("任务输入命令 `{command}` 失败: {error}");
-                            return;
+                            return false;
                         }
                     }
                 }
@@ -1797,6 +1918,7 @@ impl EditorApp {
 
     pub(super) fn cancel_task_input_prompt(&mut self) {
         if self.task_input_prompt.take().is_some() {
+            self.pending_debug_start = None;
             self.status = "已取消任务输入，未启动任务".into();
         }
     }
@@ -1807,12 +1929,12 @@ impl EditorApp {
         mut stages: Vec<Vec<TaskDefinition>>,
         inputs: BTreeMap<String, String>,
         secrets: Vec<String>,
-    ) {
+    ) -> bool {
         self.task_input_values = inputs;
         self.task_secret_values = secrets;
         let Some(first_stage) = stages.first().cloned() else {
             self.status = format!("任务 `{target}` 没有可执行阶段");
-            return;
+            return false;
         };
         stages.remove(0);
         let all_labels: Vec<String> = first_stage.iter().map(|task| task.label.clone()).collect();
@@ -1844,22 +1966,30 @@ impl EditorApp {
                 }
                 self.task_plan = None;
                 self.status = format!("任务计划启动失败：{label} 无法启动");
-                return;
+                return false;
             }
             started.push(label);
         }
         if background_only_standalone {
             self.status = format!("已启动后台任务：{target}");
-            return;
+            if self
+                .pending_debug_start
+                .as_ref()
+                .is_some_and(|pending| pending.task_label == target)
+            {
+                self.launch_pending_debug();
+            }
+            return true;
         }
         if wait_labels.is_empty() {
             self.advance_task_plan(&[], &[]);
-            return;
+            return true;
         }
         self.status = format!(
             "正在运行任务计划：{target}（{} 个阶段）",
             1 + self.task_plan.as_ref().map_or(0, |plan| plan.stages.len())
         );
+        true
     }
 
     fn spawn_task(&mut self, task: TaskDefinition) -> bool {
@@ -1972,6 +2102,12 @@ impl EditorApp {
     }
 
     fn terminate_active_task(&mut self) {
+        if let Some(pending) = self.pending_debug_start.take() {
+            self.status = format!(
+                "已取消待启动的调试 `{}`（preLaunchTask `{}`）",
+                pending.config.name, pending.task_label
+            );
+        }
         if let Some(plan) = self.task_plan.take() {
             let mut signalled = 0usize;
             for run in &self.running_tasks {
@@ -2189,11 +2325,29 @@ impl EditorApp {
             })
             .cloned();
         if let Some(failed) = failed {
-            self.status = format!("任务 `{failed}` 未成功，已停止后续任务链：{}", plan.target);
+            if let Some(pending) = self.pending_debug_start.take() {
+                let message = format!(
+                    "preLaunchTask `{}` 未成功（{failed}），已取消启动调试 `{}`",
+                    pending.task_label, pending.config.name
+                );
+                self.status = message.clone();
+                self.debug.status = message;
+            } else {
+                self.status = format!("任务 `{failed}` 未成功，已停止后续任务链：{}", plan.target);
+            }
             return;
         }
         let Some(next_stage) = plan.stages.pop_front() else {
-            self.status = format!("任务计划完成：{}", plan.target);
+            let target = plan.target.clone();
+            if self
+                .pending_debug_start
+                .as_ref()
+                .is_some_and(|pending| pending.task_label == target)
+            {
+                self.launch_pending_debug();
+            } else {
+                self.status = format!("任务计划完成：{target}");
+            }
             return;
         };
         let all_labels: Vec<String> = next_stage.iter().map(|task| task.label.clone()).collect();
@@ -2223,13 +2377,29 @@ impl EditorApp {
                     }
                 }
                 self.task_plan = None;
-                self.status = format!("任务计划启动失败：{label} 无法启动");
+                if let Some(pending) = self.pending_debug_start.take() {
+                    let message = format!(
+                        "preLaunchTask `{}` 启动失败（{label}），已取消启动调试 `{}`",
+                        pending.task_label, pending.config.name
+                    );
+                    self.status = message.clone();
+                    self.debug.status = message;
+                } else {
+                    self.status = format!("任务计划启动失败：{label} 无法启动");
+                }
                 return;
             }
             started.push(label);
         }
         if background_only_standalone {
             self.status = format!("已启动后台任务：{target}");
+            if self
+                .pending_debug_start
+                .as_ref()
+                .is_some_and(|pending| pending.task_label == target)
+            {
+                self.launch_pending_debug();
+            }
             return;
         }
         if wait_labels.is_empty() {
@@ -6288,6 +6458,212 @@ mod tests {
             }
             Ok(0)
         }
+    }
+
+    #[test]
+    fn prelaunch_task_runs_before_debug_and_postdebug_task_runs_after_exit() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-debug-prepost-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let (prepare_command, prepare_args, cleanup_command, cleanup_args) = if cfg!(windows) {
+            (
+                "cmd.exe",
+                vec!["/D", "/C", "echo prepare-ok"],
+                "cmd.exe",
+                vec!["/D", "/C", "echo cleanup-ok"],
+            )
+        } else {
+            (
+                "/bin/echo",
+                vec!["prepare-ok"],
+                "/bin/echo",
+                vec!["cleanup-ok"],
+            )
+        };
+        let tasks = serde_json::json!({
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "prepare-debug",
+                    "type": "process",
+                    "command": prepare_command,
+                    "args": prepare_args,
+                    "presentation": {"echo": true, "clear": true}
+                },
+                {
+                    "label": "cleanup-debug",
+                    "type": "process",
+                    "command": cleanup_command,
+                    "args": cleanup_args,
+                    "presentation": {"echo": true, "clear": true}
+                }
+            ]
+        });
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_string_pretty(&tasks).unwrap(),
+        )
+        .unwrap();
+        let adapter = if cfg!(windows) {
+            serde_json::json!({"command": "cmd.exe", "args": ["/D", "/C", "exit", "0"]})
+        } else {
+            serde_json::json!({"command": "/bin/true"})
+        };
+        let launch = serde_json::json!({
+            "version": "0.2.0",
+            "configurations": [{
+                "name": "prepost-demo",
+                "type": "fake",
+                "request": "launch",
+                "debugAdapter": adapter,
+                "preLaunchTask": "prepare-debug",
+                "postDebugTask": "cleanup-debug"
+            }]
+        });
+        std::fs::write(
+            root.join(".vscode/launch.json"),
+            serde_json::to_string_pretty(&launch).unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+        let mut app = EditorApp::new(file);
+        app.continue_or_start_debug();
+        assert!(app.pending_debug_start.is_some());
+        assert!(app.debug.session().is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            app.poll_debug();
+            if app.pending_debug_start.is_none() && app.debug.session().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preLaunchTask did not launch debug: {} / {:?}",
+                app.status,
+                app.task_outputs
+                    .get("prepare-debug")
+                    .map(|o| (&o.text, &o.status))
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(app.task_outputs["prepare-debug"]
+            .text
+            .contains("prepare-ok"));
+        assert_eq!(app.task_outputs["prepare-debug"].exit_code, Some(0));
+        assert_eq!(app.sidebar_view, SidebarView::Debug);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_debug();
+            app.poll_tasks();
+            let cleanup_done = app
+                .task_outputs
+                .get("cleanup-debug")
+                .is_some_and(|output| !output.running && output.exit_code == Some(0));
+            if cleanup_done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "postDebugTask did not run after fake adapter exit: {} debug={:?}",
+                app.status,
+                app.debug.state()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(app.task_outputs["cleanup-debug"]
+            .text
+            .contains("cleanup-ok"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_prelaunch_task_prevents_debug_session_start() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-debug-prelaunch-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let (command, args) = if cfg!(windows) {
+            ("cmd.exe", vec!["/D", "/C", "exit", "7"])
+        } else {
+            ("/bin/sh", vec!["-c", "exit 7"])
+        };
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": "2.0.0",
+                "tasks": [{
+                    "label": "failing-prepare",
+                    "type": "process",
+                    "command": command,
+                    "args": args,
+                    "presentation": {"echo": false}
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let adapter = if cfg!(windows) {
+            serde_json::json!({"command": "cmd.exe", "args": ["/D", "/C", "exit", "0"]})
+        } else {
+            serde_json::json!({"command": "/bin/true"})
+        };
+        std::fs::write(
+            root.join(".vscode/launch.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": "0.2.0",
+                "configurations": [{
+                    "name": "must-not-start",
+                    "type": "fake",
+                    "request": "launch",
+                    "debugAdapter": adapter,
+                    "preLaunchTask": "failing-prepare"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+        let mut app = EditorApp::new(file);
+        app.continue_or_start_debug();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            app.poll_debug();
+            if app.pending_debug_start.is_none() && app.task_outputs.contains_key("failing-prepare")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "failing preLaunchTask timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(app.debug.session().is_none());
+        assert!(app.status.contains("preLaunchTask"), "{}", app.status);
+        assert!(app.status.contains("failing-prepare"), "{}", app.status);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

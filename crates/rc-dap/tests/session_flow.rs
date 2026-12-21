@@ -498,6 +498,8 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         adapter: DebugAdapterSpec::new("fake-dap"),
         arguments: json!({"program": "demo", "cwd": "D:/work", "stopOnEntry": false}),
         stop_on_entry: false,
+        pre_launch_task: None,
+        post_debug_task: None,
         source: PathBuf::from("D:/work/.vscode/launch.json"),
     };
     let to_adapter = Pipe::new();

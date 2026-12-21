@@ -68,6 +68,7 @@ pub struct DebugManager {
     exception_filter_conditions: BTreeMap<String, String>,
     pending_open: Option<DebugStopLocation>,
     last_opened_stop: Option<(PathBuf, u32, u64)>,
+    post_debug_task_pending: Option<String>,
 }
 
 impl DebugManager {
@@ -96,6 +97,7 @@ impl DebugManager {
             exception_filter_conditions: BTreeMap::new(),
             pending_open: None,
             last_opened_stop: None,
+            post_debug_task_pending: None,
         };
         manager.reload(None);
         manager
@@ -184,8 +186,12 @@ impl DebugManager {
         }
     }
 
-    /// Start the selected configuration. Existing terminated sessions are replaced.
-    pub fn start(&mut self, active_file: Option<&Path>) -> Result<String, String> {
+    /// Reload launch configurations and return the selected config without
+    /// spawning it. The workbench uses this to run `preLaunchTask` first.
+    pub fn prepare_start(
+        &mut self,
+        active_file: Option<&Path>,
+    ) -> Result<LaunchConfiguration, String> {
         if self.is_active() {
             return Err("调试会话正在运行".into());
         }
@@ -195,12 +201,20 @@ impl DebugManager {
             self.status = message.clone();
             return Err(message);
         }
-        let Some(config) = self.selected_configuration().cloned() else {
-            let message =
-                "未找到 launch 配置，请先在 .vscode/launch.json 中配置调试适配器".to_string();
-            self.status = message.clone();
-            return Err(message);
-        };
+        if let Some(config) = self.selected_configuration().cloned() {
+            return Ok(config);
+        }
+        let message = "未找到 launch 配置，请先在 .vscode/launch.json 中配置调试适配器".to_string();
+        self.status = message.clone();
+        Err(message)
+    }
+
+    /// Spawn a configuration previously returned by [`Self::prepare_start`].
+    pub fn start_prepared(&mut self, config: LaunchConfiguration) -> Result<String, String> {
+        if self.is_active() {
+            return Err("调试会话正在运行".into());
+        }
+        let post_task = config.post_debug_task.clone();
         match DebugSession::spawn(
             config.clone(),
             self.breakpoints.clone(),
@@ -217,6 +231,7 @@ impl DebugManager {
                     session.set_exception_filter_condition(filter, Some(condition.clone()));
                 }
                 self.session = Some(session);
+                self.post_debug_task_pending = post_task;
                 self.expanded_variables.clear();
                 self.last_opened_stop = None;
                 self.pending_open = None;
@@ -224,10 +239,44 @@ impl DebugManager {
                 Ok(config.name)
             }
             Err(error) => {
+                self.post_debug_task_pending = None;
                 self.status = format!("启动调试失败: {error}");
                 Err(error)
             }
         }
+    }
+
+    /// Start the selected configuration. Existing terminated sessions are replaced.
+    pub fn start(&mut self, active_file: Option<&Path>) -> Result<String, String> {
+        let config = self.prepare_start(active_file)?;
+        self.start_prepared(config)
+    }
+
+    /// Stop and discard the current session without starting another one.
+    pub fn reset_session(&mut self) {
+        if let Some(session) = self.session.as_mut() {
+            if session.is_active() {
+                session.stop();
+            }
+        }
+        // Dropping the old service sends Stop to its worker, which terminates
+        // the isolated adapter process before a fresh session starts.
+        self.session = None;
+        self.post_debug_task_pending = None;
+        self.breakpoint_editor = None;
+        self.exception_condition_editor = None;
+        self.expanded_variables.clear();
+        self.pending_open = None;
+        self.last_opened_stop = None;
+    }
+
+    /// Return the configured `postDebugTask` once the session has ended.
+    pub fn take_post_debug_task(&mut self) -> Option<String> {
+        let ended = self
+            .session
+            .as_ref()
+            .is_some_and(|session| !session.is_active());
+        ended.then(|| self.post_debug_task_pending.take()).flatten()
     }
 
     /// F5 behavior: continue a stopped session or start the selected config.
@@ -752,19 +801,7 @@ impl DebugManager {
 
     /// Stop the current adapter and launch the same configuration again.
     pub fn restart(&mut self, active_file: Option<&Path>) -> Result<String, String> {
-        if let Some(session) = self.session.as_mut() {
-            if session.is_active() {
-                session.stop();
-            }
-        }
-        // Dropping the old service sends Stop to its worker, which terminates
-        // the isolated adapter process before a fresh session starts.
-        self.session = None;
-        self.breakpoint_editor = None;
-        self.exception_condition_editor = None;
-        self.expanded_variables.clear();
-        self.pending_open = None;
-        self.last_opened_stop = None;
+        self.reset_session();
         self.start(active_file)
     }
     pub fn launch_file_path(&self) -> PathBuf {

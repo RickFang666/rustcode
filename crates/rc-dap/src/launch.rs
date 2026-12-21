@@ -69,6 +69,10 @@ pub struct LaunchConfiguration {
     /// Fully expanded arguments sent to the DAP `launch` or `attach` request.
     pub arguments: Value,
     pub stop_on_entry: bool,
+    /// VSCode task label to run and complete/ready before starting the session.
+    pub pre_launch_task: Option<String>,
+    /// VSCode task label to run after the debug session ends.
+    pub post_debug_task: Option<String>,
     /// File from which this configuration was loaded.
     pub source: PathBuf,
 }
@@ -166,12 +170,28 @@ pub fn parse_launch_configurations(
             })?
         };
         adapter.validate()?;
+        let pre_launch_task = parse_task_reference(
+            object.get("preLaunchTask"),
+            "preLaunchTask",
+            &name,
+            &context,
+        )?;
+        let post_debug_task = parse_task_reference(
+            object.get("postDebugTask"),
+            "postDebugTask",
+            &name,
+            &context,
+        )?;
 
         let mut arguments = Map::new();
         for (key, value) in object {
             if matches!(
                 key.as_str(),
-                "debugAdapter" | "debugAdapterCommand" | "debugAdapterArgs"
+                "debugAdapter"
+                    | "debugAdapterCommand"
+                    | "debugAdapterArgs"
+                    | "preLaunchTask"
+                    | "postDebugTask"
             ) {
                 continue;
             }
@@ -194,10 +214,49 @@ pub fn parse_launch_configurations(
             adapter,
             arguments: Value::Object(arguments),
             stop_on_entry,
+            pre_launch_task,
+            post_debug_task,
             source: source.to_path_buf(),
         });
     }
     Ok(resolved)
+}
+
+fn parse_task_reference(
+    value: Option<&Value>,
+    field: &str,
+    config_name: &str,
+    context: &VariableContext<'_>,
+) -> Result<Option<String>, LaunchError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(label)) => {
+            let label = expand_in_context(label, context);
+            if label.trim().is_empty() {
+                return Err(LaunchError::Invalid(format!(
+                    "configuration `{config_name}` `{field}` cannot be empty"
+                )));
+            }
+            Ok(Some(label))
+        }
+        Some(Value::Object(reference)) => {
+            let label = reference
+                .get("label")
+                .or_else(|| reference.get("task"))
+                .and_then(Value::as_str)
+                .map(|label| expand_in_context(label, context))
+                .filter(|label| !label.trim().is_empty())
+                .ok_or_else(|| {
+                    LaunchError::Invalid(format!(
+                        "configuration `{config_name}` `{field}` object requires a non-empty string `label`"
+                    ))
+                })?;
+            Ok(Some(label))
+        }
+        Some(_) => Err(LaunchError::Invalid(format!(
+            "configuration `{config_name}` `{field}` must be a task label string or object"
+        ))),
+    }
 }
 
 fn required_string(
@@ -669,6 +728,8 @@ mod tests {
                 "args": ["--input", "${fileBasename}"],
                 "stopOnEntry": true,
                 "env": { "APP_ENV": "dev" },
+                "preLaunchTask": "build ${fileBasenameNoExtension}",
+                "postDebugTask": { "label": "cleanup ${fileBasenameNoExtension}" },
                 "debugAdapterCommand": "ignored-because-explicit-wins",
             },],
         }"#;
@@ -698,6 +759,10 @@ mod tests {
         assert_eq!(config.arguments["cwd"], json!("D:/repo"));
         assert!(config.arguments.get("debugAdapter").is_none());
         assert!(config.arguments.get("debugAdapterCommand").is_none());
+        assert!(config.arguments.get("preLaunchTask").is_none());
+        assert!(config.arguments.get("postDebugTask").is_none());
+        assert_eq!(config.pre_launch_task.as_deref(), Some("build main"));
+        assert_eq!(config.post_debug_task.as_deref(), Some("cleanup main"));
         assert!(config.stop_on_entry);
     }
 
