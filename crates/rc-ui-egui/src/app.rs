@@ -21,7 +21,7 @@ use rc_tasks::{
     TaskContext, TaskDiagnostic, TaskEvent, TaskProblemCleanup, TaskRun,
 };
 
-use crate::snippet::{expand_snippet, SnippetContext, SnippetStop};
+use crate::snippet::{expand_snippet, indent_multiline_snippet, SnippetContext, SnippetStop};
 
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
@@ -4616,15 +4616,22 @@ impl EditorApp {
             }
         };
         let expanded_snippet = if item.insert_text_format == 2 {
+            let insertion_line = self.document.buffer.char_to_point(primary_start).line as usize;
+            let line_text = self.document.buffer.line_text(insertion_line);
+            let base_indent: String = line_text
+                .chars()
+                .take_while(|ch| matches!(ch, ' ' | '\t'))
+                .collect();
             let context = SnippetContext::new(
                 Some(&self.document.path),
                 Some(&self.workspace_root),
-                self.document.cursor.line,
+                insertion_line as u32,
                 self.lsp_language_id
                     .as_deref()
                     .or_else(|| language_for_path(&self.document.path)),
             );
-            Some(expand_snippet(&item.insert_text, &context))
+            let expanded = expand_snippet(&item.insert_text, &context);
+            Some(indent_multiline_snippet(&expanded, &base_indent))
         } else {
             None
         };
@@ -9235,6 +9242,63 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn multiline_snippet_completion_normalizes_indentation_and_stop_offsets() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-snippet-indent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {\n    \n}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 4);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("if-block", "if ${1:cond} {\n    ${2:work()}$0\n}");
+        item.insert_text_format = 2;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 0,
+        });
+        app.accept_completion();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn main() {\n    if cond {\n        work()\n    }\n}\n"
+        );
+        let (start, end) = app
+            .selection_offsets()
+            .expect("first placeholder selection");
+        assert_eq!(app.document.buffer.text_range(start..end), "cond");
+        assert!(app.snippet_session.is_some());
+
+        app.advance_snippet(true);
+        let (start, end) = app
+            .selection_offsets()
+            .expect("second placeholder selection");
+        assert_eq!(app.document.buffer.text_range(start..end), "work()");
+        app.insert_text("run()");
+        assert!(app
+            .document
+            .buffer
+            .to_string()
+            .contains("        run()\n    }\n}\n"));
+        app.advance_snippet(true);
+        assert_eq!(app.selection_offsets(), None);
+        assert_eq!(
+            app.snippet_session.as_ref().unwrap().current,
+            app.snippet_session.as_ref().unwrap().stops.len() - 1
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn semantic_token_viewport_range_pads_and_clamps_large_documents() {
         assert_eq!(

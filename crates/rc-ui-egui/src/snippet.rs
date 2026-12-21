@@ -183,6 +183,48 @@ pub fn expand_snippet(template: &str, context: &SnippetContext) -> ExpandedSnipp
     parser.finish()
 }
 
+/// Indent non-empty lines after the first with `base_indent` and remap stops.
+/// Existing relative indentation in the snippet is preserved (base prefix is
+/// added before it); blank lines receive no trailing whitespace.
+pub fn indent_multiline_snippet(expanded: &ExpandedSnippet, base_indent: &str) -> ExpandedSnippet {
+    if base_indent.is_empty() || !expanded.text.contains('\n') {
+        return expanded.clone();
+    }
+    let chars: Vec<char> = expanded.text.chars().collect();
+    let mut mapping = Vec::with_capacity(chars.len() + 1);
+    mapping.push(0usize);
+    let indent_chars = base_indent.chars().count();
+    let mut text = String::with_capacity(expanded.text.len() + base_indent.len() * 4);
+    let mut new_len = 0usize;
+    for (index, ch) in chars.iter().enumerate() {
+        text.push(*ch);
+        new_len += 1;
+        if *ch == '\n' {
+            let next = chars.get(index + 1);
+            if next.is_some_and(|next| *next != '\n' && *next != '\r') {
+                text.push_str(base_indent);
+                new_len += indent_chars;
+            }
+        }
+        mapping.push(new_len);
+    }
+    let stops = expanded
+        .stops
+        .iter()
+        .map(|stop| {
+            let start = mapping.get(stop.start).copied().unwrap_or(new_len);
+            let end = mapping.get(stop.end).copied().unwrap_or(new_len).max(start);
+            SnippetStop {
+                index: stop.index,
+                start,
+                end,
+                select_text: stop.select_text,
+            }
+        })
+        .collect();
+    ExpandedSnippet { text, stops }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RawStop {
     index: u32,
@@ -676,6 +718,36 @@ mod tests {
         let expected =
             format!("main.rs|main|repo|{relative}|1970-01-01 00:00:00 Thursday|fallback||//");
         assert_eq!(expanded.text, expected);
+    }
+
+    #[test]
+    fn indents_multiline_snippets_and_remaps_tabstops() {
+        let expanded = expand_snippet("fn ${1:name}() {\n    ${2:body}$0\n}", &fixed_context());
+        let indented = indent_multiline_snippet(&expanded, "    ");
+        assert_eq!(indented.text, "fn name() {\n        body\n    }");
+        let text_at = |stop: &SnippetStop| {
+            indented
+                .text
+                .chars()
+                .skip(stop.start)
+                .take(stop.end.saturating_sub(stop.start))
+                .collect::<String>()
+        };
+        assert_eq!(text_at(&indented.stops[0]), "name");
+        assert_eq!(text_at(&indented.stops[1]), "body");
+        assert_eq!((indented.stops[2].start, indented.stops[2].end), (24, 24));
+        assert_eq!(indented.stops[0].start, 3);
+
+        let blank = indent_multiline_snippet(&expand_snippet("a\n\nb", &fixed_context()), "  ");
+        assert_eq!(blank.text, "a\n\n  b");
+        let tabs = indent_multiline_snippet(&expand_snippet("{\n$0}", &fixed_context()), "\t");
+        assert_eq!(tabs.text, "{\n\t}");
+        assert_eq!(tabs.stops[0].start, 3);
+        assert_eq!(
+            indent_multiline_snippet(&expanded, ""),
+            expanded,
+            "empty base indentation must be a no-op"
+        );
     }
 
     #[test]
