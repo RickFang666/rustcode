@@ -43,11 +43,40 @@ pub struct GitChange {
     pub kind: GitChangeKind,
 }
 
+/// Relationship between the current branch and its upstream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitSyncStatus {
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// Background remote operation requested from the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitRemoteAction {
+    Fetch,
+    Pull,
+    Push,
+    Sync,
+}
+
+impl GitRemoteAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fetch => "获取远程更新",
+            Self::Pull => "拉取",
+            Self::Push => "推送",
+            Self::Sync => "同步",
+        }
+    }
+}
+
 /// git status 的结构化结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitStatus {
     pub branch: Option<String>,
     pub changes: Vec<GitChange>,
+    pub sync: GitSyncStatus,
     pub is_repo: bool,
 }
 
@@ -119,6 +148,7 @@ pub fn status(repo_root: &Path) -> Result<GitStatus, GitError> {
     Ok(GitStatus {
         branch,
         changes: parse_porcelain(&porcelain, repo_root),
+        sync: sync_status(repo_root).unwrap_or_default(),
         is_repo: true,
     })
 }
@@ -179,24 +209,31 @@ fn parse_porcelain(output: &str, root: &Path) -> Vec<GitChange> {
 pub struct GitState {
     pub status: GitStatus,
     pub loading: bool,
+    pub action_loading: bool,
     pub error: Option<String>,
     pub workspace: PathBuf,
     generation: u64,
     sender: Sender<(u64, Result<GitStatus, String>)>,
     receiver: Receiver<(u64, Result<GitStatus, String>)>,
+    action_sender: Sender<Result<String, String>>,
+    action_receiver: Receiver<Result<String, String>>,
 }
 
 impl Default for GitState {
     fn default() -> Self {
         let (sender, receiver) = mpsc::channel();
+        let (action_sender, action_receiver) = mpsc::channel();
         Self {
             status: GitStatus::default(),
             loading: false,
+            action_loading: false,
             error: None,
             workspace: PathBuf::new(),
             generation: 0,
             sender,
             receiver,
+            action_sender,
+            action_receiver,
         }
     }
 }
@@ -222,6 +259,36 @@ impl GitState {
             };
             let _ = sender.send((generation, result));
         });
+    }
+
+    /// Run a remote operation (fetch/pull/push/sync) in the background.
+    pub fn run_action(&mut self, action: GitRemoteAction) -> bool {
+        if self.action_loading {
+            return false;
+        }
+        self.action_loading = true;
+        let workspace = self.workspace.clone();
+        let sender = self.action_sender.clone();
+        std::thread::spawn(move || {
+            let result = match discover_repo(&workspace) {
+                Some(repo) => run_remote_action(&repo, action)
+                    .map(|()| format!("{}完成", action.label()))
+                    .map_err(|error| error.to_string()),
+                None => Err("not a git repository".into()),
+            };
+            let _ = sender.send(result);
+        });
+        true
+    }
+
+    /// Non-blocking poll for the most recent remote operation result.
+    pub fn poll_action(&mut self) -> Option<Result<String, String>> {
+        let mut latest = None;
+        while let Ok(result) = self.action_receiver.try_recv() {
+            self.action_loading = false;
+            latest = Some(result);
+        }
+        latest
     }
 
     pub fn poll(&mut self) -> bool {
@@ -477,6 +544,79 @@ fn run_git_os(root: &Path, args: &[&std::ffi::OsStr]) -> Result<String, GitError
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Compare current HEAD against its upstream branch.
+pub fn sync_status(repo_root: &Path) -> Result<GitSyncStatus, GitError> {
+    let upstream_output = match run_git(
+        repo_root,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    ) {
+        Ok(value) => value,
+        Err(_) => return Ok(GitSyncStatus::default()),
+    };
+    let upstream = upstream_output.trim().to_string();
+    if upstream.is_empty() {
+        return Ok(GitSyncStatus::default());
+    }
+    let counts = run_git(
+        repo_root,
+        &["rev-list", "--left-right", "--count", "@{upstream}...HEAD"],
+    )?;
+    let (ahead, behind) = parse_ahead_behind(&counts);
+    Ok(GitSyncStatus {
+        upstream: Some(upstream),
+        ahead,
+        behind,
+    })
+}
+
+fn parse_ahead_behind(output: &str) -> (u32, u32) {
+    let mut parts = output.split_whitespace();
+    let behind = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let ahead = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    (ahead, behind)
+}
+
+/// Fetch remote refs without changing the working tree.
+pub fn fetch(repo_root: &Path) -> Result<(), GitError> {
+    run_git(repo_root, &["fetch", "--prune"]).map(|_| ())
+}
+
+/// Pull using fast-forward only so conflicts never create surprise merge state.
+pub fn pull(repo_root: &Path) -> Result<(), GitError> {
+    run_git(repo_root, &["pull", "--ff-only"]).map(|_| ())
+}
+
+/// Push the current branch to its configured upstream.
+pub fn push(repo_root: &Path) -> Result<(), GitError> {
+    run_git(repo_root, &["push"]).map(|_| ())
+}
+
+/// Pull fast-forward changes, then push local commits.
+pub fn sync(repo_root: &Path) -> Result<(), GitError> {
+    pull(repo_root)?;
+    push(repo_root)
+}
+
+fn run_remote_action(repo_root: &Path, action: GitRemoteAction) -> Result<(), GitError> {
+    match action {
+        GitRemoteAction::Fetch => fetch(repo_root),
+        GitRemoteAction::Pull => pull(repo_root),
+        GitRemoteAction::Push => push(repo_root),
+        GitRemoteAction::Sync => sync(repo_root),
+    }
+}
+
 /// 暂存指定文件。
 pub fn stage_paths(repo_root: &Path, paths: &[PathBuf]) -> Result<(), GitError> {
     if paths.is_empty() {
@@ -670,6 +810,127 @@ mod tests {
         let files = parse_unified_diff(binary, Path::new("/repo"));
         assert_eq!(files.len(), 1);
         assert!(files[0].binary);
+    }
+
+    fn git_ok(cwd: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn wait_state_refresh(state: &mut GitState, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            state.poll();
+            if !state.loading {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git status refresh timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn wait_state_action(
+        state: &mut GitState,
+        timeout: std::time::Duration,
+    ) -> Result<String, String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(result) = state.poll_action() {
+                return result;
+            }
+            assert!(std::time::Instant::now() < deadline, "git action timed out");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn parses_ahead_behind_counts() {
+        assert_eq!(parse_ahead_behind("2\t5\n"), (5, 2));
+        assert_eq!(parse_ahead_behind("bad"), (0, 0));
+    }
+
+    #[test]
+    fn background_fetch_push_pull_track_upstream_with_local_remote() {
+        let root = std::env::temp_dir().join(format!("rc-git-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bare = root.join("remote.git");
+        let repo = root.join("repo");
+        let peer = root.join("peer");
+        git_ok(&root, &["init", "--bare", bare.to_str().unwrap()]);
+        git_ok(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_ok(&root, &["init", repo.to_str().unwrap()]);
+        git_ok(&repo, &["checkout", "-b", "main"]);
+        git_ok(&repo, &["config", "user.name", "RustCode Test"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("data.txt"), "one\n").unwrap();
+        git_ok(&repo, &["add", "data.txt"]);
+        git_ok(&repo, &["commit", "-m", "initial"]);
+        git_ok(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        git_ok(&repo, &["push", "-u", "origin", "main"]);
+
+        let mut state = GitState::default();
+        state.set_workspace(repo.clone());
+        wait_state_refresh(&mut state, std::time::Duration::from_secs(5));
+        assert_eq!(state.status.sync.upstream.as_deref(), Some("origin/main"));
+        assert_eq!((state.status.sync.ahead, state.status.sync.behind), (0, 0));
+
+        std::fs::write(repo.join("data.txt"), "two\n").unwrap();
+        git_ok(&repo, &["add", "data.txt"]);
+        git_ok(&repo, &["commit", "-m", "local commit"]);
+        state.refresh();
+        wait_state_refresh(&mut state, std::time::Duration::from_secs(5));
+        assert_eq!((state.status.sync.ahead, state.status.sync.behind), (1, 0));
+
+        assert!(state.run_action(GitRemoteAction::Push));
+        wait_state_action(&mut state, std::time::Duration::from_secs(8)).unwrap();
+        state.refresh();
+        wait_state_refresh(&mut state, std::time::Duration::from_secs(5));
+        assert_eq!((state.status.sync.ahead, state.status.sync.behind), (0, 0));
+
+        git_ok(
+            &root,
+            &["clone", bare.to_str().unwrap(), peer.to_str().unwrap()],
+        );
+        git_ok(&peer, &["config", "user.name", "Peer Test"]);
+        git_ok(&peer, &["config", "user.email", "peer@example.com"]);
+        std::fs::write(peer.join("data.txt"), "three\n").unwrap();
+        git_ok(&peer, &["add", "data.txt"]);
+        git_ok(&peer, &["commit", "-m", "peer commit"]);
+        git_ok(&peer, &["push", "origin", "main"]);
+
+        assert!(state.run_action(GitRemoteAction::Fetch));
+        wait_state_action(&mut state, std::time::Duration::from_secs(8)).unwrap();
+        state.refresh();
+        wait_state_refresh(&mut state, std::time::Duration::from_secs(5));
+        assert_eq!((state.status.sync.ahead, state.status.sync.behind), (0, 1));
+
+        assert!(state.run_action(GitRemoteAction::Pull));
+        wait_state_action(&mut state, std::time::Duration::from_secs(8)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("data.txt"))
+                .unwrap()
+                .trim(),
+            "three"
+        );
+        state.refresh();
+        wait_state_refresh(&mut state, std::time::Duration::from_secs(5));
+        assert_eq!((state.status.sync.ahead, state.status.sync.behind), (0, 0));
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

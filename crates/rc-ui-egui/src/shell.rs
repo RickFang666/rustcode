@@ -165,9 +165,11 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     if app.git.poll() {
         app.status = format!("Git：{} 个变更", app.git.status.changes.len());
     }
+    app.poll_git_actions();
     if app.lsp.busy()
         || app.workspace_search.searching
         || app.git.loading
+        || app.git.action_loading
         || app.bottom_panel == Some(BottomPanelTab::Terminal)
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()
@@ -530,6 +532,7 @@ fn menu_item(
 
 fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
     let mut branch_clicked = false;
+    let mut sync_clicked = false;
     egui::Panel::bottom("vscode-statusbar")
         .exact_size(H_STATUS)
         .frame(frame_fill(rgb(0x181818)))
@@ -579,6 +582,32 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                         .clicked();
                     if clicked {
                         branch_clicked = true;
+                    }
+                    ui.add_space(8.0);
+                }
+                if app.git.status.sync.upstream.is_some() {
+                    let sync = &app.git.status.sync;
+                    let label = if sync.ahead == 0 && sync.behind == 0 {
+                        format!("{} 已同步", icon_glyph("sync"))
+                    } else {
+                        format!("{} ↑{} ↓{}", icon_glyph("sync"), sync.ahead, sync.behind)
+                    };
+                    let clicked = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .font(FontId::proportional(11.0))
+                                    .color(fg_primary()),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(format!(
+                            "同步 {}（拉取后推送）",
+                            sync.upstream.as_deref().unwrap_or("upstream")
+                        ))
+                        .clicked();
+                    if clicked {
+                        sync_clicked = true;
                     }
                     ui.add_space(8.0);
                 }
@@ -681,6 +710,9 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
         });
     if branch_clicked {
         app.open_branch_palette();
+    }
+    if sync_clicked {
+        app.run_git_remote_action(rc_git::GitRemoteAction::Sync);
     }
 }
 
@@ -1393,6 +1425,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     let mut open_diff: Option<(PathBuf, bool)> = None;
     let mut stage_action: Option<(PathBuf, bool)> = None;
     let mut commit_now = false;
+    let mut git_remote_action: Option<rc_git::GitRemoteAction> = None;
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(300.0)
@@ -1435,6 +1468,40 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
             }
 
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                if small_icon_button(ui, "cloud-download", "获取远程更新（Fetch）").clicked()
+                {
+                    git_remote_action = Some(rc_git::GitRemoteAction::Fetch);
+                }
+                if small_icon_button(ui, "repo-pull", "拉取（Fast-forward）").clicked() {
+                    git_remote_action = Some(rc_git::GitRemoteAction::Pull);
+                }
+                if small_icon_button(ui, "repo-push", "推送当前分支").clicked() {
+                    git_remote_action = Some(rc_git::GitRemoteAction::Push);
+                }
+                if small_icon_button(ui, "sync", "同步（拉取后推送）").clicked() {
+                    git_remote_action = Some(rc_git::GitRemoteAction::Sync);
+                }
+                if app.git.action_loading {
+                    ui.spinner();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(12.0);
+                    if let Some(upstream) = app.git.status.sync.upstream.as_deref() {
+                        let sync = &app.git.status.sync;
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  ↑{} ↓{}",
+                                upstream, sync.ahead, sync.behind
+                            ))
+                            .size(10.5)
+                            .color(fg_muted()),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
                 let response = ui.add(
@@ -1620,6 +1687,9 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
         });
     if refresh {
         app.git.refresh();
+    }
+    if let Some(action) = git_remote_action {
+        app.run_git_remote_action(action);
     }
     if let Some((path, staged)) = stage_action {
         app.toggle_git_stage(path, staged);

@@ -74,6 +74,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "导入 TextMate 主题（拖入 .tmTheme）",
     ),
     ("git.checkoutBranch", "Git: 切换分支…"),
+    ("git.fetch", "Git: 获取远程更新（Fetch）"),
+    ("git.pull", "Git: 拉取（Fast-forward）"),
+    ("git.push", "Git: 推送"),
+    ("git.sync", "Git: 同步（拉取后推送）"),
     ("git.refresh", "刷新 Git 状态"),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
@@ -186,6 +190,7 @@ pub struct EditorApp {
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
+    pending_git_action: Option<rc_git::GitRemoteAction>,
     pub(super) git_diff: Option<GitDiffView>,
     pub(super) explorer_selected: Option<PathBuf>,
     pub(super) file_prompt: Option<FilePrompt>,
@@ -276,6 +281,7 @@ impl EditorApp {
             sidebar_view: SidebarView::Explorer,
             workspace_search: WorkspaceSearchState::default(),
             git,
+            pending_git_action: None,
             git_diff: None,
             explorer_selected: None,
             file_prompt: None,
@@ -1440,6 +1446,60 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn run_git_remote_action(&mut self, action: rc_git::GitRemoteAction) {
+        if matches!(
+            action,
+            rc_git::GitRemoteAction::Pull | rc_git::GitRemoteAction::Sync
+        ) && self.tabs.any_dirty(&self.document)
+        {
+            self.status = "Git 拉取/同步已取消：存在未保存的标签页".into();
+            return;
+        }
+        if self.git.action_loading {
+            self.status = "Git 远程操作正在执行，请稍候".into();
+            return;
+        }
+        if !self.git.status.is_repo {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        }
+        if self.git.run_action(action) {
+            self.pending_git_action = Some(action);
+            self.status = format!("Git: {}…", action.label());
+        }
+    }
+
+    pub(super) fn poll_git_actions(&mut self) {
+        let Some(result) = self.git.poll_action() else {
+            return;
+        };
+        let action = self.pending_git_action.take();
+        match result {
+            Ok(message) => {
+                if matches!(
+                    action,
+                    Some(rc_git::GitRemoteAction::Pull | rc_git::GitRemoteAction::Sync)
+                ) {
+                    let open_paths = self.tabs.paths();
+                    let active_reloaded = self.tabs.reload_paths(&open_paths, &mut self.document);
+                    self.reset_document_ui();
+                    if active_reloaded {
+                        self.refresh_view();
+                    }
+                    self.sync_file_monitor_with_open_tabs();
+                    self.sync_lsp_document();
+                    self.explorer.refresh();
+                    self.workspace_files =
+                        list_files(&self.workspace_root, &SearchOptions::default())
+                            .unwrap_or_default();
+                }
+                self.status = format!("Git: {message}");
+            }
+            Err(error) => self.status = format!("Git 操作失败: {error}"),
+        }
+        self.git.refresh();
+    }
+
     fn open_source_control(&mut self) {
         self.explorer_open = true;
         self.sidebar_view = SidebarView::SourceControl;
@@ -2364,6 +2424,10 @@ impl EditorApp {
                 self.git.refresh();
             }
             "git.checkoutBranch" => self.open_branch_palette(),
+            "git.fetch" => self.run_git_remote_action(rc_git::GitRemoteAction::Fetch),
+            "git.pull" => self.run_git_remote_action(rc_git::GitRemoteAction::Pull),
+            "git.push" => self.run_git_remote_action(rc_git::GitRemoteAction::Push),
+            "git.sync" => self.run_git_remote_action(rc_git::GitRemoteAction::Sync),
             "git.refresh" => self.git.refresh(),
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
@@ -4162,6 +4226,118 @@ mod tests {
             "// keep\ndisk-change-two-longer"
         );
         assert!(!app.document.dirty);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_fetch_pull_and_sync_status_reload_open_files_and_guard_dirty_tabs() {
+        let root = std::env::temp_dir().join(format!("rc-gui-git-remote-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let bare = root.join("remote.git");
+        let repo = root.join("repo");
+        let peer = root.join("peer");
+        run_git(&root, &["init", "--bare", bare.to_str().unwrap()]);
+        run_git(&bare, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run_git(&root, &["init", repo.to_str().unwrap()]);
+        run_git(&repo, &["checkout", "-b", "main"]);
+        run_git(&repo, &["config", "user.name", "RustCode Test"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        let repo_file = repo.join("data.txt");
+        std::fs::write(&repo_file, "initial\n").unwrap();
+        run_git(&repo, &["add", "data.txt"]);
+        run_git(&repo, &["commit", "-m", "initial"]);
+        run_git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        run_git(&repo, &["push", "-u", "origin", "main"]);
+        run_git(
+            &root,
+            &["clone", bare.to_str().unwrap(), peer.to_str().unwrap()],
+        );
+        run_git(&peer, &["config", "user.name", "Peer Test"]);
+        run_git(&peer, &["config", "user.email", "peer@example.com"]);
+
+        let mut app = EditorApp::new(repo_file.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.git.loading && std::time::Instant::now() < deadline {
+            app.git.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(app.git.status.sync.upstream.as_deref(), Some("origin/main"));
+
+        std::fs::write(peer.join("data.txt"), "pulled-from-peer-longer\n").unwrap();
+        run_git(&peer, &["add", "data.txt"]);
+        run_git(&peer, &["commit", "-m", "peer update"]);
+        run_git(&peer, &["push", "origin", "main"]);
+
+        app.run_git_remote_action(rc_git::GitRemoteAction::Fetch);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_git_actions();
+            if !app.git.action_loading && app.pending_git_action.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fetch timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.git.poll();
+            if !app.git.loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "status refresh timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            (app.git.status.sync.ahead, app.git.status.sync.behind),
+            (0, 1)
+        );
+
+        app.run_git_remote_action(rc_git::GitRemoteAction::Pull);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_git_actions();
+            if !app.git.action_loading && app.pending_git_action.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pull timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            app.document.buffer.to_string().trim(),
+            "pulled-from-peer-longer"
+        );
+        assert!(!app.document.dirty);
+        assert!(app.status.contains("完成"), "status={}", app.status);
+
+        app.insert_text("// dirty\n");
+        app.run_git_remote_action(rc_git::GitRemoteAction::Pull);
+        assert!(app.status.contains("取消"), "status={}", app.status);
+        assert!(!app.git.action_loading);
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }

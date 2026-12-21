@@ -21,14 +21,14 @@
 | 语言智能 | 后台 `rust-analyzer`、诊断、悬停、补全、定义、引用、格式化、重命名、代码动作、120ms 同步防抖、请求取消、过期响应丢弃与崩溃退避重启 |
 | 任务与面板 | 兼容 `tasks.json`、变量替换、Process/Shell 任务、默认生成任务 `Ctrl+Shift+B`、终止进程树、输出通道、问题列表 |
 | 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8、多终端标签、新建/切换/关闭/退出状态、聚焦后直接键盘输入/粘贴/Ctrl+C |
-| Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支入口 |
+| Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支/↑↓同步状态、后台 Fetch/Pull(--ff-only)/Push/Sync |
 | 主题 | 内置 Dark Modern，拖入 `.tmTheme` 导入 TextMate 颜色主题 |
 
 ## 还没有完成什么
 
 - 完整 VSCode 扩展 API、扩展市场与 WASM 扩展宿主
 - DAP 调试、断点、调用栈、变量与调试控制台
-- Git push/pull、stash、三方合并与冲突解决、blame、行内 diff
+- Git stash、三方合并与冲突解决、blame、行内 diff
 - 分屏编辑、标签拖拽排序、预览标签、多根工作区
 - 终端选区/复制、链接识别与终端内搜索
 - 非 Rust 语言的完整语法和语言服务器自动发现

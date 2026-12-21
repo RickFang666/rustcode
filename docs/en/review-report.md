@@ -20,6 +20,7 @@
 - Multi-instance terminal tabs and direct keyboard input are wired; selection/copy and link detection are still pending.
 - Extension sandbox, DAP and Remote execution still need threat modeling before implementation.
 - External-change detection relies on mtime + size; same-size/same-timestamp rewrites can be missed, and side-by-side diff is not yet available.
+- Git Pull intentionally uses `--ff-only`; divergent/conflicting branches produce an error until a dedicated merge/conflict workflow exists.
 - No formal performance comparison or security audit has been performed.
 
 ## Verification baseline
