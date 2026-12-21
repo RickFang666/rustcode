@@ -198,7 +198,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.close_tab_prompt.is_some()
         || app.external_change_prompt.is_some()
         || app.git_stash_prompt.is_some()
-        || app.debug.breakpoint_editor.is_some();
+        || app.debug.breakpoint_editor.is_some()
+        || app.conflict_compare.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -217,6 +218,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.external_change_prompt.is_none()
         && app.git_stash_prompt.is_none()
         && app.debug.breakpoint_editor.is_none()
+        && app.conflict_compare.is_none()
     {
         app.handle_input(&ctx);
     }
@@ -266,6 +268,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_palette(app, &ctx);
     render_lsp_popups(app, &ctx);
     render_git_diff_window(app, &ctx);
+    render_conflict_compare_window(app, &ctx);
     render_file_prompt(app, &ctx);
     render_rename_prompt(app, &ctx);
     render_close_tab_prompt(app, &ctx);
@@ -1834,6 +1837,7 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
     let current_label = selected.ours_label.clone();
     let incoming_label = selected.theirs_label.clone();
     let mut choice: Option<(usize, rc_core::ConflictChoice)> = None;
+    let mut compare: Option<usize> = None;
     let mut navigate: Option<bool> = None;
     egui::Area::new(egui::Id::new("vscode-git-conflict-bar"))
         .order(Order::Foreground)
@@ -1888,6 +1892,12 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
                         {
                             choice = Some((selected_index, rc_core::ConflictChoice::Both));
                         }
+                        if button(ui, "比较")
+                            .on_hover_text("并排比较当前与传入内容")
+                            .clicked()
+                        {
+                            compare = Some(selected_index);
+                        }
                         ui.separator();
                         let icon_button = |ui: &mut egui::Ui, icon: &str, tooltip: &str| {
                             ui.add(
@@ -1913,6 +1923,8 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
         });
     if let Some((index, choice)) = choice {
         app.resolve_git_conflict_block(index, choice);
+    } else if let Some(index) = compare {
+        app.open_conflict_compare_at(index);
     } else if let Some(forward) = navigate {
         if forward {
             app.goto_next_conflict();
@@ -5414,6 +5426,175 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    }
+}
+
+fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(view) = app.conflict_compare.clone() else {
+        return;
+    };
+    let mut close = false;
+    let display = relative_display(&view.path, &app.workspace_root);
+    let title = format!("{display}: 当前更改 ↔ 传入更改");
+    let max_chars = view
+        .rows
+        .iter()
+        .flat_map(|row| [row.left.as_ref(), row.right.as_ref()])
+        .flatten()
+        .map(|(_, line)| line.chars().count())
+        .max()
+        .unwrap_or(20);
+    let pane_width = ((max_chars as f32 * 7.8) + 72.0).clamp(360.0, 1400.0);
+    egui::Window::new(title)
+        .id(egui::Id::new("vscode-conflict-compare"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([1040.0, 620.0])
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("冲突 {} / {}", view.index + 1, view.total))
+                        .size(12.0)
+                        .color(fg_muted()),
+                );
+                ui.label(
+                    RichText::new(format!("当前：{}", view.current_label))
+                        .size(12.0)
+                        .color(accent_light()),
+                );
+                ui.label(RichText::new("↔").size(13.0).color(fg_muted()));
+                ui.label(
+                    RichText::new(format!("传入：{}", view.incoming_label))
+                        .size(12.0)
+                        .color(warning_orange()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if view.rows.is_empty() {
+                        ui.label(
+                            RichText::new("该冲突块两侧均为空")
+                                .size(12.0)
+                                .color(fg_muted()),
+                        );
+                    }
+                    egui::Grid::new(("conflict-compare-grid", view.index, view.total))
+                        .num_columns(4)
+                        .spacing([8.0, 0.0])
+                        .show(ui, |ui| {
+                            for row in &view.rows {
+                                let (left_no, left_text, left_bg, left_fg) = match &row.left {
+                                    Some((number, text)) => (
+                                        format!("{number:>4}"),
+                                        text.as_str(),
+                                        if row.kind == ConflictDiffKind::Removed {
+                                            rgb(0x442222)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
+                                        if row.kind == ConflictDiffKind::Removed {
+                                            rgb(0xf48771)
+                                        } else {
+                                            fg_primary()
+                                        },
+                                    ),
+                                    None => ("    ".into(), "", Color32::TRANSPARENT, fg_muted()),
+                                };
+                                let (right_no, right_text, right_bg, right_fg) = match &row.right {
+                                    Some((number, text)) => (
+                                        format!("{number:>4}"),
+                                        text.as_str(),
+                                        if row.kind == ConflictDiffKind::Added {
+                                            rgb(0x1e3a24)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        },
+                                        if row.kind == ConflictDiffKind::Added {
+                                            rgb(0xb5cea8)
+                                        } else {
+                                            fg_primary()
+                                        },
+                                    ),
+                                    None => ("    ".into(), "", Color32::TRANSPARENT, fg_muted()),
+                                };
+                                ui.label(
+                                    RichText::new(left_no)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(fg_muted()),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    vec2(pane_width, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(left_bg)
+                                            .inner_margin(Margin::symmetric(4, 1))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(if left_text.is_empty() {
+                                                            " "
+                                                        } else {
+                                                            left_text
+                                                        })
+                                                        .monospace()
+                                                        .size(12.5)
+                                                        .color(left_fg),
+                                                    )
+                                                    .extend(),
+                                                );
+                                            });
+                                    },
+                                );
+                                ui.label(
+                                    RichText::new(right_no)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(fg_muted()),
+                                );
+                                ui.allocate_ui_with_layout(
+                                    vec2(pane_width, 20.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        egui::Frame::NONE
+                                            .fill(right_bg)
+                                            .inner_margin(Margin::symmetric(4, 1))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(if right_text.is_empty() {
+                                                            " "
+                                                        } else {
+                                                            right_text
+                                                        })
+                                                        .monospace()
+                                                        .size(12.5)
+                                                        .color(right_fg),
+                                                    )
+                                                    .extend(),
+                                                );
+                                            });
+                                    },
+                                );
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+    if close {
+        app.conflict_compare = None;
     }
 }
 

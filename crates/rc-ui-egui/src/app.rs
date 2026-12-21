@@ -28,6 +28,30 @@ pub(super) struct GitDiffView {
     pub files: Vec<rc_git::FileDiff>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConflictDiffKind {
+    Equal,
+    Removed,
+    Added,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConflictDiffRow {
+    pub left: Option<(usize, String)>,
+    pub right: Option<(usize, String)>,
+    pub kind: ConflictDiffKind,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ConflictCompareView {
+    pub path: PathBuf,
+    pub index: usize,
+    pub total: usize,
+    pub current_label: String,
+    pub incoming_label: String,
+    pub rows: Vec<ConflictDiffRow>,
+}
+
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
@@ -119,6 +143,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("merge-conflict.next", "合并冲突: 下一处冲突"),
     ("merge-conflict.previous", "合并冲突: 上一处冲突"),
+    ("merge-conflict.compare", "合并冲突: 比较当前与传入更改"),
     ("workbench.action.debug.start", "运行/继续调试 (F5)"),
     ("workbench.action.debug.pause", "暂停调试 (F6)"),
     ("workbench.action.debug.stop", "停止调试 (Shift+F5)"),
@@ -277,6 +302,7 @@ pub struct EditorApp {
     pub(super) debug: DebugManager,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
+    pub(super) conflict_compare: Option<ConflictCompareView>,
     pub(super) git_stash_prompt: Option<GitStashPrompt>,
     pub(super) palette_stashes: Vec<rc_git::GitStashEntry>,
     pub(super) explorer_selected: Option<PathBuf>,
@@ -380,6 +406,7 @@ impl EditorApp {
             debug,
             pending_git_action: None,
             git_diff: None,
+            conflict_compare: None,
             git_stash_prompt: None,
             palette_stashes: Vec::new(),
             explorer_selected: None,
@@ -2037,6 +2064,7 @@ impl EditorApp {
     }
 
     fn finish_conflict_resolution(&mut self, transaction: Transaction, target: usize) {
+        self.conflict_compare = None;
         let target = target.min(self.document.buffer.len_chars());
         let point = self.document.buffer.char_to_point(target);
         self.document.history.push(transaction, Merge::None);
@@ -2081,6 +2109,57 @@ impl EditorApp {
             self.goto_next_conflict();
         }
         true
+    }
+
+    fn open_conflict_compare_at(&mut self, index: usize) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可比较的 Git 冲突标记".into();
+            return false;
+        }
+        let Some(block) = conflicts.get(index) else {
+            self.status = "目标冲突块已失效，请重新导航".into();
+            return false;
+        };
+        let current = self
+            .document
+            .buffer
+            .text_range(block.ours_start..block.ours_end());
+        let incoming = self
+            .document
+            .buffer
+            .text_range(block.theirs_start..block.theirs_end());
+        self.conflict_compare = Some(ConflictCompareView {
+            path: self.document.path.clone(),
+            index,
+            total: conflicts.len(),
+            current_label: if block.ours_label.is_empty() {
+                "当前".into()
+            } else {
+                block.ours_label.clone()
+            },
+            incoming_label: if block.theirs_label.is_empty() {
+                "传入".into()
+            } else {
+                block.theirs_label.clone()
+            },
+            rows: build_conflict_diff_rows(&current, &incoming),
+        });
+        self.status = format!("正在比较第 {} / {} 处冲突", index + 1, conflicts.len());
+        true
+    }
+
+    fn open_conflict_compare(&mut self) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可比较的 Git 冲突标记".into();
+            return false;
+        }
+        let Some(index) = self.conflict_containing_cursor(&conflicts) else {
+            self.status = "光标不在合并冲突内，请先转到要比较的冲突".into();
+            return false;
+        };
+        self.open_conflict_compare_at(index)
     }
 
     pub(super) fn resolve_git_conflict(&mut self, choice: ConflictChoice) -> bool {
@@ -3143,6 +3222,7 @@ impl EditorApp {
     /// 重置与文档相关的临时 UI 状态。
     fn reset_document_ui(&mut self) {
         self.pending_cursor = None;
+        self.conflict_compare = None;
         self.preedit.clear();
         self.last_cursor_rect = None;
         self.find.close();
@@ -3420,6 +3500,9 @@ impl EditorApp {
             }
             "merge-conflict.previous" => {
                 self.goto_previous_conflict();
+            }
+            "merge-conflict.compare" => {
+                self.open_conflict_compare();
             }
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
@@ -4190,6 +4273,86 @@ impl EditorApp {
             }
         });
     }
+}
+
+const MAX_CONFLICT_COMPARE_LCS_CELLS: usize = 250_000;
+
+/// Build aligned side-by-side rows for one merge-conflict block.
+fn build_conflict_diff_rows(current: &str, incoming: &str) -> Vec<ConflictDiffRow> {
+    let left: Vec<&str> = current.lines().collect();
+    let right: Vec<&str> = incoming.lines().collect();
+    if left.len().saturating_mul(right.len()) > MAX_CONFLICT_COMPARE_LCS_CELLS {
+        return build_conflict_diff_rows_fallback(&left, &right);
+    }
+    let mut dp = vec![vec![0u32; right.len() + 1]; left.len() + 1];
+    for i in (0..left.len()).rev() {
+        for j in (0..right.len()).rev() {
+            dp[i][j] = if left[i] == right[j] {
+                1 + dp[i + 1][j + 1]
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut rows = Vec::with_capacity(left.len() + right.len());
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() || j < right.len() {
+        if i < left.len() && j < right.len() && left[i] == right[j] {
+            rows.push(ConflictDiffRow {
+                left: Some((i + 1, left[i].to_string())),
+                right: Some((j + 1, right[j].to_string())),
+                kind: ConflictDiffKind::Equal,
+            });
+            i += 1;
+            j += 1;
+        } else if j >= right.len() || (i < left.len() && dp[i + 1][j] >= dp[i][j + 1]) {
+            rows.push(ConflictDiffRow {
+                left: Some((i + 1, left[i].to_string())),
+                right: None,
+                kind: ConflictDiffKind::Removed,
+            });
+            i += 1;
+        } else {
+            rows.push(ConflictDiffRow {
+                left: None,
+                right: Some((j + 1, right[j].to_string())),
+                kind: ConflictDiffKind::Added,
+            });
+            j += 1;
+        }
+    }
+    rows
+}
+
+fn build_conflict_diff_rows_fallback(left: &[&str], right: &[&str]) -> Vec<ConflictDiffRow> {
+    let mut rows = Vec::with_capacity(left.len() + right.len());
+    for index in 0..left.len().max(right.len()) {
+        if let (Some(a), Some(b)) = (left.get(index), right.get(index)) {
+            if a == b {
+                rows.push(ConflictDiffRow {
+                    left: Some((index + 1, (*a).to_string())),
+                    right: Some((index + 1, (*b).to_string())),
+                    kind: ConflictDiffKind::Equal,
+                });
+                continue;
+            }
+        }
+        if let Some(a) = left.get(index) {
+            rows.push(ConflictDiffRow {
+                left: Some((index + 1, (*a).to_string())),
+                right: None,
+                kind: ConflictDiffKind::Removed,
+            });
+        }
+        if let Some(b) = right.get(index) {
+            rows.push(ConflictDiffRow {
+                left: None,
+                right: Some((index + 1, (*b).to_string())),
+                kind: ConflictDiffKind::Added,
+            });
+        }
+    }
+    rows
 }
 
 /// 取前 count 个字符。
@@ -6631,5 +6794,104 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(canonical_root);
+    }
+
+    #[test]
+    fn conflict_compare_builds_aligned_lcs_rows_and_large_fallback() {
+        let rows = build_conflict_diff_rows("same\nold\nkeep\n", "same\nnew\nkeep\n");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].kind, ConflictDiffKind::Equal);
+        assert_eq!(rows[1].kind, ConflictDiffKind::Removed);
+        assert_eq!(rows[1].left.as_ref().unwrap().1, "old");
+        assert!(rows[1].right.is_none());
+        assert_eq!(rows[2].kind, ConflictDiffKind::Added);
+        assert_eq!(rows[2].right.as_ref().unwrap().1, "new");
+        assert_eq!(rows[3].kind, ConflictDiffKind::Equal);
+
+        let many_left = vec!["a"; 600].join("\n");
+        let many_right = vec!["b"; 600].join("\n");
+        let fallback = build_conflict_diff_rows(&many_left, &many_right);
+        assert_eq!(fallback.len(), 1200);
+        assert!(fallback
+            .iter()
+            .any(|row| row.kind == ConflictDiffKind::Removed));
+        assert!(fallback
+            .iter()
+            .any(|row| row.kind == ConflictDiffKind::Added));
+    }
+
+    #[test]
+    fn merge_conflict_compare_opens_per_block_and_renders_headlessly() {
+        let (root, file, _) = create_merge_conflict_fixture("compare");
+        let mut app = EditorApp::new(file);
+        wait_for_git_idle(&mut app);
+        let conflicts = app.active_file_conflicts();
+        assert_eq!(conflicts.len(), 2);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+
+        app.execute_command("merge-conflict.compare", &ctx);
+        assert!(app.conflict_compare.is_none());
+        assert!(app.status.contains("光标不在合并冲突内"), "{}", app.status);
+
+        let first = app.document.buffer.char_to_point(conflicts[0].ours_start);
+        app.document.cursor = first;
+        app.document.anchor = first;
+        app.execute_command("merge-conflict.compare", &ctx);
+        let view = app.conflict_compare.as_ref().expect("compare view");
+        assert_eq!((view.index, view.total), (0, 2));
+        assert_eq!(view.current_label, "HEAD");
+        assert_eq!(view.incoming_label, "feature");
+        assert_eq!(view.rows.len(), 2);
+        assert_eq!(view.rows[0].kind, ConflictDiffKind::Removed);
+        assert_eq!(view.rows[0].left.as_ref().unwrap().1, "current-one");
+        assert_eq!(view.rows[1].kind, ConflictDiffKind::Added);
+        assert_eq!(view.rows[1].right.as_ref().unwrap().1, "incoming-one");
+
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut pass = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            pass.textures_delta.clear();
+        }
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let debug = format!("{:?}", output.shapes);
+        assert!(debug.contains("当前更改"), "compare title missing");
+        assert!(debug.contains("传入更改"), "compare title missing");
+        assert!(debug.contains("current-one"), "current side missing");
+        assert!(debug.contains("incoming-one"), "incoming side missing");
+
+        assert!(app.open_conflict_compare_at(1));
+        let second_view = app.conflict_compare.as_ref().unwrap();
+        assert_eq!((second_view.index, second_view.total), (1, 2));
+        let text: Vec<&str> = second_view
+            .rows
+            .iter()
+            .flat_map(|row| {
+                [
+                    row.left.as_ref().map(|(_, text)| text.as_str()),
+                    row.right.as_ref().map(|(_, text)| text.as_str()),
+                ]
+            })
+            .flatten()
+            .collect();
+        assert!(text.contains(&"current-two"));
+        assert!(text.contains(&"incoming-two"));
+
+        let fresh = app.active_file_conflicts();
+        let second_ours = app.document.buffer.char_to_point(fresh[1].ours_start);
+        app.document.cursor = second_ours;
+        app.document.anchor = second_ours;
+        assert!(app.resolve_git_conflict(ConflictChoice::Current));
+        assert!(app.conflict_compare.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

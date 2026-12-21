@@ -39,9 +39,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Terminal OSC 8 hyperlinks: BEL/ST termination, bounded `id`/URI interning, cell-level hyperlink ids preserved across wide glyphs/scrollback/alternate screen, metadata-first link detection, HTTP(S) and percent-decoded `file://` targets, and oversized-sequence protection. / 终端 OSC 8 超链接：BEL/ST 终止、有界 `id`/URI 复用、单元格链接 ID 随宽字符/回滚/备用屏保留、链接元数据优先、HTTP(S) 与百分号解码 `file://` 目标以及超长序列保护。
 
+- `merge-conflict.compare`: side-by-side LCS comparison window for the active conflict block, current/incoming branch labels, per-block opening from the conflict bar and command palette, bounded large-block fallback and headless render coverage. / `merge-conflict.compare`：当前冲突块的并排 LCS 比较窗口、当前/传入分支标签、冲突条与命令面板逐块打开、大块有界回退和无窗口渲染测试。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests and `rc-ui-egui` has 83 unit/headless-render tests, including real Git conflict/Blame/Quick Diff and OSC 8 hyperlink workflows.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests and `rc-ui-egui` has 85 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff and OSC 8 hyperlink workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.
