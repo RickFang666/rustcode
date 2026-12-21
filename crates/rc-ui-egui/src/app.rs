@@ -33,6 +33,7 @@ use rc_workspace::{
 use crate::document::DocumentState;
 
 use crate::explorer::FileTree;
+use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, LspAction, LspLocation, LspManager,
@@ -132,6 +133,20 @@ pub(super) enum CloseTabDecision {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ExternalChangePrompt {
+    pub path: PathBuf,
+    /// `None` means the file was removed from disk.
+    pub observed_stamp: Option<FileStamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExternalChangeDecision {
+    ReloadFromDisk,
+    OverwriteDisk,
+    Dismiss,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct RenamePrompt {
     pub path: PathBuf,
     pub line: u32,
@@ -176,6 +191,9 @@ pub struct EditorApp {
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) close_tab_prompt: Option<usize>,
+    pub(super) external_change_prompt: Option<ExternalChangePrompt>,
+    deferred_external_changes: Vec<ExternalFileChange>,
+    pub(super) file_monitor: FileMonitor,
     pub(super) terminals: TerminalManager,
     pub(super) bottom_panel: Option<BottomPanelTab>,
     pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
@@ -242,6 +260,8 @@ impl EditorApp {
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
+        let file_monitor = FileMonitor::new();
+        file_monitor.watch(&document.path, document.disk_stamp);
         let outline_language = language_for_path(&document.path).unwrap_or("plain");
         let outline_symbols =
             rc_syntax::document_symbols(&document.buffer.to_string(), outline_language);
@@ -261,6 +281,9 @@ impl EditorApp {
             file_prompt: None,
             rename_prompt: None,
             close_tab_prompt: None,
+            external_change_prompt: None,
+            deferred_external_changes: Vec::new(),
+            file_monitor,
             terminals: TerminalManager::new(),
             bottom_panel: None,
             task_outputs: BTreeMap::new(),
@@ -941,6 +964,7 @@ impl EditorApp {
                 self.workspace_files =
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
                 self.git.refresh();
+                self.sync_file_monitor_with_open_tabs();
                 self.status = "文件操作完成".into();
             }
             Err(error) => self.status = format!("文件操作失败: {error}"),
@@ -1454,6 +1478,7 @@ impl EditorApp {
                     self.reset_document_ui();
                     self.refresh_view();
                 }
+                self.sync_file_monitor_with_open_tabs();
                 self.explorer.refresh();
                 self.workspace_files =
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
@@ -1571,6 +1596,7 @@ impl EditorApp {
                 let open_paths = self.tabs.paths();
                 self.tabs.reload_paths(&open_paths, &mut self.document);
                 self.reset_document_ui();
+                self.sync_file_monitor_with_open_tabs();
                 self.sync_lsp_document();
                 self.explorer.refresh();
                 self.workspace_files =
@@ -2046,6 +2072,7 @@ impl EditorApp {
         }
         if !changed_paths.is_empty() {
             self.tabs.reload_paths(&changed_paths, &mut self.document);
+            self.sync_file_monitor_with_open_tabs();
         }
         self.refresh_view();
         let file_count = changed_paths.len() + usize::from(changes_active);
@@ -2135,6 +2162,7 @@ impl EditorApp {
         }
         self.reset_document_ui();
         self.sync_lsp_document();
+        self.sync_file_monitor_with_open_tabs();
     }
 
     fn activate_tab(&mut self, index: usize) {
@@ -2159,12 +2187,16 @@ impl EditorApp {
     }
 
     fn close_tab_now(&mut self, index: usize, force: bool) {
+        let closing_path = self.tabs.path(index).map(Path::to_path_buf);
         let closed = if force {
             self.tabs.force_close(index, &mut self.document)
         } else {
             self.tabs.close(index, &mut self.document)
         };
         if closed {
+            if let Some(path) = closing_path {
+                self.file_monitor.unwatch(&path);
+            }
             self.reset_document_ui();
             self.sync_lsp_document();
             self.status = "已关闭标签页".into();
@@ -2172,6 +2204,117 @@ impl EditorApp {
             self.status = "标签页有未保存修改".into();
         } else {
             self.status = "至少保留一个标签页".into();
+        }
+    }
+
+    fn sync_file_monitor_with_open_tabs(&self) {
+        for (path, stamp) in self.tabs.open_stamps(&self.document) {
+            self.file_monitor.watch(&path, stamp);
+        }
+    }
+
+    pub(super) fn poll_external_changes(&mut self) {
+        let changes = self.file_monitor.poll_changes();
+        for change in changes {
+            self.handle_external_change(change);
+        }
+    }
+
+    fn handle_external_change(&mut self, change: ExternalFileChange) {
+        let Some(index) = self.tabs.index_of(&change.path) else {
+            self.file_monitor.unwatch(&change.path);
+            return;
+        };
+        if self.external_change_prompt.is_some() {
+            if self
+                .external_change_prompt
+                .as_ref()
+                .is_some_and(|prompt| prompt.path != change.path)
+            {
+                self.deferred_external_changes.push(change);
+            }
+            return;
+        }
+        let dirty = self.tabs.is_dirty(index, &self.document);
+        if change.stamp.is_some() && !dirty {
+            let active_reloaded = self
+                .tabs
+                .reload_paths(std::slice::from_ref(&change.path), &mut self.document);
+            self.file_monitor.acknowledge(&change.path, change.stamp);
+            if active_reloaded {
+                self.reset_document_ui();
+                self.sync_lsp_document();
+            }
+            self.status = format!("已重新加载外部修改的文件 {}", change.path.display());
+            return;
+        }
+        self.status = "检测到文件在磁盘上发生变化，等待处理".into();
+        self.external_change_prompt = Some(ExternalChangePrompt {
+            path: change.path,
+            observed_stamp: change.stamp,
+        });
+    }
+
+    fn flush_deferred_external_changes(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred_external_changes);
+        for change in deferred {
+            self.handle_external_change(change);
+        }
+    }
+
+    pub(super) fn resolve_external_change_prompt(&mut self, decision: ExternalChangeDecision) {
+        let Some(prompt) = self.external_change_prompt.take() else {
+            return;
+        };
+        let path = prompt.path.clone();
+        let Some(index) = self.tabs.index_of(&path) else {
+            self.file_monitor.unwatch(&path);
+            self.flush_deferred_external_changes();
+            return;
+        };
+        let display = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match decision {
+            ExternalChangeDecision::ReloadFromDisk if prompt.observed_stamp.is_none() => {
+                self.tabs
+                    .acknowledge_disk_stamp(&path, prompt.observed_stamp, &mut self.document);
+                self.file_monitor.acknowledge(&path, prompt.observed_stamp);
+                self.status = format!("文件已删除，保留编辑器中的 {display}");
+            }
+            ExternalChangeDecision::ReloadFromDisk => {
+                let active_reloaded = self
+                    .tabs
+                    .reload_paths(std::slice::from_ref(&path), &mut self.document);
+                self.file_monitor.acknowledge(&path, prompt.observed_stamp);
+                if active_reloaded {
+                    self.reset_document_ui();
+                    self.sync_lsp_document();
+                }
+                self.status = format!("已从磁盘重新加载 {display}");
+            }
+            ExternalChangeDecision::OverwriteDisk => {
+                if index != self.tabs.active_index() {
+                    self.activate_tab(index);
+                }
+                self.save();
+                if self.document.dirty {
+                    self.status = "覆盖磁盘失败，未保存的编辑器内容仍保留".into();
+                    self.external_change_prompt = Some(prompt);
+                } else {
+                    self.status = format!("已用编辑器内容覆盖磁盘 {display}");
+                }
+            }
+            ExternalChangeDecision::Dismiss => {
+                self.tabs
+                    .acknowledge_disk_stamp(&path, prompt.observed_stamp, &mut self.document);
+                self.file_monitor.acknowledge(&path, prompt.observed_stamp);
+                self.status = format!("已保留编辑器内容；保存时将覆盖磁盘上的 {display}");
+            }
+        }
+        if self.external_change_prompt.is_none() {
+            self.flush_deferred_external_changes();
         }
     }
 
@@ -2638,10 +2781,14 @@ impl EditorApp {
             self.status = format!("拒绝保存：原文件读取失败（{error}）");
             return;
         }
-        match self.document.buffer.save(&self.document.path) {
+        let path = self.document.path.clone();
+        match self.document.buffer.save(&path) {
             Ok(()) => {
                 self.document.dirty = false;
-                self.status = format!("已保存 {}", self.document.path.display());
+                let stamp = file_stamp(&path);
+                self.document.disk_stamp = stamp;
+                self.file_monitor.acknowledge(&path, stamp);
+                self.status = format!("已保存 {}", path.display());
             }
             Err(e) => self.status = format!("保存失败: {e}"),
         }
@@ -3901,6 +4048,121 @@ mod tests {
         assert_eq!(app.bottom_panel, None);
         drop(app);
         std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn wait_for_external_prompt(app: &mut EditorApp, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            app.poll_external_changes();
+            if app.external_change_prompt.is_some() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn clean_file_auto_reloads_after_external_modification() {
+        let root = std::env::temp_dir().join(format!("rc-gui-ext-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("clean.txt");
+        std::fs::write(&file, "initial").unwrap();
+
+        let mut app = EditorApp::new(file.clone());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::write(&file, "externally-updated-content").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            app.poll_external_changes();
+            if app.document.buffer.to_string() == "externally-updated-content" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "externally-updated-content"
+        );
+        assert!(!app.document.dirty);
+        assert!(app.external_change_prompt.is_none());
+        assert!(app.status.contains("重新加载"), "status={}", app.status);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dirty_external_change_prompt_supports_overwrite_reload_dismiss_and_recreate() {
+        let root = std::env::temp_dir().join(format!("rc-gui-ext-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("dirty.txt");
+        std::fs::write(&file, "base").unwrap();
+
+        let mut app = EditorApp::new(file.clone());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        app.insert_text("// local\n");
+        assert!(app.document.dirty);
+        std::fs::write(&file, "disk-change-one").unwrap();
+        assert!(
+            wait_for_external_prompt(&mut app, std::time::Duration::from_secs(4)),
+            "dirty file did not prompt"
+        );
+        assert_eq!(app.document.buffer.to_string(), "// local\nbase");
+        app.resolve_external_change_prompt(ExternalChangeDecision::OverwriteDisk);
+        assert!(!app.document.dirty);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "// local\nbase");
+        assert!(app.external_change_prompt.is_none());
+
+        app.insert_text("// dirty-two\n");
+        std::fs::write(&file, "disk-change-two-longer").unwrap();
+        assert!(wait_for_external_prompt(
+            &mut app,
+            std::time::Duration::from_secs(4)
+        ));
+        app.resolve_external_change_prompt(ExternalChangeDecision::ReloadFromDisk);
+        assert_eq!(app.document.buffer.to_string(), "disk-change-two-longer");
+        assert!(!app.document.dirty);
+
+        app.insert_text("// keep\n");
+        std::fs::write(&file, "disk-change-three-even-longer").unwrap();
+        assert!(wait_for_external_prompt(
+            &mut app,
+            std::time::Duration::from_secs(4)
+        ));
+        app.resolve_external_change_prompt(ExternalChangeDecision::Dismiss);
+        assert!(app.document.dirty);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "// keep\ndisk-change-two-longer"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "disk-change-three-even-longer"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        app.poll_external_changes();
+        assert!(app.external_change_prompt.is_none());
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(wait_for_external_prompt(
+            &mut app,
+            std::time::Duration::from_secs(4)
+        ));
+        assert!(app
+            .external_change_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.observed_stamp.is_none()));
+        app.resolve_external_change_prompt(ExternalChangeDecision::OverwriteDisk);
+        assert!(file.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "// keep\ndisk-change-two-longer"
+        );
+        assert!(!app.document.dirty);
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 

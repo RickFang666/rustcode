@@ -15,7 +15,7 @@
 | Area | Implemented |
 |---|---|
 | Editor core | Rope buffer, transactional undo/redo, multi-cursor `Ctrl+D`, Unicode find/replace, UTF-8 BOM and UTF-16 LE/BE preservation, atomic saves |
-| Documents & navigation | State-preserving tabs, dirty-tab close confirmation (Save / Don't Save / Cancel), Quick Open `Ctrl+P`, Command Palette `Ctrl+Shift+P`, Go to Line `Ctrl+G`, document symbols `Ctrl+Shift+O`, workspace symbols `Ctrl+T`, Outline |
+| Documents & navigation | State-preserving tabs, dirty-tab close confirmation (Save / Don't Save / Cancel), external-change auto-reload/reload/overwrite prompts, Quick Open `Ctrl+P`, Command Palette `Ctrl+Shift+P`, Go to Line `Ctrl+G`, document symbols `Ctrl+Shift+O`, workspace symbols `Ctrl+T`, Outline |
 | Workspace | Lazy explorer tree, nested `.gitignore`, create/rename/safe-delete, background search and atomic replace, JSONC settings and `keybindings.json` |
 | Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |

@@ -21,6 +21,8 @@ pub mod document;
 #[cfg(feature = "gui")]
 pub mod explorer;
 #[cfg(feature = "gui")]
+pub mod file_monitor;
+#[cfg(feature = "gui")]
 pub mod find;
 #[cfg(feature = "gui")]
 pub mod lsp_client;

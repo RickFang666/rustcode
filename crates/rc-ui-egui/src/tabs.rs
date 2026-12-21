@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::document::DocumentState;
+use crate::file_monitor::FileStamp;
 
 #[derive(Debug)]
 struct TabSlot {
@@ -70,6 +71,44 @@ impl TabManager {
     /// 返回所有已打开标签的路径（活动页与后台页）。
     pub fn paths(&self) -> Vec<PathBuf> {
         self.slots.iter().map(|slot| slot.path.clone()).collect()
+    }
+
+    pub fn index_of(&self, path: &Path) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.path == path)
+    }
+
+    /// Disk stamps for all open tabs, including the active document.
+    pub fn open_stamps(&self, current: &DocumentState) -> Vec<(PathBuf, Option<FileStamp>)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                let stamp = if index == self.active {
+                    current.disk_stamp
+                } else {
+                    slot.state.as_ref().and_then(|state| state.disk_stamp)
+                };
+                (slot.path.clone(), stamp)
+            })
+            .collect()
+    }
+
+    /// Remember an external disk state without changing buffer contents.
+    pub fn acknowledge_disk_stamp(
+        &mut self,
+        path: &Path,
+        stamp: Option<FileStamp>,
+        current: &mut DocumentState,
+    ) -> bool {
+        let Some(index) = self.index_of(path) else {
+            return false;
+        };
+        if index == self.active {
+            current.disk_stamp = stamp;
+        } else if let Some(state) = self.slots[index].state.as_mut() {
+            state.disk_stamp = stamp;
+        }
+        true
     }
 
     /// 切换标签页，保存当前文档状态并恢复目标文档。

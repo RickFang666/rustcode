@@ -150,10 +150,12 @@ fn frame_fill(fill: Color32) -> egui::Frame {
 /// 工作台入口，每帧由 eframe 调用。
 pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
+    app.file_monitor.attach_context(&ctx);
     app.poll_lsp();
     app.poll_terminal();
     app.poll_tasks();
     app.poll_workspace_symbols();
+    app.poll_external_changes();
     if app.workspace_search.poll() {
         app.status = format!(
             "工作区搜索完成：{} 个结果",
@@ -180,7 +182,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.find.visible
         || app.file_prompt.is_some()
         || app.rename_prompt.is_some()
-        || app.close_tab_prompt.is_some();
+        || app.close_tab_prompt.is_some()
+        || app.external_change_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -193,7 +196,11 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.overlay_was_open = false;
     }
 
-    if app.file_prompt.is_none() && app.rename_prompt.is_none() && app.close_tab_prompt.is_none() {
+    if app.file_prompt.is_none()
+        && app.rename_prompt.is_none()
+        && app.close_tab_prompt.is_none()
+        && app.external_change_prompt.is_none()
+    {
         app.handle_input(&ctx);
     }
 
@@ -243,6 +250,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_file_prompt(app, &ctx);
     render_rename_prompt(app, &ctx);
     render_close_tab_prompt(app, &ctx);
+    render_external_change_prompt(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3515,6 +3523,70 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    }
+}
+
+fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.external_change_prompt.as_ref() else {
+        return;
+    };
+    let path = prompt.path.clone();
+    let removed = prompt.observed_stamp.is_none();
+    let display = relative_display(&path, &app.workspace_root);
+    let mut decision: Option<ExternalChangeDecision> = None;
+    egui::Window::new("文件已在磁盘上更改")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(470.0);
+            ui.label(
+                RichText::new(if removed {
+                    "该文件已从磁盘删除，而编辑器中仍保留内容。"
+                } else {
+                    "该文件已在磁盘上被其他程序修改，而编辑器中有未保存的更改。"
+                })
+                .size(13.0)
+                .color(fg_bright()),
+            );
+            ui.label(
+                RichText::new("选择如何处理，避免覆盖尚未保存的工作。")
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(display).size(10.5).color(fg_muted()));
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if !removed
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("从磁盘重新加载").color(fg_bright()))
+                                .fill(accent()),
+                        )
+                        .clicked()
+                {
+                    decision = Some(ExternalChangeDecision::ReloadFromDisk);
+                }
+                let overwrite_label = if removed {
+                    "重新创建文件"
+                } else {
+                    "用编辑器内容覆盖磁盘"
+                };
+                if ui.button(overwrite_label).clicked() {
+                    decision = Some(ExternalChangeDecision::OverwriteDisk);
+                }
+                if ui.button("保留编辑器内容").clicked() {
+                    decision = Some(ExternalChangeDecision::Dismiss);
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                decision = Some(ExternalChangeDecision::Dismiss);
+            }
+        });
+    if let Some(decision) = decision {
+        app.resolve_external_change_prompt(decision);
     }
 }
 

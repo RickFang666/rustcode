@@ -12,7 +12,7 @@
 
 ## Phase A — Editor core and workbench (mostly complete)
 
-Next: split editors, draggable tabs, preview tabs, large-file guards, incremental parsing/viewport highlighting, external-change reload prompts and crash recovery.
+Next: split editors, draggable tabs, preview tabs, large-file guards, incremental parsing/viewport highlighting, side-by-side external-change comparison and crash recovery.
 
 Exit: open a medium/large Rust repository and edit, navigate, search and save without data loss; model tests and headless render tests pass.
 

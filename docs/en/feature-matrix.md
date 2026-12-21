@@ -22,6 +22,7 @@
 | Editor | Selection, multi-cursor, undo, find/replace, IME, encodings | 🟡 | Rope, transactional undo, multi-cursor, Unicode find/replace, BOM/UTF-16 preservation, auto-pairs/indent; folding, column selection, word commands and macros pending |
 | Tabs | Open, switch, close, dirty protection | 🟡 | State-preserving tabs + Save / Don't Save / Cancel confirmation; split view, drag reorder and preview tabs pending |
 | Navigation | Quick Open, Command Palette, Go to | ✅ first | `Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+G` line/column, `Ctrl+Shift+O` symbols, `Ctrl+T` background workspace symbols; recent-file ranking and combined `@`/`:` syntax pending |
+| External changes | Disk change detection, auto-reload, dirty conflict handling | ✅ first | Background watcher stats only open files; clean tabs auto-reload, dirty tabs offer reload from disk / overwrite disk with editor / keep editor content, deleted files can prompt and be recreated; side-by-side compare view and guaranteed same-size/same-mtime detection pending |
 | Outline | Outline in Explorer | ✅ first | Hierarchical Rust symbols, collapse and click-to-jump, refreshed on edits |
 | Find/Replace | File and workspace | ✅ first | Literal/regex, case/whole-word, grouped results, atomic replace, dirty-file protection; include/exclude, preserve-case and selection scope pending |
 | Settings | JSONC, layered overrides, reload | 🟡 | User + `.vscode` + `.rustcode` layers; Settings UI and schema completion pending |

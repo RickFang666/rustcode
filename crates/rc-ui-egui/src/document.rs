@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use rc_core::{History, Point, TextBuffer};
 use rc_ui::EditorView;
 
+use crate::file_monitor::{file_stamp, FileStamp};
+
 /// 一个打开文档的全部可恢复状态。
 #[derive(Debug)]
 pub struct DocumentState {
@@ -21,11 +23,14 @@ pub struct DocumentState {
     pub dirty: bool,
     /// 文件读取失败时保留错误，禁止空缓冲覆盖原文件。
     pub load_error: Option<String>,
+    /// 最近一次与编辑器内容同步时的磁盘元数据（用于外部修改检测）。
+    pub disk_stamp: Option<FileStamp>,
 }
 
 impl DocumentState {
     /// 打开文档，返回文档状态和初始状态栏文本。
     pub fn open(path: PathBuf) -> (Self, String) {
+        let disk_stamp = file_stamp(&path);
         let (buffer, load_error, status) = match TextBuffer::load(&path) {
             Ok(buffer) => (buffer, None, String::from("就绪")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -50,6 +55,7 @@ impl DocumentState {
                 extra_selections: Vec::new(),
                 dirty: false,
                 load_error,
+                disk_stamp,
             },
             status,
         )

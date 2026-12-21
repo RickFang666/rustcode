@@ -58,6 +58,8 @@ File loading preserves UTF-8 BOM and UTF-16 LE/BE through `TextEncoding`. A load
 
 `TabManager` stores the active `DocumentState` in `EditorApp` and inactive tabs in tab slots, swapping states on activation. This preserves buffer, viewport, cursor, selections and history. Dirty tabs cannot be closed without an explicit Save / Don't Save / Cancel decision.
 
+`FileMonitor` runs a dedicated worker that stats only currently open files (modification time + byte length) and wakes an idle egui context when a change appears. Clean tabs auto-reload; dirty or deleted files open a conflict dialog with Reload from Disk, Overwrite Disk and Keep Editor Content actions. Document states carry the last synchronized `FileStamp`, updated on save, reload, acknowledge and workspace edit. Because metadata is used for low overhead, an external rewrite preserving both size and timestamp could be missed; a compare view and optional content hash mode remain future work.
+
 ## 5. Workbench and interaction model
 
 The current renderer is egui/eframe 0.38. GPUI 0.3.0 was evaluated but its crates.io package omitted `gpui_platform`, so `rc-ui` remains the abstraction layer for a future backend swap.

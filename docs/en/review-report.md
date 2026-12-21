@@ -19,6 +19,7 @@
 - Multi-file disk writes are prepared up front but are not a transactional filesystem rename; a mid-write I/O failure can leave earlier files updated.
 - Multi-instance terminal tabs and direct keyboard input are wired; selection/copy and link detection are still pending.
 - Extension sandbox, DAP and Remote execution still need threat modeling before implementation.
+- External-change detection relies on mtime + size; same-size/same-timestamp rewrites can be missed, and side-by-side diff is not yet available.
 - No formal performance comparison or security audit has been performed.
 
 ## Verification baseline
