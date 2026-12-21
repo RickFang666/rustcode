@@ -14,7 +14,7 @@ use rc_core::{
 };
 use rc_git::GitState;
 use rc_tasks::{default_build_task, resolve_task, OutputStream, TaskContext, TaskEvent, TaskRun};
-use rc_terminal::{Pty, PtySession, TerminalConfig, TerminalSize};
+use rc_terminal::{Pty, PtySession, TerminalConfig, TerminalEmulator, TerminalSize};
 
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
@@ -177,7 +177,7 @@ pub struct EditorApp {
     pub(super) workspace_tasks: Vec<TaskDefinition>,
     next_task_id: u64,
     palette_task_scope: Option<TaskGroup>,
-    pub(super) terminal_output: String,
+    pub(super) terminal_emulator: TerminalEmulator,
     pub(super) terminal_input: String,
     pub(super) terminal_focus: bool,
     pub(super) terminal_error: Option<String>,
@@ -263,7 +263,7 @@ impl EditorApp {
             workspace_tasks,
             next_task_id: 1,
             palette_task_scope: None,
-            terminal_output: String::new(),
+            terminal_emulator: TerminalEmulator::new(14, 120),
             terminal_input: String::new(),
             terminal_focus: false,
             terminal_error: None,
@@ -959,8 +959,9 @@ impl EditorApp {
             Ok(session) => {
                 self.terminal = Some(session);
                 self.terminal_error = None;
-                self.terminal_output
-                    .push_str("RustCode 集成终端（ConPTY / portable-pty）\r\n");
+                self.terminal_emulator = TerminalEmulator::new(14, 120);
+                self.terminal_emulator
+                    .process_text("RustCode 集成终端（ConPTY / portable-pty）\r\n");
                 self.terminal_focus = true;
             }
             Err(error) => self.terminal_error = Some(error.to_string()),
@@ -971,7 +972,7 @@ impl EditorApp {
         if let Some(mut session) = self.terminal.take() {
             let _ = session.terminate();
         }
-        self.terminal_output.clear();
+        self.terminal_emulator = TerminalEmulator::new(14, 120);
         self.terminal_error = None;
         self.bottom_panel = Some(BottomPanelTab::Terminal);
         self.ensure_terminal();
@@ -1218,18 +1219,11 @@ impl EditorApp {
         if bytes.windows(3).any(|window| window == b"\x1b[6n") {
             let _ = session.write(b"\x1b[1;1R");
         }
-        let text = String::from_utf8_lossy(&bytes);
-        self.terminal_output
-            .push_str(&strip_terminal_sequences(&text));
-        if self.terminal_output.len() > 200_000 {
-            let cut = self.terminal_output.len() - 200_000;
-            let boundary = self.terminal_output[cut..]
-                .char_indices()
-                .find(|(_, ch)| !ch.is_whitespace())
-                .map(|(index, _)| cut + index)
-                .unwrap_or(cut);
-            self.terminal_output.drain(..boundary);
-        }
+        self.terminal_emulator.process(&bytes);
+    }
+
+    pub(super) fn clear_terminal(&mut self) {
+        self.terminal_emulator.clear();
     }
 
     pub(super) fn submit_terminal_input(&mut self) {
@@ -2828,37 +2822,6 @@ fn key_chord(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
     Some(chord)
 }
 
-fn strip_terminal_sequences(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        } else if ch != '\r' {
-            output.push(ch);
-        }
-    }
-    output
-}
-
 fn parse_goto_line(input: &str, line_count: usize) -> Option<(usize, usize)> {
     if line_count == 0 {
         return None;
@@ -3308,6 +3271,11 @@ mod tests {
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
         app.bottom_panel = Some(BottomPanelTab::Problems);
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        app.terminal_emulator
+            .process_text("\x1b[1;31mred\x1b[0m\r\n\x1b[38;2;1;2;3mrgb\x1b[0m");
+        app.bottom_panel = Some(BottomPanelTab::Terminal);
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
         let _ = std::fs::remove_dir_all(root);

@@ -6,10 +6,12 @@
 use super::*;
 use crate::codicons;
 use crate::panels::{collect_problems, problem_counts};
+use egui::text::LayoutJob;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
     Stroke, TextEdit, TextStyle,
 };
+use rc_terminal::{Cell, TerminalColor};
 
 const H_TITLE: f32 = 28.0;
 const H_STATUS: f32 = 22.0;
@@ -18,6 +20,8 @@ const H_BREADCRUMB: f32 = 24.0;
 const W_ACTIVITY: f32 = 48.0;
 const W_SIDEBAR: f32 = 280.0;
 const H_ROW: f32 = 24.0;
+
+type TerminalRunStyle = (Color32, Option<Color32>, bool, bool);
 
 fn icon_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name(codicons::FONT_FAMILY.into()))
@@ -1608,6 +1612,141 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     }
 }
 
+fn build_terminal_jobs(app: &EditorApp) -> Vec<LayoutJob> {
+    let emulator = &app.terminal_emulator;
+    let history_skip = emulator.scrollback().len().saturating_sub(2_000);
+    let cursor = emulator.cursor();
+    let cursor_visible = emulator.cursor_visible();
+    let mut jobs = Vec::with_capacity(
+        emulator.scrollback().len().saturating_sub(history_skip) + emulator.screen().len(),
+    );
+    for line in emulator.scrollback().iter().skip(history_skip) {
+        jobs.push(terminal_line_job(line, 12.5, None));
+    }
+    for (row, line) in emulator.screen().iter().enumerate() {
+        let cursor_col = (cursor_visible && row == cursor.0).then_some(cursor.1);
+        jobs.push(terminal_line_job(line, 12.5, cursor_col));
+    }
+    jobs
+}
+
+fn terminal_line_job(line: &[Cell], font_size: f32, cursor_col: Option<usize>) -> LayoutJob {
+    let mut last = 0usize;
+    for (index, cell) in line.iter().enumerate() {
+        let visible_glyph = cell.width > 0 && !cell.ch.is_whitespace();
+        if visible_glyph || cell.style.bg.is_some() || cursor_col == Some(index) {
+            last = index + 1;
+        }
+    }
+    if last == 0 {
+        last = 1.min(line.len());
+    }
+    let mut runs: Vec<(String, TerminalRunStyle)> = Vec::new();
+    for (index, cell) in line.iter().take(last).enumerate() {
+        if cell.width == 0 {
+            continue;
+        }
+        let colors = terminal_cell_colors(cell, cursor_col == Some(index));
+        if let Some((text, key)) = runs.last_mut() {
+            if *key == colors {
+                text.push(cell.ch);
+                continue;
+            }
+        }
+        runs.push((cell.ch.to_string(), colors));
+    }
+    let mut job = LayoutJob::default();
+    if runs.is_empty() {
+        job.append(
+            " ",
+            0.0,
+            TextFormat {
+                font_id: FontId::monospace(font_size),
+                color: fg_primary(),
+                line_height: Some(font_size + 3.0),
+                ..Default::default()
+            },
+        );
+        return job;
+    }
+    for (text, (fg, bg, underline, italic)) in runs {
+        job.append(
+            &text,
+            0.0,
+            TextFormat {
+                font_id: FontId::monospace(font_size),
+                color: fg,
+                background: bg.unwrap_or(Color32::TRANSPARENT),
+                italics: italic,
+                underline: if underline {
+                    Stroke::new(1.0, fg)
+                } else {
+                    Stroke::NONE
+                },
+                line_height: Some(font_size + 3.0),
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+fn terminal_cell_colors(cell: &Cell, is_cursor: bool) -> TerminalRunStyle {
+    let mut fg = match cell.style.fg {
+        Some(TerminalColor::Indexed(index)) if cell.style.bold && index < 8 => {
+            ansi_indexed_color(index + 8)
+        }
+        Some(color) => terminal_color_to_color32(color),
+        None => fg_primary(),
+    };
+    if cell.style.dim {
+        fg = Color32::from_rgb(
+            (fg.r() as f32 * 0.68) as u8,
+            (fg.g() as f32 * 0.68) as u8,
+            (fg.b() as f32 * 0.68) as u8,
+        );
+    }
+    let mut bg = cell.style.bg.map(terminal_color_to_color32);
+    if cell.style.inverse {
+        let old_fg = fg;
+        fg = bg.unwrap_or(rgb(0x181818));
+        bg = Some(old_fg);
+    }
+    if is_cursor {
+        let old_fg = fg;
+        fg = bg.unwrap_or(rgb(0x181818));
+        bg = Some(old_fg);
+    }
+    (fg, bg, cell.style.underline, cell.style.italic)
+}
+
+fn terminal_color_to_color32(color: TerminalColor) -> Color32 {
+    match color {
+        TerminalColor::Indexed(index) => ansi_indexed_color(index),
+        TerminalColor::Rgb(r, g, b) => Color32::from_rgb(r, g, b),
+    }
+}
+
+fn ansi_indexed_color(index: u8) -> Color32 {
+    const ANSI: [u32; 16] = [
+        0x000000, 0xcd3131, 0x0dbc79, 0xe5e510, 0x2472c8, 0xbc3fbc, 0x11a8cd, 0xe5e5e5, 0x666666,
+        0xf14c4c, 0x23d18b, 0xf5f543, 0x3b8eea, 0xd670d6, 0x29b8db, 0xe5e5e5,
+    ];
+    if index < 16 {
+        return rgb(ANSI[index as usize]);
+    }
+    if index < 232 {
+        const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        let value = index - 16;
+        let r = LEVELS[(value / 36) as usize];
+        let g = LEVELS[((value / 6) % 6) as usize];
+        let b = LEVELS[(value % 6) as usize];
+        return Color32::from_rgb(r, g, b);
+    }
+    let gray = 8 + (index - 232) * 10;
+    Color32::from_rgb(gray, gray, gray)
+}
+
 fn bottom_tab_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -1923,12 +2062,14 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 }
                 BottomPanelTab::Terminal => {
                     let output_height = (ui.available_height() - 34.0).max(40.0);
+                    let terminal_jobs = build_terminal_jobs(app);
                     egui::ScrollArea::vertical()
                         .id_salt("vscode-terminal-scroll")
                         .stick_to_bottom(true)
                         .max_height(output_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
                             if let Some(error) = &app.terminal_error {
                                 ui.label(
                                     RichText::new(error)
@@ -1937,12 +2078,13 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                         .color(error_red()),
                                 );
                             }
-                            ui.label(
-                                RichText::new(&app.terminal_output)
-                                    .monospace()
-                                    .size(12.5)
-                                    .color(fg_primary()),
-                            );
+                            for job in terminal_jobs {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(10.0);
+                                    ui.label(job);
+                                });
+                            }
                         });
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
@@ -1986,7 +2128,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
         app.terminate_active_task();
     }
     if clear_terminal {
-        app.terminal_output.clear();
+        app.clear_terminal();
     }
     if new_terminal {
         app.new_terminal();
