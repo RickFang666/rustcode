@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::settings::user_config_dir;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskGroup {
     Build,
@@ -168,34 +170,62 @@ pub fn load_tasks(root: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
     load_tasks_for_platform(root, std::env::consts::OS)
 }
 
-/// Load tasks with VSCode `windows` / `linux` / `osx` overrides for a specific
-/// platform name. Primarily used by deterministic cross-platform tests.
+/// Load user-level `tasks.json`, then workspace `.vscode/tasks.json` and
+/// `.rustcode/tasks.json`, applying VSCode `windows` / `linux` / `osx`
+/// overrides for a specific platform name.
 pub fn load_tasks_for_platform(
     root: &Path,
     platform: &str,
 ) -> Result<Vec<TaskDefinition>, TaskError> {
+    let paths = [
+        user_config_dir().join("tasks.json"),
+        root.join(".vscode/tasks.json"),
+        root.join(".rustcode/tasks.json"),
+    ];
+    load_tasks_layers(&paths, platform)
+}
+
+fn load_tasks_layers(paths: &[PathBuf], platform: &str) -> Result<Vec<TaskDefinition>, TaskError> {
     let mut tasks = Vec::new();
-    for relative in [".vscode/tasks.json", ".rustcode/tasks.json"] {
-        let path = root.join(relative);
+    let mut task_indices: BTreeMap<String, usize> = BTreeMap::new();
+    for path in paths {
         if !path.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&path)?;
-        tasks.extend(parse_tasks_for_platform(&text, &path, platform)?);
+        let text = std::fs::read_to_string(path)?;
+        for task in parse_tasks_for_platform(&text, path, platform)? {
+            if let Some(&index) = task_indices.get(&task.label) {
+                // Workspace tasks override user tasks, and `.rustcode` overrides
+                // `.vscode`, when labels collide.
+                tasks[index] = task;
+            } else {
+                task_indices.insert(task.label.clone(), tasks.len());
+                tasks.push(task);
+            }
+        }
     }
     Ok(tasks)
 }
 
-/// Load `inputs` definitions from `.vscode/tasks.json` and `.rustcode/tasks.json`.
+/// Load `inputs` definitions from user-level `tasks.json`, `.vscode/tasks.json`
+/// and `.rustcode/tasks.json`; later layers override earlier ones by input id.
 pub fn load_task_inputs(root: &Path) -> Result<BTreeMap<String, TaskInput>, TaskError> {
+    let paths = [
+        user_config_dir().join("tasks.json"),
+        root.join(".vscode/tasks.json"),
+        root.join(".rustcode/tasks.json"),
+    ];
+    load_task_inputs_layers(&paths)
+}
+
+fn load_task_inputs_layers(paths: &[PathBuf]) -> Result<BTreeMap<String, TaskInput>, TaskError> {
     let mut inputs = BTreeMap::new();
-    for relative in [".vscode/tasks.json", ".rustcode/tasks.json"] {
-        let path = root.join(relative);
+    for path in paths {
         if !path.is_file() {
             continue;
         }
-        let text = std::fs::read_to_string(&path)?;
-        for input in parse_task_inputs(&text, &path)? {
+        let text = std::fs::read_to_string(path)?;
+        for input in parse_task_inputs(&text, path)? {
             inputs.insert(input.id.clone(), input);
         }
     }
@@ -1082,6 +1112,96 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[test]
+    fn loads_user_tasks_and_inputs_with_workspace_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-task-layers-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let user_path = root.join("user/tasks.json");
+        let vscode_path = root.join("workspace/.vscode/tasks.json");
+        let rustcode_path = root.join("workspace/.rustcode/tasks.json");
+        for path in [&user_path, &vscode_path, &rustcode_path] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        std::fs::write(
+            &user_path,
+            r#"{
+                "tasks": [
+                    { "label": "build", "command": "user-build" },
+                    {
+                        "label": "global-only",
+                        "command": "global",
+                        "windows": { "command": "global-windows" }
+                    }
+                ],
+                "inputs": [{
+                    "id": "target",
+                    "type": "pickString",
+                    "options": ["user"],
+                    "default": "user"
+                }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &vscode_path,
+            r#"{
+                "tasks": [{ "label": "build", "command": "vscode-build" }],
+                "inputs": [{
+                    "id": "target",
+                    "type": "pickString",
+                    "options": ["vscode"],
+                    "default": "vscode"
+                }]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &rustcode_path,
+            r#"{
+                "tasks": [{ "label": "build", "command": "rustcode-build" }],
+                "inputs": [{
+                    "id": "target",
+                    "type": "pickString",
+                    "options": ["rustcode"],
+                    "default": "rustcode"
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let paths = [user_path, vscode_path, rustcode_path];
+        let windows = load_tasks_layers(&paths, "windows").unwrap();
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "build");
+        assert_eq!(windows[0].command, "rustcode-build");
+        assert_eq!(windows[1].label, "global-only");
+        assert_eq!(windows[1].command, "global-windows");
+
+        let linux = load_tasks_layers(&paths, "linux").unwrap();
+        assert_eq!(linux[0].command, "rustcode-build");
+        assert_eq!(linux[1].command, "global");
+
+        let inputs = load_task_inputs_layers(&paths).unwrap();
+        assert_eq!(inputs.len(), 1);
+        let target = inputs.get("target").expect("merged input");
+        assert_eq!(target.default.as_deref(), Some("rustcode"));
+        match &target.kind {
+            TaskInputKind::PickString { options } => {
+                assert_eq!(options.len(), 1);
+                assert_eq!(options[0].value, "rustcode");
+            }
+            other => panic!("unexpected input kind: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn parses_dependencies_order_and_problem_matchers() {
         let tasks = parse_tasks(
