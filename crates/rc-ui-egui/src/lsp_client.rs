@@ -224,6 +224,13 @@ pub enum LspAction {
         changes: BTreeMap<PathBuf, Vec<LspTextEdit>>,
         label: String,
     },
+    /// Formatting requested by `editor.formatOnSave`; the editor saves after
+    /// applying any changes, or saves the original text when `error` is set.
+    FormattingForSave {
+        path: PathBuf,
+        changes: BTreeMap<PathBuf, Vec<LspTextEdit>>,
+        error: Option<String>,
+    },
     /// Open the quick-fix picker.
     ShowCodeActions { actions: Vec<CodeActionItem> },
     /// Workspace symbol results for the matching palette query.
@@ -266,6 +273,7 @@ enum PendingKind {
     Definition,
     References,
     Formatting,
+    FormattingForSave,
     Rename,
     CodeActions,
     ExecuteCommand { title: String },
@@ -286,7 +294,7 @@ impl PendingKind {
             PendingKind::SignatureHelp => RequestFamily::SignatureHelp,
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
-            PendingKind::Formatting => RequestFamily::Formatting,
+            PendingKind::Formatting | PendingKind::FormattingForSave => RequestFamily::Formatting,
             PendingKind::Rename => RequestFamily::Rename,
             PendingKind::CodeActions => RequestFamily::CodeAction,
             PendingKind::ExecuteCommand { .. } => RequestFamily::ExecuteCommand,
@@ -324,6 +332,7 @@ pub struct LspManager {
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
     completion_resolve_provider: bool,
+    document_formatting_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
     document_symbol_provider: bool,
@@ -378,6 +387,7 @@ impl LspManager {
             completions: None,
             signature_help: None,
             completion_resolve_provider: false,
+            document_formatting_provider: false,
             completion_path: None,
             completion_generation: 0,
             document_symbol_provider: false,
@@ -529,6 +539,10 @@ impl LspManager {
         self.workspace_symbol_provider
     }
 
+    pub fn supports_formatting(&self) -> bool {
+        self.document_formatting_provider
+    }
+
     #[cfg(test)]
     pub(crate) fn set_document_symbols_for_test(
         &mut self,
@@ -620,6 +634,7 @@ impl LspManager {
         self.clear_symbol_caches();
         self.clear_semantic_tokens();
         self.completion_resolve_provider = false;
+        self.document_formatting_provider = false;
         self.probe_until = None;
         self.restart_attempt = self.restart_attempt.saturating_add(1);
         let delay = restart_backoff(self.restart_attempt);
@@ -665,6 +680,7 @@ impl LspManager {
                 self.clear_completions();
                 self.clear_semantic_tokens();
                 self.completion_resolve_provider = false;
+                self.document_formatting_provider = false;
                 self.probe_until = None;
             }
             Err(error) => {
@@ -1149,18 +1165,39 @@ impl LspManager {
     }
 
     pub fn request_formatting(&mut self, path: &Path, tab_size: u32, insert_spaces: bool) -> bool {
+        if !self.document_formatting_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
         self.send_request(
             "textDocument/formatting",
-            json!({
-                "textDocument": { "uri": path_to_uri(path) },
-                "options": {
-                    "tabSize": tab_size,
-                    "insertSpaces": insert_spaces,
-                },
-            }),
+            formatting_params(path, tab_size, insert_spaces),
             path,
             PendingKind::Formatting,
         )
+    }
+
+    /// Request formatting as part of `editor.formatOnSave`. The response is
+    /// returned as `FormattingForSave` so the editor writes the file afterwards
+    /// even when formatting fails or returns no edits.
+    pub fn request_formatting_for_save(
+        &mut self,
+        path: &Path,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> bool {
+        if !self.document_formatting_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.send_request(
+            "textDocument/formatting",
+            formatting_params(path, tab_size, insert_spaces),
+            path,
+            PendingKind::FormattingForSave,
+        )
+    }
+
+    pub fn cancel_formatting(&mut self) {
+        self.cancel_family(RequestFamily::Formatting);
     }
 
     pub fn request_rename(
@@ -1272,6 +1309,9 @@ impl LspManager {
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.document_formatting_provider = capabilities
+                    .get("documentFormattingProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.semantic_tokens_legend = parse_semantic_tokens_legend(&capabilities);
                 self.semantic_tokens_delta_provider =
                     parse_semantic_tokens_delta_provider(&capabilities);
@@ -1305,6 +1345,7 @@ impl LspManager {
             }
             ServiceEvent::Initialized(Err(error)) => {
                 self.completion_resolve_provider = false;
+                self.document_formatting_provider = false;
                 self.clear_symbol_caches();
                 self.clear_semantic_tokens();
                 self.status = format!("LSP 初始化失败: {error}");
@@ -1570,6 +1611,24 @@ impl LspManager {
                     }
                 }
             },
+            PendingKind::FormattingForSave => {
+                let (changes, error) = match result {
+                    Ok(value) => {
+                        let edits = parse_text_edit_array(&value);
+                        let mut changes = BTreeMap::new();
+                        if !edits.is_empty() {
+                            changes.insert(path.clone(), edits);
+                        }
+                        (changes, None)
+                    }
+                    Err(error) => (BTreeMap::new(), Some(error)),
+                };
+                Some(LspAction::FormattingForSave {
+                    path,
+                    changes,
+                    error,
+                })
+            }
             PendingKind::Formatting => match result {
                 Err(error) => {
                     self.status = format!("格式化失败: {error}");
@@ -1688,6 +1747,16 @@ fn position(value: &Value) -> Option<(u32, u32)> {
         value.get("line")?.as_u64()? as u32,
         value.get("character")?.as_u64()? as u32,
     ))
+}
+
+fn formatting_params(path: &Path, tab_size: u32, insert_spaces: bool) -> Value {
+    json!({
+        "textDocument": { "uri": path_to_uri(path) },
+        "options": {
+            "tabSize": tab_size,
+            "insertSpaces": insert_spaces,
+        },
+    })
 }
 
 fn parse_lsp_position_range(value: &Value) -> Option<LspPositionRange> {
@@ -3159,6 +3228,72 @@ mod tests {
         let edit = parse_workspace_edit(&workspace).unwrap();
         let edits = edit.changes.values().next().unwrap();
         assert_eq!(edits[0].new_text, "new_name");
+    }
+
+    #[test]
+    fn manager_handles_format_on_save_responses_and_errors() {
+        let path = PathBuf::from("format-on-save.rs");
+        let mut manager = LspManager::disabled("test");
+        assert!(!manager.supports_formatting());
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "documentFormattingProvider": { "documentSelector": null }
+        }))));
+        assert!(manager.supports_formatting());
+        manager.versions.insert(path.clone(), 3);
+        manager.pending.insert(
+            310,
+            PendingRequest {
+                kind: PendingKind::FormattingForSave,
+                path: path.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 310,
+            result: Ok(json!([{
+                "range": {
+                    "start": {"line": 0, "character": 0},
+                    "end": {"line": 0, "character": 8}
+                },
+                "newText": "formatted"
+            }])),
+        });
+        let Some(LspAction::FormattingForSave {
+            path: action_path,
+            changes,
+            error,
+        }) = action
+        else {
+            panic!("expected FormattingForSave action");
+        };
+        assert_eq!(action_path, path);
+        assert!(error.is_none());
+        assert_eq!(changes[&path][0].new_text, "formatted");
+
+        manager.pending.insert(
+            311,
+            PendingRequest {
+                kind: PendingKind::FormattingForSave,
+                path: path.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 311,
+            result: Err("formatter unavailable".into()),
+        });
+        let Some(LspAction::FormattingForSave {
+            path: action_path,
+            changes,
+            error,
+        }) = action
+        else {
+            panic!("expected fallback FormattingForSave action");
+        };
+        assert_eq!(action_path, path);
+        assert!(changes.is_empty());
+        assert_eq!(error.as_deref(), Some("formatter unavailable"));
     }
 
     #[test]

@@ -503,6 +503,8 @@ pub struct EditorApp {
     lsp_language_id: Option<String>,
     /// 当前补全插入的交互式代码片段（Tab/Shift+Tab 导航）。
     pub(super) snippet_session: Option<SnippetSession>,
+    /// Path whose format-on-save request is currently in flight.
+    format_on_save_pending: Option<PathBuf>,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
     pub(super) lsp_sync_due: Option<Instant>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
@@ -688,6 +690,7 @@ impl EditorApp {
             lsp_active_key,
             lsp_language_id,
             snippet_session: None,
+            format_on_save_pending: None,
             lsp_sync_due: None,
             signature_help_due: None,
             signature_help_trigger: None,
@@ -3974,6 +3977,9 @@ impl EditorApp {
     }
 
     fn schedule_lsp_sync(&mut self) {
+        if self.format_on_save_pending.take().is_some() {
+            self.lsp.cancel_formatting();
+        }
         if self.lsp_language_id.is_none() || !self.lsp.ready {
             return;
         }
@@ -4179,6 +4185,8 @@ impl EditorApp {
         let insert_spaces = self.settings.editor.insert_spaces.unwrap_or(true);
         if self.lsp.request_formatting(&path, tab_size, insert_spaces) {
             self.status = "正在格式化文档…".into();
+        } else if self.lsp.ready {
+            self.status = "当前语言服务器不支持格式化".into();
         } else {
             self.status = "LSP 尚未就绪".into();
         }
@@ -4336,7 +4344,33 @@ impl EditorApp {
             } => self.goto_definition(path, line, utf16_column),
             LspAction::ShowReferences { locations } => self.open_references_palette(locations),
             LspAction::ApplyWorkspaceEdit { changes, label } => {
-                self.apply_workspace_edit(changes, &label)
+                let _ = self.apply_workspace_edit(changes, &label);
+            }
+            LspAction::FormattingForSave {
+                path,
+                changes,
+                error,
+            } => {
+                if self.format_on_save_pending.as_deref() != Some(path.as_path()) {
+                    return;
+                }
+                self.format_on_save_pending = None;
+                let active = same_file_path(&self.document.path, &path);
+                let mut apply_error = None;
+                if active
+                    && !changes.is_empty()
+                    && !self.apply_workspace_edit(changes, "保存前格式化")
+                {
+                    apply_error = Some(self.status.clone());
+                }
+                if active {
+                    self.save_to_disk();
+                    if let Some(error) = error {
+                        self.status = format!("保存前格式化失败，已直接保存: {error}");
+                    } else if let Some(error) = apply_error {
+                        self.status = format!("保存前格式化未应用，已直接保存: {error}");
+                    }
+                }
             }
             LspAction::ShowCodeActions { actions } => self.open_code_action_palette(actions),
             LspAction::ShowWorkspaceSymbols {
@@ -4374,10 +4408,14 @@ impl EditorApp {
         }
     }
 
-    fn apply_workspace_edit(&mut self, changes: BTreeMap<PathBuf, Vec<LspTextEdit>>, label: &str) {
+    fn apply_workspace_edit(
+        &mut self,
+        changes: BTreeMap<PathBuf, Vec<LspTextEdit>>,
+        label: &str,
+    ) -> bool {
         if changes.is_empty() {
             self.status = "没有可应用的修改".into();
-            return;
+            return false;
         }
         self.snippet_session = None;
         let active_path = canonical_or_self(&self.document.path);
@@ -4398,7 +4436,7 @@ impl EditorApp {
         let touches_other = normalized.keys().any(|path| path != &active_path);
         if touches_other && dirty_other {
             self.status = "已取消工作区编辑：其他标签页存在未保存修改".into();
-            return;
+            return false;
         }
 
         // Prepare every disk edit before touching the active buffer, so a
@@ -4412,14 +4450,14 @@ impl EditorApp {
                 Ok(buffer) => buffer,
                 Err(error) => {
                     self.status = format!("无法读取 {}: {error}", path.display());
-                    return;
+                    return false;
                 }
             };
             let transaction = match build_lsp_transaction(&buffer, edits) {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.status = format!("无效工作区编辑: {error}");
-                    return;
+                    return false;
                 }
             };
             if transaction.is_empty() {
@@ -4434,7 +4472,7 @@ impl EditorApp {
                 Ok(transaction) => Some(transaction),
                 Err(error) => {
                     self.status = format!("无效工作区编辑: {error}");
-                    return;
+                    return false;
                 }
             },
             None => None,
@@ -4444,14 +4482,14 @@ impl EditorApp {
             .is_some_and(|transaction| !transaction.is_empty());
         if !changes_active && disk_updates.is_empty() {
             self.status = "文档已是最新状态".into();
-            return;
+            return false;
         }
 
         let mut changed_paths = Vec::new();
         for (path, buffer) in &disk_updates {
             if let Err(error) = buffer.save(path) {
                 self.status = format!("写入 {} 失败: {error}", path.display());
-                return;
+                return false;
             }
             changed_paths.push(path.clone());
         }
@@ -4483,6 +4521,7 @@ impl EditorApp {
         }
         let file_count = changed_paths.len() + usize::from(changes_active);
         self.status = format!("{label}（{file_count} 个文件）");
+        true
     }
 
     fn selected_completion_commit_character(&self, text: &str) -> Option<char> {
@@ -4724,6 +4763,15 @@ impl EditorApp {
         for action in actions {
             self.handle_lsp_action(action);
         }
+        if let Some(path) = self.format_on_save_pending.clone() {
+            if !self.lsp.ready {
+                self.format_on_save_pending = None;
+                if same_file_path(&self.document.path, &path) {
+                    self.save_to_disk();
+                    self.status = "保存前格式化服务不可用，已直接保存".into();
+                }
+            }
+        }
         for manager in self.lsp_inactive.values_mut() {
             let _ = manager.poll();
         }
@@ -4789,6 +4837,8 @@ impl EditorApp {
     fn reset_document_ui(&mut self) {
         self.pending_cursor = None;
         self.snippet_session = None;
+        self.format_on_save_pending = None;
+        self.lsp.cancel_formatting();
         self.conflict_compare = None;
         self.preedit.clear();
         self.last_cursor_rect = None;
@@ -5868,12 +5918,36 @@ impl EditorApp {
         }
     }
 
-    /// 保存文件。
+    /// Save the active file, optionally running LSP formatting first.
     fn save(&mut self) {
         if let Some(error) = &self.document.load_error {
             self.status = format!("拒绝保存：原文件读取失败（{error}）");
             return;
         }
+        let path = self.document.path.clone();
+        if self.format_on_save_pending.as_ref() == Some(&path) {
+            self.status = "正在等待保存前格式化…".into();
+            return;
+        }
+        if self.format_on_save_pending.take().is_some() {
+            self.lsp.cancel_formatting();
+        }
+        if self.settings.editor.format_on_save.unwrap_or(false) && self.lsp.supports_formatting() {
+            let tab_size = self.settings.editor.tab_size.unwrap_or(4);
+            let insert_spaces = self.settings.editor.insert_spaces.unwrap_or(true);
+            if self
+                .lsp
+                .request_formatting_for_save(&path, tab_size, insert_spaces)
+            {
+                self.format_on_save_pending = Some(path);
+                self.status = "保存前格式化中…".into();
+                return;
+            }
+        }
+        self.save_to_disk();
+    }
+
+    fn save_to_disk(&mut self) {
         let path = self.document.path.clone();
         match self.document.buffer.save(&path) {
             Ok(()) => {
@@ -9608,6 +9682,118 @@ fn main() {
         assert!(app.status.contains("取消"), "status={}", app.status);
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "fn dirty() {}\n");
         assert_eq!(app.document.buffer.to_string(), "let old = 1;\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn format_on_save_applies_lsp_edits_then_writes_disk_and_falls_back_on_error() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-format-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main(){let x=1+2;}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.insert_text(" ");
+        assert!(app.document.dirty);
+        let path = app.document.path.clone();
+        let formatted = "fn main() {\n    let x = 1 + 2;\n}\n";
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            path.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_character: 0,
+                end_line: 1,
+                end_character: 0,
+                new_text: formatted.into(),
+            }],
+        );
+        app.format_on_save_pending = Some(path.clone());
+        app.handle_lsp_action(LspAction::FormattingForSave {
+            path: path.clone(),
+            changes,
+            error: None,
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), formatted);
+        assert!(!app.document.dirty);
+        assert!(app.format_on_save_pending.is_none());
+
+        app.insert_text("// tail\n");
+        let fallback_text = app.document.buffer.to_string();
+        assert!(app.document.dirty);
+        app.format_on_save_pending = Some(path.clone());
+        app.handle_lsp_action(LspAction::FormattingForSave {
+            path: path.clone(),
+            changes: BTreeMap::new(),
+            error: Some("formatter crashed".into()),
+        });
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fallback_text);
+        assert!(!app.document.dirty);
+        assert!(app.status.contains("保存前格式化失败"));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn format_on_save_cancels_on_edit_and_saves_without_formatter() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-format-save-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.rs");
+        std::fs::write(&path, "let x = 1;\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.settings.editor.format_on_save = Some(true);
+        app.insert_text(" ");
+        let path = app.document.path.clone();
+        app.format_on_save_pending = Some(path.clone());
+        app.insert_text("x");
+        assert!(app.format_on_save_pending.is_none());
+        let before_stale_action = app.document.buffer.to_string();
+        let mut stale_changes = BTreeMap::new();
+        stale_changes.insert(
+            path.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: 0,
+                new_text: "stale".into(),
+            }],
+        );
+        app.handle_lsp_action(LspAction::FormattingForSave {
+            path: path.clone(),
+            changes: stale_changes,
+            error: None,
+        });
+        assert_eq!(app.document.buffer.to_string(), before_stale_action);
+
+        let expected = app.document.buffer.to_string();
+        app.save();
+        assert!(app.format_on_save_pending.is_none());
+        assert!(!app.document.dirty);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+
+        app.insert_text("y");
+        let fallback = app.document.buffer.to_string();
+        app.format_on_save_pending = Some(path.clone());
+        app.poll_lsp();
+        assert!(app.format_on_save_pending.is_none());
+        assert!(!app.document.dirty);
+        assert!(app.status.contains("服务不可用"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fallback);
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -317,6 +317,28 @@ fn main() {
         format_edits > 0,
         "rust-analyzer returned no formatting edits"
     );
+    let save_formatting = retry_until(
+        &mut lsp,
+        Duration::from_secs(30),
+        |lsp| {
+            assert!(
+                lsp.request_formatting_for_save(&main_rs, 4, true),
+                "send format-on-save request"
+            );
+        },
+        |action| matches!(action, LspAction::FormattingForSave { error: None, .. }),
+    );
+    let LspAction::FormattingForSave {
+        path: save_format_path,
+        changes: save_format_changes,
+        error: save_format_error,
+    } = save_formatting
+    else {
+        unreachable!()
+    };
+    assert_eq!(save_format_path, main_rs);
+    assert!(save_format_error.is_none());
+    assert!(save_format_changes.values().map(Vec::len).sum::<usize>() > 0);
 
     let (signature_line, signature_column) = source
         .lines()
