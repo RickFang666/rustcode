@@ -116,6 +116,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
     ("rustcode.lsp.definition", "LSP: 转到定义"),
     ("rustcode.lsp.completion", "LSP: 触发补全"),
+    ("workbench.action.terminal.focusFind", "终端: 查找"),
+    ("workbench.action.terminal.copySelection", "终端: 复制选区"),
     ("workbench.action.quit", "退出"),
 ];
 
@@ -1519,6 +1521,28 @@ impl EditorApp {
         }
     }
 
+    pub(super) fn open_terminal_search(&mut self) {
+        if self.bottom_panel != Some(BottomPanelTab::Terminal) {
+            self.show_bottom_panel(BottomPanelTab::Terminal);
+        }
+        if self.terminals.active().is_some() {
+            self.terminals.open_search_active();
+            self.terminal_keyboard_active = false;
+            self.status = "终端查找：Enter 下一个，Shift+Enter 上一个，Esc 关闭".into();
+        }
+    }
+
+    pub(super) fn copy_terminal_selection(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(text) = self.terminals.selection_text() {
+            let count = text.chars().count();
+            ctx.copy_text(text);
+            self.status = format!("已复制终端选区（{count} 个字符）");
+            true
+        } else {
+            self.status = "终端没有选中的文本".into();
+            false
+        }
+    }
     fn handle_terminal_shortcut(
         &mut self,
         key: egui::Key,
@@ -1526,8 +1550,46 @@ impl EditorApp {
         ctx: &egui::Context,
     ) -> bool {
         let ctrl = modifiers.ctrl || modifiers.command;
+        if !ctrl && key == egui::Key::F3 {
+            if self
+                .terminals
+                .active()
+                .is_some_and(|instance| instance.search.visible)
+            {
+                self.terminals.search_step_active(!modifiers.shift);
+                return true;
+            }
+            return false;
+        }
+        if !ctrl && key == egui::Key::Escape {
+            let search_open = self
+                .terminals
+                .active()
+                .is_some_and(|instance| instance.search.visible);
+            if search_open {
+                self.terminals.close_search_active();
+                self.terminal_keyboard_active = true;
+                self.terminal_focus = false;
+                ctx.memory_mut(|m| m.request_focus(terminal_id()));
+                return true;
+            }
+            if self
+                .terminals
+                .active()
+                .is_some_and(|instance| instance.selection.is_some())
+            {
+                self.terminals.clear_selection_active();
+                self.status = "已清除终端选区".into();
+                return true;
+            }
+            return false;
+        }
         if ctrl && modifiers.shift {
             match key {
+                egui::Key::C => {
+                    self.copy_terminal_selection(ctx);
+                    true
+                }
                 egui::Key::P => {
                     self.terminal_keyboard_active = false;
                     self.open_palette(PaletteMode::Commands);
@@ -1564,6 +1626,10 @@ impl EditorApp {
                         self.terminal_keyboard_active = false;
                         ctx.memory_mut(|m| m.request_focus(editor_id()));
                     }
+                    true
+                }
+                egui::Key::F => {
+                    self.open_terminal_search();
                     true
                 }
                 egui::Key::P => {
@@ -2866,6 +2932,10 @@ impl EditorApp {
             }
             "workbench.action.terminal.toggle" => self.toggle_terminal(),
             "workbench.action.terminal.new" => self.new_terminal(),
+            "workbench.action.terminal.focusFind" => self.open_terminal_search(),
+            "workbench.action.terminal.copySelection" => {
+                self.copy_terminal_selection(ctx);
+            }
             "workbench.action.debug.start" | "workbench.action.debug.continue" => {
                 self.continue_or_start_debug()
             }
@@ -4433,6 +4503,30 @@ mod tests {
             .emulator
             .process_text("\x1b[1;31mred\x1b[0m\r\n\x1b[38;2;1;2;3mrgb\x1b[0m");
         app.bottom_panel = Some(BottomPanelTab::Terminal);
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+
+        app.terminals
+            .active_mut()
+            .expect("test terminal")
+            .emulator
+            .process_text("\r\nneedle one\r\nneedle two");
+        app.terminals.open_search_active();
+        app.terminals.active_mut().unwrap().search.query = "needle".into();
+        app.terminals.refresh_search_active(true);
+        app.terminals.active_mut().unwrap().selection = Some(crate::terminals::TerminalSelection {
+            anchor: crate::terminals::TerminalPoint { row: 0, col: 0 },
+            focus: crate::terminals::TerminalPoint { row: 1, col: 5 },
+            dragging: false,
+        });
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        assert_eq!(app.terminals.active().unwrap().search.matches.len(), 2);
+        assert!(app.copy_terminal_selection(&ctx));
+        assert!(app.terminals.search_step_active(true));
+        assert_eq!(app.terminals.active().unwrap().search.selected, 1);
+        app.terminals.close_search_active();
+        app.terminals.clear_selection_active();
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
         let _ = std::fs::remove_dir_all(root);

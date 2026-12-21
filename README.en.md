@@ -20,7 +20,7 @@
 | Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
-| Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) and direct keyboard/paste/Ctrl+C input when focused |
+| Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) direct keyboard/paste/Ctrl+C input when focused, drag selection with `Ctrl+Shift+C` copy, and `Ctrl+F`/`F3` in-terminal search with match highlighting and scroll-to-match |
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager |
 | Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, condition/hit-count/logpoint breakpoint editing, debug console REPL, continue/pause/step/restart, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy smoke passes |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
@@ -31,7 +31,7 @@
 - Advanced debugging: exception filters, inline values, multi-target/compound sessions, multi-session and exception-stop workflows; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
 - Git three-way merge/conflict resolution, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
-- Terminal selection/copy, link detection and in-terminal search
+- Terminal link detection and Ctrl+Click opening
 - Full syntax/language-server discovery for non-Rust languages
 - Remote SSH/WSL/Containers, Settings UI, auto-update and installers
 - Formal same-machine benchmarks against VS Code and rscode
@@ -96,6 +96,7 @@ While debugging, the workbench provides a VS Code-style Run and Debug sidebar, f
 | `F5` / `Shift+F5` / `Ctrl+Shift+F5` / `F6` | Start or continue / Stop / Restart / Pause debugging |
 | `F9` / `F10` / `F11` / `Shift+F11` | Toggle breakpoint / Step over / Step into / Step out |
 | `Ctrl+Shift+D` / `Ctrl+Shift+Y` | Run and Debug view / Debug Console |
+| Terminal `Ctrl+F` / `F3` / `Ctrl+Shift+C` | Find in terminal / Next or previous match / Copy selection |
 
 ## Architecture
 

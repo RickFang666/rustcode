@@ -2,11 +2,76 @@
 
 use std::path::{Path, PathBuf};
 
-use rc_terminal::{Pty, PtySession, TerminalConfig, TerminalEmulator, TerminalSize};
+use rc_terminal::{Cell, Pty, PtySession, TerminalConfig, TerminalEmulator, TerminalSize};
 
 const TERMINAL_ROWS: usize = 14;
 const TERMINAL_COLS: usize = 120;
+const TERMINAL_HISTORY_RENDER_LIMIT: usize = 2_000;
 
+/// A point in the terminal's combined rendered rows (bounded scrollback + screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TerminalPoint {
+    pub row: usize,
+    /// Cell column boundary, 0..=cols.
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: TerminalPoint,
+    pub focus: TerminalPoint,
+    pub dragging: bool,
+}
+
+impl TerminalSelection {
+    pub fn normalized(&self, cols: usize) -> (TerminalPoint, TerminalPoint) {
+        let max_col = cols;
+        let clamp = |point: TerminalPoint| TerminalPoint {
+            row: point.row,
+            col: point.col.min(max_col),
+        };
+        let a = clamp(self.anchor);
+        let b = clamp(self.focus);
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    pub fn range_for_row(&self, row: usize, cols: usize) -> Option<(usize, usize)> {
+        let (start, end) = self.normalized(cols);
+        if start == end || row < start.row || row > end.row {
+            return None;
+        }
+        let start_col = if row == start.row { start.col } else { 0 };
+        let end_col = if row == end.row { end.col } else { cols };
+        (start_col < end_col).then_some((start_col, end_col))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalMatch {
+    pub row: usize,
+    pub start_col: usize,
+    pub end_col: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalSearchState {
+    pub visible: bool,
+    pub focus: bool,
+    pub query: String,
+    pub matches: Vec<TerminalMatch>,
+    pub selected: usize,
+    pub scroll_to_selected: bool,
+}
+
+impl TerminalSearchState {
+    pub fn current_match(&self) -> Option<&TerminalMatch> {
+        self.matches.get(self.selected)
+    }
+}
 /// One terminal tab: its PTY, VT screen and process state.
 #[derive(Debug)]
 pub struct TerminalInstance {
@@ -18,6 +83,8 @@ pub struct TerminalInstance {
     pub exited: bool,
     pub exit_code: Option<u32>,
     probe_tail: Vec<u8>,
+    pub selection: Option<TerminalSelection>,
+    pub search: TerminalSearchState,
 }
 
 impl TerminalInstance {
@@ -29,6 +96,182 @@ impl TerminalInstance {
         self.error.as_deref()
     }
 
+    /// Number of rows rendered by the workbench (last N scrollback rows + screen).
+    pub fn rendered_row_count(&self) -> usize {
+        self.rendered_scrollback_len() + self.emulator.screen().len()
+    }
+
+    fn rendered_scrollback_len(&self) -> usize {
+        self.emulator
+            .scrollback()
+            .len()
+            .min(TERMINAL_HISTORY_RENDER_LIMIT)
+    }
+
+    fn history_skip(&self) -> usize {
+        self.emulator
+            .scrollback()
+            .len()
+            .saturating_sub(TERMINAL_HISTORY_RENDER_LIMIT)
+    }
+
+    fn row_cells(&self, row: usize) -> Option<&[Cell]> {
+        let rendered_scrollback = self.rendered_scrollback_len();
+        if row < rendered_scrollback {
+            self.emulator
+                .scrollback()
+                .get(self.history_skip() + row)
+                .map(Vec::as_slice)
+        } else {
+            self.emulator
+                .screen()
+                .get(row - rendered_scrollback)
+                .map(Vec::as_slice)
+        }
+    }
+
+    pub fn selection_range_for_row(&self, row: usize) -> Option<(usize, usize)> {
+        self.selection?.range_for_row(row, self.emulator.cols())
+    }
+
+    /// Copy selected cells into plain text, preserving row breaks and trimming
+    /// trailing blank cells. Wide-glyph continuation cells are skipped.
+    pub fn selection_text(&self) -> Option<String> {
+        let selection = self.selection?;
+        let cols = self.emulator.cols();
+        let total_rows = self.rendered_row_count();
+        if total_rows == 0 {
+            return None;
+        }
+        let (start, end) = selection.normalized(cols);
+        let start_row = start.row.min(total_rows - 1);
+        let end_row = end.row.min(total_rows - 1);
+        let mut lines = Vec::with_capacity(end_row.saturating_sub(start_row) + 1);
+        for row in start_row..=end_row {
+            let Some(cells) = self.row_cells(row) else {
+                continue;
+            };
+            let start_col = if row == start_row {
+                start.col.min(cols)
+            } else {
+                0
+            };
+            let end_col = if row == end_row {
+                end.col.min(cols)
+            } else {
+                cols
+            };
+            let mut line = String::new();
+            for (column, cell) in cells.iter().enumerate().take(end_col) {
+                if column < start_col || cell.width == 0 {
+                    continue;
+                }
+                line.push(cell.ch);
+            }
+            lines.push(line.trim_end_matches(' ').to_string());
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let text = lines.join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
+    pub fn find_matches(&self, query: &str) -> Vec<TerminalMatch> {
+        let needle: Vec<char> = query.trim().chars().flat_map(char::to_lowercase).collect();
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let cols = self.emulator.cols();
+        let mut matches = Vec::new();
+        for row in 0..self.rendered_row_count() {
+            let Some(cells) = self.row_cells(row) else {
+                continue;
+            };
+            let mut haystack: Vec<(char, usize, usize)> = Vec::new();
+            for (column, cell) in cells.iter().enumerate().take(cols) {
+                if cell.width == 0 {
+                    continue;
+                }
+                for lower in cell.ch.to_lowercase() {
+                    haystack.push((lower, column, usize::from(cell.width.max(1))));
+                }
+            }
+            if haystack.len() < needle.len() {
+                continue;
+            }
+            let mut index = 0;
+            while index + needle.len() <= haystack.len() {
+                let matched = haystack[index..index + needle.len()]
+                    .iter()
+                    .zip(&needle)
+                    .all(|((ch, _, _), expected)| ch == expected);
+                if matched {
+                    let start_col = haystack[index].1;
+                    let last = &haystack[index + needle.len() - 1];
+                    let end_col = (last.1 + last.2).min(cols);
+                    matches.push(TerminalMatch {
+                        row,
+                        start_col,
+                        end_col,
+                    });
+                    index += needle.len();
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        matches
+    }
+
+    pub fn refresh_search(&mut self, scroll_to_selected: bool) {
+        if self.search.query.trim().is_empty() {
+            self.search.matches.clear();
+            self.search.selected = 0;
+            self.search.scroll_to_selected = false;
+            return;
+        }
+        self.search.matches = self.find_matches(&self.search.query);
+        self.search.selected = self
+            .search
+            .selected
+            .min(self.search.matches.len().saturating_sub(1));
+        if scroll_to_selected && !self.search.matches.is_empty() {
+            self.search.scroll_to_selected = true;
+        }
+    }
+
+    pub fn search_ranges_for_row(&self, row: usize) -> Vec<(usize, usize, bool)> {
+        if !self.search.visible || self.search.query.trim().is_empty() {
+            return Vec::new();
+        }
+        self.search
+            .matches
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                (item.row == row && item.start_col < item.end_col).then_some((
+                    item.start_col,
+                    item.end_col,
+                    index == self.search.selected,
+                ))
+            })
+            .collect()
+    }
+
+    pub fn search_step(&mut self, forward: bool) -> bool {
+        if self.search.matches.is_empty() {
+            return false;
+        }
+        let len = self.search.matches.len();
+        self.search.selected = if forward {
+            (self.search.selected + 1) % len
+        } else {
+            (self.search.selected + len - 1) % len
+        };
+        self.search.scroll_to_selected = true;
+        true
+    }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.exited {
             return Err("终端进程已退出".into());
@@ -41,6 +284,7 @@ impl TerminalInstance {
 
     fn poll(&mut self) -> bool {
         let mut changed = false;
+        let mut refresh_search = false;
         let Some(session) = self.session.as_mut() else {
             return false;
         };
@@ -48,6 +292,7 @@ impl TerminalInstance {
         session.read_available(&mut bytes);
         if !bytes.is_empty() {
             changed = true;
+            self.selection = None;
             // ConPTY asks for cursor position during startup. Keep a small tail
             // because the ESC[6n sequence may be split across reads.
             self.probe_tail.extend_from_slice(&bytes);
@@ -63,13 +308,18 @@ impl TerminalInstance {
                 self.probe_tail.drain(..cut);
             }
             self.emulator.process(&bytes);
+            refresh_search = true;
         }
         if !self.exited {
             if let Some(code) = session.try_exit() {
                 self.exited = true;
                 self.exit_code = code;
+                self.selection = None;
                 changed = true;
             }
+        }
+        if refresh_search && self.search.visible {
+            self.refresh_search(false);
         }
         changed
     }
@@ -221,6 +471,8 @@ impl TerminalManager {
             exited: false,
             exit_code: None,
             probe_tail: Vec::new(),
+            selection: None,
+            search: TerminalSearchState::default(),
         });
         self.active = self.instances.len() - 1;
         (self.active, result)
@@ -258,6 +510,52 @@ impl TerminalManager {
     pub fn clear_active(&mut self) {
         if let Some(instance) = self.active_mut() {
             instance.emulator.clear();
+            instance.selection = None;
+            instance.refresh_search(false);
+        }
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        self.active()?.selection_text()
+    }
+
+    pub fn clear_selection_active(&mut self) {
+        if let Some(instance) = self.active_mut() {
+            instance.selection = None;
+        }
+    }
+
+    pub fn open_search_active(&mut self) {
+        if let Some(instance) = self.active_mut() {
+            instance.search.visible = true;
+            instance.search.focus = true;
+            instance.refresh_search(false);
+            instance.search.scroll_to_selected = !instance.search.matches.is_empty();
+        }
+    }
+
+    pub fn close_search_active(&mut self) {
+        if let Some(instance) = self.active_mut() {
+            instance.search.visible = false;
+            instance.search.focus = false;
+            instance.search.scroll_to_selected = false;
+        }
+    }
+
+    pub fn refresh_search_active(&mut self, scroll_to_selected: bool) {
+        if let Some(instance) = self.active_mut() {
+            instance.refresh_search(scroll_to_selected);
+        }
+    }
+
+    pub fn search_step_active(&mut self, forward: bool) -> bool {
+        self.active_mut()
+            .is_some_and(|instance| instance.search_step(forward))
+    }
+
+    pub fn clear_search_scroll_flag(&mut self) {
+        if let Some(instance) = self.active_mut() {
+            instance.search.scroll_to_selected = false;
         }
     }
 
@@ -283,6 +581,8 @@ impl TerminalManager {
             exited: false,
             exit_code: None,
             probe_tail: Vec::new(),
+            selection: None,
+            search: TerminalSearchState::default(),
         });
         self.active = self.instances.len() - 1;
     }
@@ -332,6 +632,88 @@ mod tests {
             "first"
         );
     }
+    #[test]
+    fn selection_copies_unicode_text_across_rows_and_clears_with_output_model() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("select", TerminalEmulator::new(4, 20));
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text("alpha beta\r\n中文 ok\r\ngamma\r\ndelta\r\n");
+        manager.active_mut().unwrap().selection = Some(TerminalSelection {
+            anchor: TerminalPoint { row: 0, col: 6 },
+            focus: TerminalPoint { row: 1, col: 5 },
+            dragging: false,
+        });
+        assert_eq!(manager.selection_text().as_deref(), Some("beta\n中文"));
+        let instance = manager.active().unwrap();
+        assert_eq!(instance.selection_range_for_row(0), Some((6, 20)));
+        assert_eq!(instance.selection_range_for_row(1), Some((0, 5)));
+        assert_eq!(instance.selection_range_for_row(2), None);
+
+        // Reverse drag direction normalizes to the same text.
+        manager.active_mut().unwrap().selection = Some(TerminalSelection {
+            anchor: TerminalPoint { row: 1, col: 5 },
+            focus: TerminalPoint { row: 0, col: 6 },
+            dragging: false,
+        });
+        assert_eq!(manager.selection_text().as_deref(), Some("beta\n中文"));
+
+        manager.clear_active();
+        assert!(manager.selection_text().is_none());
+        assert!(manager.active().unwrap().emulator.screen_lines_text()[0]
+            .trim()
+            .is_empty());
+    }
+
+    #[test]
+    fn search_finds_case_insensitive_matches_in_scrollback_and_screen() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("search", TerminalEmulator::new(3, 32));
+        for index in 0..8 {
+            manager
+                .active_mut()
+                .unwrap()
+                .emulator
+                .process_text(&format!("Line {index} Needle\r\n"));
+        }
+        manager.open_search_active();
+        manager.active_mut().unwrap().search.query = "needle".into();
+        manager.refresh_search_active(true);
+        let instance = manager.active().unwrap();
+        assert_eq!(instance.search.matches.len(), 8);
+        assert_eq!(instance.search.current_match().unwrap().row, 0);
+        assert!(instance.search.scroll_to_selected);
+        let last_row = instance.rendered_row_count() - 1;
+        assert!(instance.search.matches.iter().any(|item| item.row == 0));
+        assert!(instance
+            .search
+            .matches
+            .iter()
+            .any(|item| item.row > instance.emulator.screen().len()));
+        manager.active_mut().unwrap().selection = Some(TerminalSelection {
+            anchor: TerminalPoint { row: 0, col: 0 },
+            focus: TerminalPoint {
+                row: last_row,
+                col: 20,
+            },
+            dragging: false,
+        });
+        let copied = manager.selection_text().unwrap();
+        assert!(copied.contains("Line 0 Needle"), "copied={copied:?}");
+        assert!(copied.contains("Line 7 Needle"), "copied={copied:?}");
+
+        assert!(manager.search_step_active(true));
+        assert_eq!(manager.active().unwrap().search.selected, 1);
+        assert!(manager.search_step_active(false));
+        assert_eq!(manager.active().unwrap().search.selected, 0);
+        manager.clear_search_scroll_flag();
+        assert!(!manager.active().unwrap().search.scroll_to_selected);
+        manager.close_search_active();
+        assert!(!manager.active().unwrap().search.visible);
+    }
+
     #[test]
     fn spawn_command_runs_debug_target_with_label_and_environment() {
         let mut manager = TerminalManager::new();

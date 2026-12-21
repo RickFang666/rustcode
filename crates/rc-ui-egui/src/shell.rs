@@ -2796,17 +2796,66 @@ fn build_terminal_jobs(app: &EditorApp) -> Vec<LayoutJob> {
     let mut jobs = Vec::with_capacity(
         emulator.scrollback().len().saturating_sub(history_skip) + emulator.screen().len(),
     );
+    let mut row_index = 0usize;
     for line in emulator.scrollback().iter().skip(history_skip) {
-        jobs.push(terminal_line_job(line, 12.5, None));
+        jobs.push(terminal_line_job(
+            line,
+            12.5,
+            None,
+            instance.selection_range_for_row(row_index),
+            &instance.search_ranges_for_row(row_index),
+        ));
+        row_index += 1;
     }
     for (row, line) in emulator.screen().iter().enumerate() {
         let cursor_col = (cursor_visible && row == cursor.0).then_some(cursor.1);
-        jobs.push(terminal_line_job(line, 12.5, cursor_col));
+        jobs.push(terminal_line_job(
+            line,
+            12.5,
+            cursor_col,
+            instance.selection_range_for_row(row_index),
+            &instance.search_ranges_for_row(row_index),
+        ));
+        row_index += 1;
     }
     jobs
 }
 
-fn terminal_line_job(line: &[Cell], font_size: f32, cursor_col: Option<usize>) -> LayoutJob {
+fn terminal_point_from_pointer(
+    pointer: Option<egui::Pos2>,
+    row_rects: &[egui::Rect],
+    cell_width: f32,
+    cols: usize,
+) -> Option<crate::terminals::TerminalPoint> {
+    let pointer = pointer?;
+    if row_rects.is_empty() {
+        return None;
+    }
+    let row = row_rects
+        .iter()
+        .enumerate()
+        .find(|(_, rect)| pointer.y >= rect.top() && pointer.y <= rect.bottom())
+        .map(|(index, _)| index)
+        .unwrap_or_else(|| {
+            if pointer.y < row_rects[0].top() {
+                0
+            } else {
+                row_rects.len() - 1
+            }
+        });
+    let row_rect = row_rects[row];
+    let column = ((pointer.x - row_rect.left() - 10.0) / cell_width.max(1.0))
+        .round()
+        .clamp(0.0, cols as f32) as usize;
+    Some(crate::terminals::TerminalPoint { row, col: column })
+}
+fn terminal_line_job(
+    line: &[Cell],
+    font_size: f32,
+    cursor_col: Option<usize>,
+    selection: Option<(usize, usize)>,
+    search_matches: &[(usize, usize, bool)],
+) -> LayoutJob {
     let mut last = 0usize;
     for (index, cell) in line.iter().enumerate() {
         let visible_glyph = cell.width > 0 && !cell.ch.is_whitespace();
@@ -2822,7 +2871,20 @@ fn terminal_line_job(line: &[Cell], font_size: f32, cursor_col: Option<usize>) -
         if cell.width == 0 {
             continue;
         }
-        let colors = terminal_cell_colors(cell, cursor_col == Some(index));
+        let mut colors = terminal_cell_colors(cell, cursor_col == Some(index));
+        if let Some((_, _, selected_match)) = search_matches
+            .iter()
+            .find(|(start, end, _)| index >= *start && index < *end)
+        {
+            colors.1 = Some(if *selected_match {
+                rgb(0x9e6a03)
+            } else {
+                rgb(0x5a4d00)
+            });
+        }
+        if selection.is_some_and(|(start, end)| index >= start && index < end) {
+            colors.1 = Some(rgb(0x264f78));
+        }
         if let Some((text, key)) = runs.last_mut() {
             if *key == colors {
                 text.push(cell.ch);
@@ -3279,6 +3341,10 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         .active()
                         .filter(|instance| instance.exited)
                         .and_then(|instance| instance.exit_code);
+                    let terminal_search_visible = app
+                        .terminals
+                        .active()
+                        .is_some_and(|instance| instance.search.visible);
 
                     ui.horizontal(|ui| {
                         ui.add_space(8.0);
@@ -3367,9 +3433,108 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             if small_icon_button(ui, "add", "新建终端").clicked() {
                                 new_terminal = true;
                             }
+                            if small_icon_button(
+                                ui,
+                                "search",
+                                if terminal_search_visible {
+                                    "关闭终端查找 (Esc)"
+                                } else {
+                                    "在终端中查找 (Ctrl+F)"
+                                },
+                            )
+                            .clicked()
+                            {
+                                if terminal_search_visible {
+                                    app.terminals.close_search_active();
+                                    app.terminal_focus = true;
+                                } else {
+                                    app.terminals.open_search_active();
+                                    app.terminal_keyboard_active = false;
+                                }
+                            }
                         });
                     });
                     ui.separator();
+
+                    if app
+                        .terminals
+                        .active()
+                        .is_some_and(|instance| instance.search.visible)
+                    {
+                        let mut refresh_search = false;
+                        let mut previous_match = false;
+                        let mut next_match = false;
+                        let mut close_search = false;
+                        if let Some(instance) = app.terminals.active_mut() {
+                            let search = &mut instance.search;
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                                let shift = ui.input(|input| input.modifiers.shift);
+                                let input_width = (ui.available_width() - 195.0).max(130.0);
+                                let response = ui.add(
+                                    TextEdit::singleline(&mut search.query)
+                                        .id(egui::Id::new("vscode-terminal-search-input"))
+                                        .desired_width(input_width)
+                                        .margin(Margin::symmetric(6, 4))
+                                        .background_color(bg_input())
+                                        .text_color(fg_primary())
+                                        .font(FontId::monospace(12.0))
+                                        .hint_text("在终端中查找"),
+                                );
+                                if search.focus {
+                                    response.request_focus();
+                                    search.focus = false;
+                                }
+                                if response.changed() {
+                                    refresh_search = true;
+                                }
+                                let count = if search.query.trim().is_empty() {
+                                    String::new()
+                                } else if search.matches.is_empty() {
+                                    "无结果".into()
+                                } else {
+                                    format!("{} / {}", search.selected + 1, search.matches.len())
+                                };
+                                ui.label(RichText::new(count).size(11.0).color(fg_muted()));
+                                if small_icon_button(ui, "arrow-up", "上一个匹配 (Shift+Enter)").clicked()
+                                {
+                                    previous_match = true;
+                                }
+                                if small_icon_button(ui, "arrow-down", "下一个匹配 (Enter)").clicked()
+                                {
+                                    next_match = true;
+                                }
+                                if small_icon_button(ui, "close", "关闭查找 (Esc)").clicked() {
+                                    close_search = true;
+                                }
+                                if enter && (response.has_focus() || response.lost_focus()) {
+                                    if shift {
+                                        previous_match = true;
+                                    } else {
+                                        next_match = true;
+                                    }
+                                }
+                                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                    close_search = true;
+                                }
+                            });
+                        }
+                        if refresh_search {
+                            app.terminals.refresh_search_active(true);
+                        }
+                        if previous_match {
+                            app.terminals.search_step_active(false);
+                        }
+                        if next_match {
+                            app.terminals.search_step_active(true);
+                        }
+                        if close_search {
+                            app.terminals.close_search_active();
+                            app.terminal_focus = true;
+                        }
+                        ui.separator();
+                    }
 
                     let surface_id = terminal_id();
                     if app.terminal_focus && app.terminals.active().is_some() {
@@ -3377,16 +3542,32 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         app.terminal_focus = false;
                         ctx.memory_mut(|m| m.request_focus(surface_id));
                     }
+                    let search_visible = app
+                        .terminals
+                        .active()
+                        .is_some_and(|instance| instance.search.visible);
+                    let search_scroll_row = app.terminals.active().and_then(|instance| {
+                        (instance.search.visible && instance.search.scroll_to_selected)
+                            .then(|| instance.search.current_match().map(|item| item.row))
+                            .flatten()
+                    });
+                    let terminal_cols = app
+                        .terminals
+                        .active()
+                        .map(|instance| instance.emulator.cols())
+                        .unwrap_or(120);
+                    let cell_width = measure_text(ui, "M", 12.5).max(1.0);
                     let surface_rect = ui.max_rect();
                     let output_height = ui.available_height().max(40.0);
                     let terminal_jobs = build_terminal_jobs(app);
-                    egui::ScrollArea::vertical()
+                    let scroll_output = egui::ScrollArea::vertical()
                         .id_salt("vscode-terminal-scroll")
-                        .stick_to_bottom(true)
+                        .stick_to_bottom(!search_visible)
                         .max_height(output_height)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
+                            let mut row_rects = Vec::with_capacity(terminal_jobs.len());
                             if let Some(error) = &terminal_error {
                                 ui.label(
                                     RichText::new(error)
@@ -3402,19 +3583,88 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                         .color(fg_muted()),
                                 );
                             }
-                            for job in terminal_jobs {
-                                ui.horizontal(|ui| {
+                            for (row_index, job) in terminal_jobs.into_iter().enumerate() {
+                                let row = ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     ui.add_space(10.0);
                                     ui.label(job);
                                 });
+                                let rect = row.response.rect;
+                                if search_scroll_row == Some(row_index) {
+                                    ui.scroll_to_rect(rect, Some(Align::Center));
+                                }
+                                row_rects.push(rect);
                             }
+                            row_rects
                         });
-                    let response = ui.interact(surface_rect, surface_id, Sense::click());
+                    let row_rects = scroll_output.inner;
+                    if search_scroll_row.is_some() {
+                        app.terminals.clear_search_scroll_flag();
+                    }
+                    let response = ui.interact(surface_rect, surface_id, Sense::click_and_drag());
+                    if response.drag_started() {
+                        // egui only reports drag_started after the pointer passes
+                        // its drag threshold; anchor at the original press point so
+                        // the first selected characters are not lost.
+                        let anchor_pos = ctx
+                            .input(|input| input.pointer.press_origin())
+                            .or_else(|| response.interact_pointer_pos());
+                        if let Some(point) = terminal_point_from_pointer(
+                            anchor_pos,
+                            &row_rects,
+                            cell_width,
+                            terminal_cols,
+                        ) {
+                            if let Some(instance) = app.terminals.active_mut() {
+                                instance.selection = Some(crate::terminals::TerminalSelection {
+                                    anchor: point,
+                                    focus: point,
+                                    dragging: true,
+                                });
+                            }
+                            app.terminal_keyboard_active = true;
+                            app.terminal_focus = false;
+                            ctx.memory_mut(|m| m.request_focus(surface_id));
+                        }
+                    }
+                    if response.dragged() {
+                        if let Some(point) = terminal_point_from_pointer(
+                            response.interact_pointer_pos(),
+                            &row_rects,
+                            cell_width,
+                            terminal_cols,
+                        ) {
+                            if let Some(selection) = app
+                                .terminals
+                                .active_mut()
+                                .and_then(|instance| instance.selection.as_mut())
+                            {
+                                selection.focus = point;
+                                selection.dragging = true;
+                            }
+                        }
+                    }
+                    if response.drag_stopped() {
+                        let empty = app
+                            .terminals
+                            .active_mut()
+                            .and_then(|instance| instance.selection.as_mut())
+                            .is_some_and(|selection| {
+                                selection.dragging = false;
+                                selection.anchor == selection.focus
+                            });
+                        if empty {
+                            app.terminals.clear_selection_active();
+                        }
+                    }
                     if response.clicked() && app.terminals.active().is_some() {
+                        if response.interact_pointer_pos().is_some() {
+                            app.terminals.clear_selection_active();
+                        }
                         app.terminal_keyboard_active = true;
+                        app.terminal_focus = false;
                         ctx.memory_mut(|m| m.request_focus(surface_id));
-                        app.status = "终端已聚焦：直接输入命令，Ctrl+C 中断，Ctrl+` 切换面板".into();
+                        app.status = "终端已聚焦：拖动选择后 Ctrl+Shift+C 复制，Ctrl+F 查找，Ctrl+C 中断".into();
                     }
                 }
                 BottomPanelTab::DebugConsole => {
