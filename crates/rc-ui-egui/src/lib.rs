@@ -25,6 +25,8 @@ pub mod find;
 #[cfg(feature = "gui")]
 pub mod lsp_client;
 #[cfg(feature = "gui")]
+pub mod panels;
+#[cfg(feature = "gui")]
 pub mod tabs;
 #[cfg(feature = "gui")]
 pub mod workspace;

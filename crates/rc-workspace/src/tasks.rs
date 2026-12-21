@@ -13,13 +13,13 @@ pub enum TaskGroup {
     None,
 }
 
-/// VSCode tasks.json ??????
+/// VSCode tasks.json 的执行方式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TaskExecution {
-    /// ????????????? shell?
+    /// 直接启动可执行文件，不经过 shell。
     #[default]
     Process,
-    /// ???? shell ????????
+    /// 交给系统 shell 解析命令与参数。
     Shell,
 }
 
@@ -44,7 +44,7 @@ pub struct TaskDefinition {
     pub args: Vec<String>,
     pub execution: TaskExecution,
     pub group: TaskGroup,
-    /// `group: { "kind": "build", "isDefault": true }` ???????
+    /// `group: { "kind": "build", "isDefault": true }` 中的默认标记。
     pub is_default: bool,
     pub presentation: TaskPresentation,
     pub options: TaskOptions,

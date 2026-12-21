@@ -1,6 +1,7 @@
 ﻿/target
 **/*.rs.bk
-.vscode/
+.vscode/*
+!.vscode/tasks.json
 .idea/
 *.log
 .DS_Store

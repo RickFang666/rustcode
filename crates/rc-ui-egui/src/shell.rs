@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::codicons;
+use crate::panels::{collect_problems, problem_counts};
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
     Stroke, TextEdit, TextStyle,
@@ -147,6 +148,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     app.poll_lsp();
     app.poll_terminal();
+    app.poll_tasks();
     if app.workspace_search.poll() {
         app.status = format!(
             "工作区搜索完成：{} 个结果",
@@ -156,7 +158,12 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     if app.git.poll() {
         app.status = format!("Git：{} 个变更", app.git.status.changes.len());
     }
-    if app.lsp.busy() || app.workspace_search.searching || app.git.loading || app.terminal_open {
+    if app.lsp.busy()
+        || app.workspace_search.searching
+        || app.git.loading
+        || app.bottom_panel == Some(BottomPanelTab::Terminal)
+        || !app.running_tasks.is_empty()
+    {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
 
@@ -211,8 +218,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     if app.explorer_open {
         render_sidebar(app, ui, &ctx);
     }
-    if app.terminal_open {
-        render_terminal_panel(app, ui, &ctx);
+    if app.bottom_panel.is_some() {
+        render_bottom_panel(app, ui, &ctx);
     }
     render_tabs(app, ui, &ctx);
     render_breadcrumb(app, ui);
@@ -478,36 +485,38 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     status_icon_item(ui, "source-control", branch);
                 }
                 ui.add_space(10.0);
-                let diagnostics = app
-                    .lsp
-                    .diagnostics
-                    .get(&app.document.path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let errors = diagnostics.iter().filter(|d| d.severity == 1).count();
-                let warnings = diagnostics.iter().filter(|d| d.severity == 2).count();
+                let problems = collect_problems(&app.lsp.diagnostics);
+                let (errors, warnings) = problem_counts(&problems);
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(icon_glyph("error"))
-                        .font(icon_font(12.0))
-                        .color(error_red()),
-                );
-                ui.label(
-                    RichText::new(format!("{errors}"))
-                        .size(11.0)
-                        .color(fg_primary()),
-                );
+                let error_clicked = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{} {}", icon_glyph("error"), errors))
+                                .font(FontId::proportional(11.0))
+                                .color(fg_primary()),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("切换问题面板（Ctrl+Shift+M）")
+                    .clicked();
+                if error_clicked {
+                    app.toggle_problems_panel();
+                }
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(icon_glyph("warning"))
-                        .font(icon_font(12.0))
-                        .color(warning_orange()),
-                );
-                ui.label(
-                    RichText::new(format!("{warnings}"))
-                        .size(11.0)
-                        .color(fg_primary()),
-                );
+                let warning_clicked = ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("{} {}", icon_glyph("warning"), warnings))
+                                .font(FontId::proportional(11.0))
+                                .color(fg_primary()),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("切换问题面板（Ctrl+Shift+M）")
+                    .clicked();
+                if warning_clicked {
+                    app.toggle_problems_panel();
+                }
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(if app.status.is_empty() {
@@ -1388,14 +1397,73 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     }
 }
 
-fn render_terminal_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+fn bottom_tab_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    badge: Option<usize>,
+    active: bool,
+) -> egui::Response {
+    let text = match badge {
+        Some(count) => format!("{label}  {count}"),
+        None => label.to_string(),
+    };
+    let response = ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(if active {
+            fg_bright()
+        } else {
+            fg_muted()
+        }))
+        .frame(false),
+    );
+    if active {
+        ui.painter().hline(
+            response.rect.x_range(),
+            response.rect.bottom() + 2.0,
+            Stroke::new(1.0, accent_light()),
+        );
+    }
+    response
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    }
+}
+
+fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let Some(active_tab) = app.bottom_panel else {
+        return;
+    };
+    let problems = collect_problems(&app.lsp.diagnostics);
+    let channel_names: Vec<String> = app.task_outputs.keys().cloned().collect();
+    let active_channel = app
+        .active_output_channel
+        .clone()
+        .filter(|channel| app.task_outputs.contains_key(channel))
+        .or_else(|| channel_names.first().cloned());
+    let output_snapshot = active_channel
+        .as_ref()
+        .and_then(|channel| app.task_outputs.get(channel))
+        .cloned();
+    let running_count = app.running_tasks.len();
+
+    let mut select_tab: Option<BottomPanelTab> = None;
+    let mut select_output: Option<String> = None;
+    let mut jump_problem: Option<(PathBuf, u32, u32)> = None;
     let mut close = false;
-    let mut clear = false;
-    let mut submit = false;
-    egui::Panel::bottom("vscode-terminal-panel")
+    let mut clear_output = false;
+    let mut terminate_task = false;
+    let mut clear_terminal = false;
+    let mut new_terminal = false;
+    let mut submit_terminal = false;
+
+    egui::Panel::bottom("vscode-bottom-panel")
         .resizable(true)
-        .default_size(210.0)
-        .size_range(110.0..=520.0)
+        .default_size(220.0)
+        .size_range(110.0..=560.0)
         .frame(frame_fill(rgb(0x181818)))
         .show_separator_line(false)
         .show(ui, |ui| {
@@ -1403,83 +1471,323 @@ fn render_terminal_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Con
             ui.painter()
                 .hline(rect.x_range(), rect.top(), Stroke::new(1.0, bg_border()));
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                ui.label(RichText::new("终端").size(11.0).color(fg_primary()));
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("powershell · ConPTY")
-                        .size(11.0)
-                        .color(fg_muted()),
-                );
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if bottom_tab_button(
+                    ui,
+                    "问题",
+                    (!problems.is_empty()).then_some(problems.len()),
+                    active_tab == BottomPanelTab::Problems,
+                )
+                .clicked()
+                {
+                    select_tab = Some(BottomPanelTab::Problems);
+                }
+                if bottom_tab_button(
+                    ui,
+                    "输出",
+                    (running_count > 0).then_some(running_count),
+                    active_tab == BottomPanelTab::Output,
+                )
+                .clicked()
+                {
+                    select_tab = Some(BottomPanelTab::Output);
+                }
+                if bottom_tab_button(ui, "终端", None, active_tab == BottomPanelTab::Terminal)
+                    .clicked()
+                {
+                    select_tab = Some(BottomPanelTab::Terminal);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(10.0);
-                    if small_icon_button(ui, "close", "关闭终端面板").clicked() {
+                    ui.add_space(8.0);
+                    if small_icon_button(ui, "close", "关闭面板").clicked() {
                         close = true;
                     }
-                    if small_icon_button(ui, "trash", "清空输出").clicked() {
-                        clear = true;
-                    }
-                    if small_icon_button(ui, "add", "新建终端").clicked() {
-                        app.terminal_focus = true;
+                    match active_tab {
+                        BottomPanelTab::Problems => {}
+                        BottomPanelTab::Output => {
+                            if small_icon_button(ui, "trash", "清空输出").clicked() {
+                                clear_output = true;
+                            }
+                            if small_icon_button(ui, "debug-stop", "终止任务").clicked() {
+                                terminate_task = true;
+                            }
+                        }
+                        BottomPanelTab::Terminal => {
+                            if small_icon_button(ui, "trash", "清空终端输出").clicked() {
+                                clear_terminal = true;
+                            }
+                            if small_icon_button(ui, "add", "新建终端").clicked() {
+                                new_terminal = true;
+                            }
+                        }
                     }
                 });
             });
             ui.separator();
-            let output_height = (ui.available_height() - 34.0).max(40.0);
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .max_height(output_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if let Some(error) = &app.terminal_error {
-                        ui.label(
-                            RichText::new(error)
-                                .monospace()
-                                .size(12.0)
-                                .color(error_red()),
-                        );
+
+            match active_tab {
+                BottomPanelTab::Problems => {
+                    if problems.is_empty() {
+                        ui.add_space(26.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("未检测到问题")
+                                    .size(12.0)
+                                    .color(fg_muted()),
+                            );
+                        });
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for item in &problems {
+                                    let (row, response) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 26.0),
+                                        Sense::click(),
+                                    );
+                                    if response.hovered() {
+                                        ui.painter().rect_filled(
+                                            row,
+                                            CornerRadius::ZERO,
+                                            bg_hover(),
+                                        );
+                                    }
+                                    let (icon, color) = match item.severity {
+                                        1 => ("error", error_red()),
+                                        2 => ("warning", warning_orange()),
+                                        3 => ("info", accent_light()),
+                                        _ => ("info", fg_muted()),
+                                    };
+                                    let painter = ui.painter().with_clip_rect(row);
+                                    painter.text(
+                                        egui::pos2(row.left() + 16.0, row.center().y),
+                                        Align2::LEFT_CENTER,
+                                        icon_glyph(icon),
+                                        icon_font(13.0),
+                                        color,
+                                    );
+                                    let name = item
+                                        .path
+                                        .file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    painter.text(
+                                        egui::pos2(row.left() + 38.0, row.center().y),
+                                        Align2::LEFT_CENTER,
+                                        name,
+                                        FontId::proportional(12.0),
+                                        fg_bright(),
+                                    );
+                                    painter.text(
+                                        egui::pos2(row.left() + 168.0, row.center().y),
+                                        Align2::LEFT_CENTER,
+                                        &item.message,
+                                        FontId::proportional(12.0),
+                                        fg_primary(),
+                                    );
+                                    painter.text(
+                                        egui::pos2(row.right() - 10.0, row.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        format!(
+                                            "{}:{}  {}",
+                                            relative_display(&item.path, &app.workspace_root),
+                                            item.line + 1,
+                                            item.utf16_column + 1
+                                        ),
+                                        FontId::proportional(10.5),
+                                        fg_muted(),
+                                    );
+                                    let response = response.on_hover_text(format!(
+                                        "{}\n{}:{}:{}",
+                                        item.message,
+                                        item.path.display(),
+                                        item.line + 1,
+                                        item.utf16_column + 1
+                                    ));
+                                    if response.clicked() {
+                                        jump_problem = Some((
+                                            item.path.clone(),
+                                            item.line,
+                                            item.utf16_column,
+                                        ));
+                                    }
+                                }
+                            });
                     }
-                    ui.label(
-                        RichText::new(&app.terminal_output)
-                            .monospace()
-                            .size(12.5)
-                            .color(fg_primary()),
-                    );
-                });
-            ui.horizontal(|ui| {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("›")
-                        .monospace()
-                        .size(15.0)
-                        .color(accent_light()),
-                );
-                let response = ui.add(
-                    TextEdit::singleline(&mut app.terminal_input)
-                        .id(egui::Id::new("vscode-terminal-input"))
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(6, 3))
-                        .background_color(rgb(0x1f1f1f))
-                        .text_color(fg_primary())
-                        .hint_text("输入命令并按 Enter"),
-                );
-                if app.terminal_focus {
-                    response.request_focus();
-                    app.terminal_focus = false;
                 }
-                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submit = true;
+                BottomPanelTab::Output => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("输出通道").size(11.0).color(fg_muted()));
+                        ui.add_space(4.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("vscode-output-channels")
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    for channel in &channel_names {
+                                        let selected =
+                                            active_channel.as_deref() == Some(channel.as_str());
+                                        let output = app.task_outputs.get(channel);
+                                        let text = if output.is_some_and(|state| state.running) {
+                                            format!("● {channel}")
+                                        } else {
+                                            channel.clone()
+                                        };
+                                        if ui.selectable_label(selected, text).clicked() {
+                                            select_output = Some(channel.clone());
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                    ui.separator();
+                    if let Some(output) = &output_snapshot {
+                        ui.horizontal(|ui| {
+                            ui.add_space(10.0);
+                            if output.running {
+                                ui.spinner();
+                            }
+                            let color = if output.running {
+                                fg_primary()
+                            } else if output.status.contains('0') && output.status.contains("退出代码") {
+                                Color32::from_rgb(137, 209, 133)
+                            } else if output.exit_code.is_some_and(|code| code != 0) {
+                                error_red()
+                            } else {
+                                fg_muted()
+                            };
+                            ui.label(
+                                RichText::new(format!("{} · {}", output.channel, output.status))
+                                    .size(11.0)
+                                    .color(color),
+                            );
+                            if let Some(duration) = output.duration_ms {
+                                ui.label(
+                                    RichText::new(format_duration_ms(duration))
+                                        .size(11.0)
+                                        .color(fg_muted()),
+                                );
+                            }
+                        });
+                        let output_height = (ui.available_height() - 28.0).max(40.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("vscode-task-output-scroll")
+                            .stick_to_bottom(true)
+                            .max_height(output_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let text = if output.text.is_empty() && output.running {
+                                    "正在等待任务输出…"
+                                } else if output.text.is_empty() {
+                                    "该通道暂无输出"
+                                } else {
+                                    output.text.as_str()
+                                };
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12.0);
+                                    ui.label(
+                                        RichText::new(text)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(fg_primary()),
+                                    );
+                                });
+                            });
+                    } else {
+                        ui.add_space(26.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(
+                                    "运行任务后在此显示输出。Ctrl+Shift+B 运行生成任务，Ctrl+Shift+P 运行任意任务。",
+                                )
+                                .size(12.0)
+                                .color(fg_muted()),
+                            );
+                        });
+                    }
                 }
-            });
+                BottomPanelTab::Terminal => {
+                    let output_height = (ui.available_height() - 34.0).max(40.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("vscode-terminal-scroll")
+                        .stick_to_bottom(true)
+                        .max_height(output_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Some(error) = &app.terminal_error {
+                                ui.label(
+                                    RichText::new(error)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(error_red()),
+                                );
+                            }
+                            ui.label(
+                                RichText::new(&app.terminal_output)
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(fg_primary()),
+                            );
+                        });
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new("›")
+                                .monospace()
+                                .size(15.0)
+                                .color(accent_light()),
+                        );
+                        let response = ui.add(
+                            TextEdit::singleline(&mut app.terminal_input)
+                                .id(egui::Id::new("vscode-terminal-input"))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(6, 3))
+                                .background_color(rgb(0x1f1f1f))
+                                .text_color(fg_primary())
+                                .hint_text("输入命令并按 Enter（ConPTY / PowerShell）"),
+                        );
+                        if app.terminal_focus {
+                            response.request_focus();
+                            app.terminal_focus = false;
+                        }
+                        if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit_terminal = true;
+                        }
+                    });
+                }
+            }
         });
-    if clear {
+
+    if let Some(tab) = select_tab {
+        app.show_bottom_panel(tab);
+    }
+    if let Some(channel) = select_output {
+        app.active_output_channel = Some(channel);
+    }
+    if clear_output {
+        app.clear_active_output();
+    }
+    if terminate_task {
+        app.terminate_active_task();
+    }
+    if clear_terminal {
         app.terminal_output.clear();
     }
-    if submit {
+    if new_terminal {
+        app.new_terminal();
+    }
+    if submit_terminal {
         app.submit_terminal_input();
     }
+    if let Some((path, line, column)) = jump_problem {
+        app.goto_problem(path, line, column);
+    }
     if close {
-        app.terminal_open = false;
+        app.bottom_panel = None;
         app.overlay_was_open = true;
         ctx.memory_mut(|m| m.request_focus(editor_id()));
     }
@@ -1812,6 +2120,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut command_action: Option<&'static str> = None;
     let mut file_action: Option<PathBuf> = None;
     let mut symbol_action: Option<usize> = None;
+    let mut task_action: Option<usize> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -1834,6 +2143,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::Commands => "输入命令名称",
                                 PaletteMode::Files => "按名称搜索文件",
                                 PaletteMode::Symbols => "按名称搜索符号（@）",
+                                PaletteMode::Tasks => "选择要运行的任务",
                             }),
                     );
                     response.request_focus();
@@ -2007,6 +2317,89 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     }
                                 });
                         }
+                        PaletteMode::Tasks => {
+                            let indices = app.task_indices();
+                            let current = app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            if app.palette_task_scope == Some(TaskGroup::Build) {
+                                                "没有匹配的生成任务"
+                                            } else {
+                                                "没有匹配的任务"
+                                            },
+                                        )
+                                        .size(12.0)
+                                        .color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-task-palette-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &task_index) in indices.iter().enumerate() {
+                                            let task = &app.workspace_tasks[task_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 28.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("play"),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            let default_badge =
+                                                task.is_default && task.group == TaskGroup::Build;
+                                            let title = if default_badge {
+                                                format!("{}  · 默认生成任务", task.label)
+                                            } else {
+                                                task.label.clone()
+                                            };
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                title,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            let detail = if task.args.is_empty() {
+                                                task.command.clone()
+                                            } else {
+                                                format!("{} {}", task.command, task.args.join(" "))
+                                            };
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                detail,
+                                                FontId::proportional(10.5),
+                                                fg_muted(),
+                                            );
+                                            if response.clicked() {
+                                                task_action = Some(task_index);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
                     }
                 });
         });
@@ -2019,6 +2412,10 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         app.palette_open = false;
         app.select_match(offset..offset);
         app.status = format!("已转到 {name}");
+    } else if let Some(index) = task_action {
+        let task = app.workspace_tasks[index].clone();
+        app.palette_open = false;
+        app.run_task(task);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.open_path(path);

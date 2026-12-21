@@ -1,5 +1,6 @@
 //! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
@@ -11,6 +12,7 @@ use rc_core::{
     BufferSearchOptions, Merge, Point, SelectionRange, TextBuffer, Transaction,
 };
 use rc_git::GitState;
+use rc_tasks::{default_build_task, resolve_task, OutputStream, TaskContext, TaskEvent, TaskRun};
 use rc_terminal::{Pty, PtySession, TerminalConfig, TerminalSize};
 
 /// Git diff 查看器状态。
@@ -24,13 +26,16 @@ pub(super) struct GitDiffView {
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
-use rc_workspace::{ConditionContext, FileOperations, Keymap, Settings};
+use rc_workspace::{
+    load_tasks, ConditionContext, FileOperations, Keymap, Settings, TaskDefinition, TaskGroup,
+};
 
 use crate::document::DocumentState;
 
 use crate::explorer::FileTree;
 use crate::find::FindReplaceState;
 use crate::lsp_client::{char_column_from_utf16, utf16_column, LspAction, LspManager};
+use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::tabs::TabManager;
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 use crate::workspace_search::WorkspaceSearchState;
@@ -79,6 +84,7 @@ enum PaletteMode {
     Commands,
     Files,
     Symbols,
+    Tasks,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -126,7 +132,13 @@ pub struct EditorApp {
     pub(super) explorer_selected: Option<PathBuf>,
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) terminal: Option<PtySession>,
-    pub(super) terminal_open: bool,
+    pub(super) bottom_panel: Option<BottomPanelTab>,
+    pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
+    pub(super) running_tasks: Vec<TaskRun>,
+    pub(super) active_output_channel: Option<String>,
+    pub(super) workspace_tasks: Vec<TaskDefinition>,
+    next_task_id: u64,
+    palette_task_scope: Option<TaskGroup>,
     pub(super) terminal_output: String,
     pub(super) terminal_input: String,
     pub(super) terminal_focus: bool,
@@ -177,11 +189,12 @@ impl EditorApp {
         let settings = Settings::load_for_workspace(&workspace_root);
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
+        let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
 
         Self {
             tabs: TabManager::new(document.path.clone()),
             document,
-            workspace_root,
+            workspace_root: workspace_root.clone(),
             workspace_files,
             explorer,
             explorer_open: true,
@@ -192,7 +205,13 @@ impl EditorApp {
             explorer_selected: None,
             file_prompt: None,
             terminal: None,
-            terminal_open: false,
+            bottom_panel: None,
+            task_outputs: BTreeMap::new(),
+            running_tasks: Vec::new(),
+            active_output_channel: None,
+            workspace_tasks,
+            next_task_id: 1,
+            palette_task_scope: None,
             terminal_output: String::new(),
             terminal_input: String::new(),
             terminal_focus: false,
@@ -864,34 +883,268 @@ impl EditorApp {
         }
     }
 
-    fn toggle_terminal(&mut self) {
-        if self.terminal_open {
-            self.terminal_open = false;
+    fn ensure_terminal(&mut self) {
+        if self.terminal.is_some() {
+            self.terminal_focus = true;
             return;
         }
-        self.terminal_open = true;
-        if self.terminal.is_none() {
-            let config = TerminalConfig {
-                cwd: Some(self.workspace_root.clone()),
-                size: TerminalSize {
-                    rows: 14,
-                    cols: 120,
-                },
-                ..Default::default()
-            };
-            match PtySession::spawn(&config) {
-                Ok(session) => {
-                    self.terminal = Some(session);
-                    self.terminal_error = None;
-                    self.terminal_output
-                        .push_str("RustCode 集成终端（ConPTY / portable-pty）\r\n");
-                    self.terminal_focus = true;
-                }
-                Err(error) => self.terminal_error = Some(error.to_string()),
+        let config = TerminalConfig {
+            cwd: Some(self.workspace_root.clone()),
+            size: TerminalSize {
+                rows: 14,
+                cols: 120,
+            },
+            ..Default::default()
+        };
+        match PtySession::spawn(&config) {
+            Ok(session) => {
+                self.terminal = Some(session);
+                self.terminal_error = None;
+                self.terminal_output
+                    .push_str("RustCode 集成终端（ConPTY / portable-pty）\r\n");
+                self.terminal_focus = true;
             }
-        } else {
-            self.terminal_focus = true;
+            Err(error) => self.terminal_error = Some(error.to_string()),
         }
+    }
+
+    fn new_terminal(&mut self) {
+        if let Some(mut session) = self.terminal.take() {
+            let _ = session.terminate();
+        }
+        self.terminal_output.clear();
+        self.terminal_error = None;
+        self.bottom_panel = Some(BottomPanelTab::Terminal);
+        self.ensure_terminal();
+        self.status = "已新建终端".into();
+    }
+
+    fn show_bottom_panel(&mut self, tab: BottomPanelTab) {
+        self.bottom_panel = Some(tab);
+        if tab == BottomPanelTab::Terminal {
+            self.ensure_terminal();
+        }
+    }
+
+    fn toggle_bottom_panel(&mut self, tab: BottomPanelTab) {
+        if self.bottom_panel == Some(tab) {
+            self.bottom_panel = None;
+        } else {
+            self.show_bottom_panel(tab);
+        }
+    }
+
+    fn toggle_terminal(&mut self) {
+        self.toggle_bottom_panel(BottomPanelTab::Terminal);
+    }
+
+    fn toggle_output_panel(&mut self) {
+        self.toggle_bottom_panel(BottomPanelTab::Output);
+    }
+
+    fn toggle_problems_panel(&mut self) {
+        self.toggle_bottom_panel(BottomPanelTab::Problems);
+    }
+
+    fn reload_workspace_tasks(&mut self) -> Result<(), String> {
+        match load_tasks(&self.workspace_root) {
+            Ok(tasks) => {
+                self.workspace_tasks = tasks;
+                Ok(())
+            }
+            Err(error) => {
+                self.status = format!("读取 tasks.json 失败: {error}");
+                Err(error.to_string())
+            }
+        }
+    }
+
+    fn open_task_palette(&mut self, scope: Option<TaskGroup>) {
+        let _ = self.reload_workspace_tasks();
+        self.open_palette(PaletteMode::Tasks);
+        self.palette_task_scope = scope;
+    }
+
+    fn run_build_task(&mut self) {
+        let _ = self.reload_workspace_tasks();
+        if let Some(task) = default_build_task(&self.workspace_tasks).cloned() {
+            self.run_task(task);
+            return;
+        }
+        let has_build = self
+            .workspace_tasks
+            .iter()
+            .any(|task| task.group == TaskGroup::Build);
+        if has_build {
+            self.open_task_palette(Some(TaskGroup::Build));
+        } else if !self.workspace_tasks.is_empty() {
+            self.open_task_palette(None);
+            self.status = "没有默认生成任务，请选择要运行的任务".into();
+        } else {
+            self.status = "未找到 .vscode/tasks.json 或 .rustcode/tasks.json 中的任务".into();
+        }
+    }
+
+    pub(super) fn run_task(&mut self, task: TaskDefinition) {
+        let context = TaskContext::new(
+            self.workspace_root.clone(),
+            Some(self.document.path.clone()),
+        );
+        let resolved = resolve_task(&task, &context);
+        let label = task.label.clone();
+        let clear = task.presentation.clear;
+        let echo = task.presentation.echo;
+        let command_line = resolved.command_line.clone();
+        let id = self.next_task_id;
+        self.next_task_id = self.next_task_id.saturating_add(1);
+
+        match TaskRun::spawn(resolved, id) {
+            Ok(run) => {
+                let output = self
+                    .task_outputs
+                    .entry(label.clone())
+                    .or_insert_with(|| TaskOutputState::new(label.clone()));
+                if clear {
+                    output.text.clear();
+                }
+                output.running = true;
+                output.exit_code = None;
+                output.duration_ms = None;
+                output.status = "正在运行".into();
+                if echo {
+                    let header = format!("> {label}: {command_line}\r\n");
+                    append_output_bounded(&mut output.text, &header, OUTPUT_LIMIT_BYTES);
+                }
+                self.active_output_channel = Some(label.clone());
+                self.running_tasks.push(run);
+                self.bottom_panel = Some(BottomPanelTab::Output);
+                self.status = format!("正在运行任务: {label}");
+            }
+            Err(error) => {
+                let output = self
+                    .task_outputs
+                    .entry(label.clone())
+                    .or_insert_with(|| TaskOutputState::new(label.clone()));
+                output.running = false;
+                output.exit_code = None;
+                output.status = "正在运行".into();
+                append_output_bounded(
+                    &mut output.text,
+                    &format!("{error}\r\n"),
+                    OUTPUT_LIMIT_BYTES,
+                );
+                self.active_output_channel = Some(label.clone());
+                self.bottom_panel = Some(BottomPanelTab::Output);
+                self.status = error.to_string();
+            }
+        }
+    }
+
+    fn terminate_active_task(&mut self) {
+        let active = self.active_output_channel.clone();
+        let index = self
+            .running_tasks
+            .iter()
+            .rposition(|run| active.as_deref() == Some(run.label()))
+            .or_else(|| self.running_tasks.len().checked_sub(1));
+        let Some(index) = index else {
+            self.status = "没有正在运行的任务".into();
+            return;
+        };
+        let label = self.running_tasks[index].label().to_string();
+        if self.running_tasks[index].terminate() {
+            self.status = format!("正在运行任务: {label}");
+        } else {
+            self.status = format!("任务已结束: {label}");
+        }
+    }
+
+    fn clear_active_output(&mut self) {
+        if let Some(channel) = &self.active_output_channel {
+            if let Some(output) = self.task_outputs.get_mut(channel) {
+                output.text.clear();
+            }
+        }
+    }
+
+    fn task_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.workspace_tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| {
+                self.palette_task_scope
+                    .map(|scope| task.group == scope)
+                    .unwrap_or(true)
+            })
+            .filter(|(_, task)| {
+                query.is_empty()
+                    || task.label.to_lowercase().contains(&query)
+                    || task.command.to_lowercase().contains(&query)
+                    || task
+                        .args
+                        .iter()
+                        .any(|arg| arg.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn poll_tasks(&mut self) {
+        let snapshots: Vec<(String, Vec<TaskEvent>, u64, bool)> = self
+            .running_tasks
+            .iter()
+            .map(|run| {
+                (
+                    run.label().to_string(),
+                    run.drain_events(),
+                    run.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                    run.is_finished(),
+                )
+            })
+            .collect();
+        for (channel, events, elapsed_ms, finished) in snapshots {
+            let Some(output) = self.task_outputs.get_mut(&channel) else {
+                continue;
+            };
+            for event in events {
+                match event {
+                    TaskEvent::Output { stream, text } => {
+                        if stream == OutputStream::Stderr && !output.text.ends_with('\n') {
+                            append_output_bounded(&mut output.text, "\n", OUTPUT_LIMIT_BYTES);
+                        }
+                        append_output_bounded(&mut output.text, &text, OUTPUT_LIMIT_BYTES);
+                    }
+                    TaskEvent::Exited {
+                        code,
+                        success,
+                        cancelled,
+                    } => {
+                        output.running = false;
+                        output.exit_code = code;
+                        output.duration_ms = Some(elapsed_ms);
+                        output.status = if cancelled {
+                            "已终止".into()
+                        } else if success {
+                            "任务完成（退出代码 0）".into()
+                        } else if let Some(code) = code {
+                            format!("退出代码 {code}")
+                        } else {
+                            "任务异常结束".into()
+                        };
+                        self.status = format!("任务 {channel}: {}", output.status);
+                    }
+                }
+            }
+            if finished && output.running {
+                output.running = false;
+                output.duration_ms = Some(elapsed_ms);
+                if output.status == "正在运行" {
+                    output.status = "已结束".into();
+                }
+            }
+        }
+        self.running_tasks.retain(|run| !run.is_finished());
     }
 
     pub(super) fn poll_terminal(&mut self) {
@@ -1068,9 +1321,12 @@ impl EditorApp {
         self.palette_open = true;
         self.palette_query.clear();
         self.palette_selected = 0;
+        self.palette_task_scope = None;
         if mode == PaletteMode::Files {
             self.workspace_files =
                 list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        } else if mode == PaletteMode::Tasks {
+            let _ = self.reload_workspace_tasks();
         }
     }
 
@@ -1107,7 +1363,7 @@ impl EditorApp {
         self.lsp.did_change(&self.document.path, language, &text);
     }
 
-    fn goto_definition(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
+    fn goto_location(&mut self, path: PathBuf, line: u32, utf16_col: u32, label: &str) {
         self.open_path(path);
         let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
         let line = line.min(last_line);
@@ -1119,7 +1375,15 @@ impl EditorApp {
         self.document.extra_selections.clear();
         self.document.view.set_cursor(point);
         self.ensure_cursor_visible = true;
-        self.status = "已跳转到定义".into();
+        self.status = label.to_string();
+    }
+
+    fn goto_definition(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
+        self.goto_location(path, line, utf16_col, "已跳转到定义");
+    }
+
+    pub(super) fn goto_problem(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
+        self.goto_location(path, line, utf16_col, "已定位到问题");
     }
 
     fn request_hover(&mut self) {
@@ -1292,18 +1556,23 @@ impl EditorApp {
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),
             "rustcode.lsp.completion" => self.request_completion(),
+            "workbench.action.tasks.runTask" => self.open_task_palette(None),
+            "workbench.action.tasks.build" => self.run_build_task(),
+            "workbench.action.tasks.terminate" => self.terminate_active_task(),
+            "workbench.action.output.toggleOutput" => self.toggle_output_panel(),
+            "workbench.action.problems.focus" => self.toggle_problems_panel(),
             "rustcode.reloadConfig" => {
                 self.settings = Settings::load_for_workspace(&self.workspace_root);
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
+                let _ = self.reload_workspace_tasks();
                 self.explorer.refresh();
                 self.workspace_files =
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
                 self.status = "已重新加载设置与快捷键".into();
             }
-            "workbench.action.terminal.toggle" | "workbench.action.terminal.new" => {
-                self.toggle_terminal()
-            }
+            "workbench.action.terminal.toggle" => self.toggle_terminal(),
+            "workbench.action.terminal.new" => self.new_terminal(),
             "workbench.action.debug.start" => self.status = "调试适配器尚未接入（阶段 C）".into(),
             "edit.addSelectionToNextFindMatch" => self.add_selection_to_next_match(),
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
@@ -1424,6 +1693,14 @@ impl EditorApp {
                                     self.select_match(offset..offset);
                                     self.status =
                                         format!("已转到 {}", self.palette_symbols[index].name);
+                                }
+                            }
+                            PaletteMode::Tasks => {
+                                let indices = self.task_indices();
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    let task = self.workspace_tasks[index].clone();
+                                    self.palette_open = false;
+                                    self.run_task(task);
                                 }
                             }
                         },
@@ -2363,6 +2640,72 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_task_runs_and_bottom_panels_render_headlessly() {
+        let root = std::env::temp_dir().join(format!("rc-gui-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            r#"{
+                "version": "2.0.0",
+                "tasks": [{
+                    "label": "build demo",
+                    "type": "shell",
+                    "command": "echo task-panel-ok",
+                    "group": { "kind": "build", "isDefault": true },
+                    "presentation": { "echo": true, "clear": true }
+                }]
+            }"#,
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        assert_eq!(app.workspace_tasks.len(), 1);
+        app.run_build_task();
+        assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            app.poll_tasks();
+            let output = app.task_outputs.get("build demo").expect("output channel");
+            if !output.running && app.running_tasks.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task did not finish: {output:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = &app.task_outputs["build demo"];
+        assert!(
+            output.text.contains("task-panel-ok"),
+            "output={:?}",
+            output.text
+        );
+        assert_eq!(output.exit_code, Some(0));
+        assert!(!output.running);
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        app.bottom_panel = Some(BottomPanelTab::Problems);
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
         let _ = std::fs::remove_dir_all(root);
     }
 
