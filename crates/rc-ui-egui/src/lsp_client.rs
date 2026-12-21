@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rc_lsp::{path_to_uri, rust_analyzer_command, uri_to_path, LspService, ServiceEvent};
 use serde_json::{json, Value};
@@ -148,6 +148,14 @@ struct PendingRequest {
     version: i32,
 }
 
+#[derive(Debug, Clone)]
+struct LspLaunchConfig {
+    command: PathBuf,
+    args: Vec<String>,
+    cwd: PathBuf,
+    root: PathBuf,
+}
+
 /// Editor-owned LSP state.
 pub struct LspManager {
     service: Option<LspService>,
@@ -161,6 +169,11 @@ pub struct LspManager {
     pub hover: Option<String>,
     pub completions: Option<CompletionState>,
     stale_dropped: usize,
+    launch: Option<LspLaunchConfig>,
+    restart_attempt: u32,
+    next_restart_at: Option<Instant>,
+    restart_count: u64,
+    probe_until: Option<Instant>,
 }
 
 impl std::fmt::Debug for LspManager {
@@ -188,6 +201,11 @@ impl LspManager {
             hover: None,
             completions: None,
             stale_dropped: 0,
+            launch: None,
+            restart_attempt: 0,
+            next_restart_at: None,
+            restart_count: 0,
+            probe_until: None,
         }
     }
 
@@ -200,19 +218,115 @@ impl LspManager {
             return Self::disabled("当前工作区没有已配置的语言服务器");
         }
 
-        match LspService::spawn(rust_analyzer_command(), &[], Some(root), root) {
-            Ok(service) => Self {
-                service: Some(service),
-                ready: false,
-                status: "rust-analyzer 启动中…".into(),
-                ..Self::disabled("")
-            },
-            Err(error) => Self::disabled(format!("rust-analyzer 启动失败: {error}")),
+        let launch = LspLaunchConfig {
+            command: rust_analyzer_command(),
+            args: Vec::new(),
+            cwd: root.to_path_buf(),
+            root: root.to_path_buf(),
+        };
+        let mut manager = Self::disabled("");
+        manager.launch = Some(launch.clone());
+        match LspService::spawn(
+            &launch.command,
+            &launch.args,
+            Some(&launch.cwd),
+            &launch.root,
+        ) {
+            Ok(service) => {
+                manager.service = Some(service);
+                manager.ready = false;
+                manager.status = "rust-analyzer 启动中…".into();
+            }
+            Err(error) => {
+                manager.restart_attempt = 1;
+                let delay = restart_backoff(1);
+                manager.next_restart_at = Some(Instant::now() + delay);
+                manager.status = format!(
+                    "rust-analyzer 启动失败，{} ms 后重试: {error}",
+                    delay.as_millis()
+                );
+            }
         }
+        manager
     }
 
     pub fn busy(&self) -> bool {
-        self.service.is_some() && (!self.ready || !self.pending.is_empty())
+        let service_exited = self.service.as_ref().is_some_and(LspService::is_finished);
+        let service_waiting = self.service.as_ref().is_some_and(|service| {
+            !service.is_finished() && (!self.ready || !self.pending.is_empty())
+        });
+        service_exited
+            || service_waiting
+            || self.next_restart_at.is_some()
+            || self.probe_until.is_some()
+    }
+
+    pub fn restart_count(&self) -> u64 {
+        self.restart_count
+    }
+
+    pub fn service_pid(&self) -> Option<u32> {
+        self.service.as_ref().and_then(|service| service.pid)
+    }
+
+    fn schedule_restart(&mut self, reason: Option<String>) {
+        self.ready = false;
+        self.pending.clear();
+        self.probe_until = None;
+        self.restart_attempt = self.restart_attempt.saturating_add(1);
+        let delay = restart_backoff(self.restart_attempt);
+        self.next_restart_at = Some(Instant::now() + delay);
+        self.status = match reason {
+            Some(error) => format!("LSP 异常退出: {error}; {} ms 后重启", delay.as_millis()),
+            None => format!("LSP 进程已退出，{} ms 后重启…", delay.as_millis()),
+        };
+    }
+
+    fn maybe_restart(&mut self) {
+        if self
+            .probe_until
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.probe_until = None;
+        }
+        let Some(deadline) = self.next_restart_at else {
+            return;
+        };
+        if Instant::now() < deadline {
+            return;
+        }
+        self.next_restart_at = None;
+        let Some(launch) = self.launch.clone() else {
+            return;
+        };
+        match LspService::spawn(
+            &launch.command,
+            &launch.args,
+            Some(&launch.cwd),
+            &launch.root,
+        ) {
+            Ok(service) => {
+                self.restart_count = self.restart_count.saturating_add(1);
+                self.status = format!("rust-analyzer 第 {} 次重启中…", self.restart_count);
+                self.service = Some(service);
+                self.ready = false;
+                self.opened.clear();
+                self.versions.clear();
+                self.pending.clear();
+                self.hover = None;
+                self.completions = None;
+                self.probe_until = None;
+            }
+            Err(error) => {
+                self.restart_attempt = self.restart_attempt.saturating_add(1);
+                let delay = restart_backoff(self.restart_attempt);
+                self.next_restart_at = Some(Instant::now() + delay);
+                self.status = format!(
+                    "rust-analyzer 重启失败，{} ms 后重试: {error}",
+                    delay.as_millis()
+                );
+            }
+        }
     }
 
     pub fn stale_responses_dropped(&self) -> usize {
@@ -518,6 +632,8 @@ impl LspManager {
         match event {
             ServiceEvent::Initialized(Ok(_)) => {
                 self.ready = true;
+                self.restart_attempt = 0;
+                self.probe_until = None;
                 self.status = "rust-analyzer 就绪".into();
                 Some(LspAction::SyncActive)
             }
@@ -562,6 +678,9 @@ impl LspManager {
             }
             ServiceEvent::Error(error) => {
                 self.status = format!("LSP 错误: {error}");
+                // Give an exiting worker a short window in which the UI keeps
+                // polling so thread completion is observed promptly.
+                self.probe_until = Some(Instant::now() + Duration::from_millis(750));
                 None
             }
         }
@@ -704,24 +823,42 @@ impl LspManager {
             },
         }
     }
-    /// Non-blocking poll for all queued events.
+    /// Non-blocking poll for queued events, exit detection and scheduled restarts.
     pub fn poll(&mut self) -> (Vec<LspAction>, bool) {
+        self.maybe_restart();
         let mut actions = Vec::new();
-        let mut had_events = false;
+        let mut changed = false;
         while let Some(event) = self.service.as_ref().and_then(|service| service.try_recv()) {
-            had_events = true;
+            changed = true;
             if let Some(action) = self.handle_event(event) {
                 actions.push(action);
             }
         }
-        (actions, had_events)
+        if self.service.as_ref().is_some_and(LspService::is_finished) {
+            self.service.take();
+            self.schedule_restart(None);
+            changed = true;
+        }
+        self.maybe_restart();
+        (actions, changed)
     }
 
-    /// Blocking wait for one event (integration tests).
+    /// Blocking wait for one event (integration tests and smokes).
     pub fn recv_timeout(&mut self, timeout: Duration) -> Option<LspAction> {
+        self.maybe_restart();
         let event = self.service.as_ref()?.recv_timeout(timeout)?;
-        self.handle_event(event)
+        let action = self.handle_event(event);
+        if self.service.as_ref().is_some_and(LspService::is_finished) {
+            self.service.take();
+            self.schedule_restart(None);
+        }
+        action
     }
+}
+
+fn restart_backoff(attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(4);
+    Duration::from_millis(500u64 << exponent)
 }
 
 fn position(value: &Value) -> Option<(u32, u32)> {
@@ -1082,6 +1219,42 @@ mod tests {
         assert_eq!(
             actions[1].command.as_ref().unwrap().command,
             "rust-analyzer.runAssist"
+        );
+    }
+
+    #[test]
+    fn restart_backoff_is_exponential_and_capped() {
+        assert_eq!(restart_backoff(0), Duration::from_millis(500));
+        assert_eq!(restart_backoff(1), Duration::from_millis(500));
+        assert_eq!(restart_backoff(2), Duration::from_millis(1000));
+        assert_eq!(restart_backoff(3), Duration::from_millis(2000));
+        assert_eq!(restart_backoff(4), Duration::from_millis(4000));
+        assert_eq!(restart_backoff(5), Duration::from_millis(8000));
+        assert_eq!(restart_backoff(50), Duration::from_millis(8000));
+    }
+
+    #[test]
+    fn failed_respawn_schedules_another_backoff() {
+        let root = std::env::temp_dir();
+        let mut manager = LspManager::disabled("test");
+        manager.launch = Some(LspLaunchConfig {
+            command: root.join("definitely-missing-rustcode-lsp-binary"),
+            args: Vec::new(),
+            cwd: root.clone(),
+            root,
+        });
+        manager.restart_attempt = 1;
+        manager.next_restart_at = Some(Instant::now() - Duration::from_millis(1));
+        manager.maybe_restart();
+        assert_eq!(manager.restart_count, 0);
+        assert_eq!(manager.restart_attempt, 2);
+        assert!(manager
+            .next_restart_at
+            .is_some_and(|deadline| deadline > Instant::now()));
+        assert!(
+            manager.status.contains("重启失败"),
+            "status={}",
+            manager.status
         );
     }
 

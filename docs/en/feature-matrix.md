@@ -28,7 +28,7 @@
 | Keybindings | `keybindings.json` + `when` | 🟡 | Default shortcuts, user/workspace overrides and common `when`; chord sequences and full when grammar pending |
 | LSP basics | Diagnostics, hover, completion, definition | ✅ | Background real `rust-analyzer`, underlines, F1/F12/Ctrl+Space, real hover smoke passes |
 | LSP advanced | References, formatting, rename, code actions | ✅ first | Shift+F12, Shift+Alt+F, F2 cross-file WorkspaceEdit, Ctrl+. actions; real smoke verified 4 references, rename across 2 files, 2 formatting edits |
-| LSP scheduling | Debounce, cancel, stale responses, recovery | 🟡 | 120 ms sync debounce, request-family cancellation, version validation, non-blocking multiplexing, `$/cancelRequest`; restart backoff and multi-language discovery pending |
+| LSP scheduling | Debounce, cancel, stale responses, recovery | 🟡 | 120 ms sync debounce, request-family cancellation, version validation, non-blocking multiplexing, `$/cancelRequest`, exponential-backoff crash restart verified with a real process smoke; multi-language discovery pending |
 | Git | Status, diff, stage, commit, branches | 🟡 | Background status, groups, unified diff, stage/unstage, commit, local branch picker/safe checkout, status-bar entry; push/pull, stash, conflicts, blame and inline diff pending |
 | Terminal | PTY, VT, colors, multiple instances | 🟡 | ConPTY/portable-pty, VT screen/scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alt-screen, wide glyphs, streaming UTF-8; multi-instance tabs, direct keystrokes, selection/copy, links and search pending |
 | Tasks / Output / Problems | tasks.json, build, output, problem list | ✅ first | Process/shell, VSCode variables, `${env:...}`, default build `Ctrl+Shift+B`, picker, process-tree termination, output channels, clickable Problems; problemMatcher diagnostics, dependsOn/compound pending |
@@ -46,6 +46,7 @@
 - `rc-lsp` tests out-of-order multiplexed responses, `$/cancelRequest` and stale-response dropping.
 - `rust_analyzer_smoke`: real initialization + hover.
 - `advanced_lsp_smoke`: real references, cross-file rename edits and formatting edits.
+- `lsp_restart_smoke`: kills a real rust-analyzer process, verifies backoff restart, document resync and hover recovery.
 - `rc-ui-egui` includes 48 unit/headless-render tests across the workbench, panels, navigation, tasks and branch switching.
 
 ## Performance position

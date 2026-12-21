@@ -1,4 +1,4 @@
-﻿# RustCode
+# RustCode
 
 > An open-source code editor built from scratch in Rust. The goal is to match the UI and workflows of the latest open-source VS Code while validating performance and memory advantages with reproducible benchmarks.
 
@@ -18,7 +18,7 @@
 | Documents & navigation | State-preserving tabs, dirty-tab close confirmation (Save / Don't Save / Cancel), Quick Open `Ctrl+P`, Command Palette `Ctrl+Shift+P`, Go to Line `Ctrl+G`, document symbols `Ctrl+Shift+O`, workspace symbols `Ctrl+T`, Outline |
 | Workspace | Lazy explorer tree, nested `.gitignore`, create/rename/safe-delete, background search and atomic replace, JSONC settings and `keybindings.json` |
 | Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
-| Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation and stale-response dropping |
+| Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs and streaming UTF-8 |
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch in status bar |
@@ -96,7 +96,7 @@ cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
 ```
 
-`advanced_lsp_smoke` launches a real `rust-analyzer` and validates references, cross-file rename edits and formatting. Current measurements are in the [Benchmark Report](./docs/en/benchmark-report.md).
+`advanced_lsp_smoke` launches a real `rust-analyzer` and validates references, cross-file rename edits and formatting; `lsp_restart_smoke` kills the server and verifies backoff restart plus hover recovery. Current measurements are in the [Benchmark Report](./docs/en/benchmark-report.md).
 
 ## Open-source assets and VS Code reference
 

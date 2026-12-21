@@ -103,7 +103,7 @@ Implemented methods: hover, completion, definition, references, formatting, rena
 
 ### Known gaps
 
-Crash detection/backoff restart, incremental sync, semantic tokens, signature help, completion documentation and multi-language server discovery are planned.
+LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s → 8 s capped backoff, clearing opened/version state and resynchronizing the active document after initialization; `lsp_restart_smoke` verifies this with a real killed rust-analyzer process. Incremental sync, semantic tokens, signature help, completion documentation and multi-language server discovery are still planned.
 
 ## 7. Tasks, Output and Problems
 

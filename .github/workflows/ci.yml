@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -80,3 +80,6 @@ jobs:
 
       - name: Advanced LSP smoke
         run: cargo run -q -p rc-ui-egui --features gui --example advanced_lsp_smoke
+
+      - name: LSP crash and restart smoke
+        run: cargo run -q -p rc-ui-egui --features gui --example lsp_restart_smoke

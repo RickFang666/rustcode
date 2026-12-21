@@ -28,7 +28,7 @@
 | 快捷键 | `keybindings.json` 与 `when` | 🟡 | 默认常用快捷键、用户/工作区覆盖和常用 `when`；多段 chord、完整 when 语法待补 |
 | LSP 基础 | 诊断、hover、补全、定义 | ✅ | 后台真实 `rust-analyzer`；诊断下划线、F1/F12/Ctrl+Space；真实 hover 冒烟通过 |
 | LSP 高级 | 引用、格式化、重命名、代码动作 | ✅ 首版 | Shift+F12、Shift+Alt+F、F2 跨文件 WorkspaceEdit、Ctrl+. 代码动作；真实冒烟验证 4 引用、2 文件重命名、2 格式化编辑 |
-| LSP 调度 | 防抖、取消、陈旧响应、恢复 | 🟡 | 120ms 同步防抖、请求家族取消、版本校验、非阻塞多路复用、`$/cancelRequest`；崩溃退避重启与其它语言服务发现待补 |
+| LSP 调度 | 防抖、取消、陈旧响应、恢复 | 🟡 | 120ms 同步防抖、请求家族取消、版本校验、非阻塞多路复用、`$/cancelRequest`、指数退避崩溃重启（真实进程 smoke 验证）；其它语言服务发现待补 |
 | Git | 状态、diff、暂存、提交、分支 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口；push/pull、stash、三方冲突、blame、行内 diff 待补 |
 | 终端 | PTY、VT、颜色、多实例 | 🟡 | ConPTY/portable-pty、VT 屏幕/回滚、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符、流式 UTF-8；多实例标签、直接按键、选区复制、链接、搜索待补 |
 | 任务/输出/问题 | tasks.json、构建任务、输出、问题列表 | ✅ 首版 | Process/Shell、VSCode 变量、`${env:...}`、默认生成任务 Ctrl+Shift+B、任务选择、终止进程树、输出通道与 Problems 跳转；problemMatcher 诊断解析、dependsOn/compound 待补 |
@@ -46,6 +46,7 @@
 - `rc-lsp` 内存双工测试覆盖并发乱序响应、`$/cancelRequest` 与取消后的陈旧响应丢弃。
 - `rust_analyzer_smoke`：真实 rust-analyzer 初始化与 hover 通过。
 - `advanced_lsp_smoke`：真实 rust-analyzer 返回引用、跨文件重命名编辑与格式化编辑。
+- `lsp_restart_smoke`：强制终止真实 rust-analyzer 进程后，服务按退避策略重启、重新同步文档并恢复 hover。
 - `rc-ui-egui` 含 48 项单元/无窗口渲染测试，覆盖工作台、任务面板、问题/终端面板、导航、分支切换等。
 
 ## 性能原则与证据状态

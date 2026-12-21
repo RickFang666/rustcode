@@ -46,3 +46,8 @@ required-features = ["gui"]
 name = "advanced_lsp_smoke"
 path = "examples/advanced_lsp_smoke.rs"
 required-features = ["gui"]
+
+[[example]]
+name = "lsp_restart_smoke"
+path = "examples/lsp_restart_smoke.rs"
+required-features = ["gui"]

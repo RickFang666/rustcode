@@ -371,3 +371,47 @@ fn service_cancels_inflight_request_and_drops_stale_response() {
     service.shutdown();
     server.join().unwrap();
 }
+
+#[test]
+fn service_reports_when_initialize_worker_exits() {
+    let to_server = Pipe::new();
+    let to_client = Pipe::new();
+    let server = {
+        let input = to_server.clone();
+        let mut output = to_client.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(input);
+            if let Ok(Message::Request(request)) = read_message(&mut reader) {
+                if request.method == "initialize" {
+                    let _ = write_message(
+                        &mut output,
+                        &Message::Response(Response::err(
+                            request.id,
+                            RpcError::new(-32000, "simulated initialize failure"),
+                        )),
+                    );
+                }
+            }
+        })
+    };
+    let client = LspClient::from_streams(to_client, to_server);
+    let service = LspService::from_client(client, Path::new("."), "failed-lsp".into());
+    match service.recv_timeout(Duration::from_secs(3)) {
+        Some(ServiceEvent::Initialized(Err(message))) => {
+            assert!(
+                message.contains("simulated initialize failure"),
+                "{message}"
+            );
+        }
+        other => panic!("expected initialize error, got {other:?}"),
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !service.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        service.is_finished(),
+        "worker should finish after initialize failure"
+    );
+    server.join().unwrap();
+}

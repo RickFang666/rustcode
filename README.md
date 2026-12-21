@@ -1,4 +1,4 @@
-﻿# RustCode
+# RustCode
 
 > 用 Rust 从零构建的开源代码编辑器。目标：在界面与工作流上持续对标最新开源 VSCode，同时以可复现基准验证性能和资源占用优势。
 
@@ -18,7 +18,7 @@
 | 多文档与导航 | 多标签状态保留、未保存标签关闭确认（保存/不保存/取消）、Quick Open `Ctrl+P`、命令面板 `Ctrl+Shift+P`、Go to Line `Ctrl+G`、文件符号 `Ctrl+Shift+O`、工作区符号 `Ctrl+T`、Outline |
 | 工作区 | 惰性文件树、嵌套 `.gitignore`、新建/重命名/安全删除、后台全局搜索与原子替换、JSONC 设置与 `keybindings.json` |
 | 界面 | egui/eframe 工作台、VSCode Dark Modern 布局、无边框标题栏、活动栏/侧边栏/标签/面包屑/状态栏/底部面板、官方 Codicons 图标 |
-| 语言智能 | 后台 `rust-analyzer`、诊断、悬停、补全、定义、引用、格式化、重命名、代码动作、120ms 同步防抖、请求取消与过期响应丢弃 |
+| 语言智能 | 后台 `rust-analyzer`、诊断、悬停、补全、定义、引用、格式化、重命名、代码动作、120ms 同步防抖、请求取消、过期响应丢弃与崩溃退避重启 |
 | 任务与面板 | 兼容 `tasks.json`、变量替换、Process/Shell 任务、默认生成任务 `Ctrl+Shift+B`、终止进程树、输出通道、问题列表 |
 | 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8 |
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支入口 |
@@ -108,7 +108,7 @@ cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
 ```
 
-`advanced_lsp_smoke` 会启动真实 `rust-analyzer`，验证引用、跨文件重命名与格式化的完整往返。基准口径和当前数字见 [基准报告](./docs/基准报告.md)。
+`advanced_lsp_smoke` 会启动真实 `rust-analyzer`，验证引用、跨文件重命名与格式化的完整往返；`lsp_restart_smoke` 会强制终止服务并验证退避重启与 hover 恢复。基准口径和当前数字见 [基准报告](./docs/基准报告.md)。
 
 ## 开源资产与 VSCode 参考
 

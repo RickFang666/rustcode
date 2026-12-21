@@ -1,4 +1,4 @@
-﻿# RustCode Roadmap
+# RustCode Roadmap
 
 > Updated: 2026-12-21. Every verifiable unit must include tests, documentation and a focused local commit.
 
@@ -18,9 +18,9 @@ Exit: open a medium/large Rust repository and edit, navigate, search and save wi
 
 ## Phase B — Language intelligence (foundation complete)
 
-Done: background worker, non-blocking multiplexed requests, timeout/cancel/stale filtering, full-text debounce, diagnostics, hover, completion, definition, references, formatting, rename WorkspaceEdit and code actions.
+Done: background worker, non-blocking multiplexed requests, timeout/cancel/stale filtering, full-text debounce, diagnostics, hover, completion, definition, references, formatting, rename WorkspaceEdit, code actions and exponential-backoff crash restart.
 
-Next: crash detection with exponential-backoff restart, incremental didChange, semantic tokens, LSP-powered document/workspace symbols, multi-language server discovery, completion docs/signature help and preferred-action ranking.
+Next: incremental didChange, semantic tokens, LSP-powered document/workspace symbols, multi-language server discovery, completion docs/signature help and preferred-action ranking.
 
 Exit: language-server crash never affects editing/saving; tests cover timeout/cancel/out-of-order/restart; at least two language servers are configurable.
 

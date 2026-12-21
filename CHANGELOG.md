@@ -1,4 +1,4 @@
-﻿# Changelog / 更新日志
+# Changelog / 更新日志
 
 All notable changes are documented here. The project is pre-1.0; interfaces may change.
 
@@ -11,6 +11,7 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Non-blocking multiplexed LSP requests, `$/cancelRequest`, timeout handling and stale-response filtering.
 - LSP formatting, references picker, rename prompt with cross-file WorkspaceEdit, and code-action picker/command dispatch.
 - 120 ms document sync debounce with immediate version invalidation on local edits.
+- LSP crash detection with capped exponential backoff (500 ms → 8 s), document resync and hover recovery, verified by a real process-kill smoke test.
 - Explorer Outline, `Ctrl+T` background workspace symbol index, `Ctrl+G` Go to Line and refreshed application menus.
 - Save / Don't Save / Cancel dialog when closing a dirty tab.
 - Stateful VT emulator: screen/scrollback, SGR 16/256/truecolor, cursor movement, erase/insert/delete, scroll regions, alternate screen, wide glyphs and streaming UTF-8.

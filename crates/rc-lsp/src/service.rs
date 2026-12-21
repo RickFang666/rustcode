@@ -57,6 +57,8 @@ pub struct LspService {
     events: Receiver<ServiceEvent>,
     worker: Option<JoinHandle<()>>,
     pub server_name: String,
+    /// OS process id of the spawned language server, when available.
+    pub pid: Option<u32>,
 }
 
 impl std::fmt::Debug for LspService {
@@ -84,6 +86,7 @@ impl LspService {
 
     /// 用已建立的客户端启动工作线程（便于内存传输测试）。
     pub fn from_client(mut client: LspClient, root: &Path, server_name: String) -> Self {
+        let pid = client.pid();
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let root = root.to_path_buf();
@@ -100,6 +103,7 @@ impl LspService {
             events: event_rx,
             worker: Some(worker),
             server_name,
+            pid,
         }
     }
 
@@ -125,6 +129,13 @@ impl LspService {
     /// 取消仍在等待响应的请求；服务器随后返回的陈旧响应会被丢弃。
     pub fn cancel_request(&self, id: u64) -> bool {
         self.commands.send(ServiceCommand::Cancel { id }).is_ok()
+    }
+
+    /// 后台工作线程是否已经退出（用于上层检测崩溃并退避重启）。
+    pub fn is_finished(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
     }
 
     /// 非阻塞取一条事件。
