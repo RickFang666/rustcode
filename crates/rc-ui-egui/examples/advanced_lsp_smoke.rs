@@ -1,4 +1,4 @@
-//! Real rust-analyzer smoke test for references, rename, formatting and code actions.
+//! Real rust-analyzer smoke test for references, rename, formatting, signature help and code actions.
 //!
 //! Run from the RustCode workspace:
 //! `cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke`
@@ -155,6 +155,44 @@ fn main() {
         "rust-analyzer returned no formatting edits"
     );
 
+    let (signature_line, signature_column) = source
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            text.find("normalize_selections(selections").map(|start| {
+                (
+                    line as u32,
+                    (start + "normalize_selections(".len() + 1) as u32,
+                )
+            })
+        })
+        .expect("signature smoke call");
+    let signature_deadline = Instant::now() + Duration::from_secs(30);
+    let signature_count = loop {
+        assert!(
+            lsp.request_signature_help(&main_rs, signature_line, signature_column, Some("("),),
+            "send signature help request"
+        );
+        let step_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < step_deadline {
+            let _ = lsp.recv_timeout(Duration::from_millis(200));
+            if lsp.signature_help.is_some() {
+                break;
+            }
+        }
+        if let Some(state) = &lsp.signature_help {
+            assert!(!state.signatures.is_empty());
+            assert_eq!(state.active_signature, 0);
+            break state.signatures.len();
+        }
+        assert!(
+            Instant::now() < signature_deadline,
+            "signature help timed out; status={}",
+            lsp.status
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    };
+
     // Code actions depend on the assist context; verify the round-trip works
     // and that any returned items are valid for the UI picker.
     let _ = lsp.request_code_actions(
@@ -181,11 +219,12 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
+        signature_count,
         action_count
     );
     drop(lsp);

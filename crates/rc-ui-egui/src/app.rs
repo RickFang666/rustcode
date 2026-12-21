@@ -114,6 +114,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.action.rename", "重命名符号"),
     ("editor.action.quickFix", "快速修复 / 代码动作"),
     (
+        "editor.action.triggerParameterHints",
+        "触发参数提示 (Ctrl+Shift+Space)",
+    ),
+    (
         "workbench.action.importTheme",
         "导入 TextMate 主题（拖入 .tmTheme）",
     ),
@@ -455,6 +459,9 @@ pub struct EditorApp {
     lsp: LspManager,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
     pub(super) lsp_sync_due: Option<Instant>,
+    /// 参数提示在同步完成后触发的截止时间与触发字符。
+    signature_help_due: Option<Instant>,
+    signature_help_trigger: Option<&'static str>,
     /// 最近一次编辑后的 Outline 重建截止时间（防抖，避免每键全量扫描）。
     pub(super) outline_refresh_due: Option<Instant>,
     /// 当前文档版本号；后台 Outline 结果只有与它一致才会被采用。
@@ -577,6 +584,8 @@ impl EditorApp {
             keymap,
             lsp,
             lsp_sync_due: None,
+            signature_help_due: None,
+            signature_help_trigger: None,
             outline_refresh_due: None,
             outline_generation: 0,
             outline_applied_generation: 0,
@@ -803,6 +812,9 @@ impl EditorApp {
             format!("输入 {} 字符", text.chars().count())
         };
         self.refresh_view_with_transaction(&transaction);
+        if text == "," {
+            self.schedule_signature_help(Some(","));
+        }
     }
 
     /// 输入普通字符或配对符号；已有配对闭符号时只越过，不重复插入。
@@ -822,7 +834,10 @@ impl EditorApp {
         }
 
         match ch {
-            '(' => self.insert_pair('(', ')'),
+            '(' => {
+                self.insert_pair('(', ')');
+                self.schedule_signature_help(Some("("));
+            }
             '[' => self.insert_pair('[', ']'),
             '{' => self.insert_pair('{', '}'),
             '"' => self.insert_pair('"', '"'),
@@ -3532,10 +3547,22 @@ impl EditorApp {
         if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
             return;
         }
+        let signature_was_open = self.lsp.signature_help.is_some();
         // Bump the expected version and cancel in-flight requests now; the
         // full-text didChange itself is coalesced for 120 ms.
         self.lsp.invalidate_document(&self.document.path);
         self.lsp_sync_due = Some(Instant::now() + Duration::from_millis(120));
+        if signature_was_open {
+            self.schedule_signature_help(None);
+        }
+    }
+
+    fn schedule_signature_help(&mut self, trigger: Option<&'static str>) {
+        if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
+            return;
+        }
+        self.signature_help_due = Some(Instant::now() + Duration::from_millis(120));
+        self.signature_help_trigger = trigger;
     }
 
     fn flush_lsp_sync_if_due(&mut self) {
@@ -3545,6 +3572,14 @@ impl EditorApp {
         {
             self.lsp_sync_due = None;
             self.sync_lsp_document();
+        }
+        if self
+            .signature_help_due
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            let trigger = self.signature_help_trigger.take();
+            self.signature_help_due = None;
+            let _ = self.request_signature_help_from_cursor(trigger);
         }
     }
 
@@ -3569,6 +3604,34 @@ impl EditorApp {
 
     pub(super) fn goto_problem(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
         self.goto_location(path, line, utf16_col, "已定位到问题");
+    }
+
+    fn request_signature_help_from_cursor(&mut self, trigger_character: Option<&str>) -> bool {
+        if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
+            self.status = "LSP 尚未就绪".into();
+            return false;
+        }
+        let (line, character) = self.lsp_character();
+        let path = self.document.path.clone();
+        if self
+            .lsp
+            .request_signature_help(&path, line, character, trigger_character)
+        {
+            self.status = "正在请求参数提示…".into();
+            true
+        } else {
+            self.status = "LSP 尚未就绪".into();
+            false
+        }
+    }
+
+    fn request_signature_help_now(&mut self) {
+        if self.lsp_sync_due.take().is_some() {
+            self.sync_lsp_document();
+        }
+        self.signature_help_due = None;
+        self.signature_help_trigger = None;
+        let _ = self.request_signature_help_from_cursor(None);
     }
 
     fn request_hover(&mut self) {
@@ -3963,6 +4026,9 @@ impl EditorApp {
         self.last_cursor_rect = None;
         self.find.close();
         self.lsp_sync_due = None;
+        self.signature_help_due = None;
+        self.signature_help_trigger = None;
+        self.lsp.signature_help = None;
         self.outline_refresh_due = None;
         self.outline_worker = None;
         self.outline_generation = self.outline_generation.wrapping_add(1);
@@ -4455,6 +4521,7 @@ impl EditorApp {
             "rustcode.lsp.completion" => self.request_completion(),
             "editor.action.formatDocument" => self.request_formatting(),
             "editor.action.goToReferences" => self.request_references(),
+            "editor.action.triggerParameterHints" => self.request_signature_help_now(),
             "editor.action.rename" => self.begin_rename(),
             "editor.action.quickFix" => self.request_code_actions(),
             "workbench.action.tasks.runTask" => self.open_task_palette(None),
@@ -4799,6 +4866,22 @@ impl EditorApp {
                 return;
             }
             self.lsp.completions = None;
+        }
+
+        if self.lsp.signature_help.is_some()
+            && events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        {
+            self.lsp.signature_help = None;
+            return;
         }
 
         for event in events {
@@ -6975,6 +7058,115 @@ mod tests {
         app.terminals.clear_selection_active();
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn signature_help_triggers_renders_active_parameter_and_closes_on_escape() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-signature-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() { demo(1, 2); }\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.lsp.ready = true;
+        app.document.cursor = Point::new(0, 12);
+        app.document.anchor = app.document.cursor;
+        app.type_char('(');
+        assert!(app.signature_help_due.is_some());
+        assert_eq!(app.signature_help_trigger, Some("("));
+        app.type_char(',');
+        assert!(app.signature_help_due.is_some());
+        assert_eq!(app.signature_help_trigger, Some(","));
+        app.signature_help_due = None;
+        app.signature_help_trigger = None;
+
+        app.lsp.signature_help = Some(crate::lsp_client::SignatureHelpState {
+            signatures: vec![
+                crate::lsp_client::SignatureItem {
+                    label: "fn demo(x: i32, name: &str) -> i32".into(),
+                    documentation: Some("first signature docs".into()),
+                    parameters: vec![
+                        crate::lsp_client::SignatureParameter {
+                            label: "x: i32".into(),
+                            documentation: Some("active x docs".into()),
+                            highlight: Some((8, 14)),
+                        },
+                        crate::lsp_client::SignatureParameter {
+                            label: "name: &str".into(),
+                            documentation: None,
+                            highlight: Some((16, 26)),
+                        },
+                    ],
+                },
+                crate::lsp_client::SignatureItem {
+                    label: "fn demo(value: Vec<u8>)".into(),
+                    documentation: None,
+                    parameters: vec![crate::lsp_client::SignatureParameter {
+                        label: "value: Vec<u8>".into(),
+                        documentation: None,
+                        highlight: Some((8, 22)),
+                    }],
+                },
+            ],
+            active_signature: 0,
+            active_parameter: 0,
+        });
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("1/2"), "signature index missing: {shapes}");
+        assert!(
+            shapes.contains("first signature docs"),
+            "signature docs missing: {shapes}"
+        );
+        assert!(
+            shapes.contains("active x docs"),
+            "parameter docs missing: {shapes}"
+        );
+        assert!(
+            shapes.contains("fn demo("),
+            "signature label missing: {shapes}"
+        );
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.lsp.signature_help.is_none());
+
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 

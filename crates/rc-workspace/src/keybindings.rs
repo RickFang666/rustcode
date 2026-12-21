@@ -95,6 +95,11 @@ impl Keymap {
             ),
             ("f2", "editor.action.rename", Some("editorTextFocus")),
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
+            (
+                "ctrl+shift+space",
+                "editor.action.triggerParameterHints",
+                Some("editorTextFocus"),
+            ),
             ("ctrl+shift+b", "workbench.action.tasks.build", None),
             (
                 "ctrl+shift+d",
@@ -464,6 +469,12 @@ mod tests {
         assert_eq!(
             map.resolve_best("ctrl+.", &editor).unwrap().command,
             "editor.action.quickFix"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+shift+space", &editor)
+                .unwrap()
+                .command,
+            "editor.action.triggerParameterHints"
         );
         assert_eq!(
             map.resolve_best("ctrl+shift+b", &ConditionContext::new())

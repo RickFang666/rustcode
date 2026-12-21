@@ -5438,6 +5438,108 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
             });
     }
 
+    if let Some(state) = app.lsp.signature_help.clone() {
+        let proposed = cursor_rect
+            .map(|rect| {
+                if rect.top() > screen.top() + 170.0 {
+                    egui::pos2(rect.left(), rect.top() - 86.0)
+                } else {
+                    egui::pos2(rect.left(), rect.bottom() + 34.0)
+                }
+            })
+            .unwrap_or_else(|| egui::pos2(screen.left() + 140.0, screen.top() + 140.0));
+        let pos = egui::pos2(
+            proposed
+                .x
+                .min(screen.right() - 500.0)
+                .max(screen.left() + 60.0),
+            proposed
+                .y
+                .min(screen.bottom() - 130.0)
+                .max(screen.top() + 78.0),
+        );
+        egui::Area::new(egui::Id::new("vscode-signature-help"))
+            .order(Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(rgb(0x252526))
+                    .stroke(Stroke::new(1.0, rgb(0x454545)))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(450.0);
+                        if let Some(signature) = state.signatures.get(state.active_signature) {
+                            let active_parameter = signature.parameters.get(state.active_parameter);
+                            let highlight =
+                                active_parameter.and_then(|parameter| parameter.highlight);
+                            let chars: Vec<char> = signature.label.chars().collect();
+                            let (start, end) = highlight
+                                .map(|(start, end)| {
+                                    (
+                                        start.min(chars.len()),
+                                        end.min(chars.len()).max(start.min(chars.len())),
+                                    )
+                                })
+                                .unwrap_or((chars.len(), chars.len()));
+                            let normal = TextFormat {
+                                font_id: FontId::monospace(12.5),
+                                color: fg_primary(),
+                                ..Default::default()
+                            };
+                            let active = TextFormat {
+                                font_id: FontId::monospace(12.5),
+                                color: fg_bright(),
+                                underline: Stroke::new(1.5, accent_light()),
+                                ..Default::default()
+                            };
+                            let mut job = LayoutJob::default();
+                            if start > 0 {
+                                job.append(
+                                    &chars[..start].iter().collect::<String>(),
+                                    0.0,
+                                    normal.clone(),
+                                );
+                            }
+                            if end > start {
+                                job.append(
+                                    &chars[start..end].iter().collect::<String>(),
+                                    0.0,
+                                    active,
+                                );
+                            }
+                            if end < chars.len() {
+                                job.append(&chars[end..].iter().collect::<String>(), 0.0, normal);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Label::new(job).wrap());
+                                if state.signatures.len() > 1 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}/{}",
+                                            state.active_signature + 1,
+                                            state.signatures.len()
+                                        ))
+                                        .size(10.5)
+                                        .color(fg_muted()),
+                                    );
+                                }
+                            });
+                            if let Some(documentation) = &signature.documentation {
+                                ui.label(RichText::new(documentation).size(11.0).color(fg_muted()));
+                            }
+                            if let Some(parameter) = active_parameter {
+                                if let Some(documentation) = &parameter.documentation {
+                                    ui.label(
+                                        RichText::new(documentation).size(11.0).color(fg_muted()),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+    }
+
     let Some(state) = app.lsp.completions.clone() else {
         return;
     };

@@ -95,7 +95,7 @@ Consequences: slow hover/rename/formatting requests do not block `didChange`, di
 
 `LspManager` tracks document versions, opened files, pending request kind/path/version, diagnostics and popups. Local edits immediately invalidate the expected version and cancel in-flight requests; full-text `didChange` is coalesced for 120 ms. Responses from older versions are discarded.
 
-Implemented methods: hover, completion, definition, references, formatting, rename, code actions and `workspace/executeCommand` dispatch. Formatting/rename/code-action text edits are converted from UTF-16 positions into a single `rc-core::Transaction`.
+Implemented methods: hover, completion, signature help, definition, references, formatting, rename, code actions and `workspace/executeCommand` dispatch. Signature help is scheduled 120 ms after typing `(` or `,` so the coalesced `didChange` is sent first; requests carry `triggerKind`, `triggerCharacter` and `isRetrigger`, use a dedicated cancellation family and parse multiple signatures, string or `[start,end]` parameter labels, Markdown/string documentation and clamped active indices. The popup highlights the active parameter, shows signature/parameter docs and closes on Escape; `Ctrl+Shift+Space` triggers it manually. Formatting/rename/code-action text edits are converted from UTF-16 positions into a single `rc-core::Transaction`.
 
 ### WorkspaceEdit safety
 
@@ -107,7 +107,7 @@ Implemented methods: hover, completion, definition, references, formatting, rena
 
 ### Known gaps
 
-LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s → 8 s capped backoff, clearing opened/version state and resynchronizing the active document after initialization; `lsp_restart_smoke` verifies this with a real killed rust-analyzer process. Incremental sync, semantic tokens, signature help, completion documentation and multi-language server discovery are still planned.
+LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s → 8 s capped backoff, clearing opened/version state and resynchronizing the active document after initialization; `lsp_restart_smoke` verifies this with a real killed rust-analyzer process. Incremental sync, semantic tokens, completion documentation and multi-language server discovery are still planned.
 
 ## 7. Tasks, Output and Problems
 

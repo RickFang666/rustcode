@@ -38,6 +38,32 @@ pub struct CompletionState {
     pub prefix_chars: usize,
 }
 
+/// One parameter in a signature-help item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureParameter {
+    pub label: String,
+    pub documentation: Option<String>,
+    /// Character offsets into the owning signature label for `[start, end]`
+    /// parameter labels or a located string label.
+    pub highlight: Option<(usize, usize)>,
+}
+
+/// One callable signature returned by `textDocument/signatureHelp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureItem {
+    pub label: String,
+    pub documentation: Option<String>,
+    pub parameters: Vec<SignatureParameter>,
+}
+
+/// Current signature-help popup state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureHelpState {
+    pub signatures: Vec<SignatureItem>,
+    pub active_signature: usize,
+    pub active_parameter: usize,
+}
+
 /// A text edit using LSP's UTF-16 positions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspTextEdit {
@@ -106,6 +132,7 @@ pub enum LspAction {
 enum RequestFamily {
     Hover,
     Completion,
+    SignatureHelp,
     Definition,
     References,
     Formatting,
@@ -118,6 +145,7 @@ enum RequestFamily {
 enum PendingKind {
     Hover,
     Completion { prefix_chars: usize },
+    SignatureHelp,
     Definition,
     References,
     Formatting,
@@ -131,6 +159,7 @@ impl PendingKind {
         match self {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::Completion { .. } => RequestFamily::Completion,
+            PendingKind::SignatureHelp => RequestFamily::SignatureHelp,
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
             PendingKind::Formatting => RequestFamily::Formatting,
@@ -168,6 +197,7 @@ pub struct LspManager {
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub hover: Option<String>,
     pub completions: Option<CompletionState>,
+    pub signature_help: Option<SignatureHelpState>,
     stale_dropped: usize,
     launch: Option<LspLaunchConfig>,
     restart_attempt: u32,
@@ -200,6 +230,7 @@ impl LspManager {
             diagnostics: HashMap::new(),
             hover: None,
             completions: None,
+            signature_help: None,
             stale_dropped: 0,
             launch: None,
             restart_attempt: 0,
@@ -376,6 +407,7 @@ impl LspManager {
         self.cancel_pending_for(path);
         self.hover = None;
         self.completions = None;
+        self.signature_help = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         let version = *version;
@@ -400,6 +432,7 @@ impl LspManager {
         self.cancel_pending_for(path);
         self.hover = None;
         self.completions = None;
+        self.signature_help = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
     }
@@ -506,6 +539,33 @@ impl LspManager {
             }),
             path,
             PendingKind::Completion { prefix_chars },
+        )
+    }
+
+    pub fn request_signature_help(
+        &mut self,
+        path: &Path,
+        line: u32,
+        utf16_character: u32,
+        trigger_character: Option<&str>,
+    ) -> bool {
+        let context = match trigger_character {
+            Some(character) => json!({
+                "triggerKind": 2,
+                "triggerCharacter": character,
+                "isRetrigger": false,
+            }),
+            None => json!({ "triggerKind": 1, "isRetrigger": false }),
+        };
+        self.send_request(
+            "textDocument/signatureHelp",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+                "context": context,
+            }),
+            path,
+            PendingKind::SignatureHelp,
         )
     }
 
@@ -716,6 +776,19 @@ impl LspManager {
                 }
                 None
             }
+            PendingKind::SignatureHelp => {
+                match result.ok().and_then(|value| parse_signature_help(&value)) {
+                    Some(state) => {
+                        self.status = format!("{} 个参数提示", state.signatures.len());
+                        self.signature_help = Some(state);
+                    }
+                    None => {
+                        self.signature_help = None;
+                        self.status = "该位置没有参数提示".into();
+                    }
+                }
+                None
+            }
             PendingKind::Definition => {
                 let location = result.ok().and_then(|value| parse_definition(&value));
                 match location {
@@ -904,6 +977,90 @@ fn collect_hover_pieces(value: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn documentation_text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => (!text.trim().is_empty()).then(|| text.clone()),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn char_offsets_for_label(signature: &str, parameter: &str) -> Option<(usize, usize)> {
+    let byte_start = signature.find(parameter)?;
+    let start = signature[..byte_start].chars().count();
+    let end = start + parameter.chars().count();
+    Some((start, end))
+}
+
+fn parse_signature_help(value: &Value) -> Option<SignatureHelpState> {
+    let raw_signatures = value.get("signatures")?.as_array()?;
+    let mut signatures = Vec::new();
+    for raw in raw_signatures {
+        let label = raw.get("label")?.as_str()?.to_string();
+        let documentation = documentation_text(raw.get("documentation"));
+        let label_chars = label.chars().count();
+        let mut parameters = Vec::new();
+        if let Some(raw_parameters) = raw.get("parameters").and_then(Value::as_array) {
+            for parameter in raw_parameters {
+                let (parameter_label, mut highlight) = match parameter.get("label")? {
+                    Value::String(raw_label) => {
+                        let highlight = char_offsets_for_label(&label, raw_label);
+                        (raw_label.clone(), highlight)
+                    }
+                    Value::Array(bounds) if bounds.len() == 2 => {
+                        let start = bounds[0].as_u64()? as usize;
+                        let end = bounds[1].as_u64()? as usize;
+                        let end = end.min(label_chars);
+                        let start = start.min(end);
+                        let text: String = label.chars().skip(start).take(end - start).collect();
+                        (text, Some((start, end)))
+                    }
+                    _ => continue,
+                };
+                if highlight.is_none() {
+                    highlight = char_offsets_for_label(&label, &parameter_label);
+                }
+                parameters.push(SignatureParameter {
+                    label: parameter_label,
+                    documentation: documentation_text(parameter.get("documentation")),
+                    highlight,
+                });
+            }
+        }
+        signatures.push(SignatureItem {
+            label,
+            documentation,
+            parameters,
+        });
+    }
+    if signatures.is_empty() {
+        return None;
+    }
+    let active_signature = value
+        .get("activeSignature")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let active_signature = active_signature.min(signatures.len() - 1);
+    let active_parameter = value
+        .get("activeParameter")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let active_parameter = if signatures[active_signature].parameters.is_empty() {
+        0
+    } else {
+        active_parameter.min(signatures[active_signature].parameters.len() - 1)
+    };
+    Some(SignatureHelpState {
+        signatures,
+        active_signature,
+        active_parameter,
+    })
 }
 
 fn parse_completions(value: &Value) -> Vec<CompletionItem> {
@@ -1135,6 +1292,61 @@ mod tests {
         assert_eq!(parse_hover(&hover).as_deref(), Some("fn main()"));
         let marked = json!({"contents": [{"language": "rust", "value": "let x: i32"}, "docs"]});
         assert_eq!(parse_hover(&marked).as_deref(), Some("let x: i32\ndocs"));
+    }
+
+    #[test]
+    fn parses_signature_help_ranges_documentation_and_active_indices() {
+        let value = json!({
+            "signatures": [
+                {
+                    "label": "fn demo(x: i32, name: &str) -> i32",
+                    "documentation": {"kind": "markdown", "value": "first docs"},
+                    "parameters": [
+                        {"label": [8, 14], "documentation": {"kind": "markdown", "value": "x docs"}},
+                        {"label": "name: &str", "documentation": "name docs"}
+                    ]
+                },
+                {
+                    "label": "fn demo(value: Vec<u8>)",
+                    "documentation": "second docs",
+                    "activeParameter": 0,
+                    "parameters": [{"label": [8, 22]}]
+                }
+            ],
+            "activeSignature": 1,
+            "activeParameter": 9
+        });
+        let state = parse_signature_help(&value).expect("signature help");
+        assert_eq!(state.active_signature, 1);
+        assert_eq!(state.active_parameter, 0);
+        assert_eq!(state.signatures.len(), 2);
+        assert_eq!(
+            state.signatures[0].documentation.as_deref(),
+            Some("first docs")
+        );
+        assert_eq!(state.signatures[0].parameters[0].label, "x: i32");
+        assert_eq!(state.signatures[0].parameters[0].highlight, Some((8, 14)));
+        assert_eq!(
+            state.signatures[0].parameters[0].documentation.as_deref(),
+            Some("x docs")
+        );
+        assert_eq!(state.signatures[0].parameters[1].highlight, Some((16, 26)));
+        assert_eq!(state.signatures[1].label, "fn demo(value: Vec<u8>)");
+        assert_eq!(state.signatures[1].parameters[0].label, "value: Vec<u8>");
+        assert_eq!(
+            state.signatures[1].documentation.as_deref(),
+            Some("second docs")
+        );
+
+        let clamped = parse_signature_help(&json!({
+            "signatures": [{"label": "f(a)", "parameters": [{"label": "a"}]}],
+            "activeSignature": 99,
+            "activeParameter": 99
+        }))
+        .unwrap();
+        assert_eq!(clamped.active_signature, 0);
+        assert_eq!(clamped.active_parameter, 0);
+        assert!(parse_signature_help(&json!({"signatures": []})).is_none());
     }
 
     #[test]
