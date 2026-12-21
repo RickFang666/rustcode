@@ -126,6 +126,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.showAllSymbols", "转到工作区中的符号"),
     ("workbench.action.gotoLine", "转到行/列…"),
     ("editor.action.formatDocument", "格式化文档"),
+    ("editor.action.formatSelection", "格式化选区"),
+    ("editor.action.format", "格式化选区或文档"),
     ("editor.action.goToReferences", "查找所有引用"),
     ("editor.action.rename", "重命名符号"),
     ("editor.action.quickFix", "快速修复 / 代码动作"),
@@ -4192,6 +4194,40 @@ impl EditorApp {
         }
     }
 
+    fn request_range_formatting(&mut self) {
+        let path = self.document.path.clone();
+        let range = format_selection_range(
+            &self.document.buffer,
+            self.selection_offsets(),
+            self.document.cursor,
+        );
+        let tab_size = self.settings.editor.tab_size.unwrap_or(4);
+        let insert_spaces = self.settings.editor.insert_spaces.unwrap_or(true);
+        if self.lsp.request_range_formatting(
+            &path,
+            range.start_line,
+            range.start_character,
+            range.end_line,
+            range.end_character,
+            tab_size,
+            insert_spaces,
+        ) {
+            self.status = "正在格式化选区…".into();
+        } else if self.lsp.ready {
+            self.status = "当前语言服务器不支持选区格式化".into();
+        } else {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn request_format_or_selection(&mut self) {
+        if self.has_selection() && self.lsp.supports_range_formatting() {
+            self.request_range_formatting();
+        } else {
+            self.request_formatting();
+        }
+    }
+
     fn request_code_actions(&mut self) {
         let cursor = self.document.buffer.point_to_char(self.document.cursor);
         let (start, end) = self.selection_offsets().unwrap_or((cursor, cursor));
@@ -5347,6 +5383,8 @@ impl EditorApp {
             "rustcode.lsp.definition" => self.request_definition(),
             "rustcode.lsp.completion" => self.request_completion(),
             "editor.action.formatDocument" => self.request_formatting(),
+            "editor.action.formatSelection" => self.request_range_formatting(),
+            "editor.action.format" => self.request_format_or_selection(),
             "editor.action.goToReferences" => self.request_references(),
             "editor.action.triggerParameterHints" => self.request_signature_help_now(),
             "editor.action.rename" => self.begin_rename(),
@@ -6775,6 +6813,30 @@ fn semantic_token_viewport_range(
     let start = visible_start.saturating_sub(padding);
     let end = visible_end.saturating_add(padding).min(total_lines);
     (end > start).then_some((start, end))
+}
+
+fn format_selection_range(
+    buffer: &TextBuffer,
+    selection: Option<(usize, usize)>,
+    cursor: Point,
+) -> LspPositionRange {
+    let (start_offset, end_offset) = selection.unwrap_or_else(|| {
+        let line = (cursor.line as usize).min(buffer.len_lines().saturating_sub(1));
+        let start = buffer.point_to_char(Point::new(line as u32, 0));
+        let line_len = buffer.line_text(line).chars().count();
+        (start, start.saturating_add(line_len))
+    });
+    let max = buffer.len_chars();
+    let start = buffer.char_to_point(start_offset.min(max));
+    let end = buffer.char_to_point(end_offset.min(max).max(start_offset.min(max)));
+    let start_text = buffer.line_text(start.line as usize);
+    let end_text = buffer.line_text(end.line as usize);
+    LspPositionRange {
+        start_line: start.line,
+        start_character: utf16_column(&start_text, start.column as usize),
+        end_line: end.line,
+        end_character: utf16_column(&end_text, end.column as usize),
+    }
 }
 
 fn lsp_range_to_char_offsets(buffer: &TextBuffer, range: LspPositionRange) -> (usize, usize) {
@@ -9795,6 +9857,44 @@ fn main() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), fallback);
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn format_selection_range_handles_selection_current_line_and_unicode() {
+        let buffer = TextBuffer::from_str("😀 fn alpha() {}\n    beta gamma\n");
+        let start = buffer.point_to_char(Point::new(1, 4));
+        let end = buffer.point_to_char(Point::new(1, 14));
+        let selected = format_selection_range(&buffer, Some((start, end)), Point::new(1, 7));
+        assert_eq!(
+            selected,
+            LspPositionRange {
+                start_line: 1,
+                start_character: 4,
+                end_line: 1,
+                end_character: 14,
+            }
+        );
+
+        let start = buffer.point_to_char(Point::new(0, 1));
+        let end = buffer.point_to_char(Point::new(1, 4));
+        let spanning = format_selection_range(&buffer, Some((start, end)), Point::new(0, 1));
+        assert_eq!(spanning.start_line, 0);
+        assert_eq!(spanning.start_character, 2);
+        assert_eq!(spanning.end_line, 1);
+        assert_eq!(spanning.end_character, 4);
+
+        let line0 = buffer.line_text(0);
+        let expected_end = utf16_column(&line0, line0.chars().count());
+        let current_line = format_selection_range(&buffer, None, Point::new(0, 5));
+        assert_eq!(
+            current_line,
+            LspPositionRange {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: expected_end,
+            }
+        );
     }
 
     #[test]

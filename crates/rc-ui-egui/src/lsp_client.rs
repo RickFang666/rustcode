@@ -254,6 +254,7 @@ enum RequestFamily {
     Definition,
     References,
     Formatting,
+    RangeFormatting,
     Rename,
     CodeAction,
     ExecuteCommand,
@@ -274,6 +275,7 @@ enum PendingKind {
     References,
     Formatting,
     FormattingForSave,
+    RangeFormatting,
     Rename,
     CodeActions,
     ExecuteCommand { title: String },
@@ -295,6 +297,7 @@ impl PendingKind {
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
             PendingKind::Formatting | PendingKind::FormattingForSave => RequestFamily::Formatting,
+            PendingKind::RangeFormatting => RequestFamily::RangeFormatting,
             PendingKind::Rename => RequestFamily::Rename,
             PendingKind::CodeActions => RequestFamily::CodeAction,
             PendingKind::ExecuteCommand { .. } => RequestFamily::ExecuteCommand,
@@ -333,6 +336,7 @@ pub struct LspManager {
     pub signature_help: Option<SignatureHelpState>,
     completion_resolve_provider: bool,
     document_formatting_provider: bool,
+    document_range_formatting_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
     document_symbol_provider: bool,
@@ -388,6 +392,7 @@ impl LspManager {
             signature_help: None,
             completion_resolve_provider: false,
             document_formatting_provider: false,
+            document_range_formatting_provider: false,
             completion_path: None,
             completion_generation: 0,
             document_symbol_provider: false,
@@ -543,6 +548,10 @@ impl LspManager {
         self.document_formatting_provider
     }
 
+    pub fn supports_range_formatting(&self) -> bool {
+        self.document_range_formatting_provider
+    }
+
     #[cfg(test)]
     pub(crate) fn set_document_symbols_for_test(
         &mut self,
@@ -635,6 +644,7 @@ impl LspManager {
         self.clear_semantic_tokens();
         self.completion_resolve_provider = false;
         self.document_formatting_provider = false;
+        self.document_range_formatting_provider = false;
         self.probe_until = None;
         self.restart_attempt = self.restart_attempt.saturating_add(1);
         let delay = restart_backoff(self.restart_attempt);
@@ -681,6 +691,7 @@ impl LspManager {
                 self.clear_semantic_tokens();
                 self.completion_resolve_provider = false;
                 self.document_formatting_provider = false;
+                self.document_range_formatting_provider = false;
                 self.probe_until = None;
             }
             Err(error) => {
@@ -1176,6 +1187,33 @@ impl LspManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_range_formatting(
+        &mut self,
+        path: &Path,
+        start_line: u32,
+        start_character: u32,
+        end_line: u32,
+        end_character: u32,
+        tab_size: u32,
+        insert_spaces: bool,
+    ) -> bool {
+        if !self.document_range_formatting_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
+        let mut params = formatting_params(path, tab_size, insert_spaces);
+        params["range"] = json!({
+            "start": { "line": start_line, "character": start_character },
+            "end": { "line": end_line, "character": end_character },
+        });
+        self.send_request(
+            "textDocument/rangeFormatting",
+            params,
+            path,
+            PendingKind::RangeFormatting,
+        )
+    }
+
     /// Request formatting as part of `editor.formatOnSave`. The response is
     /// returned as `FormattingForSave` so the editor writes the file afterwards
     /// even when formatting fails or returns no edits.
@@ -1198,6 +1236,7 @@ impl LspManager {
 
     pub fn cancel_formatting(&mut self) {
         self.cancel_family(RequestFamily::Formatting);
+        self.cancel_family(RequestFamily::RangeFormatting);
     }
 
     pub fn request_rename(
@@ -1312,6 +1351,9 @@ impl LspManager {
                 self.document_formatting_provider = capabilities
                     .get("documentFormattingProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.document_range_formatting_provider = capabilities
+                    .get("documentRangeFormattingProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.semantic_tokens_legend = parse_semantic_tokens_legend(&capabilities);
                 self.semantic_tokens_delta_provider =
                     parse_semantic_tokens_delta_provider(&capabilities);
@@ -1346,6 +1388,7 @@ impl LspManager {
             ServiceEvent::Initialized(Err(error)) => {
                 self.completion_resolve_provider = false;
                 self.document_formatting_provider = false;
+                self.document_range_formatting_provider = false;
                 self.clear_symbol_caches();
                 self.clear_semantic_tokens();
                 self.status = format!("LSP 初始化失败: {error}");
@@ -1646,6 +1689,27 @@ impl LspManager {
                         Some(LspAction::ApplyWorkspaceEdit {
                             changes,
                             label: "格式化文档".into(),
+                        })
+                    }
+                }
+            },
+            PendingKind::RangeFormatting => match result {
+                Err(error) => {
+                    self.status = format!("选区格式化失败: {error}");
+                    None
+                }
+                Ok(value) => {
+                    let edits = parse_text_edit_array(&value);
+                    if edits.is_empty() {
+                        self.status = "选区无需格式化".into();
+                        None
+                    } else {
+                        let mut changes = BTreeMap::new();
+                        changes.insert(path, edits);
+                        self.status = "选区格式化完成".into();
+                        Some(LspAction::ApplyWorkspaceEdit {
+                            changes,
+                            label: "格式化选区".into(),
                         })
                     }
                 }
@@ -3294,6 +3358,71 @@ mod tests {
         assert_eq!(action_path, path);
         assert!(changes.is_empty());
         assert_eq!(error.as_deref(), Some("formatter unavailable"));
+    }
+
+    #[test]
+    fn manager_handles_range_formatting_capability_and_responses() {
+        let path = PathBuf::from("range-formatting.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "documentRangeFormattingProvider": { "documentSelector": null }
+        }))));
+        assert!(manager.supports_range_formatting());
+        manager.versions.insert(path.clone(), 2);
+        manager.pending.insert(
+            320,
+            PendingRequest {
+                kind: PendingKind::RangeFormatting,
+                path: path.clone(),
+                version: 2,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 320,
+            result: Ok(json!([{
+                "range": {
+                    "start": {"line": 1, "character": 4},
+                    "end": {"line": 1, "character": 16}
+                },
+                "newText": "formatted range"
+            }])),
+        });
+        let Some(LspAction::ApplyWorkspaceEdit { changes, label }) = action else {
+            panic!("expected range formatting edit action");
+        };
+        assert_eq!(label, "格式化选区");
+        assert_eq!(changes[&path][0].new_text, "formatted range");
+
+        manager.pending.insert(
+            321,
+            PendingRequest {
+                kind: PendingKind::RangeFormatting,
+                path: path.clone(),
+                version: 2,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 321,
+            result: Ok(json!([])),
+        });
+        assert!(action.is_none());
+        assert_eq!(manager.status, "选区无需格式化");
+
+        manager.pending.insert(
+            322,
+            PendingRequest {
+                kind: PendingKind::RangeFormatting,
+                path,
+                version: 2,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 322,
+            result: Err("range formatter failed".into()),
+        });
+        assert!(action.is_none());
+        assert!(manager.status.contains("选区格式化失败"));
     }
 
     #[test]
