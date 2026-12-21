@@ -5499,6 +5499,52 @@ fn latency_report(
     })
 }
 
+fn run_typing_benchmark(
+    path: PathBuf,
+    cursor_line: u32,
+    iterations: usize,
+) -> Result<(Vec<Duration>, usize), String> {
+    let mut app = EditorApp::new(path.clone());
+    app.document.cursor = Point::new(cursor_line, 0);
+    app.document.anchor = app.document.cursor;
+    app.document.view.set_cursor(app.document.cursor);
+    app.ensure_cursor_visible = true;
+    let ctx = egui::Context::default();
+    shell::configure_style(&ctx);
+    ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+    for _ in 0..4 {
+        let mut output = ctx.run_ui(perf_input(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+    }
+    for _ in 0..4 {
+        let mut output = ctx.run_ui(perf_input(vec![perf_key_event(egui::Key::X)]), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+    }
+    let before_chars = app.document.buffer.len_chars();
+    let mut samples = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let started = Instant::now();
+        let mut output = ctx.run_ui(perf_input(vec![perf_key_event(egui::Key::X)]), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        let elapsed = started.elapsed();
+        output.textures_delta.clear();
+        samples.push(elapsed);
+    }
+    let inserted_chars = app.document.buffer.len_chars().saturating_sub(before_chars);
+    if inserted_chars != iterations {
+        return Err(format!(
+            "typing benchmark `{}` applied {inserted_chars}/{iterations} synthetic key events",
+            path.display()
+        ));
+    }
+    Ok((samples, inserted_chars))
+}
+
 /// Headless CPU-side interactive latency benchmark.
 ///
 /// Measures synthetic key input and wheel-scroll input through the real egui
@@ -5509,62 +5555,29 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
     let iterations = iterations.clamp(1, 2_000);
     let workspace = PerfWorkspace::create()?;
     let typing_path = workspace.root.join("typing.txt");
+    let rust_typing_path = workspace.root.join("typing.rs");
     let scroll_path = workspace.root.join("scroll.txt");
     let typing_source = (0..2_000)
         .map(|i| format!("line {i:05}: the quick brown fox jumps over the lazy dog 0123456789\n"))
+        .collect::<String>();
+    let rust_typing_source = (0..2_000)
+        .map(|i| {
+            format!(
+                "pub fn generated_{i:05}(value: usize) -> usize {{ value.wrapping_add({i}) }}\n"
+            )
+        })
         .collect::<String>();
     let scroll_source = (0..10_000)
         .map(|i| format!("line {i:05}: scroll virtualization row with stable text payload\n"))
         .collect::<String>();
     std::fs::write(&typing_path, typing_source).map_err(|error| error.to_string())?;
+    std::fs::write(&rust_typing_path, rust_typing_source).map_err(|error| error.to_string())?;
     std::fs::write(&scroll_path, scroll_source).map_err(|error| error.to_string())?;
 
     // Typing: RawInput Key(X) -> editor input handling -> rope/syntax/outline -> full workbench frame.
-    let mut typing_app = EditorApp::new(typing_path);
-    typing_app.document.cursor = Point::new(1_000, 0);
-    typing_app.document.anchor = typing_app.document.cursor;
-    typing_app
-        .document
-        .view
-        .set_cursor(typing_app.document.cursor);
-    typing_app.ensure_cursor_visible = true;
-    let typing_ctx = egui::Context::default();
-    shell::configure_style(&typing_ctx);
-    typing_ctx.memory_mut(|memory| memory.request_focus(editor_id()));
-    for _ in 0..4 {
-        let mut output = typing_ctx.run_ui(perf_input(Vec::new()), |ui| {
-            shell::render_workbench(&mut typing_app, ui);
-        });
-        output.textures_delta.clear();
-    }
-    for _ in 0..4 {
-        let mut output = typing_ctx.run_ui(perf_input(vec![perf_key_event(egui::Key::X)]), |ui| {
-            shell::render_workbench(&mut typing_app, ui);
-        });
-        output.textures_delta.clear();
-    }
-    let before_chars = typing_app.document.buffer.len_chars();
-    let mut typing_samples = Vec::with_capacity(iterations);
-    for _ in 0..iterations {
-        let started = Instant::now();
-        let mut output = typing_ctx.run_ui(perf_input(vec![perf_key_event(egui::Key::X)]), |ui| {
-            shell::render_workbench(&mut typing_app, ui);
-        });
-        let elapsed = started.elapsed();
-        output.textures_delta.clear();
-        typing_samples.push(elapsed);
-    }
-    let inserted_chars = typing_app
-        .document
-        .buffer
-        .len_chars()
-        .saturating_sub(before_chars);
-    if inserted_chars != iterations {
-        return Err(format!(
-            "typing benchmark applied {inserted_chars}/{iterations} synthetic key events"
-        ));
-    }
-    drop(typing_app);
+    let (typing_samples, inserted_chars) = run_typing_benchmark(typing_path, 1_000, iterations)?;
+    let (rust_typing_samples, rust_inserted_chars) =
+        run_typing_benchmark(rust_typing_path, 1_000, iterations)?;
 
     // Scrolling: pointer over editor + alternating mouse-wheel scroll frames on a 10k-line document.
     let mut scroll_app = EditorApp::new(scroll_path);
@@ -5625,16 +5638,20 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
         "scenarios": {
             "typingLines": 2_000,
             "typingInsertedChars": inserted_chars,
+            "rustTypingLines": 2_000,
+            "rustTypingFunctions": 2_000,
+            "rustTypingInsertedChars": rust_inserted_chars,
             "scrollLines": 10_000,
             "scrollMaxOffsetPx": max_scroll_offset,
             "scrollFinalOffsetPx": final_scroll_offset,
         },
         "measurement": {
-            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax/outline refresh -> full headless egui workbench frame; excludes OS event wakeup and GPU present",
+            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax/outline refresh -> full headless egui workbench frame for plain .txt and 2k-function .rs; excludes OS event wakeup and GPU present",
             "scroll": "RawInput PointerMoved + MouseWheel -> full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
         },
         "results": [
             latency_report("ui/type-key-to-frame-2k-lines", iterations, &typing_samples),
+            latency_report("ui/type-key-to-frame-rust-2k-functions", iterations, &rust_typing_samples),
             latency_report("ui/wheel-scroll-frame-10k-lines", iterations, &scroll_samples),
         ],
     }))
@@ -7007,9 +7024,10 @@ mod tests {
         let report = run_interactive_benchmarks(4).expect("interactive benchmark");
         assert_eq!(report["schemaVersion"], 1);
         assert_eq!(report["scenarios"]["typingInsertedChars"], 4);
+        assert_eq!(report["scenarios"]["rustTypingInsertedChars"], 4);
         assert!(report["scenarios"]["scrollMaxOffsetPx"].as_f64().unwrap() > 0.5);
         let results = report["results"].as_array().unwrap();
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         for result in results {
             assert_eq!(result["iterations"], 4);
             let p50 = result["p50Ms"].as_f64().unwrap();

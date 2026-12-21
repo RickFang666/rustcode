@@ -76,15 +76,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.p
 
 | Scenario | Workload | Median run mean | P50 | P95 | P99 | Throughput |
 |---|---|---:|---:|---:|---:|---:|
-| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` events | 2.173 ms | 2.164 ms | 2.367 ms | 2.429 ms | 460 ops/s |
-| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 1.121 ms | 1.113 ms | 1.220 ms | 1.294 ms | 892 ops/s |
+| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` events | 2.182 ms | 2.171 ms | 2.444 ms | 2.552 ms | 458 ops/s |
+| `ui/type-key-to-frame-rust-2k-functions` | 2,000 Rust functions; 120 synthetic `Key(X)` events (synchronous Outline baseline) | 4.643 ms | 4.611 ms | 5.212 ms | 5.402 ms | 215 ops/s |
+| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 1.127 ms | 1.112 ms | 1.266 ms | 1.376 ms | 887 ops/s |
 
 - Environment: Intel Core i5-14600K, Windows 11 NT 10.0.26200 x64, `rustc 1.100.1`, release profile, 1280×800 viewport; 4 warmup frames + 120 measured samples per scenario per run, 3 runs = 360 measured samples/scenario.
-- Integrity checks: the typing scenario verified that all 120 synthetic key events changed the buffer; the scroll scenario verified real vertical offset movement with a 745.77 px maximum offset.
+- Integrity checks: both typing scenarios verified that all 120 synthetic key events changed the buffer; the scroll scenario verified real vertical offset movement with a 745.77 px maximum offset.
 - Boundary: synthetic `RawInput` key/pointer/wheel events enter the real `handle_input`, trigger buffer plus lightweight syntax/Outline refresh, and render a complete headless egui workbench frame; scrolling drives the real row-virtualized `ScrollArea`. This is **CPU-side only** and excludes OS event-loop wakeup, GPU submission/presentation and display refresh, so it is not desktop end-to-end input latency or a cross-editor ranking.
-- Interpretation: these CPU-side scenarios are well below the 8 ms interaction target, but they do not generalize to real-window input-to-present latency, tree-sitter on a large Rust file, LSP/Git load or long sessions; same-method desktop comparison against RSCode/VS Code remains pending.
+- Interpretation: plain-text typing and wheel scrolling are below the 8 ms CPU-side target, while a 2,000-function Rust file reaches 5.402 ms P99 under the synchronous Outline rebuild baseline and exposes an edit-path hotspot. Neither result generalizes to real-window input-to-present latency, tree-sitter on a large file, LSP/Git load or long sessions; same-method desktop comparison against RSCode/VS Code remains pending.
 
-Raw data: `benchmarks/results/rustcode-interactive-20261222-025927.json` / `.csv` (three raw runs, summary, host and scenario metadata).
+Raw data: `benchmarks/results/rustcode-interactive-20261222-030659.json` / `.csv` (three raw runs, summary, host and scenario metadata).
 
 ## 5. Metrics still required for a full performance claim
 
