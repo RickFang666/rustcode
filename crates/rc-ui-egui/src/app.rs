@@ -21,6 +21,7 @@ use rc_tasks::{
     TaskContext, TaskDiagnostic, TaskEvent, TaskProblemCleanup, TaskRun,
 };
 
+use crate::minimap::{scroll_target_for_fraction, MinimapConfig, MinimapState};
 use crate::snippet::{expand_snippet, indent_multiline_snippet, SnippetContext, SnippetStop};
 
 /// Git diff 查看器状态。
@@ -324,6 +325,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.replace", "替换"),
     ("edit.toggleComment", "切换行注释"),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
+    ("editor.action.toggleMinimap", "切换缩略图 (Minimap)"),
     ("rustcode.reloadConfig", "重新加载设置与快捷键"),
     ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
     ("rustcode.lsp.definition", "LSP: 转到定义"),
@@ -536,6 +538,7 @@ pub struct EditorApp {
     pub(super) git: GitState,
     pub(super) git_blame: GitBlameState,
     pub(super) quick_diff: QuickDiffState,
+    pub(super) minimap: MinimapState,
     pub(super) debug: DebugManager,
     pending_debug_start: Option<PendingDebugStart>,
     pending_git_action: Option<PendingGitOperation>,
@@ -638,6 +641,8 @@ pub struct EditorApp {
     pub(super) overlay_was_open: bool,
     /// 编辑器 ScrollArea 最近一帧的纵向滚动偏移（像素），用于测试与性能观测。
     pub(super) editor_scroll_offset: f32,
+    /// 下一帧应用到编辑器 ScrollArea 的纵向偏移（缩略图点击/拖动）。
+    pub(super) pending_editor_scroll: Option<f32>,
     /// 最近一帧 `show_rows` 的可见行半开范围，用于大文件语义 token 视口请求。
     pub(super) visible_lines: std::ops::Range<u32>,
     /// 工作区与用户目录中的 WASM 扩展宿主。
@@ -742,6 +747,7 @@ impl EditorApp {
             git,
             git_blame,
             quick_diff,
+            minimap: MinimapState::new(),
             debug,
             pending_debug_start: None,
             pending_git_action: None,
@@ -820,6 +826,7 @@ impl EditorApp {
             ensure_cursor_visible: false,
             overlay_was_open: false,
             editor_scroll_offset: 0.0,
+            pending_editor_scroll: None,
             visible_lines: 0..0,
             extensions,
             extension_load_failures,
@@ -1003,6 +1010,7 @@ impl EditorApp {
         self.document
             .view
             .set_document(self.document.buffer.snapshot(), document);
+        self.minimap.sync_after_edit(&self.document, transaction);
         if self.find.visible {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
             self.find.refresh(&self.document.buffer, cursor);
@@ -1435,6 +1443,7 @@ impl EditorApp {
         let theme = Theme::from_tmtheme(&xml).map_err(|error| error.to_string())?;
         let name = theme.name.clone();
         self.document.view.set_theme(theme);
+        self.minimap.invalidate();
         self.status = format!("已加载主题 {name}");
         Ok(())
     }
@@ -2997,6 +3006,31 @@ impl EditorApp {
         } else {
             format!("Git 更改 {} / {}（第 {start}–{end} 行）", index + 1, total)
         };
+    }
+
+    /// Center the active document at a normalized minimap position.
+    /// Clicks also move the caret; slider drags only scroll.
+    pub(super) fn scroll_to_minimap_fraction(
+        &mut self,
+        fraction: f32,
+        viewport_height: f32,
+        move_cursor: bool,
+    ) {
+        let line_count = self.document.view.line_count().max(1);
+        let (target_line, offset) =
+            scroll_target_for_fraction(fraction, line_count, self.line_height(), viewport_height);
+        self.pending_editor_scroll = Some(offset);
+        if move_cursor {
+            self.cancel_snippet_session();
+            let point = Point::new(target_line as u32, 0);
+            self.document.cursor = point;
+            self.document.anchor = point;
+            self.document.extra_selections.clear();
+            self.document.view.set_cursor(point);
+            self.ensure_cursor_visible = false;
+            self.terminal_keyboard_active = false;
+            self.status = format!("光标 {}:1", target_line + 1);
+        }
     }
 
     fn open_git_inline_peek(
@@ -5004,6 +5038,8 @@ impl EditorApp {
         self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
         self.git_inline_peek = None;
+        self.pending_editor_scroll = None;
+        self.minimap.invalidate();
         self.git_blame
             .set_document(&self.workspace_root, &self.document.path);
         self.quick_diff
@@ -5508,6 +5544,7 @@ impl EditorApp {
                 self.settings = Settings::load_for_workspace(&self.workspace_root);
                 self.git_blame.configure(&self.settings);
                 self.quick_diff.configure(&self.settings);
+                self.minimap.invalidate();
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.debug.reload(Some(&self.document.path.clone()));
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
@@ -5611,6 +5648,22 @@ impl EditorApp {
                 self.refresh_view_with_transaction(&tx);
             }
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
+            "editor.action.toggleMinimap" => {
+                let enabled = !MinimapConfig::from_settings(&self.settings).enabled;
+                self.settings.editor.minimap_enabled = Some(enabled);
+                if let Some(extra) = self.settings.extra.as_object_mut() {
+                    extra.insert(
+                        "editor.minimap.enabled".into(),
+                        serde_json::Value::Bool(enabled),
+                    );
+                }
+                self.minimap.last_rect = None;
+                self.status = if enabled {
+                    "已显示缩略图".into()
+                } else {
+                    "已隐藏缩略图".into()
+                };
+            }
             "workbench.action.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             other if self.extensions.registry().contains(other) => {
                 self.execute_extension_command(other, serde_json::Value::Null)
@@ -13189,6 +13242,91 @@ fn main() {
             );
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn minimap_renders_cached_samples_and_click_navigation_scrolls_editor() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-minimap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.rs");
+        let source = (0..360)
+            .map(|index| format!("fn generated_{index}() -> usize {{ {index} + 1 }}\n"))
+            .collect::<String>();
+        std::fs::write(&file, source).unwrap();
+
+        let mut app = EditorApp::new(file);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            output.textures_delta.clear();
+        }
+        let minimap_rect = app.minimap.last_rect.expect("minimap rectangle");
+        assert!((minimap_rect.width() - crate::minimap::MINIMAP_WIDTH).abs() < 0.5);
+        assert!(app.minimap.cache_len() > 100);
+        assert!(app.minimap.last_rendered_samples > 100);
+        let line_count = app.document.view.line_count();
+        assert_eq!(app.minimap.cached_line_count(), line_count);
+
+        let click_pos = egui::pos2(
+            minimap_rect.center().x,
+            minimap_rect.top() + minimap_rect.height() * 0.5,
+        );
+        let pointer_button = |pressed| egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut press_input = frame();
+        press_input.events = vec![egui::Event::PointerMoved(click_pos), pointer_button(true)];
+        let mut output = ctx.run_ui(press_input, |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        let mut release_input = frame();
+        release_input.events = vec![pointer_button(false)];
+        let mut output = ctx.run_ui(release_input, |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        let expected_line = (line_count.saturating_sub(1) as f32 * 0.5).round() as u32;
+        assert_eq!(app.document.cursor.line, expected_line);
+        assert!(app.pending_editor_scroll.is_some());
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(
+            app.editor_scroll_offset > 1_000.0,
+            "minimap click should apply a centered scroll offset, got {}",
+            app.editor_scroll_offset
+        );
+        assert!(app.pending_editor_scroll.is_none());
+
+        app.execute_command("editor.action.toggleMinimap", &ctx);
+        assert!(!super::MinimapConfig::from_settings(&app.settings).enabled);
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let ruler_rect = app.minimap.last_rect.expect("overview ruler rectangle");
+        assert!((ruler_rect.width() - crate::minimap::OVERVIEW_RULER_WIDTH).abs() < 0.5);
+        assert_eq!(app.minimap.last_rendered_samples, 0);
+        assert!(app.status.contains("隐藏缩略图"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

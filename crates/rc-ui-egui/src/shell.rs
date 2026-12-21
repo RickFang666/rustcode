@@ -5,6 +5,9 @@
 
 use super::*;
 use crate::codicons;
+use crate::minimap::{
+    overview_y, MinimapConfig, MinimapShowSlider, MINIMAP_WIDTH, OVERVIEW_RULER_WIDTH,
+};
 use crate::panels::{collect_all_problems_from_sets, problem_counts};
 use egui::text::LayoutJob;
 use egui::{
@@ -4400,24 +4403,45 @@ fn render_breadcrumb(app: &mut EditorApp, ui: &mut egui::Ui) {
 }
 
 fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let minimap_config = MinimapConfig::from_settings(&app.settings);
+    let right_reserve = if minimap_config.enabled {
+        MINIMAP_WIDTH
+    } else {
+        OVERVIEW_RULER_WIDTH
+    };
+    if minimap_config.enabled {
+        app.minimap.ensure_cache(&app.document, &minimap_config);
+    }
+
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(bg_editor()))
         .show(ui, |ui| {
             let editor_rect = ui.max_rect();
-            let scroll_output = egui::ScrollArea::vertical()
+            let content_rect = egui::Rect::from_min_max(
+                editor_rect.min,
+                egui::pos2(
+                    (editor_rect.right() - right_reserve).max(editor_rect.left() + 120.0),
+                    editor_rect.bottom(),
+                ),
+            );
+            let line_height = app.line_height();
+            let line_count = app.document.view.line_count();
+            let mut scroll = egui::ScrollArea::vertical()
                 .id_salt("vscode-editor-scroll")
-                .auto_shrink([false, false])
-                .show_rows(
-                    ui,
-                    app.line_height(),
-                    app.document.view.line_count(),
-                    |ui, range| {
+                .auto_shrink([false, false]);
+            if let Some(offset) = app.pending_editor_scroll.take() {
+                scroll = scroll.vertical_scroll_offset(offset);
+            }
+            let scroll_output = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                    scroll.show_rows(ui, line_height, line_count, |ui, range| {
                         app.visible_lines = range.start as u32..range.end as u32;
                         for index in range {
                             app.render_line(ui, index);
                         }
-                    },
-                );
+                    })
+                })
+                .inner;
             app.editor_scroll_offset = scroll_output.state.offset().y;
             if let Some(cursor) = app.pending_cursor.take() {
                 app.cancel_snippet_session();
@@ -4429,14 +4453,154 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 app.status = format!("光标 {cursor}");
                 ctx.memory_mut(|m| m.request_focus(editor_id()));
             }
+
+            render_editor_minimap(app, ui, editor_rect, &minimap_config);
+
             if ctx.input(|i| i.pointer.any_click()) {
                 if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
-                    if editor_rect.contains(pointer) {
+                    if content_rect.contains(pointer) {
                         ctx.memory_mut(|m| m.request_focus(editor_id()));
                     }
                 }
             }
         });
+}
+
+fn render_editor_minimap(
+    app: &mut EditorApp,
+    ui: &mut egui::Ui,
+    editor_rect: egui::Rect,
+    config: &MinimapConfig,
+) {
+    let width = if config.enabled {
+        MINIMAP_WIDTH
+    } else {
+        OVERVIEW_RULER_WIDTH
+    };
+    if editor_rect.width() <= width + 120.0 || editor_rect.height() < 20.0 {
+        app.minimap.last_rect = None;
+        app.minimap.last_rendered_samples = 0;
+        app.minimap.last_overview_marks = 0;
+        return;
+    }
+    let rect = egui::Rect::from_min_max(
+        egui::pos2(editor_rect.right() - width, editor_rect.top()),
+        editor_rect.max,
+    );
+    app.minimap.last_rect = Some(rect);
+    let response = ui
+        .interact(
+            rect,
+            egui::Id::new("vscode-editor-minimap"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_text("单击或拖动以导航文档");
+    let painter = ui.painter().with_clip_rect(rect);
+    let line_count = app.document.view.line_count().max(1);
+    let text_right = (rect.right() - OVERVIEW_RULER_WIDTH).max(rect.left() + 1.0);
+    let text_left = rect.left() + 3.0;
+
+    if config.enabled {
+        painter.rect_filled(rect, CornerRadius::ZERO, rgb(0x1c1c1c));
+    }
+    if config.enabled {
+        if let Some(mesh) = app.minimap.ensure_mesh(rect, text_left, text_right, config) {
+            painter.add(mesh);
+        }
+    }
+    app.minimap.last_rendered_samples = if config.enabled {
+        app.minimap.cache_len()
+    } else {
+        0
+    };
+
+    let viewport_height = editor_rect.height().max(1.0);
+    let line_height = app.line_height();
+    let content_height = (line_count as f32 * line_height).max(viewport_height);
+    let max_scroll = (content_height - viewport_height).max(0.0);
+    let slider_visible = config.enabled
+        && max_scroll > 0.5
+        && (config.show_slider == MinimapShowSlider::Always
+            || response.hovered()
+            || response.dragged()
+            || response.is_pointer_button_down_on());
+    if slider_visible {
+        let slider_height =
+            (rect.height() * viewport_height / content_height).clamp(20.0, rect.height());
+        let travel = (rect.height() - slider_height).max(0.0);
+        let slider_top =
+            rect.top() + (app.editor_scroll_offset / max_scroll).clamp(0.0, 1.0) * travel;
+        let slider_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, slider_top),
+            vec2((text_right - rect.left() - 2.0).max(4.0), slider_height),
+        );
+        let active = response.dragged() || response.is_pointer_button_down_on();
+        painter.rect_filled(
+            slider_rect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(121, 121, 121, if active { 90 } else { 42 }),
+        );
+        painter.rect_stroke(
+            slider_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(160, 160, 160, 120)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    if config.enabled || config.overview_ruler_border {
+        painter.vline(
+            text_right,
+            rect.y_range(),
+            Stroke::new(1.0, Color32::from_rgb(0x2b, 0x2b, 0x2b)),
+        );
+    }
+
+    let mut marks: Vec<(usize, Color32, f32)> = Vec::new();
+    for hunk in app.quick_diff.hunks() {
+        let line = hunk.new_start.max(1).saturating_sub(1) as usize;
+        let color = if hunk.old_lines == 0 {
+            Color32::from_rgb(0x48, 0x7e, 0x02)
+        } else if hunk.new_lines == 0 {
+            Color32::from_rgb(0xf4, 0x87, 0x71)
+        } else {
+            Color32::from_rgb(0x1b, 0x81, 0xa8)
+        };
+        marks.push((line, color, 3.0));
+    }
+    if let Some(diagnostics) = app.lsp.diagnostics.get(&app.document.path) {
+        for diagnostic in diagnostics {
+            let color = match diagnostic.severity {
+                1 => Color32::from_rgb(0xf1, 0x4c, 0x4c),
+                2 => Color32::from_rgb(0xcc, 0xa7, 0x00),
+                3 => Color32::from_rgb(0x37, 0x94, 0xff),
+                _ => Color32::from_rgb(0xb6, 0xb6, 0xb6),
+            };
+            marks.push((diagnostic.start_line as usize, color, 2.0));
+        }
+    }
+    let mark_x = rect.right() - OVERVIEW_RULER_WIDTH + 3.0;
+    let mark_width = (OVERVIEW_RULER_WIDTH - 5.0).max(2.0);
+    for (line, color, height) in &marks {
+        let y = overview_y(*line, line_count, rect);
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(mark_x, y - height * 0.5),
+                vec2(mark_width, *height),
+            ),
+            CornerRadius::same(1),
+            *color,
+        );
+    }
+    app.minimap.last_overview_marks = marks.len();
+
+    if response.clicked() || response.dragged() || response.is_pointer_button_down_on() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let fraction = ((pointer.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+            app.scroll_to_minimap_fraction(fraction, viewport_height, response.clicked());
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {

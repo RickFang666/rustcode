@@ -14,7 +14,7 @@
 
 | 领域 | 已落地能力 |
 |---|---|
-| 编辑器核心 | Rope 文本缓冲、每文档持久语法引擎与单编辑 tree-sitter 增量重解析（UTF-8 字节坐标、输入镜像增量更新、多编辑安全回退）、事务撤销/重做、多光标 `Ctrl+D`、Unicode 查找/替换、UTF-8 BOM 与 UTF-16 LE/BE 编码保留、原子保存、`editor.formatOnSave`（由 `documentFormattingProvider` 门控，写入前单事务格式化；无变化/失败/服务重启则直接保存原文并提示，编辑或切页会取消等待）；`editor.action.formatSelection` 格式化选区或当前行，`editor.action.format` 在有选区且服务器支持范围格式化时优先选区、否则整文档，范围请求按 `documentRangeFormattingProvider` 门控 |
+| 编辑器核心 | Rope 文本缓冲、每文档持久语法引擎与单编辑 tree-sitter 增量重解析（UTF-8 字节坐标、输入镜像增量更新、多编辑安全回退）、事务撤销/重做、多光标 `Ctrl+D`、Unicode 查找/替换、UTF-8 BOM 与 UTF-16 LE/BE 编码保留、原子保存、`editor.formatOnSave`（由 `documentFormattingProvider` 门控，写入前单事务格式化；无变化/失败/服务重启则直接保存原文并提示，编辑或切页会取消等待）；`editor.action.formatSelection` 格式化选区或当前行，`editor.action.format` 在有选区且服务器支持范围格式化时优先选区、否则整文档，范围请求按 `documentRangeFormattingProvider` 门控；VS Code 风格缩略图默认开启，读取 `editor.minimap.enabled`/`renderCharacters`/`maxColumn`/`size`/`showSlider`/`scale`，以语法着色采样缓存和视口滑块支持单击/拖动导航，`editor.action.toggleMinimap` 可即时切换；右侧概览标尺汇入 Quick Diff 与 LSP 诊断严重度标记 |
 | 多文档与导航 | 多标签状态保留、预览标签（单击/Quick Open 预览、斜体提示、替换干净预览、编辑或双击固定）、标签拖拽重排、未保存标签关闭确认（保存/不保存/取消）、外部修改自动重载/覆盖/保留提示、Quick Open `Ctrl+P`、命令面板 `Ctrl+Shift+P`、Go to Line `Ctrl+G`、文件符号 `Ctrl+Shift+O`、工作区符号 `Ctrl+T`（本地 Rust 后台索引与 LSP `workspace/symbol` 查询合并去重）、Outline |
 | 工作区 | 惰性文件树、嵌套 `.gitignore`、新建/重命名/安全删除、后台全局搜索与原子替换、JSONC 设置与 `keybindings.json` |
 | 界面 | egui/eframe + glow OpenGL 工作台（关闭默认 wgpu/accesskit 堆栈）、VSCode Dark Modern 布局、无边框标题栏、活动栏/侧边栏/标签/面包屑/状态栏/底部面板、官方 Codicons 图标 |
@@ -31,7 +31,7 @@
 - 完整 VSCode 扩展 API、扩展市场、扩展宿主进程隔离与 Rust WASM 扩展 SDK；当前仅有原生 WASM 命令 ABI 首版，不能运行现有 VSCode JavaScript 插件
 - 调试高级能力：多目标/compound、多会话、更多真实适配器 inlineValues 与异常过滤条件验收；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
 - 任务高级能力：扩展 TaskProvider/自定义执行、贡献动态热重载、命名 matcher 选择器与标签展示
-- Git 并排三方合并编辑器、真正编辑器内虚拟行 diff 编辑器/概览标尺/minimap
+- Git 可编辑并排三方合并编辑器、真正编辑器内虚拟行 diff 编辑器
 - 分屏编辑、多根工作区
 - 更多终端 URI 协议与远程链接策略
 - 非 Rust 语言的完整 Tree-sitter 语法覆盖；LSP 服务器自动安装、每服务器根标记/环境变量/初始化选项与配置热重载

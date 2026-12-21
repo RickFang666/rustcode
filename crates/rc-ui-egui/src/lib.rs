@@ -32,6 +32,8 @@ pub mod find;
 #[cfg(feature = "gui")]
 pub mod lsp_client;
 #[cfg(feature = "gui")]
+pub mod minimap;
+#[cfg(feature = "gui")]
 pub mod panels;
 #[cfg(feature = "gui")]
 pub mod quick_diff;
