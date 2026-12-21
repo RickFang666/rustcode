@@ -37,9 +37,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Git Quick Diff: background path-limited `git diff --unified=0`, added/modified/deleted gutter markers with VS Code Dark colors, `scm.diffDecorations*` visibility/width/hover/click-to-open settings, stale-mark hiding during edits, refresh after save/stage/commit and path-limited diff viewer reads. / Git Quick Diff：后台单文件 `git diff --unified=0`、VS Code Dark 色板新增/修改/删除 gutter 标记、`scm.diffDecorations*` 可见性/宽度/hover/点击打开设置、编辑中隐藏过期标记、保存/暂存/提交后刷新，以及单文件 diff 查看器读取。
 
+- Terminal OSC 8 hyperlinks: BEL/ST termination, bounded `id`/URI interning, cell-level hyperlink ids preserved across wide glyphs/scrollback/alternate screen, metadata-first link detection, HTTP(S) and percent-decoded `file://` targets, and oversized-sequence protection. / 终端 OSC 8 超链接：BEL/ST 终止、有界 `id`/URI 复用、单元格链接 ID 随宽字符/回滚/备用屏保留、链接元数据优先、HTTP(S) 与百分号解码 `file://` 目标以及超长序列保护。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests and `rc-ui-egui` has 80 unit/headless-render tests, including real Git conflict, Blame and Quick Diff workflows.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests and `rc-ui-egui` has 83 unit/headless-render tests, including real Git conflict/Blame/Quick Diff and OSC 8 hyperlink workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

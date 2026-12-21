@@ -5,7 +5,9 @@
 //! emitted by shells, Cargo, Git and ConPTY: C0 controls, CSI cursor/erase/
 //! scroll commands, SGR 16/256/truecolor, OSC window titles, alternate screen.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+
+const MAX_HYPERLINKS: usize = 1024;
 
 /// ANSI terminal color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub struct Cell {
     pub ch: char,
     pub style: CellStyle,
     pub width: u8,
+    /// Interned OSC 8 hyperlink id, or zero for a plain cell.
+    pub hyperlink: u16,
 }
 
 impl Default for Cell {
@@ -46,6 +50,7 @@ impl Cell {
             ch: ' ',
             style: CellStyle::default(),
             width: 1,
+            hyperlink: 0,
         }
     }
 
@@ -54,6 +59,7 @@ impl Cell {
             ch: ' ',
             style,
             width: 1,
+            hyperlink: 0,
         }
     }
 
@@ -73,6 +79,11 @@ enum ParserState {
 }
 
 type SavedMainScreen = (Vec<Vec<Cell>>, (usize, usize));
+
+#[derive(Debug, Clone)]
+struct HyperlinkEntry {
+    uri: String,
+}
 
 /// VT screen and parser state.
 #[derive(Debug, Clone)]
@@ -98,7 +109,11 @@ pub struct TerminalEmulator {
     csi_params: String,
     csi_private: Option<char>,
     osc_buffer: String,
+    osc_overflow: bool,
     utf8_pending: Vec<u8>,
+    active_hyperlink: u16,
+    hyperlinks: Vec<HyperlinkEntry>,
+    hyperlink_ids: HashMap<(String, String), u16>,
 }
 
 impl TerminalEmulator {
@@ -127,7 +142,11 @@ impl TerminalEmulator {
             csi_params: String::new(),
             csi_private: None,
             osc_buffer: String::new(),
+            osc_overflow: false,
             utf8_pending: Vec::new(),
+            active_hyperlink: 0,
+            hyperlinks: Vec::new(),
+            hyperlink_ids: HashMap::new(),
         }
     }
 
@@ -164,6 +183,20 @@ impl TerminalEmulator {
 
     pub fn scrollback(&self) -> &VecDeque<Vec<Cell>> {
         &self.scrollback
+    }
+
+    /// Resolve an OSC 8 hyperlink id stored on cells.
+    pub fn hyperlink_uri(&self, id: u16) -> Option<&str> {
+        if id == 0 {
+            return None;
+        }
+        self.hyperlinks
+            .get(usize::from(id - 1))
+            .map(|entry| entry.uri.as_str())
+    }
+
+    pub fn active_hyperlink(&self) -> u16 {
+        self.active_hyperlink
     }
 
     pub fn set_scrollback_limit(&mut self, limit: usize) {
@@ -224,7 +257,11 @@ impl TerminalEmulator {
         self.csi_params.clear();
         self.csi_private = None;
         self.osc_buffer.clear();
+        self.osc_overflow = false;
         self.utf8_pending.clear();
+        self.active_hyperlink = 0;
+        self.hyperlinks.clear();
+        self.hyperlink_ids.clear();
     }
 
     pub fn reset(&mut self) {
@@ -326,6 +363,7 @@ impl TerminalEmulator {
             }
             ']' => {
                 self.osc_buffer.clear();
+                self.osc_overflow = false;
                 self.state = ParserState::Osc;
             }
             '7' => self.save_cursor(),
@@ -373,8 +411,10 @@ impl TerminalEmulator {
             }
             '\u{1b}' => self.state = ParserState::OscEscape,
             _ => {
-                if self.osc_buffer.len() < 4096 {
+                if self.osc_buffer.len() + ch.len_utf8() <= 4096 {
                     self.osc_buffer.push(ch);
+                } else {
+                    self.osc_overflow = true;
                 }
             }
         }
@@ -382,12 +422,51 @@ impl TerminalEmulator {
 
     fn finish_osc(&mut self) {
         let raw = std::mem::take(&mut self.osc_buffer);
+        let overflow = std::mem::take(&mut self.osc_overflow);
+        if overflow {
+            return;
+        }
         if let Some((code, value)) = raw.split_once(';') {
-            if matches!(code, "0" | "2") {
-                let title: String = value.chars().take(256).collect();
-                self.title = Some(title);
+            match code {
+                "0" | "2" => {
+                    let title: String = value.chars().take(256).collect();
+                    self.title = Some(title);
+                }
+                "8" => self.handle_osc8(value),
+                _ => {}
             }
         }
+    }
+
+    fn handle_osc8(&mut self, value: &str) {
+        let Some((params, uri)) = value.split_once(';') else {
+            self.active_hyperlink = 0;
+            return;
+        };
+        if uri.is_empty() {
+            self.active_hyperlink = 0;
+            return;
+        }
+        let link_id = params
+            .split(':')
+            .find_map(|parameter| parameter.strip_prefix("id="))
+            .unwrap_or("")
+            .to_string();
+        self.active_hyperlink = self.intern_hyperlink(link_id, uri);
+    }
+
+    fn intern_hyperlink(&mut self, id: String, uri: &str) -> u16 {
+        let key = (id, uri.to_string());
+        if let Some(existing) = self.hyperlink_ids.get(&key) {
+            return *existing;
+        }
+        if self.hyperlinks.len() >= MAX_HYPERLINKS {
+            return 0;
+        }
+        let next_id = (self.hyperlinks.len() + 1) as u16;
+        self.hyperlinks.push(HyperlinkEntry { uri: key.1.clone() });
+        self.hyperlink_ids.insert(key, next_id);
+        next_id
     }
 
     fn print_char(&mut self, ch: char) {
@@ -422,12 +501,14 @@ impl TerminalEmulator {
             ch,
             style: self.style,
             width: width as u8,
+            hyperlink: self.active_hyperlink,
         };
         if width == 2 && col + 1 < self.cols {
             self.screen[self.cursor_row][col + 1] = Cell {
                 ch: ' ',
                 style: self.style,
                 width: 0,
+                hyperlink: self.active_hyperlink,
             };
         }
         self.cursor_col += width;
@@ -672,6 +753,7 @@ impl TerminalEmulator {
         self.saved_main = Some((saved_screen, (self.cursor_row, self.cursor_col)));
         self.cursor_row = 0;
         self.cursor_col = 0;
+        self.active_hyperlink = 0;
         self.wrap_pending = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -684,6 +766,7 @@ impl TerminalEmulator {
         self.screen = saved_screen;
         self.cursor_row = row.min(self.rows - 1);
         self.cursor_col = col.min(self.cols - 1);
+        self.active_hyperlink = 0;
         self.wrap_pending = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows - 1;
@@ -1033,5 +1116,61 @@ mod tests {
             term.process(chunk);
         }
         assert_eq!(term.screen_lines_text()[0], "中文");
+    }
+
+    #[test]
+    fn osc8_attaches_hyperlinks_and_closes_with_bel_or_st() {
+        let mut term = TerminalEmulator::new(2, 40);
+        term.process_text(
+            "\x1b]8;id=docs;https://example.com/docs\x1b\\Docs\x1b]8;;\x1b\\ \x1b]8;;https://rust-lang.org\x07Rust\x1b]8;;\x07!",
+        );
+        let row = &term.screen()[0];
+        let docs_id = row[0].hyperlink;
+        assert_ne!(docs_id, 0);
+        assert_eq!(
+            term.hyperlink_uri(docs_id),
+            Some("https://example.com/docs")
+        );
+        assert!(row[..4].iter().all(|cell| cell.hyperlink == docs_id));
+        assert_eq!(row[4].hyperlink, 0);
+        let rust_id = row[5].hyperlink;
+        assert_ne!(rust_id, 0);
+        assert_ne!(rust_id, docs_id);
+        assert_eq!(term.hyperlink_uri(rust_id), Some("https://rust-lang.org"));
+        assert_eq!(row[9].hyperlink, 0);
+        assert_eq!(term.active_hyperlink(), 0);
+    }
+
+    #[test]
+    fn osc8_reuses_ids_across_lines_and_survives_scrollback() {
+        let mut term = TerminalEmulator::new(2, 20);
+        term.process_text(
+            "\x1b]8;id=same;https://example.com\x07one\x1b]8;;\x07\r\n\x1b]8;id=same;https://example.com\x07two\x1b]8;;\x07\r\nthree\r\nfour",
+        );
+        assert_eq!(term.scrollback_lines_text(), vec!["one", "two"]);
+        let first = term.scrollback()[0][0].hyperlink;
+        let second = term.scrollback()[1][0].hyperlink;
+        assert_ne!(first, 0);
+        assert_eq!(first, second, "matching OSC 8 id/URI reuses interned link");
+        assert_eq!(term.hyperlink_uri(first), Some("https://example.com"));
+        assert_eq!(term.screen()[0][0].hyperlink, 0);
+        assert_eq!(term.active_hyperlink(), 0);
+    }
+
+    #[test]
+    fn osc8_wide_glyphs_share_link_and_oversized_sequence_is_ignored() {
+        let mut term = TerminalEmulator::new(2, 20);
+        term.process_text("\x1b]8;;https://example.com\x07中\x1b]8;;\x07");
+        let id = term.screen()[0][0].hyperlink;
+        assert_ne!(id, 0);
+        assert_eq!(term.screen()[0][1].hyperlink, id);
+        assert_eq!(term.screen()[0][1].width, 0);
+        term.process_text("\r\n\x1b]8;;");
+        let huge = "x".repeat(5000);
+        term.process_text(&huge);
+        term.process_text("\x07after");
+        assert_eq!(term.screen()[1][0].hyperlink, 0);
+        assert_eq!(term.screen_lines_text()[1], "after");
+        assert_eq!(term.active_hyperlink(), 0);
     }
 }

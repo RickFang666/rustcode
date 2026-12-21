@@ -297,7 +297,7 @@ impl TerminalInstance {
         let Some(cells) = self.row_cells(row) else {
             return Vec::new();
         };
-        detect_links_in_row(row, cells, self.cwd.as_deref())
+        detect_links_in_row(row, cells, self.cwd.as_deref(), &self.emulator)
     }
 
     pub fn link_at(&self, row: usize, column: usize) -> Option<TerminalLink> {
@@ -624,7 +624,39 @@ impl TerminalManager {
     }
 }
 
-fn detect_links_in_row(row: usize, cells: &[Cell], cwd: Option<&Path>) -> Vec<TerminalLink> {
+fn detect_links_in_row(
+    row: usize,
+    cells: &[Cell],
+    cwd: Option<&Path>,
+    emulator: &TerminalEmulator,
+) -> Vec<TerminalLink> {
+    let mut links = Vec::new();
+    let mut explicit_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut column = 0usize;
+    while column < cells.len() {
+        let hyperlink_id = cells[column].hyperlink;
+        if hyperlink_id == 0 {
+            column += 1;
+            continue;
+        }
+        let start_col = column;
+        while column < cells.len() && cells[column].hyperlink == hyperlink_id {
+            column += 1;
+        }
+        let end_col = column;
+        explicit_ranges.push((start_col, end_col));
+        if let Some(uri) = emulator.hyperlink_uri(hyperlink_id) {
+            if let Some(target) = terminal_hyperlink_target(uri) {
+                links.push(TerminalLink {
+                    row,
+                    start_col,
+                    end_col,
+                    target,
+                });
+            }
+        }
+    }
+
     let mut text = String::new();
     let mut char_cells: Vec<(usize, usize)> = Vec::new();
     for (column, cell) in cells.iter().enumerate() {
@@ -636,10 +668,9 @@ fn detect_links_in_row(row: usize, cells: &[Cell], cwd: Option<&Path>) -> Vec<Te
         char_cells.push((column, column + width));
     }
     if text.is_empty() {
-        return Vec::new();
+        return links;
     }
     let lower = text.to_ascii_lowercase();
-    let mut links = Vec::new();
     let mut url_ranges: Vec<(usize, usize)> = Vec::new();
     for scheme in ["http://", "https://"] {
         let mut from = 0usize;
@@ -677,13 +708,19 @@ fn detect_links_in_row(row: usize, cells: &[Cell], cwd: Option<&Path>) -> Vec<Te
                     char_cells.get(char_start),
                     char_cells.get(char_end.saturating_sub(1)),
                 ) {
-                    url_ranges.push((char_start, char_end));
-                    links.push(TerminalLink {
-                        row,
-                        start_col,
-                        end_col,
-                        target: TerminalLinkTarget::Url(text[start..end].to_string()),
-                    });
+                    let overlaps_explicit =
+                        explicit_ranges.iter().any(|(range_start, range_end)| {
+                            start_col < *range_end && end_col > *range_start
+                        });
+                    if !overlaps_explicit {
+                        url_ranges.push((char_start, char_end));
+                        links.push(TerminalLink {
+                            row,
+                            start_col,
+                            end_col,
+                            target: TerminalLinkTarget::Url(text[start..end].to_string()),
+                        });
+                    }
                 }
             }
             from = end.max(start + scheme.len());
@@ -721,16 +758,91 @@ fn detect_links_in_row(row: usize, cells: &[Cell], cwd: Option<&Path>) -> Vec<Te
             char_cells.get(char_start),
             char_cells.get(char_end.saturating_sub(1)),
         ) {
-            links.push(TerminalLink {
-                row,
-                start_col,
-                end_col,
-                target,
-            });
+            let overlaps_explicit = explicit_ranges
+                .iter()
+                .any(|(range_start, range_end)| start_col < *range_end && end_col > *range_start);
+            if !overlaps_explicit {
+                links.push(TerminalLink {
+                    row,
+                    start_col,
+                    end_col,
+                    target,
+                });
+            }
         }
     }
     links.sort_by_key(|link| link.start_col);
     links
+}
+
+fn terminal_hyperlink_target(uri: &str) -> Option<TerminalLinkTarget> {
+    let uri = uri.trim();
+    let scheme = uri.split_once(':')?.0;
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return Some(TerminalLinkTarget::Url(uri.to_string()));
+    }
+    if scheme.eq_ignore_ascii_case("file") {
+        return file_uri_to_path(uri).map(|path| TerminalLinkTarget::File {
+            path,
+            line: None,
+            column: None,
+        });
+    }
+    None
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri
+        .strip_prefix("file://")
+        .or_else(|| uri.strip_prefix("file:"))?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path_part = rest.split(['?', '#']).next().unwrap_or(rest);
+    let decoded = percent_decode(path_part)?;
+    if decoded.is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let normalized = decoded
+            .strip_prefix('/')
+            .filter(|value| value.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(&decoded);
+        Some(PathBuf::from(normalized))
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let high = hex_value(bytes[index + 1])?;
+            let low = hex_value(bytes[index + 2])?;
+            decoded.push((high << 4) | low);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn parse_file_link_token(
@@ -933,6 +1045,77 @@ mod tests {
         let (command, args) = external_open_command("https://example.com");
         assert!(!command.is_empty());
         assert!(args.iter().any(|arg| arg == "https://example.com"));
+    }
+
+    #[test]
+    fn detects_osc8_links_and_prefers_metadata_over_visible_text() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("osc8", TerminalEmulator::new(4, 120));
+        manager.active_mut().unwrap().emulator.process_text(
+            "\x1b]8;id=docs;https://real.example/secret\x1b\\click here\x1b]8;;\x1b\\ and \x1b]8;;https://visible.example\x07https://shown.example\x1b]8;;\x07",
+        );
+        let instance = manager.active().unwrap();
+        let links = instance.links_in_row(0);
+        assert_eq!(links.len(), 2, "links={links:?}");
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::Url("https://real.example/secret".into())
+        );
+        assert_eq!((links[0].start_col, links[0].end_col), (0, 10));
+        assert_eq!(
+            links[1].target,
+            TerminalLinkTarget::Url("https://visible.example".into())
+        );
+        assert!(links[1].start_col >= 15);
+        assert_eq!(
+            instance.link_at(0, links[0].start_col).unwrap().target,
+            links[0].target
+        );
+    }
+
+    #[test]
+    fn osc8_file_uri_opens_as_file_target() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("osc8-file", TerminalEmulator::new(3, 100));
+        let uri = if cfg!(windows) {
+            "file:///C:/repo/My%20File.rs"
+        } else {
+            "file:///repo/My%20File.rs"
+        };
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text(&format!("\x1b]8;;{uri}\x1b\\file target\x1b]8;;\x1b\\"));
+        let links = manager.active().unwrap().links_in_row(0);
+        assert_eq!(links.len(), 1, "links={links:?}");
+        match &links[0].target {
+            TerminalLinkTarget::File { path, line, column } => {
+                assert_eq!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("My File.rs")
+                );
+                assert_eq!(*line, None);
+                assert_eq!(*column, None);
+            }
+            other => panic!("expected file target, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn osc8_unsupported_scheme_is_not_clickable_and_keeps_plain_text_links() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("osc8-unsupported", TerminalEmulator::new(3, 120));
+        manager.active_mut().unwrap().emulator.process_text(
+            "\x1b]8;;mailto:test@example.com\x07mail\x1b]8;;\x07 https://plain.example/path",
+        );
+        let instance = manager.active().unwrap();
+        let links = instance.links_in_row(0);
+        assert_eq!(links.len(), 1, "links={links:?}");
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::Url("https://plain.example/path".into())
+        );
     }
 
     #[test]
