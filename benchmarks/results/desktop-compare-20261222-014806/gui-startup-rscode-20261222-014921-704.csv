@@ -1,0 +1,6 @@
+﻿"sample","ok","interactiveMs","workingSetMb","privateMemoryMb","windowTreeWorkingSetMb","windowTreePrivateMb","windowProcessCount","idleTreeWorkingSetMb","idleTreePrivateMb","idleProcessCount","exitCode"
+"1","True","313.55","196.8","192.34","343.47","508","3","312.4","470.83","3",
+"2","True","313.45","196.13","191.25","342.85","537.9","3","309.71","496.16","3",
+"3","True","330.73","196.69","192.19","346.15","519.55","3","313.59","479.4","3",
+"4","True","378.8","196.37","191.77","344.44","485.8","3","310.64","444.49","3",
+"5","True","313.72","196.34","191.92","340.18","503.29","3","310.65","444.52","3",

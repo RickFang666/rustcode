@@ -1,0 +1,4 @@
+﻿"name","version","executable","successfulSamples","totalSamples","medianInteractiveMs","p95InteractiveMs","medianWindowTreeWorkingSetMb","medianIdleTreeWorkingSetMb","medianIdleTreePrivateMb","medianIdleProcessCount"
+"rustcode","0.1.0+a60e6fd","D:\ep-work\rustcode\target\release\rustcode.exe","15","15","346.86","390.65","57.86","145.25","373.77","1"
+"rscode","1.151.0.5","D:\rust\benchmark-tools\rscode-1.151.0.5\rscode.exe","15","15","327.89","362.03","345.75","312.26","468.43","3"
+"vscode","1.151.1","D:\rust\benchmark-tools\vscode-1.151.1\Code.exe","15","15","296.17","314.75","576.25","1746.16","1464.19","11"

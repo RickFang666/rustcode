@@ -60,11 +60,11 @@
 1. 无 Electron/Chromium/Node；Rust 原生 + egui 渲染。
 2. 搜索、Git、LSP、任务、工作区符号索引与 PTY 读取在后台线程/进程完成。
 3. Rope 不可变快照 + 虚拟化行渲染。
-4. **尚未完成**与 VSCode/rscode 的同机端到端对比。当前只有 RustCode 微基准，不能提前宣称“远超 VSCode”。
+4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 145.25 MB Working Set（RSCode 312.26 MB、VS Code 1746.16 MB），首窗口 346.86 ms（RSCode 327.89 ms、VS Code 296.17 ms）。内存明显占优，但启动尚未领先；冷启动/就绪时间、输入延迟、滚动、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
 
 ## 持续推进顺序
 
-1. 调试高级能力（异常过滤器、内联值、compound、多会话）与 LLDB/GDB/CodeLLDB 真实验收。
+1. 调试高级能力（异常过滤条件、compound、多会话、更多真实适配器 inlineValues）与 LLDB/GDB/CodeLLDB 真实验收。
 2. 大文件与增量解析/视口高亮、输入 P99、滚动帧时间与 RSS 正式基准。
-3. WASM 扩展宿主、VSCode API 兼容子集、Git 三方冲突与 blame。
+3. WASM 扩展宿主、VSCode API 兼容子集、Git 并排三方合并编辑器。
 4. 分屏/标签拖拽/工作区多根、Remote 开发、安装包与自动更新。

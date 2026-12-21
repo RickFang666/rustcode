@@ -57,4 +57,4 @@
 
 ## Performance position
 
-No formal same-machine VS Code/rscode benchmark has been completed. Only RustCode microbenchmarks exist. Do not claim performance superiority until the protocol in the [Benchmark Report](./benchmark-report.md) is executed and published.
+A pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode uses 145.25 MB Working Set (RSCode 312.26 MB, VS Code 1746.16 MB) and reaches its first window in 346.86 ms (RSCode 327.89 ms, VS Code 296.17 ms). Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./benchmark-report.md).

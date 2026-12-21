@@ -51,9 +51,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Windows GUI startup optimization: the shared CLI/GUI executable detaches its console in `gui` mode (`FreeConsole`), eliminating the otherwise persistent `conhost.exe` child from the running editor process tree. / Windows GUI 启动优化：共用 CLI/GUI 可执行文件在 `gui` 模式调用 `FreeConsole` 释放控制台，消除常驻 `conhost.exe` 子进程。
 
+- Same-machine startup/process-tree benchmark: pinned RustCode `a60e6fd`, RSCode `1.151.0.5` and VS Code `1.151.1`; 3 rotated rounds, 15 measured samples/editor, SHA-256-verified official editor archives, isolated profiles and neutral non-Git workspace. Median 5-second process-tree Working Set: RustCode 145.25 MB, RSCode 312.26 MB, VS Code 1746.16 MB; time to first window: 346.86 ms / 327.89 ms / 296.17 ms. / 同机启动/进程树基准：固定 RustCode `a60e6fd`、RSCode `1.151.0.5`、VS Code `1.151.1`，3 轮轮换、15 个正式样本/编辑器、校验官方包 SHA-256、隔离配置与中性非 Git 工作区；5 秒进程树 Working Set 中位数分别为 145.25 MB / 312.26 MB / 1746.16 MB，首窗口时间 346.86 ms / 327.89 ms / 296.17 ms。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests, `rc-workspace` has 26 tests, `rc-tasks` has 10 tests and `rc-ui-egui` has 87 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
+- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 14 tests, `rc-terminal` has 14 tests, `rc-workspace` has 26 tests, `rc-tasks` has 10 tests and `rc-ui-egui` has 87 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

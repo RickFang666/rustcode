@@ -6,9 +6,9 @@
 
 **Usable now:** Rust-native editor core, workspace explorer/search, multi-tab workbench, official Codicons, real rust-analyzer diagnostics/hover/completion/definition/references/formatting/rename/code actions, task runner, Problems/Output/Terminal/Debug Console panels, ConPTY + stateful VT terminal with multi-tab selection/copy and in-terminal search, Git status/diff/stage/commit/branch/remote sync/stash workflows, in-editor merge-conflict resolution, Git Blame, Quick Diff, DAP debugging with exception filters (`launch.json`, breakpoints, call stack, variables, Watch, REPL, stepping, with a real debugpy smoke), Outline, Go to Line and workspace symbols.
 
-**Still missing:** full VS Code extension ecosystem; advanced debugging (exception-filter conditions, compounds, multi-session, inline values across more adapters and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; side-by-side Git merge editor, conflict comparison view, inline diff peek and blame commit navigation; non-Rust language-server discovery; crash recovery/auto-update/installers.
+**Still missing:** full VS Code extension ecosystem; advanced debugging (exception-filter conditions, compounds, multi-session, inline values across more adapters and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; side-by-side Git merge editor, inline diff peek and blame commit navigation; non-Rust language-server discovery; crash recovery/auto-update/installers.
 
-**Performance:** only microbenchmarks exist. A same-machine comparison against VS Code/rscode is required before making any superiority claim.
+**Performance:** a pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode 145.25 MB Working Set (RSCode 312.26 MB, VS Code 1746.16 MB) and 346.86 ms to first window (RSCode 327.89 ms, VS Code 296.17 ms). Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified.
 
 ## Phase A — Editor core and workbench (mostly complete)
 
@@ -39,7 +39,7 @@ Exit: complete edit → task → Problems/Output → debug/terminal → Git comm
 
 ## Phase D — Performance and ecosystem
 
-- Reproducible benchmark harness with pinned VS Code/rscode/RustCode revisions.
+- ✅ Reproducible startup/process-tree benchmark harness with pinned VS Code/rscode/RustCode revisions and published raw results; continue cold-start, ready-time and interaction benchmarks.
 - Metrics: startup-to-interactive, keystroke P99, scroll frame P99, RSS, large-file open, search throughput, LSP latency, Git latency and package size.
 - Incremental parsing, viewport highlighting, background index caches and priority scheduling.
 - Multi-root/recent workspaces, Remote SSH/WSL/Containers and full TextMate grammars.

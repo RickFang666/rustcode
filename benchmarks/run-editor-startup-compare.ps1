@@ -34,6 +34,17 @@ $profileBase = Join-Path $ProfileRoot "desktop-compare-$stamp"
 New-Item -ItemType Directory -Force -Path $roundOutput | Out-Null
 New-Item -ItemType Directory -Force -Path $profileBase | Out-Null
 
+function Get-HostLabel {
+    $value = $env:COMPUTERNAME
+    if (-not $value) { try { $value = (& hostname.exe 2>$null | Select-Object -First 1) } catch {} }
+    if (-not $value) { $value = 'unknown' }
+    return "$value".Trim()
+}
+function Get-ArchLabel {
+    if ($env:PROCESSOR_ARCHITECTURE) { return $env:PROCESSOR_ARCHITECTURE }
+    if ([Environment]::Is64BitOperatingSystem) { return 'x64' }
+    return 'x86'
+}
 function Get-VersionLabel([string]$Executable) {
     try {
         $info = (Get-Item -LiteralPath $Executable).VersionInfo
@@ -184,9 +195,9 @@ $aggregate = [ordered]@{
     schemaVersion = 1
     generatedAt = (Get-Date).ToString('o')
     host = [ordered]@{
-        name = $env:COMPUTERNAME
+        name = (Get-HostLabel)
         os = [System.Environment]::OSVersion.VersionString
-        arch = $env:PROCESSOR_ARCHITECTURE
+        arch = (Get-ArchLabel)
         cpu = $cpu
     }
     methodology = [ordered]@{
@@ -197,7 +208,7 @@ $aggregate = [ordered]@{
         observationSeconds = $ObservationSeconds
         rounds = $Rounds
         rotation = 'editor order rotates each round'
-        vs_code_flags = @('--disable-extensions', '--skip-welcome', '--skip-release-notes', '--disable-workspace-trust')
+        editor_flags = @('--disable-extensions', '--skip-welcome', '--skip-release-notes', '--disable-workspace-trust')
         metrics = @('time to first non-zero MainWindowHandle', 'process-tree working set at window creation', 'process-tree working set/private bytes and process count after observation window')
         caveat = 'These are warm-cache startup and idle-memory measurements, not typing latency, editing throughput, LSP latency or long-session memory.'
     }
