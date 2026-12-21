@@ -11,6 +11,7 @@ use rc_core::{
     BufferSearchOptions, Merge, Point, SelectionRange, TextBuffer, Transaction,
 };
 use rc_git::GitState;
+use rc_terminal::{Pty, PtySession, TerminalConfig, TerminalSize};
 
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
@@ -122,6 +123,12 @@ pub struct EditorApp {
     pub(super) git_diff: Option<GitDiffView>,
     pub(super) explorer_selected: Option<PathBuf>,
     pub(super) file_prompt: Option<FilePrompt>,
+    pub(super) terminal: Option<PtySession>,
+    pub(super) terminal_open: bool,
+    pub(super) terminal_output: String,
+    pub(super) terminal_input: String,
+    pub(super) terminal_focus: bool,
+    pub(super) terminal_error: Option<String>,
     pub(super) commit_message: String,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
@@ -181,6 +188,12 @@ impl EditorApp {
             git_diff: None,
             explorer_selected: None,
             file_prompt: None,
+            terminal: None,
+            terminal_open: false,
+            terminal_output: String::new(),
+            terminal_input: String::new(),
+            terminal_focus: false,
+            terminal_error: None,
             commit_message: String::new(),
             palette_mode: PaletteMode::Commands,
             settings,
@@ -847,6 +860,74 @@ impl EditorApp {
         }
     }
 
+    fn toggle_terminal(&mut self) {
+        if self.terminal_open {
+            self.terminal_open = false;
+            return;
+        }
+        self.terminal_open = true;
+        if self.terminal.is_none() {
+            let config = TerminalConfig {
+                cwd: Some(self.workspace_root.clone()),
+                size: TerminalSize {
+                    rows: 14,
+                    cols: 120,
+                },
+                ..Default::default()
+            };
+            match PtySession::spawn(&config) {
+                Ok(session) => {
+                    self.terminal = Some(session);
+                    self.terminal_error = None;
+                    self.terminal_output
+                        .push_str("RustCode 集成终端（ConPTY / portable-pty）\r\n");
+                    self.terminal_focus = true;
+                }
+                Err(error) => self.terminal_error = Some(error.to_string()),
+            }
+        } else {
+            self.terminal_focus = true;
+        }
+    }
+
+    pub(super) fn poll_terminal(&mut self) {
+        let Some(session) = self.terminal.as_mut() else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        session.read_available(&mut bytes);
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.windows(3).any(|window| window == b"\x1b[6n") {
+            let _ = session.write(b"\x1b[1;1R");
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        self.terminal_output
+            .push_str(&strip_terminal_sequences(&text));
+        if self.terminal_output.len() > 200_000 {
+            let cut = self.terminal_output.len() - 200_000;
+            let boundary = self.terminal_output[cut..]
+                .char_indices()
+                .find(|(_, ch)| !ch.is_whitespace())
+                .map(|(index, _)| cut + index)
+                .unwrap_or(cut);
+            self.terminal_output.drain(..boundary);
+        }
+    }
+
+    pub(super) fn submit_terminal_input(&mut self) {
+        let line = std::mem::take(&mut self.terminal_input);
+        if let Some(session) = self.terminal.as_mut() {
+            let mut input = line.into_bytes();
+            input.extend_from_slice(b"\r\n");
+            if let Err(error) = session.write(&input) {
+                self.terminal_error = Some(error.to_string());
+            }
+        }
+        self.terminal_focus = true;
+    }
+
     fn open_git_diff(&mut self, path: PathBuf, staged: bool) {
         let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
             self.status = "当前工作区不是 Git 仓库".into();
@@ -1203,7 +1284,9 @@ impl EditorApp {
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
                 self.status = "已重新加载设置与快捷键".into();
             }
-            "workbench.action.terminal.toggle" => self.status = "集成终端尚未接入（阶段 C）".into(),
+            "workbench.action.terminal.toggle" | "workbench.action.terminal.new" => {
+                self.toggle_terminal()
+            }
             "workbench.action.debug.start" => self.status = "调试适配器尚未接入（阶段 C）".into(),
             "edit.addSelectionToNextFindMatch" => self.add_selection_to_next_match(),
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
@@ -1897,6 +1980,37 @@ fn key_chord(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
     }
     chord.push_str(name);
     Some(chord)
+}
+
+fn strip_terminal_sequences(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if ch != '\r' {
+            output.push(ch);
+        }
+    }
+    output
 }
 
 /// 把路径规范化为绝对路径，便于标签页去重。

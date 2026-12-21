@@ -146,6 +146,7 @@ fn frame_fill(fill: Color32) -> egui::Frame {
 pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     app.poll_lsp();
+    app.poll_terminal();
     if app.workspace_search.poll() {
         app.status = format!(
             "工作区搜索完成：{} 个结果",
@@ -155,7 +156,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     if app.git.poll() {
         app.status = format!("Git：{} 个变更", app.git.status.changes.len());
     }
-    if app.lsp.busy() || app.workspace_search.searching || app.git.loading {
+    if app.lsp.busy() || app.workspace_search.searching || app.git.loading || app.terminal_open {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
 
@@ -209,6 +210,9 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_activity_bar(app, ui, &ctx);
     if app.explorer_open {
         render_sidebar(app, ui, &ctx);
+    }
+    if app.terminal_open {
+        render_terminal_panel(app, ui, &ctx);
     }
     render_tabs(app, ui, &ctx);
     render_breadcrumb(app, ui);
@@ -1381,6 +1385,103 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     }
     if commit_now {
         app.commit_git();
+    }
+}
+
+fn render_terminal_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let mut close = false;
+    let mut clear = false;
+    let mut submit = false;
+    egui::Panel::bottom("vscode-terminal-panel")
+        .resizable(true)
+        .default_size(210.0)
+        .size_range(110.0..=520.0)
+        .frame(frame_fill(rgb(0x181818)))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .hline(rect.x_range(), rect.top(), Stroke::new(1.0, bg_border()));
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("终端").size(11.0).color(fg_primary()));
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("powershell · ConPTY")
+                        .size(11.0)
+                        .color(fg_muted()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(10.0);
+                    if small_icon_button(ui, "close", "关闭终端面板").clicked() {
+                        close = true;
+                    }
+                    if small_icon_button(ui, "trash", "清空输出").clicked() {
+                        clear = true;
+                    }
+                    if small_icon_button(ui, "add", "新建终端").clicked() {
+                        app.terminal_focus = true;
+                    }
+                });
+            });
+            ui.separator();
+            let output_height = (ui.available_height() - 34.0).max(40.0);
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .max_height(output_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if let Some(error) = &app.terminal_error {
+                        ui.label(
+                            RichText::new(error)
+                                .monospace()
+                                .size(12.0)
+                                .color(error_red()),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&app.terminal_output)
+                            .monospace()
+                            .size(12.5)
+                            .color(fg_primary()),
+                    );
+                });
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("›")
+                        .monospace()
+                        .size(15.0)
+                        .color(accent_light()),
+                );
+                let response = ui.add(
+                    TextEdit::singleline(&mut app.terminal_input)
+                        .id(egui::Id::new("vscode-terminal-input"))
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(6, 3))
+                        .background_color(rgb(0x1f1f1f))
+                        .text_color(fg_primary())
+                        .hint_text("输入命令并按 Enter"),
+                );
+                if app.terminal_focus {
+                    response.request_focus();
+                    app.terminal_focus = false;
+                }
+                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+            });
+        });
+    if clear {
+        app.terminal_output.clear();
+    }
+    if submit {
+        app.submit_terminal_input();
+    }
+    if close {
+        app.terminal_open = false;
+        app.overlay_was_open = true;
+        ctx.memory_mut(|m| m.request_focus(editor_id()));
     }
 }
 

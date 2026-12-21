@@ -9,6 +9,9 @@
 use std::io;
 use std::path::PathBuf;
 
+pub mod session;
+pub use session::PtySession;
+
 /// 终端窗口尺寸。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminalSize {
@@ -38,6 +41,8 @@ pub struct TerminalConfig {
     pub shell: Option<PathBuf>,
     /// 工作目录。
     pub cwd: Option<PathBuf>,
+    /// 传给 shell 的参数。
+    pub args: Vec<String>,
     /// 额外环境变量。
     pub env: Vec<(String, String)>,
     /// 初始尺寸。
@@ -51,6 +56,7 @@ impl Default for TerminalConfig {
         Self {
             shell: None,
             cwd: None,
+            args: Vec::new(),
             env: Vec::new(),
             size: TerminalSize::default(),
             scrollback_lines: 10_000,

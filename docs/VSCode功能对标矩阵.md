@@ -27,7 +27,7 @@
 | 快捷键 | keybindings.json + when | 🟡 | 覆盖与常用 when 完成；多段 chord、完整 when 语法待补 |
 | LSP | 诊断/hover/补全/定义 | 🟡 | 真实 rust-analyzer 冒烟通过；格式化、rename、code action、引用、符号、防抖/取消/重启待补 |
 | Git | 状态、diff、暂存、提交、分支 | 🟡 | 状态/分组、统一 diff 查看器、暂存/取消暂存、提交完成；分支切换 UI、行内 diff、冲突三方待补 |
-| 终端 | ConPTY、VT、多实例 | ⬜ | 已有 PTY 抽象；阶段 C |
+| 终端 | ConPTY、VT、多实例 | 🟡 | ConPTY 后端、真实 shell 输出、基础终端面板与输入完成；完整 VT 仿真、多终端实例、链接/选区待补 |
 | 任务/输出 | tasks.json、问题/输出面板 | ⬜ | 阶段 C |
 | 调试 | DAP、断点、变量、调用栈 | ⬜ | 阶段 C |
 | 扩展 | WASM 沙箱、贡献点、API | 🟡 | 清单/权限/命令注册表骨架；wasmtime 宿主阶段 C |
