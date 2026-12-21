@@ -21,7 +21,7 @@
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, `dependsOn` parallel/sequence plans with cycle/missing checks, default build task `Ctrl+Shift+B`, process-tree and task-chain termination, `problemMatcher` (`$rustc`/`$gcc`/`$tsc`/`$msCompile` plus custom single-line regex) feeding Problems/status bar, and output channels |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) direct keyboard/paste/Ctrl+C input when focused, drag selection with `Ctrl+Shift+C` copy, and `Ctrl+F`/`F3` in-terminal search with match highlighting and scroll-to-match, and Ctrl+Click URL/file links (jumping to `:line:column` in the editor) |
-| Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager |
+| Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager, merge-conflict group and in-editor resolution (two-way/diff3 markers, current/incoming/both, accept selection, previous/next, accept all, official `merge-conflict.*` commands, transaction undo, auto-navigate setting) and dirty-buffer staging guard |
 | Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, condition/hit-count/logpoint breakpoint editing, debug console REPL, continue/pause/step/restart, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy smoke passes |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
 
@@ -30,7 +30,7 @@
 - Full VS Code extension API, marketplace and WASM extension host
 - Advanced debugging: exception filters, inline values, multi-target/compound sessions, multi-session and exception-stop workflows; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
 - Advanced tasks: `inputs`, `background`/`watch`, custom multi-pattern `problemMatcher`
-- Git three-way merge/conflict resolution, blame and inline diff
+- Git side-by-side three-way merge editor, conflict comparison view, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
 - Terminal OSC 8 hyperlinks and wrapped multi-row links
 - Full syntax/language-server discovery for non-Rust languages
@@ -109,7 +109,7 @@ egui/eframe workbench (no Electron, Chromium or Node)
   ├─ rc-workspace   JSONC settings, keybindings, file ops, tasks.json
   ├─ rc-tasks       task variables, background processes, process-tree termination
   ├─ rc-lsp         stdio/JSON-RPC, multiplexing, cancellation, stale filtering
-  ├─ rc-git         status/diff/stage/commit/branches/checkout
+  ├─ rc-git         status/diff/stage/commit/branches/checkout/conflicts
   ├─ rc-terminal    portable-pty/ConPTY + stateful VT emulator
   ├─ rc-dap         DAP framing/multiplexing, launch.json and debug session state machine
   ├─ rc-ui / rc-ui-egui  view models, theme, workbench and interaction

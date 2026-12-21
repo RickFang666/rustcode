@@ -22,6 +22,7 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Git ahead/behind tracking, background Fetch, fast-forward-only Pull, Push and Sync, SCM toolbar actions, status-bar sync indicator and dirty-tab guard.
 - Git stash prompt (optional message and untracked files), stash manager palette with apply/pop/drop actions, background stash execution and open-file reload.
 - Git branch picker, dirty-tab guard, checkout reload and clickable status-bar branch entry.
+- Git merge-conflict workflow: Merge Changes group, in-editor conflict bar, two-way/diff3 marker parser, current/incoming/both and cursor-side accept, previous/next navigation, accept-all commands, official `merge-conflict.*` command IDs, `merge-conflict.autoNavigateNextConflict.enabled`, undoable transactions and dirty-buffer staging protection. Real Git integration resolves two conflicts, undoes, stages a saved result and completes a two-parent merge commit. / Git 合并冲突工作流：合并更改分组、编辑器冲突条、两路/diff3 标记解析、当前/传入/双方与光标选边、上一处/下一处、全部接受命令、官方 `merge-conflict.*` 命令 ID、自动跳转设置、可撤销事务与脏缓冲暂存保护；真实 Git 集成测试验证两处冲突解决、撤销、保存暂存并完成双父合并提交。
 - DAP debugging stack: `rc-dap` framing/background worker, request multiplexing, timeout/stale filtering, JSONC `launch.json` + variable expansion, adapter mapping/discovery, stateful session with breakpoints, threads/stack/scopes/variables, Watch, REPL, stepping, `runInTerminal`, and clean lifecycle. / DAP 调试栈：`rc-dap` 分帧/后台工作线程、请求多路复用、超时与陈旧响应过滤、JSONC `launch.json` 与变量展开、适配器映射/发现、带断点/线程/调用栈/作用域/变量/Watch/REPL/单步/`runInTerminal` 的状态机会话与退出清理。
 - VS Code-style Run and Debug workbench: sidebar with config picker and Variables/Watch/Call Stack/Breakpoints, floating toolbar, gutter breakpoints and current execution-line highlight, Debug Console bottom tab, status-bar debug entry, F5/F6/F9/F10/F11 shortcuts, and real PTY terminal launch for `runInTerminal`. / VSCode 风格运行与调试工作台：配置选择及变量/监视/调用堆栈/断点侧栏、浮动工具条、行号区断点与当前执行行高亮、调试控制台底部标签、状态栏调试入口、F5/F6/F9/F10/F11 快捷键，以及 `runInTerminal` 真实 PTY 终端启动。
 - Real `debugpy` 1.8.23 smoke tests for both `DebugSession` and GUI `DebugManager`: verified breakpoint, locals, Watch, REPL, step-over and clean exit. / 真实 `debugpy` 1.8.23 冒烟同时覆盖 `DebugSession` 与 GUI `DebugManager`：断点验证、局部变量、Watch、REPL、单步与正常退出。
@@ -35,6 +36,6 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-ui-egui` now has 71 unit/headless-render tests.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests and `rc-ui-egui` has 73 unit/headless-render tests, including the real Git conflict workflow.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

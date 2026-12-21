@@ -9,8 +9,10 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, Stroke, TextFormat};
 
 use rc_core::{
-    delete_backward, delete_forward, normalize_selections, replace_selections, word_range,
-    BufferSearchOptions, Edit, Merge, Point, SelectionRange, TextBuffer, Transaction,
+    apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
+    delete_forward, find_conflicts, normalize_selections, replace_selections, word_range,
+    BufferSearchOptions, ConflictChoice, Edit, Merge, Point, SelectionRange, TextBuffer,
+    Transaction,
 };
 use rc_git::GitState;
 use rc_tasks::{
@@ -86,6 +88,27 @@ const COMMANDS: &[(&str, &str)] = &[
     ("git.push", "Git: 推送"),
     ("git.sync", "Git: 同步（拉取后推送）"),
     ("git.refresh", "刷新 Git 状态"),
+    ("merge-conflict.accept.current", "合并冲突: 采用当前更改"),
+    ("merge-conflict.accept.incoming", "合并冲突: 采用传入更改"),
+    (
+        "merge-conflict.accept.selection",
+        "合并冲突: 采用光标所在侧",
+    ),
+    ("merge-conflict.accept.both", "合并冲突: 保留双方更改"),
+    (
+        "merge-conflict.accept.all-current",
+        "合并冲突: 全部采用当前更改",
+    ),
+    (
+        "merge-conflict.accept.all-incoming",
+        "合并冲突: 全部采用传入更改",
+    ),
+    (
+        "merge-conflict.accept.all-both",
+        "合并冲突: 全部保留双方更改",
+    ),
+    ("merge-conflict.next", "合并冲突: 下一处冲突"),
+    ("merge-conflict.previous", "合并冲突: 上一处冲突"),
     ("workbench.action.debug.start", "运行/继续调试 (F5)"),
     ("workbench.action.debug.pause", "暂停调试 (F6)"),
     ("workbench.action.debug.stop", "停止调试 (Shift+F5)"),
@@ -1921,6 +1944,19 @@ impl EditorApp {
         let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
             return;
         };
+        let was_conflict = self.git.status.changes.iter().any(|change| {
+            change.kind == rc_git::GitChangeKind::Conflict && same_file_path(&change.path, &path)
+        });
+        if !currently_staged
+            && self
+                .tabs
+                .dirty_paths(&self.document)
+                .iter()
+                .any(|dirty| same_file_path(dirty, &path))
+        {
+            self.status = "请先保存该文件，再暂存或标记为已解决".into();
+            return;
+        }
         let relative = path
             .strip_prefix(&repo)
             .map(Path::to_path_buf)
@@ -1934,6 +1970,8 @@ impl EditorApp {
             Ok(()) => {
                 self.status = if currently_staged {
                     "已取消暂存".into()
+                } else if was_conflict {
+                    "已标记为已解决并暂存".into()
                 } else {
                     "已暂存文件".into()
                 };
@@ -1941,6 +1979,204 @@ impl EditorApp {
             }
             Err(error) => self.status = format!("Git 暂存失败: {error}"),
         }
+    }
+
+    pub(super) fn active_file_conflicts(&self) -> Vec<rc_core::ConflictBlock> {
+        let is_git_conflict = self.git.status.changes.iter().any(|change| {
+            matches!(change.kind, rc_git::GitChangeKind::Conflict)
+                && same_file_path(&change.path, &self.document.path)
+        });
+        if !is_git_conflict {
+            return Vec::new();
+        }
+        find_conflicts(&self.document.buffer.to_string())
+    }
+
+    fn conflict_containing_cursor(&self, conflicts: &[rc_core::ConflictBlock]) -> Option<usize> {
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        conflicts
+            .iter()
+            .position(|block| cursor >= block.start && cursor <= block.end)
+    }
+
+    pub(super) fn active_conflict_index(
+        &self,
+        conflicts: &[rc_core::ConflictBlock],
+    ) -> Option<usize> {
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        conflict_index_at_cursor(conflicts, cursor, self.document.buffer.len_chars())
+    }
+
+    fn merge_conflict_auto_navigate(&self) -> bool {
+        self.settings
+            .extra
+            .get("merge-conflict.autoNavigateNextConflict.enabled")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn finish_conflict_resolution(&mut self, transaction: Transaction, target: usize) {
+        let target = target.min(self.document.buffer.len_chars());
+        let point = self.document.buffer.char_to_point(target);
+        self.document.history.push(transaction, Merge::None);
+        self.document.dirty = true;
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.refresh_view();
+    }
+
+    fn resolve_git_conflict_at_index(
+        &mut self,
+        index: usize,
+        choice: ConflictChoice,
+        auto_navigate: bool,
+    ) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            return false;
+        }
+        let Some(block) = conflicts.get(index) else {
+            self.status = "目标冲突块已失效，请重新导航".into();
+            return false;
+        };
+        let target = block.start;
+        let Some(transaction) = apply_conflict_choice(&mut self.document.buffer, block, choice)
+        else {
+            self.status = "无法解析当前冲突块".into();
+            return false;
+        };
+        let remaining = conflicts.len().saturating_sub(1);
+        self.finish_conflict_resolution(transaction, target);
+        self.status = if remaining == 0 {
+            "已解决文件内全部冲突；请保存并暂存文件以标记为已解决".into()
+        } else {
+            format!("{}，剩余 {remaining} 处冲突", choice.label())
+        };
+        if auto_navigate && remaining > 0 {
+            self.goto_next_conflict();
+        }
+        true
+    }
+
+    pub(super) fn resolve_git_conflict(&mut self, choice: ConflictChoice) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            return false;
+        }
+        let Some(index) = self.active_conflict_index(&conflicts) else {
+            self.status = "光标不在合并冲突内，请先转到下一处冲突".into();
+            return false;
+        };
+        let auto_navigate = self.merge_conflict_auto_navigate();
+        self.resolve_git_conflict_at_index(index, choice, auto_navigate)
+    }
+
+    pub(super) fn resolve_git_conflict_block(
+        &mut self,
+        index: usize,
+        choice: ConflictChoice,
+    ) -> bool {
+        self.resolve_git_conflict_at_index(index, choice, false)
+    }
+
+    pub(super) fn resolve_all_git_conflicts(&mut self, choice: ConflictChoice) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            return false;
+        }
+        let count = conflicts.len();
+        let target = conflicts.first().map(|block| block.start).unwrap_or(0);
+        let Some(transaction) =
+            apply_conflict_choices(&mut self.document.buffer, &conflicts, choice)
+        else {
+            self.status = "无法批量解析当前文件中的冲突".into();
+            return false;
+        };
+        self.finish_conflict_resolution(transaction, target);
+        self.status = format!("已解决文件内全部 {count} 处冲突；请保存并暂存文件以标记为已解决");
+        true
+    }
+
+    pub(super) fn accept_conflict_selection(&mut self) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            return false;
+        }
+        let Some(index) = self.conflict_containing_cursor(&conflicts) else {
+            self.status = "光标不在合并冲突内".into();
+            return false;
+        };
+        let block = &conflicts[index];
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        let choice = if cursor < block.ours_end() {
+            Some(ConflictChoice::Current)
+        } else if cursor >= block.theirs_start && cursor <= block.end {
+            Some(ConflictChoice::Incoming)
+        } else {
+            None
+        };
+        let Some(choice) = choice else {
+            self.status = if cursor < block.separator_start {
+                "光标位于共同祖先内容中，请移到当前或传入内容后再采用".into()
+            } else {
+                "光标位于冲突分隔标记上，请移到当前或传入内容后再采用".into()
+            };
+            return false;
+        };
+        self.resolve_git_conflict_at_index(index, choice, false)
+    }
+
+    fn navigate_conflict(&mut self, forward: bool) -> bool {
+        let conflicts = self.active_file_conflicts();
+        if conflicts.is_empty() {
+            self.status = "此文件没有合并冲突".into();
+            return false;
+        }
+        let current = self.conflict_containing_cursor(&conflicts);
+        if conflicts.len() == 1 && current == Some(0) {
+            self.status = "此文件没有其他合并冲突".into();
+            return false;
+        }
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        let index = if forward {
+            conflicts
+                .iter()
+                .enumerate()
+                .find(|(index, block)| Some(*index) != current && block.start > cursor)
+                .map(|(index, _)| index)
+                .unwrap_or(0)
+        } else {
+            conflicts
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(index, block)| Some(*index) != current && block.start < cursor)
+                .map(|(index, _)| index)
+                .unwrap_or(conflicts.len() - 1)
+        };
+        let point = self.document.buffer.char_to_point(conflicts[index].start);
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.status = format!("已转到第 {} / {} 处冲突", index + 1, conflicts.len());
+        true
+    }
+
+    pub(super) fn goto_next_conflict(&mut self) -> bool {
+        self.navigate_conflict(true)
+    }
+
+    pub(super) fn goto_previous_conflict(&mut self) -> bool {
+        self.navigate_conflict(false)
     }
 
     fn commit_git(&mut self) {
@@ -3115,6 +3351,33 @@ impl EditorApp {
             "git.push" => self.run_git_remote_action(rc_git::GitRemoteAction::Push),
             "git.sync" => self.run_git_remote_action(rc_git::GitRemoteAction::Sync),
             "git.refresh" => self.git.refresh(),
+            "merge-conflict.accept.current" | "git.acceptCurrentChange" => {
+                self.resolve_git_conflict(ConflictChoice::Current);
+            }
+            "merge-conflict.accept.incoming" | "git.acceptIncomingChange" => {
+                self.resolve_git_conflict(ConflictChoice::Incoming);
+            }
+            "merge-conflict.accept.both" | "git.acceptBothChanges" => {
+                self.resolve_git_conflict(ConflictChoice::Both);
+            }
+            "merge-conflict.accept.selection" => {
+                self.accept_conflict_selection();
+            }
+            "merge-conflict.accept.all-current" => {
+                self.resolve_all_git_conflicts(ConflictChoice::Current);
+            }
+            "merge-conflict.accept.all-incoming" => {
+                self.resolve_all_git_conflicts(ConflictChoice::Incoming);
+            }
+            "merge-conflict.accept.all-both" => {
+                self.resolve_all_git_conflicts(ConflictChoice::Both);
+            }
+            "merge-conflict.next" | "git.nextConflict" => {
+                self.goto_next_conflict();
+            }
+            "merge-conflict.previous" => {
+                self.goto_previous_conflict();
+            }
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),
@@ -5662,5 +5925,298 @@ mod tests {
             DEFAULT_FONT_SIZE,
         );
         assert_eq!(job.text, "a中文b");
+    }
+
+    fn run_git_fixture(root: &Path, args: &[&str]) -> std::process::Output {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("run git")
+    }
+
+    fn git_ok(root: &Path, args: &[&str]) {
+        let output = run_git_fixture(root, args);
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn create_merge_conflict_fixture(name: &str) -> (PathBuf, PathBuf, String) {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-conflict-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "RustCode Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        git_ok(&root, &["config", "merge.conflictStyle", "merge"]);
+        git_ok(&root, &["config", "rerere.enabled", "false"]);
+
+        let file = root.join("merge.txt");
+        let base = "top\nbase-one\na\nb\nc\nd\ne\nf\nbase-two\nbottom\n";
+        let current = "top\ncurrent-one\na\nb\nc\nd\ne\nf\ncurrent-two\nbottom\n";
+        let incoming = "top\nincoming-one\na\nb\nc\nd\ne\nf\nincoming-two\nbottom\n";
+        std::fs::write(&file, base).unwrap();
+        git_ok(&root, &["add", "merge.txt"]);
+        git_ok(&root, &["commit", "-m", "base"]);
+        git_ok(&root, &["checkout", "-b", "feature"]);
+        std::fs::write(&file, incoming).unwrap();
+        git_ok(&root, &["commit", "-am", "incoming changes"]);
+        git_ok(&root, &["checkout", "main"]);
+        std::fs::write(&file, current).unwrap();
+        git_ok(&root, &["commit", "-am", "current changes"]);
+
+        let merge = run_git_fixture(&root, &["merge", "feature"]);
+        assert!(
+            !merge.status.success(),
+            "merge unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&merge.stdout)
+        );
+        let conflicted = std::fs::read_to_string(&file).unwrap();
+        assert!(conflicted.contains("<<<<<<< HEAD"), "merge markers missing");
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+        (canonical_root, canonical_file, conflicted)
+    }
+
+    fn wait_for_git_idle(app: &mut EditorApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            app.git.poll();
+            if !app.git.loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git status timed out: {:?}",
+                app.git.error
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn merge_conflict_workflow_resolves_navigates_undoes_and_stages_real_merge() {
+        let (root, file, conflicted) = create_merge_conflict_fixture("workflow");
+        let mut app = EditorApp::new(file.clone());
+        wait_for_git_idle(&mut app);
+        assert!(app.git.status.changes.iter().any(|change| {
+            change.kind == rc_git::GitChangeKind::Conflict && same_file_path(&change.path, &file)
+        }));
+        let conflicts = app.active_file_conflicts();
+        assert_eq!(
+            conflicts.len(),
+            2,
+            "expected two real merge conflict blocks"
+        );
+        assert_eq!(app.document.buffer.to_string(), conflicted);
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        // egui measures floating Areas on their first pass and paints them on the next.
+        for _ in 0..2 {
+            let mut pass = ctx.run_ui(frame(), |ui| {
+                super::shell::render_conflict_bar(&mut app, ui.max_rect(), &ctx)
+            });
+            pass.textures_delta.clear();
+        }
+        let mut output = ctx.run_ui(frame(), |ui| {
+            super::shell::render_conflict_bar(&mut app, ui.max_rect(), &ctx)
+        });
+        output.textures_delta.clear();
+        let bar_debug = format!("{:?}", output.shapes);
+        assert!(
+            bar_debug.contains("Git 冲突"),
+            "conflict bar was not rendered: {bar_debug}"
+        );
+
+        assert!(app.goto_next_conflict());
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            conflicts[0].start
+        );
+        assert!(app.goto_next_conflict());
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            conflicts[1].start
+        );
+        assert!(app.goto_next_conflict());
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            conflicts[0].start
+        );
+        assert!(app.goto_previous_conflict());
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            conflicts[1].start
+        );
+
+        // Cursor on a separator marker must not guess which side to accept.
+        let separator = app
+            .document
+            .buffer
+            .char_to_point(conflicts[1].separator_start);
+        app.document.cursor = separator;
+        app.document.anchor = separator;
+        assert!(!app.accept_conflict_selection());
+        assert!(app.status.contains("分隔标记"), "status={}", app.status);
+        assert_eq!(app.document.buffer.to_string(), conflicted);
+
+        // Accept Selection uses the cursor side and is one undoable edit.
+        let ours_two = app.document.buffer.char_to_point(conflicts[1].ours_start);
+        app.document.cursor = ours_two;
+        app.document.anchor = ours_two;
+        assert!(app.accept_conflict_selection());
+        let after_selection = app.document.buffer.to_string();
+        assert!(after_selection.contains("current-two"));
+        assert!(!after_selection.contains("incoming-two"));
+        assert!(after_selection.contains("incoming-one"));
+        assert_eq!(find_conflicts(&after_selection).len(), 1);
+        assert!(app.goto_next_conflict());
+        let remaining_after_selection = app.active_file_conflicts();
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            remaining_after_selection[0].start
+        );
+        assert!(!app.goto_next_conflict());
+        assert!(
+            app.status.contains("没有其他合并冲突"),
+            "status={}",
+            app.status
+        );
+
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), conflicted);
+        assert_eq!(find_conflicts(&app.document.buffer.to_string()).len(), 2);
+
+        // Staging while dirty must never mark stale on-disk markers as resolved.
+        app.toggle_git_stage(file.clone(), false);
+        assert!(app.status.contains("请先保存"), "status={}", app.status);
+        assert!(rc_git::status(&root).unwrap().changes.iter().any(|change| {
+            change.kind == rc_git::GitChangeKind::Conflict && same_file_path(&change.path, &file)
+        }));
+
+        app.execute_command("merge-conflict.accept.all-incoming", &ctx);
+        let incoming_text = app.document.buffer.to_string();
+        let expected_incoming = "top\nincoming-one\na\nb\nc\nd\ne\nf\nincoming-two\nbottom\n";
+        assert_eq!(incoming_text, expected_incoming);
+        assert!(
+            app.status.contains("全部 2 处冲突"),
+            "status={}",
+            app.status
+        );
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), conflicted);
+
+        app.execute_command("merge-conflict.accept.all-both", &ctx);
+        let both_text = app.document.buffer.to_string();
+        assert!(find_conflicts(&both_text).is_empty());
+        let cur_one = both_text.find("current-one").unwrap();
+        let inc_one = both_text.find("incoming-one").unwrap();
+        let cur_two = both_text.find("current-two").unwrap();
+        let inc_two = both_text.find("incoming-two").unwrap();
+        assert!(cur_one < inc_one && inc_one < cur_two && cur_two < inc_two);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), conflicted);
+
+        app.execute_command("merge-conflict.accept.all-current", &ctx);
+        let expected_current = "top\ncurrent-one\na\nb\nc\nd\ne\nf\ncurrent-two\nbottom\n";
+        assert_eq!(app.document.buffer.to_string(), expected_current);
+        assert!(find_conflicts(expected_current).is_empty());
+        assert!(app.document.dirty);
+        app.save();
+        assert!(!app.document.dirty);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_current);
+
+        app.toggle_git_stage(file.clone(), false);
+        assert!(app.status.contains("标记为已解决"), "status={}", app.status);
+        wait_for_git_idle(&mut app);
+        let resolved_status = rc_git::status(&root).unwrap();
+        assert!(resolved_status
+            .changes
+            .iter()
+            .all(|change| change.kind != rc_git::GitChangeKind::Conflict));
+        // Accepting all current changes yields a tree identical to HEAD, so
+        // status is clean even though the merge is still in progress.
+        let unmerged = run_git_fixture(&root, &["ls-files", "-u"]);
+        assert!(unmerged.status.success());
+        assert!(
+            unmerged.stdout.is_empty(),
+            "index still has unresolved entries: {}",
+            String::from_utf8_lossy(&unmerged.stdout)
+        );
+        assert!(root.join(".git").join("MERGE_HEAD").is_file());
+        assert!(app.active_file_conflicts().is_empty());
+        git_ok(&root, &["commit", "--no-edit"]);
+        let parents = run_git_fixture(&root, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+        assert!(parents.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&parents.stdout)
+                .split_whitespace()
+                .count(),
+            3,
+            "merge commit should have two parents"
+        );
+
+        output = ctx.run_ui(frame(), |ui| {
+            super::shell::render_conflict_bar(&mut app, ui.max_rect(), &ctx)
+        });
+        output.textures_delta.clear();
+        assert!(!format!("{:?}", output.shapes).contains("Git 冲突"));
+
+        assert!(COMMANDS
+            .iter()
+            .any(|(id, _)| *id == "merge-conflict.accept.all-current"));
+        assert!(COMMANDS
+            .iter()
+            .any(|(id, _)| *id == "merge-conflict.previous"));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn merge_conflict_auto_navigate_setting_moves_to_next_block() {
+        let (root, file, _) = create_merge_conflict_fixture("auto-nav");
+        let mut app = EditorApp::new(file);
+        wait_for_git_idle(&mut app);
+        app.settings.extra =
+            serde_json::json!({"merge-conflict.autoNavigateNextConflict.enabled": true});
+        let conflicts = app.active_file_conflicts();
+        assert_eq!(conflicts.len(), 2);
+        let first_start = app.document.buffer.char_to_point(conflicts[0].start);
+        app.document.cursor = first_start;
+        app.document.anchor = first_start;
+        assert!(app.resolve_git_conflict(ConflictChoice::Current));
+        let remaining = app.active_file_conflicts();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            remaining[0].start
+        );
+        assert!(
+            app.status.contains("已转到第 1 / 1 处冲突"),
+            "status={}",
+            app.status
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

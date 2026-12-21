@@ -147,9 +147,9 @@ Verification combines an in-memory fake adapter (full handshake, reverse request
 
 ## 9. Git
 
-`rc-git` runs git as a subprocess. `GitState` refreshes status on a background thread with generation-based stale result rejection. The source-control view groups staged/unstaged changes, opens unified diffs, stages/unstages paths and commits. A branch picker lists local branches; checkout refuses when any editor tab is dirty, then reloads open documents and refreshes explorer/search state.
+`rc-git` runs git as a subprocess. `GitState` refreshes status on a background thread with generation-based stale result rejection. The source-control view groups merge conflicts, staged changes and unstaged changes; conflict rows open the working file instead of a unified diff. `rc-core::conflict` parses two-way and diff3 markers with character offsets, preserves CRLF/Unicode content and produces undoable transactions for one block or the whole file. The editor renders a floating conflict bar for current/incoming/both decisions and previous/next navigation, exposes the official `merge-conflict.*` command family, supports cursor-side `accept.selection` and `merge-conflict.autoNavigateNextConflict.enabled`, and blocks staging while the file has unsaved editor changes so stale on-disk markers cannot be marked resolved. A real `git merge` test verifies resolution, two-parent merge commit creation, undo and headless bar rendering.
 
-Status also computes upstream ahead/behind counts. Fetch, Pull (`--ff-only`), Push and Sync run on background threads through `GitState`; Pull/Sync refuse to start when editor tabs are dirty, and successful pulls reload open documents, refresh explorer/search state and synchronize the file monitor. Stash entries are listed and managed from a palette; push/apply/pop/drop execute in the background, reload open files on worktree changes and reject worktree-mutating stash actions while editor tabs are dirty. Conflict resolution and inline diff are future work.
+Status also computes upstream ahead/behind counts. Fetch, Pull (`--ff-only`), Push and Sync run on background threads through `GitState`; Pull/Sync refuse to start when editor tabs are dirty, and successful pulls reload open documents, refresh explorer/search state and synchronize the file monitor. Stash entries are listed and managed from a palette; push/apply/pop/drop execute in the background, reload open files on worktree changes and reject worktree-mutating stash actions while editor tabs are dirty. Side-by-side three-way merge editing, a dedicated conflict comparison view, blame and inline diff are future work.
 
 ## 10. Configuration, themes and symbols
 
@@ -170,7 +170,7 @@ The test strategy combines:
 - Pure model tests for core editing, JSONC, search, tasks, LSP parsing, VT sequences and workspace symbols.
 - In-memory duplex JSON-RPC tests for LSP cancellation and out-of-order responses.
 - In-memory DAP framing/service/session tests plus real debugpy smokes for the core session and GUI controller.
-- Real process smokes for ConPTY shell output, task execution/termination and rust-analyzer hover/references/rename/formatting.
+- Real process smokes for ConPTY shell output, task execution/termination, rust-analyzer hover/references/rename/formatting and Git merge conflicts (including a two-parent merge commit).
 - Headless egui frame rendering to exercise layout, palettes and bottom panels without a visible window.
 
 Performance work must move from microbenchmarks to a pinned same-machine suite (startup, input latency, frame time, RSS, large files, search, LSP, Git). The protocol and current numbers are in the [Benchmark Report](./benchmark-report.md). Optimization priorities include incremental parsing/highlighting, avoiding full Outline rebuilds on every keystroke, layout/color-run caching, background caches and priority scheduling.

@@ -6,6 +6,7 @@
 //! - 位置统一用字符偏移（`usize`），行列用 [`Point`] 表示，二者可在 O(log n) 内互转。
 
 pub mod buffer;
+pub mod conflict;
 pub mod edit;
 pub mod history;
 pub mod motion;
@@ -15,6 +16,10 @@ pub mod selection;
 pub mod transaction;
 
 pub use buffer::{BufferSnapshot, TextBuffer, TextEncoding};
+pub use conflict::{
+    apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, find_conflicts,
+    resolve_conflict_choice, ConflictBlock, ConflictChoice,
+};
 pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
 pub use history::{History, Merge};
 pub use motion::{

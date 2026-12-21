@@ -255,6 +255,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_tabs(app, ui, &ctx);
     render_breadcrumb(app, ui);
     render_editor(app, ui, &ctx);
+    render_conflict_bar(app, root_rect, &ctx);
     render_debug_toolbar(app, root_rect, &ctx);
 
     render_find_widget(app, &ctx);
@@ -1781,6 +1782,105 @@ fn debug_toolbar_button(
     ui.add_enabled(enabled, button).on_hover_text(tooltip)
 }
 
+pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Context) {
+    let conflicts = app.active_file_conflicts();
+    if conflicts.is_empty() {
+        return;
+    }
+    let count = conflicts.len();
+    let selected_index = app.active_conflict_index(&conflicts).unwrap_or(0);
+    let selected = &conflicts[selected_index];
+    let current_label = selected.ours_label.clone();
+    let incoming_label = selected.theirs_label.clone();
+    let mut choice: Option<(usize, rc_core::ConflictChoice)> = None;
+    let mut navigate: Option<bool> = None;
+    egui::Area::new(egui::Id::new("vscode-git-conflict-bar"))
+        .order(Order::Foreground)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(screen.center().x, screen.top() + 132.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg_popup())
+                .stroke(Stroke::new(1.0, rgb(0x6b4b16)))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            RichText::new(icon_glyph("warning"))
+                                .font(icon_font(14.0))
+                                .color(warning_orange()),
+                        );
+                        let progress = if count > 1 {
+                            format!("Git 冲突 · {}/{}", selected_index + 1, count)
+                        } else {
+                            format!("Git 冲突 · {count} 处")
+                        };
+                        ui.label(RichText::new(progress).size(12.0).color(fg_bright()));
+                        ui.add_space(4.0);
+                        let button = |ui: &mut egui::Ui, text: &str| {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(text).size(11.5).color(fg_primary()),
+                                )
+                                .fill(rgb(0x333333))
+                                .stroke(Stroke::new(1.0, rgb(0x474747)))
+                                .corner_radius(CornerRadius::same(3)),
+                            )
+                        };
+                        if button(ui, "采用当前")
+                            .on_hover_text(format!("保留当前分支内容（{current_label}）"))
+                            .clicked()
+                        {
+                            choice = Some((selected_index, rc_core::ConflictChoice::Current));
+                        }
+                        if button(ui, "采用传入")
+                            .on_hover_text(format!("保留传入分支内容（{incoming_label}）"))
+                            .clicked()
+                        {
+                            choice = Some((selected_index, rc_core::ConflictChoice::Incoming));
+                        }
+                        if button(ui, "保留双方")
+                            .on_hover_text("当前内容在前，传入内容在后")
+                            .clicked()
+                        {
+                            choice = Some((selected_index, rc_core::ConflictChoice::Both));
+                        }
+                        ui.separator();
+                        let icon_button = |ui: &mut egui::Ui, icon: &str, tooltip: &str| {
+                            ui.add(
+                                egui::Button::new(
+                                    RichText::new(icon_glyph(icon))
+                                        .font(icon_font(14.0))
+                                        .color(fg_primary()),
+                                )
+                                .fill(rgb(0x333333))
+                                .stroke(Stroke::new(1.0, rgb(0x474747)))
+                                .corner_radius(CornerRadius::same(3)),
+                            )
+                            .on_hover_text(tooltip)
+                        };
+                        if icon_button(ui, "chevron-up", "上一处冲突").clicked() {
+                            navigate = Some(false);
+                        }
+                        if icon_button(ui, "chevron-down", "下一处冲突").clicked() {
+                            navigate = Some(true);
+                        }
+                    });
+                });
+        });
+    if let Some((index, choice)) = choice {
+        app.resolve_git_conflict_block(index, choice);
+    } else if let Some(forward) = navigate {
+        if forward {
+            app.goto_next_conflict();
+        } else {
+            app.goto_previous_conflict();
+        }
+    }
+}
+
 fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Context) {
     if !app.debug.is_active() {
         return;
@@ -2490,10 +2590,12 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     let mut refresh = false;
     let mut open_diff: Option<(PathBuf, bool)> = None;
     let mut stage_action: Option<(PathBuf, bool)> = None;
+    let mut open_conflict: Option<PathBuf> = None;
     let mut commit_now = false;
     let mut git_remote_action: Option<rc_git::GitRemoteAction> = None;
     let mut stash_prompt_requested = false;
     let mut stash_palette_requested = false;
+    let dirty_paths = app.tabs.dirty_paths(&app.document);
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(300.0)
@@ -2631,17 +2733,22 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for (title, staged) in [("暂存的更改", true), ("更改", false)] {
+                    for (title, group) in [("合并更改", 0u8), ("暂存的更改", 1u8), ("更改", 2u8)]
+                    {
+                        let staged = group == 1;
                         let items: Vec<_> = app
                             .git
                             .status
                             .changes
                             .iter()
-                            .filter(|change| {
-                                if staged {
-                                    change.staged
-                                } else {
-                                    change.unstaged
+                            .filter(|change| match group {
+                                0 => change.kind == rc_git::GitChangeKind::Conflict,
+                                1 => {
+                                    change.kind != rc_git::GitChangeKind::Conflict && change.staged
+                                }
+                                _ => {
+                                    change.kind != rc_git::GitChangeKind::Conflict
+                                        && change.unstaged
                                 }
                             })
                             .collect();
@@ -2741,20 +2848,33 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                                     fg_muted()
                                 },
                             );
-                            if stage_response
-                                .on_hover_text(if staged {
-                                    "取消暂存"
+                            let path_is_dirty = dirty_paths
+                                .iter()
+                                .any(|dirty| same_file_path(dirty, &change.path));
+                            let stage_tooltip = if change.kind == rc_git::GitChangeKind::Conflict {
+                                if path_is_dirty {
+                                    "请先保存文件，再标记为已解决（暂存）"
                                 } else {
-                                    "暂存更改"
-                                })
-                                .clicked()
-                            {
+                                    "标记为已解决（暂存）"
+                                }
+                            } else if staged {
+                                "取消暂存"
+                            } else if path_is_dirty {
+                                "请先保存文件，再暂存更改"
+                            } else {
+                                "暂存更改"
+                            };
+                            if stage_response.on_hover_text(stage_tooltip).clicked() {
                                 stage_action = Some((change.path.clone(), staged));
                             } else if response
                                 .on_hover_text(format!("{display} · {}", change.path.display()))
                                 .clicked()
                             {
-                                open_diff = Some((change.path.clone(), staged));
+                                if change.kind == rc_git::GitChangeKind::Conflict {
+                                    open_conflict = Some(change.path.clone());
+                                } else {
+                                    open_diff = Some((change.path.clone(), staged));
+                                }
                             }
                         }
                     }
@@ -2774,6 +2894,9 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     }
     if let Some((path, staged)) = stage_action {
         app.toggle_git_stage(path, staged);
+    } else if let Some(path) = open_conflict {
+        app.open_path(path);
+        app.status = "已打开冲突文件；使用顶部冲突操作条或命令面板解决".into();
     } else if let Some((path, staged)) = open_diff {
         app.open_git_diff(path, staged);
     }
