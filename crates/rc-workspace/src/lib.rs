@@ -2,12 +2,16 @@
 //!
 //! 设置与快捷键都尽量兼容 VSCode 的文件格式，方便用户直接迁移配置。
 
+pub mod file_ops;
 pub mod keybindings;
 pub mod settings;
+pub mod tasks;
 pub mod watcher;
 
+pub use file_ops::{FileOpError, FileOperations};
 pub use keybindings::{ConditionContext, Keybinding, Keymap};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
+pub use tasks::{load_tasks, TaskDefinition, TaskGroup, TaskOptions, TaskPresentation};
 pub use watcher::{FileEvent, Watcher};
 
 /// 去掉 JSONC 中的注释与尾逗号，得到可被 `serde_json` 解析的纯 JSON。

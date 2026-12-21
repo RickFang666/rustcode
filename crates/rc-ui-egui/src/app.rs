@@ -23,7 +23,7 @@ pub(super) struct GitDiffView {
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
-use rc_workspace::{ConditionContext, Keymap, Settings};
+use rc_workspace::{ConditionContext, FileOperations, Keymap, Settings};
 
 use crate::document::DocumentState;
 
@@ -78,6 +78,22 @@ enum PaletteMode {
     Files,
 }
 
+/// 资源管理器文件操作输入框类型。
+#[derive(Debug, Clone)]
+pub(super) enum FilePromptKind {
+    NewFile,
+    NewFolder,
+    Rename(PathBuf),
+    Delete(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct FilePrompt {
+    pub kind: FilePromptKind,
+    pub input: String,
+    pub focus: bool,
+}
+
 /// 左侧主侧边栏当前视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarView {
@@ -104,6 +120,8 @@ pub struct EditorApp {
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
     pub(super) git_diff: Option<GitDiffView>,
+    pub(super) explorer_selected: Option<PathBuf>,
+    pub(super) file_prompt: Option<FilePrompt>,
     pub(super) commit_message: String,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
@@ -161,6 +179,8 @@ impl EditorApp {
             workspace_search: WorkspaceSearchState::default(),
             git,
             git_diff: None,
+            explorer_selected: None,
+            file_prompt: None,
             commit_message: String::new(),
             palette_mode: PaletteMode::Commands,
             settings,
@@ -705,6 +725,126 @@ impl EditorApp {
         self.document.view.set_theme(theme);
         self.status = format!("已加载主题 {name}");
         Ok(())
+    }
+
+    pub(super) fn begin_file_prompt(&mut self, kind: FilePromptKind) {
+        if matches!(kind, FilePromptKind::Rename(_) | FilePromptKind::Delete(_))
+            && self.explorer_selected.is_none()
+        {
+            self.status = "请先在资源管理器中选择文件或文件夹".into();
+            return;
+        }
+        let mut input = String::new();
+        if let FilePromptKind::Rename(path) = &kind {
+            input = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        }
+        self.file_prompt = Some(FilePrompt {
+            kind,
+            input,
+            focus: true,
+        });
+    }
+
+    fn relative_for_input(&self, input: &str) -> PathBuf {
+        let input = Path::new(input.trim());
+        if input.is_absolute() {
+            return input.to_path_buf();
+        }
+        let mut base = self
+            .explorer_selected
+            .as_ref()
+            .and_then(|selected| {
+                selected
+                    .strip_prefix(&self.workspace_root)
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
+            .unwrap_or_default();
+        if !base.as_os_str().is_empty() && !base.is_dir() {
+            base.pop();
+        }
+        base.join(input)
+    }
+
+    pub(super) fn submit_file_prompt(&mut self, confirm: bool) {
+        let Some(prompt) = self.file_prompt.take() else {
+            return;
+        };
+        if !confirm {
+            return;
+        }
+        let Ok(ops) = FileOperations::new(&self.workspace_root) else {
+            self.status = "无法打开工作区文件操作".into();
+            return;
+        };
+        let result: Result<Option<PathBuf>, String> = match prompt.kind.clone() {
+            FilePromptKind::NewFile => {
+                if prompt.input.trim().is_empty() {
+                    self.file_prompt = Some(prompt);
+                    return;
+                }
+                let relative = self.relative_for_input(&prompt.input);
+                ops.create_file(&relative, "")
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
+            FilePromptKind::NewFolder => {
+                if prompt.input.trim().is_empty() {
+                    self.file_prompt = Some(prompt);
+                    return;
+                }
+                let relative = self.relative_for_input(&prompt.input);
+                ops.create_directory(&relative)
+                    .map(Some)
+                    .map_err(|e| e.to_string())
+            }
+            FilePromptKind::Rename(path) => {
+                let name = prompt.input.trim();
+                if name.is_empty() || name.contains('/') || name.contains('\\') {
+                    self.status = "重命名只接受文件名，不接受路径分隔符".into();
+                    return;
+                }
+                let from = path
+                    .strip_prefix(&self.workspace_root)
+                    .unwrap_or(&path)
+                    .to_path_buf();
+                let mut to = from.clone();
+                to.set_file_name(name);
+                ops.rename(&from, &to).map(Some).map_err(|e| e.to_string())
+            }
+            FilePromptKind::Delete(path) => {
+                let relative = path.strip_prefix(&self.workspace_root).unwrap_or(&path);
+                ops.delete(relative)
+                    .map(|()| Some(path))
+                    .map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(changed) => {
+                if let Some(path) = changed {
+                    let active_renamed = matches!(&prompt.kind, FilePromptKind::Rename(old) if self.document.path == *old);
+                    if active_renamed
+                        || (path.is_file()
+                            && matches!(
+                                prompt.kind,
+                                FilePromptKind::NewFile | FilePromptKind::Rename(_)
+                            ))
+                    {
+                        self.open_path(path);
+                    }
+                }
+                self.explorer_selected = None;
+                self.explorer.refresh();
+                self.workspace_files =
+                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.git.refresh();
+                self.status = "文件操作完成".into();
+            }
+            Err(error) => self.status = format!("文件操作失败: {error}"),
+        }
     }
 
     fn open_git_diff(&mut self, path: PathBuf, staged: bool) {

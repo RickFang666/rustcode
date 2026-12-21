@@ -161,7 +161,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     let query_id = egui::Id::new("vscode-search-query");
     let replace_id = egui::Id::new("vscode-search-replace");
-    let overlay_open = app.palette_open || app.find.visible;
+    let overlay_open = app.palette_open || app.find.visible || app.file_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -174,7 +174,9 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.overlay_was_open = false;
     }
 
-    app.handle_input(&ctx);
+    if app.file_prompt.is_none() {
+        app.handle_input(&ctx);
+    }
 
     let dropped_files: Vec<PathBuf> = ctx.input(|i| {
         i.raw
@@ -216,6 +218,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_palette(app, &ctx);
     render_lsp_popups(app, &ctx);
     render_git_diff_window(app, &ctx);
+    render_file_prompt(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -712,7 +715,10 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
 fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
     let mut open_file: Option<PathBuf> = None;
     let mut toggle_dir: Option<PathBuf> = None;
+    let mut select_after: Option<PathBuf> = None;
+    let mut prompt_action: Option<FilePromptKind> = None;
     let mut refresh = false;
+    let selected_before = app.explorer_selected.clone();
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(W_SIDEBAR)
@@ -724,6 +730,52 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
             ui.painter()
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
             refresh = sidebar_header(ui, "资源管理器");
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if small_icon_button(ui, "new-file", "新建文件").clicked() {
+                    prompt_action = Some(FilePromptKind::NewFile);
+                }
+                if small_icon_button(ui, "new-folder", "新建文件夹").clicked() {
+                    prompt_action = Some(FilePromptKind::NewFolder);
+                }
+                let has_selection = selected_before.is_some();
+                if ui
+                    .add_enabled(
+                        has_selection,
+                        egui::Button::new(
+                            RichText::new(icon_glyph("rename"))
+                                .font(icon_font(14.0))
+                                .color(fg_primary()),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("重命名")
+                    .clicked()
+                {
+                    prompt_action = Some(FilePromptKind::Rename(
+                        selected_before.clone().unwrap_or_default(),
+                    ));
+                }
+                if ui
+                    .add_enabled(
+                        has_selection,
+                        egui::Button::new(
+                            RichText::new(icon_glyph("trash"))
+                                .font(icon_font(14.0))
+                                .color(fg_primary()),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("删除")
+                    .clicked()
+                {
+                    prompt_action = Some(FilePromptKind::Delete(
+                        selected_before.clone().unwrap_or_default(),
+                    ));
+                }
+            });
+            ui.add_space(2.0);
             let root_name = app
                 .workspace_root
                 .file_name()
@@ -754,7 +806,8 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                             vec2(ui.available_width().max(260.0), H_ROW),
                             Sense::click(),
                         );
-                        let selected = app.document.path == entry.path;
+                        let selected = app.document.path == entry.path
+                            || app.explorer_selected.as_ref() == Some(&entry.path);
                         if selected {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::ZERO, bg_selected());
@@ -808,6 +861,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                         let response = response
                             .on_hover_text(relative_display(&entry.path, &app.workspace_root));
                         if response.clicked() {
+                            select_after = Some(entry.path.clone());
                             if entry.is_dir {
                                 toggle_dir = Some(entry.path.clone());
                             } else {
@@ -817,6 +871,12 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                     }
                 });
         });
+    if let Some(path) = select_after {
+        app.explorer_selected = Some(path);
+    }
+    if let Some(kind) = prompt_action {
+        app.begin_file_prompt(kind);
+    }
     if refresh {
         app.explorer.refresh();
         app.workspace_files =
@@ -2045,6 +2105,86 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    }
+}
+
+fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.file_prompt.clone() else {
+        return;
+    };
+    let (title, confirm_label, is_delete) = match &prompt.kind {
+        FilePromptKind::NewFile => ("新建文件", "创建", false),
+        FilePromptKind::NewFolder => ("新建文件夹", "创建", false),
+        FilePromptKind::Rename(_) => ("重命名", "重命名", false),
+        FilePromptKind::Delete(_) => ("确认删除", "删除", true),
+    };
+    let mut input = prompt.input.clone();
+    let mut decision: Option<bool> = None;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(400.0);
+            if is_delete {
+                if let FilePromptKind::Delete(path) = &prompt.kind {
+                    ui.label(
+                        RichText::new(format!(
+                            "确定删除 {} 吗？",
+                            relative_display(path, &app.workspace_root)
+                        ))
+                        .size(13.0)
+                        .color(fg_bright()),
+                    );
+                }
+                ui.label(
+                    RichText::new("仅允许删除文件或空目录，不会递归删除。")
+                        .size(11.0)
+                        .color(fg_muted()),
+                );
+            } else {
+                let response = ui.add(
+                    TextEdit::singleline(&mut input)
+                        .desired_width(f32::INFINITY)
+                        .margin(Margin::symmetric(8, 5))
+                        .background_color(bg_input())
+                        .text_color(fg_primary())
+                        .hint_text("输入名称或相对路径"),
+                );
+                if prompt.focus {
+                    response.request_focus();
+                }
+                if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    decision = Some(true);
+                }
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                decision = Some(false);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let color = if is_delete { error_red() } else { accent() };
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new(confirm_label).color(fg_bright()))
+                            .fill(color),
+                    )
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+    if let Some(state) = app.file_prompt.as_mut() {
+        state.input = input;
+        state.focus = false;
+    }
+    if let Some(confirm) = decision {
+        app.submit_file_prompt(confirm);
     }
 }
 
