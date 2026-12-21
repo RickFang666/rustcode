@@ -353,6 +353,10 @@ fn main() {
     );
     assert_eq!(import_item.insert_text, "Instant");
     assert!(
+        import_item.insert_range.is_some() && import_item.replace_range.is_some(),
+        "rust-analyzer should return an InsertReplaceEdit after capability negotiation"
+    );
+    assert!(
         import_item
             .additional_edits
             .iter()

@@ -432,6 +432,8 @@ fn client_capabilities() -> Value {
             "completion": {
                 "completionItem": {
                     "snippetSupport": false,
+                    "commitCharactersSupport": true,
+                    "insertReplaceSupport": true,
                     "documentationFormat": ["markdown", "plaintext"],
                     "resolveSupport": {
                         "properties": ["documentation", "detail", "additionalTextEdits", "command"]
@@ -565,6 +567,14 @@ mod tests {
         assert_eq!(
             capabilities.pointer("/textDocument/completion/completionItem/documentationFormat"),
             Some(&json!(["markdown", "plaintext"]))
+        );
+        assert_eq!(
+            capabilities.pointer("/textDocument/completion/completionItem/commitCharactersSupport"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            capabilities.pointer("/textDocument/completion/completionItem/insertReplaceSupport"),
+            Some(&json!(true))
         );
     }
 

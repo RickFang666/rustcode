@@ -20,6 +20,15 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// UTF-16 LSP range used by completion text edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompletionEditRange {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+}
+
 /// One completion item.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompletionItem {
@@ -35,6 +44,13 @@ pub struct CompletionItem {
     pub additional_edits: Vec<LspTextEdit>,
     /// Optional server command executed after the completion is applied.
     pub command: Option<LspCommand>,
+    /// Server-provided plain TextEdit range for the primary insertion.
+    pub edit_range: Option<CompletionEditRange>,
+    /// `InsertReplaceEdit.insert` and `.replace` ranges when advertised.
+    pub insert_range: Option<CompletionEditRange>,
+    pub replace_range: Option<CompletionEditRange>,
+    /// Characters that accept the selected completion before being inserted.
+    pub commit_characters: Vec<char>,
     /// Original LSP item, preserved so lazy resolution sends back server data.
     pub(crate) raw: Value,
     pub(crate) resolve_attempted: bool,
@@ -1471,9 +1487,55 @@ fn completion_insert_text(item: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn parse_completion_range(value: &Value) -> Option<CompletionEditRange> {
+    let (start_line, start_character) = position(value.get("start")?)?;
+    let (end_line, end_character) = position(value.get("end")?)?;
+    Some(CompletionEditRange {
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+    })
+}
+
+fn completion_edit_ranges(
+    item: &Value,
+) -> (
+    Option<CompletionEditRange>,
+    Option<CompletionEditRange>,
+    Option<CompletionEditRange>,
+) {
+    let Some(text_edit) = item.get("textEdit") else {
+        return (None, None, None);
+    };
+    (
+        text_edit.get("range").and_then(parse_completion_range),
+        text_edit.get("insert").and_then(parse_completion_range),
+        text_edit.get("replace").and_then(parse_completion_range),
+    )
+}
+
+fn parse_commit_characters(item: &Value) -> Vec<char> {
+    item.get("commitCharacters")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|text| {
+                    let mut chars = text.chars();
+                    let ch = chars.next()?;
+                    chars.next().is_none().then_some(ch)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
     let label = item.get("label")?.as_str()?.to_string();
     let insert_text = completion_insert_text(item).unwrap_or_else(|| label.clone());
+    let (edit_range, insert_range, replace_range) = completion_edit_ranges(item);
     Some(CompletionItem {
         label,
         detail: item
@@ -1489,6 +1551,10 @@ fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
             .map(parse_text_edit_array)
             .unwrap_or_default(),
         command: item.get("command").and_then(parse_command),
+        edit_range,
+        insert_range,
+        replace_range,
+        commit_characters: parse_commit_characters(item),
         raw: item.clone(),
         resolve_attempted: false,
     })
@@ -1543,6 +1609,13 @@ fn completion_item_payload(item: &CompletionItem) -> Value {
             "arguments": command.arguments,
         });
     }
+    if !item.commit_characters.is_empty() {
+        value["commitCharacters"] = json!(item
+            .commit_characters
+            .iter()
+            .map(char::to_string)
+            .collect::<Vec<_>>());
+    }
     value
 }
 
@@ -1565,8 +1638,17 @@ fn merge_resolved_completion(item: &mut CompletionItem, value: &Value) -> bool {
     if let Some(command) = value.get("command") {
         item.command = parse_command(command);
     }
-    if let Some(insert_text) = completion_insert_text(value) {
-        item.insert_text = insert_text;
+    if value.get("textEdit").is_some() || value.get("insertText").is_some() {
+        if let Some(insert_text) = completion_insert_text(value) {
+            item.insert_text = insert_text;
+        }
+        let (edit_range, insert_range, replace_range) = completion_edit_ranges(value);
+        item.edit_range = edit_range;
+        item.insert_range = insert_range;
+        item.replace_range = replace_range;
+    }
+    if value.get("commitCharacters").is_some() {
+        item.commit_characters = parse_commit_characters(value);
     }
     if let Some(kind) = value.get("kind").and_then(Value::as_i64) {
         item.kind = kind;
@@ -1890,8 +1972,8 @@ mod tests {
     #[test]
     fn parses_completion_items_and_definition() {
         let completion = json!({"items": [
-            {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout", "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// direct edit\n"}], "command": {"title": "Format", "command": "demo.format", "arguments": [1]}},
-            {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push"}, "documentation": {"kind": "markdown", "value": "Appends **value**"}, "data": {"resolveId": 42}}
+            {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout", "commitCharacters": [".", ";"], "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// direct edit\n"}], "command": {"title": "Format", "command": "demo.format", "arguments": [1]}},
+            {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push", "insert": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 4}}, "replace": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}}, "documentation": {"kind": "markdown", "value": "Appends **value**"}, "data": {"resolveId": 42}}
         ]});
         let items = parse_completions(&completion);
         assert_eq!(items.len(), 2);
@@ -1899,6 +1981,7 @@ mod tests {
         assert_eq!(items[0].documentation.as_deref(), Some("Print to stdout"));
         assert_eq!(items[0].additional_edits.len(), 1);
         assert_eq!(items[0].additional_edits[0].new_text, "// direct edit\n");
+        assert_eq!(items[0].commit_characters, ['.', ';']);
         assert_eq!(
             items[0]
                 .command
@@ -1908,6 +1991,25 @@ mod tests {
         );
         assert_eq!(items[1].detail, "Vec::push");
         assert_eq!(items[1].documentation.as_deref(), Some("Appends **value**"));
+        assert!(items[1].edit_range.is_none());
+        assert_eq!(
+            items[1].insert_range,
+            Some(CompletionEditRange {
+                start_line: 1,
+                start_character: 4,
+                end_line: 1,
+                end_character: 4,
+            })
+        );
+        assert_eq!(
+            items[1].replace_range,
+            Some(CompletionEditRange {
+                start_line: 1,
+                start_character: 0,
+                end_line: 1,
+                end_character: 4,
+            })
+        );
         assert_eq!(items[1].raw.pointer("/data/resolveId"), Some(&json!(42)));
         assert!(!items[1].resolve_attempted);
         assert_eq!(
@@ -2067,6 +2169,7 @@ mod tests {
                 "detail": "Vec::push",
                 "kind": 2,
                 "insertText": "push()",
+                "commitCharacters": [".", ";"],
                 "documentation": {"kind": "markdown", "value": "Appends a value"},
                 "additionalTextEdits": [{
                     "range": {
@@ -2087,6 +2190,7 @@ mod tests {
         let item = &manager.completions.as_ref().unwrap().items[0];
         assert_eq!(item.detail, "Vec::push");
         assert_eq!(item.insert_text, "push()");
+        assert_eq!(item.commit_characters, ['.', ';']);
         assert_eq!(item.documentation.as_deref(), Some("Appends a value"));
         assert_eq!(item.additional_edits.len(), 1);
         assert_eq!(item.additional_edits[0].new_text, "use demo::Push;\n");

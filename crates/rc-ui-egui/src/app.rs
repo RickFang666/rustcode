@@ -79,8 +79,8 @@ use crate::explorer::FileTree;
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
 use crate::lsp_client::{
-    char_column_from_utf16, utf16_column, CodeActionItem, Diagnostic, LspAction, LspLocation,
-    LspManager, LspTextEdit, SemanticToken, SemanticTokensLegend,
+    char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, Diagnostic,
+    LspAction, LspLocation, LspManager, LspTextEdit, SemanticToken, SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -4140,6 +4140,21 @@ impl EditorApp {
         self.status = format!("{label}（{file_count} 个文件）");
     }
 
+    fn selected_completion_commit_character(&self, text: &str) -> Option<char> {
+        let mut chars = text.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let state = self.lsp.completions.as_ref()?;
+        state
+            .items
+            .get(state.selected)?
+            .commit_characters
+            .contains(&ch)
+            .then_some(ch)
+    }
+
     fn accept_completion(&mut self) {
         let Some(state) = self.lsp.completions.take() else {
             return;
@@ -4149,12 +4164,23 @@ impl EditorApp {
             return;
         };
         let cursor_offset = self.document.buffer.point_to_char(self.document.cursor);
-        let prefix_start = cursor_offset.saturating_sub(state.prefix_chars);
+        let (primary_start, primary_end) = match completion_primary_range(
+            &self.document.buffer,
+            cursor_offset,
+            state.prefix_chars,
+            &item,
+        ) {
+            Ok(range) => range,
+            Err(error) => {
+                self.status = format!("无法应用补全 {}: {error}", item.label);
+                return;
+            }
+        };
         let text = item.insert_text.replace("$0", "");
         let (transaction, new_cursor) = match build_completion_transaction(
             &self.document.buffer,
-            prefix_start,
-            cursor_offset,
+            primary_start,
+            primary_end,
             &text,
             &item.additional_edits,
         ) {
@@ -5082,7 +5108,24 @@ impl EditorApp {
                             _ => {}
                         }
                     }
-                    egui::Event::Text(_) | egui::Event::Ime(_) => {
+                    egui::Event::Text(text) => {
+                        if let Some(ch) = self.selected_completion_commit_character(text) {
+                            let label = self
+                                .lsp
+                                .completions
+                                .as_ref()
+                                .and_then(|state| state.items.get(state.selected))
+                                .map(|item| item.label.clone())
+                                .unwrap_or_default();
+                            self.accept_completion();
+                            self.type_char(ch);
+                            self.status = format!("已补全 {label} 并输入 {ch}");
+                            handled = true;
+                            break;
+                        }
+                        received_edit_event = true;
+                    }
+                    egui::Event::Ime(_) => {
                         received_edit_event = true;
                     }
                     _ => {}
@@ -6305,6 +6348,44 @@ fn build_lsp_transaction(
     Ok(Transaction::from_edits(core_edits))
 }
 
+fn completion_range_offsets(
+    buffer: &TextBuffer,
+    range: CompletionEditRange,
+) -> Result<(usize, usize), String> {
+    lsp_text_edit_range(
+        buffer,
+        &LspTextEdit {
+            start_line: range.start_line,
+            start_character: range.start_character,
+            end_line: range.end_line,
+            end_character: range.end_character,
+            new_text: String::new(),
+        },
+    )
+}
+
+fn completion_primary_range(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    prefix_chars: usize,
+    item: &crate::lsp_client::CompletionItem,
+) -> Result<(usize, usize), String> {
+    if let Some(replace_range) = item.replace_range {
+        let replace = completion_range_offsets(buffer, replace_range)?;
+        if prefix_chars > 0 && replace.0 <= cursor_offset && cursor_offset <= replace.1 {
+            return Ok(replace);
+        }
+        if let Some(insert_range) = item.insert_range {
+            return completion_range_offsets(buffer, insert_range);
+        }
+        return Ok(replace);
+    }
+    if let Some(edit_range) = item.edit_range {
+        return completion_range_offsets(buffer, edit_range);
+    }
+    Ok((cursor_offset.saturating_sub(prefix_chars), cursor_offset))
+}
+
 /// Build one atomic transaction for the primary completion replacement plus
 /// server-provided same-document `additionalTextEdits`, returning the caret
 /// offset after the primary insertion in the resulting document.
@@ -6881,6 +6962,24 @@ mod tests {
     fn test_lsp_registry(json: &str) -> LanguageServerRegistry {
         LanguageServerRegistry::parse_layers(&[(PathBuf::from("test-lsp.json"), json.into())])
             .unwrap()
+    }
+
+    fn test_completion_item(label: &str, insert_text: &str) -> crate::lsp_client::CompletionItem {
+        crate::lsp_client::CompletionItem {
+            label: label.into(),
+            detail: String::new(),
+            insert_text: insert_text.into(),
+            kind: 3,
+            documentation: None,
+            additional_edits: Vec::new(),
+            command: None,
+            edit_range: None,
+            insert_range: None,
+            replace_range: None,
+            commit_characters: Vec::new(),
+            raw: serde_json::Value::Null,
+            resolve_attempted: false,
+        }
     }
 
     #[test]
@@ -7989,6 +8088,10 @@ mod tests {
                     documentation: Some("Detailed completion docs body".into()),
                     additional_edits: Vec::new(),
                     command: None,
+                    edit_range: None,
+                    insert_range: None,
+                    replace_range: None,
+                    commit_characters: Vec::new(),
                     raw: serde_json::Value::Null,
                     resolve_attempted: false,
                 },
@@ -8000,6 +8103,10 @@ mod tests {
                     documentation: None,
                     additional_edits: Vec::new(),
                     command: None,
+                    edit_range: None,
+                    insert_range: None,
+                    replace_range: None,
+                    commit_characters: Vec::new(),
                     raw: serde_json::Value::Null,
                     resolve_attempted: false,
                 },
@@ -8082,6 +8189,10 @@ mod tests {
                     new_text: "use demo;\n".into(),
                 }],
                 command: None,
+                edit_range: None,
+                insert_range: None,
+                replace_range: None,
+                commit_characters: Vec::new(),
                 raw: serde_json::Value::Null,
                 resolve_attempted: false,
             }],
@@ -8104,6 +8215,101 @@ mod tests {
             .undo(&mut app.document.buffer)
             .is_some());
         assert_eq!(app.document.buffer.to_string(), original);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn completion_primary_range_uses_server_text_edit_and_insert_replace_ranges() {
+        let mut buffer = TextBuffer::from_str("let value = foo.bar\n");
+        let cursor = buffer.point_to_char(Point::new(0, 19));
+        let replace = CompletionEditRange {
+            start_line: 0,
+            start_character: 16,
+            end_line: 0,
+            end_character: 19,
+        };
+        let insert = CompletionEditRange {
+            start_line: 0,
+            start_character: 19,
+            end_line: 0,
+            end_character: 19,
+        };
+        let mut item = test_completion_item("bar", "baz");
+        item.replace_range = Some(replace);
+        item.insert_range = Some(insert);
+        assert_eq!(
+            completion_primary_range(&buffer, cursor, 3, &item).unwrap(),
+            (16, 19)
+        );
+        assert_eq!(
+            completion_primary_range(&buffer, cursor, 0, &item).unwrap(),
+            (19, 19)
+        );
+
+        item.replace_range = None;
+        item.insert_range = None;
+        item.edit_range = Some(replace);
+        assert_eq!(
+            completion_primary_range(&buffer, cursor, 3, &item).unwrap(),
+            (16, 19)
+        );
+
+        let (transaction, new_cursor) =
+            build_completion_transaction(&buffer, 16, 19, "baz", &[]).unwrap();
+        buffer.apply(&transaction);
+        assert_eq!(buffer.to_string(), "let value = foo.baz\n");
+        assert_eq!(buffer.char_to_point(new_cursor), Point::new(0, 19));
+    }
+
+    #[test]
+    fn commit_character_accepts_completion_and_inserts_character() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-completion-commit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() { demo }\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 16);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("demo", "demo()");
+        item.commit_characters = vec!['.'];
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 4,
+        });
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        assert!(app.lsp.completions.is_some());
+
+        let mut output = ctx.run_ui(frame(vec![egui::Event::Text(".".into())]), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.document.buffer.to_string(), "fn main() { demo(). }\n");
+        assert_eq!(app.document.cursor, Point::new(0, 19));
+        assert!(app.lsp.completions.is_none());
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
