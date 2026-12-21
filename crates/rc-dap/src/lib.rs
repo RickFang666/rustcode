@@ -15,9 +15,15 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 pub mod launch;
+pub mod session;
 pub use launch::{
     expand_variables, load_launch_configurations, parse_launch_configurations, DebugAdapterSpec,
     LaunchConfiguration, LaunchError,
+};
+pub use session::{
+    has_breakpoint, toggle_breakpoint, Breakpoint, BreakpointMap, ConsoleCategory, ConsoleLine,
+    DebugCapabilities, DebugSession, DebugState, Scope, StackFrame, TerminalLaunchRequest, Thread,
+    Variable, WatchEntry, DEBUG_OUTPUT_LIMIT_BYTES,
 };
 
 /// Write one DAP JSON message with a `Content-Length` header.
@@ -143,10 +149,28 @@ impl DapService {
         cwd: Option<&Path>,
         request_timeout: Duration,
     ) -> Result<Self, String> {
+        Self::spawn_with_timeout_and_env(
+            command,
+            args,
+            cwd,
+            &std::collections::BTreeMap::new(),
+            request_timeout,
+        )
+    }
+
+    /// Spawn an adapter with extra environment variables and a request timeout.
+    pub fn spawn_with_timeout_and_env(
+        command: impl AsRef<Path>,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &std::collections::BTreeMap<String, String>,
+        request_timeout: Duration,
+    ) -> Result<Self, String> {
         let server_name = command.as_ref().to_string_lossy().into_owned();
         let mut process = Command::new(command.as_ref());
         process
             .args(args)
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
