@@ -5,7 +5,7 @@
 //! `cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke`
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rc_ui_egui::lsp_client::{CodeActionItem, LspAction, LspLocation, LspManager, LspTextEdit};
@@ -37,6 +37,65 @@ where
             lsp.status
         );
         std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn wait_for_documented_completion(
+    lsp: &mut LspManager,
+    path: &Path,
+    line: u32,
+    column: u32,
+    prefix_chars: usize,
+    label: &str,
+    timeout: Duration,
+) -> (String, bool) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        assert!(
+            lsp.request_completion(path, line, column, prefix_chars),
+            "send completion request; status={}",
+            lsp.status
+        );
+        let attempt_deadline = (Instant::now() + Duration::from_secs(4)).min(deadline);
+        let mut resolve_requested = false;
+        while Instant::now() < attempt_deadline {
+            let _ = lsp.recv_timeout(Duration::from_millis(200));
+            let mut direct_docs = None;
+            let mut resolve_index = None;
+            if let Some(state) = &lsp.completions {
+                if let Some((index, item)) = state
+                    .items
+                    .iter()
+                    .enumerate()
+                    .find(|(_, item)| item.label == label)
+                {
+                    if let Some(documentation) = &item.documentation {
+                        direct_docs = Some(documentation.clone());
+                    } else {
+                        resolve_index = Some(index);
+                    }
+                }
+            }
+            if let Some(documentation) = direct_docs {
+                return (documentation, resolve_requested);
+            }
+            if let Some(index) = resolve_index {
+                if !resolve_requested {
+                    assert!(
+                        lsp.request_completion_resolve(index),
+                        "send completionItem/resolve; status={}",
+                        lsp.status
+                    );
+                    resolve_requested = true;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "inline completion documentation timed out; status={}",
+            lsp.status
+        );
+        std::thread::sleep(Duration::from_millis(300));
     }
 }
 
@@ -205,44 +264,15 @@ fn main() {
                 .map(|start| (line as u32, (start + marker_prefix.len()) as u32))
         })
         .expect("completion smoke call");
-    let completion_deadline = Instant::now() + Duration::from_secs(30);
-    let completion_docs = loop {
-        assert!(
-            lsp.request_completion(
-                &main_rs,
-                completion_line,
-                completion_column,
-                marker_prefix.len(),
-            ),
-            "send completion request"
-        );
-        let step_deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < step_deadline {
-            let _ = lsp.recv_timeout(Duration::from_millis(200));
-            if lsp.completions.is_some() {
-                break;
-            }
-        }
-        if let Some(documentation) = lsp
-            .completions
-            .as_ref()
-            .and_then(|state| {
-                state
-                    .items
-                    .iter()
-                    .find(|item| item.label == "smoke_documented_helper")
-            })
-            .and_then(|item| item.documentation.clone())
-        {
-            break documentation;
-        }
-        assert!(
-            Instant::now() < completion_deadline,
-            "inline completion documentation timed out; status={}",
-            lsp.status
-        );
-        std::thread::sleep(Duration::from_millis(300));
-    };
+    let (completion_docs, completion_was_lazy) = wait_for_documented_completion(
+        &mut lsp,
+        &main_rs,
+        completion_line,
+        completion_column,
+        marker_prefix.len(),
+        "smoke_documented_helper",
+        Duration::from_secs(30),
+    );
     assert!(
         completion_docs.contains("Smoke docs marker for completion."),
         "unexpected inline completion documentation: {completion_docs:?}"
@@ -274,12 +304,17 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), documented completion `smoke_documented_helper`, {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), documented completion `smoke_documented_helper` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
         signature_count,
+        if completion_was_lazy {
+            "lazy completionItem/resolve"
+        } else {
+            "inline"
+        },
         action_count
     );
     drop(lsp);

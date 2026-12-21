@@ -1,6 +1,6 @@
 //! GUI-side LSP manager: diagnostics index, debounced document versions,
-//! stale-response filtering, and hover/completion/definition/references,
-//! formatting, rename and code-action requests.
+//! stale-response filtering, and hover/completion/lazy completion resolve/
+//! definition/references, formatting, rename and code-action requests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -21,15 +21,18 @@ pub struct Diagnostic {
 }
 
 /// One completion item.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompletionItem {
     pub label: String,
     pub detail: String,
     pub insert_text: String,
     pub kind: i64,
-    /// Documentation included directly on the completion item (string or
-    /// MarkupContent). Lazy `completionItem/resolve` remains separate.
+    /// Documentation included directly on the completion item or returned by
+    /// `completionItem/resolve` (string or MarkupContent).
     pub documentation: Option<String>,
+    /// Original LSP item, preserved so lazy resolution sends back server data.
+    pub(crate) raw: Value,
+    pub(crate) resolve_attempted: bool,
 }
 
 /// Current completion popup state.
@@ -135,6 +138,7 @@ pub enum LspAction {
 enum RequestFamily {
     Hover,
     Completion,
+    CompletionResolve,
     SignatureHelp,
     Definition,
     References,
@@ -148,6 +152,7 @@ enum RequestFamily {
 enum PendingKind {
     Hover,
     Completion { prefix_chars: usize },
+    CompletionResolve { item_index: usize, generation: u64 },
     SignatureHelp,
     Definition,
     References,
@@ -162,6 +167,7 @@ impl PendingKind {
         match self {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::Completion { .. } => RequestFamily::Completion,
+            PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
             PendingKind::SignatureHelp => RequestFamily::SignatureHelp,
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
@@ -201,6 +207,9 @@ pub struct LspManager {
     pub hover: Option<String>,
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
+    completion_resolve_provider: bool,
+    completion_path: Option<PathBuf>,
+    completion_generation: u64,
     stale_dropped: usize,
     launch: Option<LspLaunchConfig>,
     restart_attempt: u32,
@@ -234,6 +243,9 @@ impl LspManager {
             hover: None,
             completions: None,
             signature_help: None,
+            completion_resolve_provider: false,
+            completion_path: None,
+            completion_generation: 0,
             stale_dropped: 0,
             launch: None,
             restart_attempt: 0,
@@ -303,9 +315,19 @@ impl LspManager {
         self.service.as_ref().and_then(|service| service.pid)
     }
 
+    /// Clear the popup and cancel any in-flight lazy completion resolution.
+    pub fn clear_completions(&mut self) {
+        self.completions = None;
+        self.completion_path = None;
+        self.completion_generation = self.completion_generation.wrapping_add(1);
+        self.cancel_family(RequestFamily::CompletionResolve);
+    }
+
     fn schedule_restart(&mut self, reason: Option<String>) {
         self.ready = false;
         self.pending.clear();
+        self.clear_completions();
+        self.completion_resolve_provider = false;
         self.probe_until = None;
         self.restart_attempt = self.restart_attempt.saturating_add(1);
         let delay = restart_backoff(self.restart_attempt);
@@ -348,7 +370,8 @@ impl LspManager {
                 self.versions.clear();
                 self.pending.clear();
                 self.hover = None;
-                self.completions = None;
+                self.clear_completions();
+                self.completion_resolve_provider = false;
                 self.probe_until = None;
             }
             Err(error) => {
@@ -409,7 +432,7 @@ impl LspManager {
         }
         self.cancel_pending_for(path);
         self.hover = None;
-        self.completions = None;
+        self.clear_completions();
         self.signature_help = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
@@ -434,7 +457,7 @@ impl LspManager {
         }
         self.cancel_pending_for(path);
         self.hover = None;
-        self.completions = None;
+        self.clear_completions();
         self.signature_help = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
@@ -463,7 +486,26 @@ impl LspManager {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
-            self.pending.remove(&id);
+            let Some(request) = self.pending.remove(&id) else {
+                continue;
+            };
+            if let PendingKind::CompletionResolve {
+                item_index,
+                generation,
+            } = request.kind
+            {
+                if generation == self.completion_generation {
+                    if let Some(item) = self
+                        .completions
+                        .as_mut()
+                        .and_then(|state| state.items.get_mut(item_index))
+                    {
+                        // A cancelled resolve did not produce documentation;
+                        // allow it to be requested again when re-selected.
+                        item.resolve_attempted = false;
+                    }
+                }
+            }
             if let Some(service) = &self.service {
                 service.cancel_request(id);
             }
@@ -533,6 +575,7 @@ impl LspManager {
         utf16_character: u32,
         prefix_chars: usize,
     ) -> bool {
+        self.clear_completions();
         self.send_request(
             "textDocument/completion",
             json!({
@@ -543,6 +586,57 @@ impl LspManager {
             path,
             PendingKind::Completion { prefix_chars },
         )
+    }
+
+    /// Ask for the selected item's lazy details when the server supports
+    /// `completionItem/resolve` and the item has no inline documentation yet.
+    pub fn resolve_selected_completion(&mut self) -> bool {
+        let Some(index) = self.completions.as_ref().map(|state| state.selected) else {
+            return false;
+        };
+        self.request_completion_resolve(index)
+    }
+
+    pub fn request_completion_resolve(&mut self, index: usize) -> bool {
+        if !self.completion_resolve_provider {
+            return false;
+        }
+        let Some(path) = self.completion_path.clone() else {
+            return false;
+        };
+        let generation = self.completion_generation;
+        let payload = {
+            let Some(state) = self.completions.as_mut() else {
+                return false;
+            };
+            let Some(item) = state.items.get_mut(index) else {
+                return false;
+            };
+            if item.documentation.is_some() || item.resolve_attempted {
+                return false;
+            }
+            item.resolve_attempted = true;
+            completion_item_payload(item)
+        };
+        let sent = self.send_request(
+            "completionItem/resolve",
+            payload,
+            &path,
+            PendingKind::CompletionResolve {
+                item_index: index,
+                generation,
+            },
+        );
+        if !sent {
+            if let Some(item) = self
+                .completions
+                .as_mut()
+                .and_then(|state| state.items.get_mut(index))
+            {
+                item.resolve_attempted = false;
+            }
+        }
+        sent
     }
 
     pub fn request_signature_help(
@@ -693,7 +787,11 @@ impl LspManager {
     /// Process one server event and return the UI action it requires.
     pub fn handle_event(&mut self, event: ServiceEvent) -> Option<LspAction> {
         match event {
-            ServiceEvent::Initialized(Ok(_)) => {
+            ServiceEvent::Initialized(Ok(capabilities)) => {
+                self.completion_resolve_provider = capabilities
+                    .pointer("/completionProvider/resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.ready = true;
                 self.restart_attempt = 0;
                 self.probe_until = None;
@@ -701,6 +799,7 @@ impl LspManager {
                 Some(LspAction::SyncActive)
             }
             ServiceEvent::Initialized(Err(error)) => {
+                self.completion_resolve_provider = false;
                 self.status = format!("LSP 初始化失败: {error}");
                 None
             }
@@ -754,7 +853,8 @@ impl LspManager {
         request: PendingRequest,
         result: Result<Value, String>,
     ) -> Option<LspAction> {
-        match request.kind {
+        let PendingRequest { kind, path, .. } = request;
+        match kind {
             PendingKind::Hover => {
                 match result.ok().and_then(|value| parse_hover(&value)) {
                     Some(text) => {
@@ -768,14 +868,43 @@ impl LspManager {
             PendingKind::Completion { prefix_chars } => {
                 match result.ok().map(|value| parse_completions(&value)) {
                     Some(items) if !items.is_empty() => {
+                        self.cancel_family(RequestFamily::CompletionResolve);
                         self.status = format!("{} 个补全项", items.len());
+                        self.completion_generation = self.completion_generation.wrapping_add(1);
+                        self.completion_path = Some(path);
                         self.completions = Some(CompletionState {
                             items,
                             selected: 0,
                             prefix_chars,
                         });
                     }
-                    _ => self.status = "没有补全建议".into(),
+                    _ => {
+                        self.clear_completions();
+                        self.status = "没有补全建议".into();
+                    }
+                }
+                None
+            }
+            PendingKind::CompletionResolve {
+                item_index,
+                generation,
+            } => {
+                if generation != self.completion_generation {
+                    self.stale_dropped = self.stale_dropped.saturating_add(1);
+                    return None;
+                }
+                match result {
+                    Ok(value) => {
+                        let merged = self
+                            .completions
+                            .as_mut()
+                            .and_then(|state| state.items.get_mut(item_index))
+                            .is_some_and(|item| merge_resolved_completion(item, &value));
+                        if !merged {
+                            self.stale_dropped = self.stale_dropped.saturating_add(1);
+                        }
+                    }
+                    Err(error) => self.status = format!("补全详情获取失败: {error}"),
                 }
                 None
             }
@@ -834,7 +963,7 @@ impl LspManager {
                         None
                     } else {
                         let mut changes = BTreeMap::new();
-                        changes.insert(request.path, edits);
+                        changes.insert(path, edits);
                         self.status = "格式化完成".into();
                         Some(LspAction::ApplyWorkspaceEdit {
                             changes,
@@ -1066,6 +1195,31 @@ fn parse_signature_help(value: &Value) -> Option<SignatureHelpState> {
     })
 }
 
+fn completion_insert_text(item: &Value) -> Option<String> {
+    item.pointer("/textEdit/newText")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("insertText").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
+fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
+    let label = item.get("label")?.as_str()?.to_string();
+    let insert_text = completion_insert_text(item).unwrap_or_else(|| label.clone());
+    Some(CompletionItem {
+        label,
+        detail: item
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        insert_text,
+        kind: item.get("kind").and_then(Value::as_i64).unwrap_or(1),
+        documentation: documentation_text(item.get("documentation")),
+        raw: item.clone(),
+        resolve_attempted: false,
+    })
+}
+
 fn parse_completions(value: &Value) -> Vec<CompletionItem> {
     let items = value
         .get("items")
@@ -1074,30 +1228,49 @@ fn parse_completions(value: &Value) -> Vec<CompletionItem> {
     let Some(items) = items else {
         return Vec::new();
     };
+    items.iter().filter_map(parse_completion_item).collect()
+}
 
-    items
-        .iter()
-        .filter_map(|item| {
-            let label = item.get("label")?.as_str()?.to_string();
-            let insert_text = item
-                .pointer("/textEdit/newText")
-                .and_then(Value::as_str)
-                .or_else(|| item.get("insertText").and_then(Value::as_str))
-                .unwrap_or(&label)
-                .to_string();
-            Some(CompletionItem {
-                label,
-                detail: item
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                insert_text,
-                kind: item.get("kind").and_then(Value::as_i64).unwrap_or(1),
-                documentation: documentation_text(item.get("documentation")),
-            })
-        })
-        .collect()
+fn completion_item_payload(item: &CompletionItem) -> Value {
+    if item.raw.is_object() {
+        return item.raw.clone();
+    }
+    let mut value = json!({
+        "label": item.label,
+        "kind": item.kind,
+        "insertText": item.insert_text,
+    });
+    if !item.detail.is_empty() {
+        value["detail"] = json!(item.detail);
+    }
+    if let Some(documentation) = &item.documentation {
+        value["documentation"] = json!(documentation);
+    }
+    value
+}
+
+fn merge_resolved_completion(item: &mut CompletionItem, value: &Value) -> bool {
+    let Some(label) = value.get("label").and_then(Value::as_str) else {
+        return false;
+    };
+    if label != item.label {
+        return false;
+    }
+    if let Some(detail) = value.get("detail").and_then(Value::as_str) {
+        item.detail = detail.to_string();
+    }
+    if let Some(documentation) = documentation_text(value.get("documentation")) {
+        item.documentation = Some(documentation);
+    }
+    if let Some(insert_text) = completion_insert_text(value) {
+        item.insert_text = insert_text;
+    }
+    if let Some(kind) = value.get("kind").and_then(Value::as_i64) {
+        item.kind = kind;
+    }
+    item.raw = value.clone();
+    item.resolve_attempted = true;
+    true
 }
 
 fn parse_location(value: &Value) -> Option<LspLocation> {
@@ -1357,7 +1530,7 @@ mod tests {
     fn parses_completion_items_and_definition() {
         let completion = json!({"items": [
             {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout"},
-            {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push"}, "documentation": {"kind": "markdown", "value": "Appends **value**"}}
+            {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push"}, "documentation": {"kind": "markdown", "value": "Appends **value**"}, "data": {"resolveId": 42}}
         ]});
         let items = parse_completions(&completion);
         assert_eq!(items.len(), 2);
@@ -1365,6 +1538,12 @@ mod tests {
         assert_eq!(items[0].documentation.as_deref(), Some("Print to stdout"));
         assert_eq!(items[1].detail, "Vec::push");
         assert_eq!(items[1].documentation.as_deref(), Some("Appends **value**"));
+        assert_eq!(items[1].raw.pointer("/data/resolveId"), Some(&json!(42)));
+        assert!(!items[1].resolve_attempted);
+        assert_eq!(
+            completion_item_payload(&items[1]).pointer("/data/resolveId"),
+            Some(&json!(42))
+        );
 
         let location = json!({
             "uri": "file:///D:/work/demo/src/main.rs",
@@ -1438,6 +1617,171 @@ mod tests {
             actions[1].command.as_ref().unwrap().command,
             "rust-analyzer.runAssist"
         );
+    }
+
+    #[test]
+    fn initialization_records_completion_resolve_capability() {
+        let mut manager = LspManager::disabled("test");
+        assert!(!manager.completion_resolve_provider);
+        let action = manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "completionProvider": { "resolveProvider": true }
+        }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(manager.completion_resolve_provider);
+
+        let action = manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "completionProvider": { "resolveProvider": false }
+        }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(!manager.completion_resolve_provider);
+    }
+
+    #[test]
+    fn completion_resolve_merges_details_and_ignores_stale_or_mismatched_items() {
+        let document = std::env::temp_dir().join("rc-lsp-completion-resolve-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.completion_resolve_provider = true;
+        manager.completion_generation = 7;
+        manager.completion_path = Some(document.clone());
+        manager.versions.insert(document.clone(), 2);
+        let item = parse_completion_item(&json!({
+            "label": "push",
+            "kind": 2,
+            "data": {"resolveId": 42}
+        }))
+        .expect("completion item");
+        manager.completions = Some(CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 4,
+        });
+
+        manager.pending.insert(
+            10,
+            PendingRequest {
+                kind: PendingKind::CompletionResolve {
+                    item_index: 0,
+                    generation: 6,
+                },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 10,
+            result: Ok(json!({"label": "push", "documentation": "stale docs"})),
+        });
+        assert!(action.is_none());
+        assert_eq!(
+            manager.completions.as_ref().unwrap().items[0].documentation,
+            None
+        );
+        assert_eq!(manager.stale_responses_dropped(), 1);
+
+        manager.pending.insert(
+            11,
+            PendingRequest {
+                kind: PendingKind::CompletionResolve {
+                    item_index: 0,
+                    generation: 7,
+                },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 11,
+            result: Ok(json!({
+                "label": "push",
+                "detail": "Vec::push",
+                "kind": 2,
+                "insertText": "push()",
+                "documentation": {"kind": "markdown", "value": "Appends a value"},
+                "data": {"resolveId": 42}
+            })),
+        });
+        assert!(action.is_none());
+        let item = &manager.completions.as_ref().unwrap().items[0];
+        assert_eq!(item.detail, "Vec::push");
+        assert_eq!(item.insert_text, "push()");
+        assert_eq!(item.documentation.as_deref(), Some("Appends a value"));
+        assert!(item.resolve_attempted);
+        assert_eq!(item.raw.pointer("/data/resolveId"), Some(&json!(42)));
+
+        manager.pending.insert(
+            12,
+            PendingRequest {
+                kind: PendingKind::CompletionResolve {
+                    item_index: 0,
+                    generation: 7,
+                },
+                path: document,
+                version: 2,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 12,
+            result: Ok(json!({"label": "other", "documentation": "wrong item"})),
+        });
+        assert!(action.is_none());
+        assert_eq!(
+            manager.completions.as_ref().unwrap().items[0]
+                .documentation
+                .as_deref(),
+            Some("Appends a value")
+        );
+        assert_eq!(manager.stale_responses_dropped(), 2);
+
+        let generation = manager.completion_generation;
+        manager.clear_completions();
+        assert!(manager.completions.is_none());
+        assert!(manager.completion_path.is_none());
+        assert!(manager.completion_generation > generation);
+    }
+
+    #[test]
+    fn cancelling_completion_resolve_makes_the_item_retryable() {
+        let document = std::env::temp_dir().join("rc-lsp-completion-cancel-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.completion_resolve_provider = true;
+        manager.completion_generation = 3;
+        manager.completion_path = Some(document.clone());
+        manager.versions.insert(document.clone(), 1);
+        let mut first = parse_completion_item(&json!({
+            "label": "first",
+            "data": {"resolveId": 1}
+        }))
+        .unwrap();
+        first.resolve_attempted = true;
+        let second = parse_completion_item(&json!({
+            "label": "second",
+            "data": {"resolveId": 2}
+        }))
+        .unwrap();
+        manager.completions = Some(CompletionState {
+            items: vec![first, second],
+            selected: 1,
+            prefix_chars: 6,
+        });
+        manager.pending.insert(
+            21,
+            PendingRequest {
+                kind: PendingKind::CompletionResolve {
+                    item_index: 0,
+                    generation: 3,
+                },
+                path: document,
+                version: 1,
+            },
+        );
+
+        manager.cancel_family(RequestFamily::CompletionResolve);
+
+        assert!(manager.pending.is_empty());
+        let items = &manager.completions.as_ref().unwrap().items;
+        assert!(!items[0].resolve_attempted);
+        assert!(!items[1].resolve_attempted);
     }
 
     #[test]

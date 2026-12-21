@@ -20,7 +20,7 @@ Exit: open a medium/large Rust repository and edit, navigate, search and save wi
 
 Done: background worker, non-blocking multiplexed requests, timeout/cancel/stale filtering, full-text debounce, diagnostics, hover, completion, definition, references, formatting, rename WorkspaceEdit, code actions and exponential-backoff crash restart.
 
-Next: incremental didChange, semantic tokens, LSP-powered document/workspace symbols, multi-language server discovery, lazy `completionItem/resolve` and preferred-action ranking.
+Next: incremental didChange, semantic tokens, LSP-powered document/workspace symbols, multi-language server discovery, applying resolved completion `additionalTextEdits`/commands and preferred-action ranking.
 
 Exit: language-server crash never affects editing/saving; tests cover timeout/cancel/out-of-order/restart; at least two language servers are configurable.
 

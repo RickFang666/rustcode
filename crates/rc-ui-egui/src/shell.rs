@@ -235,6 +235,9 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.task_close_prompt.is_none()
     {
         app.handle_input(&ctx);
+        if app.lsp.resolve_selected_completion() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
     }
 
     let dropped_files: Vec<PathBuf> = ctx.input(|i| {
@@ -5540,13 +5543,15 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
             });
     }
 
-    let Some(state) = app.lsp.completions.clone() else {
+    let Some(state) = app.lsp.completions.as_ref() else {
         return;
     };
+    // Borrow the selected list for this pass instead of cloning every item
+    // (and its preserved LSP JSON payload) on each frame.
     let documentation = state
         .items
         .get(state.selected)
-        .and_then(|item| item.documentation.clone())
+        .and_then(|item| item.documentation.as_deref())
         .filter(|text| !text.trim().is_empty());
     let panel_width = if documentation.is_some() {
         680.0
@@ -5627,7 +5632,7 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                                 }
                             }
                         });
-                        if let Some(documentation) = &documentation {
+                        if let Some(documentation) = documentation {
                             ui.separator();
                             ui.vertical(|ui| {
                                 ui.set_width(220.0);

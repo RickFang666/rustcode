@@ -429,7 +429,13 @@ fn client_capabilities() -> Value {
         "textDocument": {
             "synchronization": { "dynamicRegistration": false, "didSave": true },
             "hover": { "contentFormat": ["markdown", "plaintext"] },
-            "completion": { "completionItem": { "snippetSupport": false } },
+            "completion": {
+                "completionItem": {
+                    "snippetSupport": false,
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "resolveSupport": { "properties": ["documentation", "detail"] }
+                }
+            },
             "signatureHelp": {},
             "definition": { "linkSupport": true },
             "typeDefinition": {},
@@ -520,6 +526,24 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn advertises_completion_documentation_resolve_support() {
+        let capabilities = client_capabilities();
+        assert_eq!(
+            capabilities.pointer("/textDocument/completion/completionItem/snippetSupport"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            capabilities
+                .pointer("/textDocument/completion/completionItem/resolveSupport/properties"),
+            Some(&json!(["documentation", "detail"]))
+        );
+        assert_eq!(
+            capabilities.pointer("/textDocument/completion/completionItem/documentationFormat"),
+            Some(&json!(["markdown", "plaintext"]))
+        );
+    }
 
     #[test]
     fn uri_round_trip() {

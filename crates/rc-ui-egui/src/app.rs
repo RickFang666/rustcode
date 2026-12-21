@@ -3962,6 +3962,7 @@ impl EditorApp {
         let Some(state) = self.lsp.completions.take() else {
             return;
         };
+        self.lsp.clear_completions();
         let Some(item) = state.items.get(state.selected).cloned() else {
             return;
         };
@@ -4028,6 +4029,7 @@ impl EditorApp {
         self.lsp_sync_due = None;
         self.signature_help_due = None;
         self.signature_help_trigger = None;
+        self.lsp.clear_completions();
         self.lsp.signature_help = None;
         self.outline_refresh_due = None;
         self.outline_worker = None;
@@ -4857,7 +4859,7 @@ impl EditorApp {
                                 handled = true;
                             }
                             egui::Key::Escape => {
-                                self.lsp.completions = None;
+                                self.lsp.clear_completions();
                                 handled = true;
                             }
                             _ => {}
@@ -4877,7 +4879,7 @@ impl EditorApp {
             if !received_edit_event {
                 return;
             }
-            self.lsp.completions = None;
+            self.lsp.clear_completions();
         }
 
         if self.lsp.signature_help.is_some()
@@ -7204,6 +7206,8 @@ mod tests {
                     insert_text: "demo".into(),
                     kind: 3,
                     documentation: Some("Detailed completion docs body".into()),
+                    raw: serde_json::Value::Null,
+                    resolve_attempted: false,
                 },
                 crate::lsp_client::CompletionItem {
                     label: "other".into(),
@@ -7211,6 +7215,8 @@ mod tests {
                     insert_text: "other".into(),
                     kind: 6,
                     documentation: None,
+                    raw: serde_json::Value::Null,
+                    resolve_attempted: false,
                 },
             ],
             selected: 0,
