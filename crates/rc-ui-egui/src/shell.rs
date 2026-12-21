@@ -4204,6 +4204,13 @@ struct TabStripSnapshot {
     items: Vec<TabStripItem>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CrossGroupDrop {
+    source_side: EditorGroupSide,
+    source_index: usize,
+    target_index: usize,
+}
+
 #[derive(Debug, Default)]
 struct TabStripActions {
     activate: Option<usize>,
@@ -4211,6 +4218,7 @@ struct TabStripActions {
     close: Option<usize>,
     drag_start: Option<usize>,
     reorder: Option<(usize, usize)>,
+    cross_move: Option<CrossGroupDrop>,
     pointer_released: bool,
 }
 
@@ -4255,7 +4263,7 @@ fn render_tab_strip_ui(
     snapshot: &TabStripSnapshot,
     side: EditorGroupSide,
     group_active: bool,
-    drag_from: Option<usize>,
+    drag_source: Option<(EditorGroupSide, usize)>,
     allow_drag: bool,
 ) -> TabStripActions {
     let mut actions = TabStripActions {
@@ -4288,9 +4296,35 @@ fn render_tab_strip_ui(
                     .rect_filled(tab_rect, CornerRadius::ZERO, rgb(0x1f1f1f));
             }
             if allow_drag {
-                if let Some(from) = drag_from {
-                    if from != index && response.contains_pointer() {
-                        let indicator_x = if from < index {
+                if let Some((source_side, from)) = drag_source {
+                    if source_side == side {
+                        if from != index && response.contains_pointer() {
+                            let indicator_x = if from < index {
+                                tab_rect.right()
+                            } else {
+                                tab_rect.left()
+                            };
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(indicator_x - 1.5, tab_rect.top()),
+                                    egui::pos2(indicator_x + 1.5, tab_rect.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                accent(),
+                            );
+                        }
+                        if actions.pointer_released && response.contains_pointer() {
+                            actions.reorder = Some((from, index));
+                        }
+                    } else if response.contains_pointer() {
+                        let pointer_x = ui.input(|input| {
+                            input
+                                .pointer
+                                .interact_pos()
+                                .map_or(tab_rect.left(), |pos| pos.x)
+                        });
+                        let after = pointer_x > tab_rect.center().x;
+                        let indicator_x = if after {
                             tab_rect.right()
                         } else {
                             tab_rect.left()
@@ -4301,11 +4335,15 @@ fn render_tab_strip_ui(
                                 egui::pos2(indicator_x + 1.5, tab_rect.bottom()),
                             ),
                             CornerRadius::ZERO,
-                            accent(),
+                            accent_light(),
                         );
-                    }
-                    if actions.pointer_released && response.contains_pointer() {
-                        actions.reorder = Some((from, index));
+                        if actions.pointer_released {
+                            actions.cross_move = Some(CrossGroupDrop {
+                                source_side,
+                                source_index: from,
+                                target_index: index + usize::from(after),
+                            });
+                        }
                     }
                 }
             }
@@ -4381,6 +4419,36 @@ fn render_tab_strip_ui(
             ui.add_space(8.0);
         });
     });
+    if allow_drag {
+        if let Some((source_side, from)) = drag_source {
+            if source_side != side {
+                let pointer_in_strip = ui.input(|input| {
+                    input
+                        .pointer
+                        .interact_pos()
+                        .is_some_and(|pos| rect.contains(pos))
+                });
+                if pointer_in_strip {
+                    let indicator_x = (rect.right() - 7.0).max(rect.left() + 2.0);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(indicator_x - 1.5, rect.top()),
+                            egui::pos2(indicator_x + 1.5, rect.bottom()),
+                        ),
+                        CornerRadius::ZERO,
+                        accent_light(),
+                    );
+                    if actions.pointer_released && actions.cross_move.is_none() {
+                        actions.cross_move = Some(CrossGroupDrop {
+                            source_side,
+                            source_index: from,
+                            target_index: snapshot.items.len(),
+                        });
+                    }
+                }
+            }
+        }
+    }
     actions
 }
 
@@ -4399,6 +4467,7 @@ fn apply_tab_strip_actions(app: &mut EditorApp, side: EditorGroupSide, actions: 
     }
     if let Some(from) = actions.drag_start {
         app.tab_drag = (!actions.pointer_released).then_some(from);
+        app.tab_drag_group = side;
     }
     if let Some((from, to)) = actions.reorder {
         app.tabs.reorder(from, to);
@@ -4421,7 +4490,7 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let split = app.has_split_editor();
     let active_side = app.active_editor_group;
     let split_ratio = app.editor_split_ratio;
-    let drag_from = app.tab_drag;
+    let drag_source = app.tab_drag.map(|from| (app.tab_drag_group, from));
     let active_snapshot = snapshot_tab_strip(&app.tabs, &app.document);
     let inactive_snapshot = if split {
         app.inactive_tabs
@@ -4443,11 +4512,19 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.painter()
                 .rect_filled(rect, CornerRadius::ZERO, bg_tab_inactive());
             if !split {
+                #[cfg(test)]
+                {
+                    app.last_tab_pane_rects = None;
+                }
                 left_actions =
-                    render_tab_strip_ui(ui, &active_snapshot, active_side, true, drag_from, true);
+                    render_tab_strip_ui(ui, &active_snapshot, active_side, true, drag_source, true);
             } else {
                 let (left_rect, right_rect, separator) =
                     split_pane_rects(rect, split_ratio, EDITOR_SPLITTER_WIDTH);
+                #[cfg(test)]
+                {
+                    app.last_tab_pane_rects = Some((left_rect, right_rect));
+                }
                 let left_group_active = active_side == EditorGroupSide::Left;
                 let left_snapshot = if left_group_active {
                     &active_snapshot
@@ -4466,8 +4543,8 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             left_snapshot,
                             EditorGroupSide::Left,
                             left_group_active,
-                            left_group_active.then_some(drag_from).flatten(),
-                            left_group_active,
+                            drag_source,
+                            true,
                         )
                     })
                     .inner;
@@ -4478,8 +4555,8 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             right_snapshot,
                             EditorGroupSide::Right,
                             !left_group_active,
-                            (!left_group_active).then_some(drag_from).flatten(),
-                            !left_group_active,
+                            drag_source,
+                            true,
                         )
                     })
                     .inner;
@@ -4496,6 +4573,23 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, bg_border()));
         });
 
+    if let Some(drop) = left_actions.cross_move.or(right_actions.cross_move) {
+        let target = if left_actions.cross_move.is_some() {
+            EditorGroupSide::Left
+        } else {
+            EditorGroupSide::Right
+        };
+        app.tab_drag = None;
+        if app.move_tab_between_groups(
+            drop.source_side,
+            drop.source_index,
+            target,
+            drop.target_index,
+        ) {
+            let _ = ctx;
+            return;
+        }
+    }
     apply_tab_strip_actions(app, EditorGroupSide::Left, left_actions);
     if split {
         apply_tab_strip_actions(app, EditorGroupSide::Right, right_actions);

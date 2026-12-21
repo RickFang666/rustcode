@@ -347,6 +347,65 @@ impl TabManager {
         }
     }
 
+    /// Remove and return a tab while keeping the source group non-empty.
+    /// The active slot hands its document to a neighboring slot and restores
+    /// that neighbor into `current`.
+    pub fn detach(
+        &mut self,
+        index: usize,
+        current: &mut DocumentState,
+    ) -> Option<(PathBuf, DocumentState, bool)> {
+        if index >= self.slots.len() || self.slots.len() <= 1 {
+            return None;
+        }
+        if index == self.active {
+            let slot = self.slots.remove(index);
+            let next = index.min(self.slots.len() - 1);
+            let next_state = self.slots[next]
+                .state
+                .take()
+                .expect("background tab must hold its document state");
+            let moved = std::mem::replace(current, next_state);
+            self.active = next;
+            Some((slot.path, moved, slot.preview))
+        } else {
+            let slot = self.slots.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+            let state = slot
+                .state
+                .expect("background tab must hold its document state");
+            Some((slot.path, state, slot.preview))
+        }
+    }
+
+    /// Insert a detached tab at `index` and activate it without discarding
+    /// the previous active document.
+    pub fn insert_and_activate(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        state: DocumentState,
+        preview: bool,
+        current: &mut DocumentState,
+    ) {
+        let index = index.min(self.slots.len());
+        if index <= self.active {
+            self.active += 1;
+        }
+        self.slots.insert(
+            index,
+            TabSlot {
+                path,
+                state: Some(state),
+                preview,
+            },
+        );
+        self.activate(index, current);
+        self.slots[index].preview = preview;
+    }
+
     pub fn next(&mut self, current: &mut DocumentState) {
         let next = (self.active + 1) % self.slots.len();
         self.activate(next, current);

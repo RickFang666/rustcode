@@ -451,6 +451,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.splitEditor", "拆分编辑器 (Ctrl+\\)"),
     ("workbench.action.joinAllGroups", "合并所有编辑器组"),
     (
+        "workbench.action.moveEditorToNextGroup",
+        "移动当前标签到另一编辑器组",
+    ),
+    (
         "workbench.action.focusFirstEditorGroup",
         "聚焦第一个编辑器组 (Ctrl+1)",
     ),
@@ -822,6 +826,10 @@ pub struct EditorApp {
     extension_load_failures: Vec<String>,
     /// 当前正在拖拽重排的标签索引。
     pub(super) tab_drag: Option<usize>,
+    /// Owning physical group for `tab_drag` (used for cross-group drops).
+    pub(super) tab_drag_group: EditorGroupSide,
+    #[cfg(test)]
+    pub(super) last_tab_pane_rects: Option<(egui::Rect, egui::Rect)>,
 }
 
 impl EditorApp {
@@ -1011,6 +1019,9 @@ impl EditorApp {
             extensions,
             extension_load_failures,
             tab_drag: None,
+            tab_drag_group: EditorGroupSide::Left,
+            #[cfg(test)]
+            last_tab_pane_rects: None,
         }
     }
 
@@ -5555,6 +5566,76 @@ impl EditorApp {
     /// Focus a physical editor side without moving its document. The active
     /// state and inactive-group storage swap logical roles, while
     /// `active_editor_group` keeps each document on the same physical side.
+    fn move_active_tab_to_other_group(&mut self) {
+        if !self.has_split_editor() {
+            self.status = "请先拆分编辑器，再将标签移动到另一组".into();
+            return;
+        }
+        let source = self.active_editor_group;
+        let target = source.other();
+        let from = self.tabs.active_index();
+        self.move_tab_between_groups(source, from, target, usize::MAX);
+    }
+
+    /// Move one tab between the two editor groups while preserving its
+    /// DocumentState. When the source group becomes empty it is collapsed.
+    pub(super) fn move_tab_between_groups(
+        &mut self,
+        source: EditorGroupSide,
+        from: usize,
+        target: EditorGroupSide,
+        to: usize,
+    ) -> bool {
+        if !self.has_split_editor() || source == target {
+            return false;
+        }
+        if self.active_editor_group != source {
+            self.focus_editor_group(source, None, None);
+        }
+        let Some(mut target_tabs) = self.inactive_tabs.take() else {
+            return false;
+        };
+        let Some(mut target_document) = self.inactive_document.take() else {
+            self.inactive_tabs = Some(target_tabs);
+            return false;
+        };
+        if self.tabs.len() <= 1 {
+            self.tabs.absorb(target_tabs, target_document);
+            self.active_editor_group = EditorGroupSide::Left;
+            self.pending_editor_scroll = Some(self.editor_scroll_offset);
+            self.pending_inactive_scroll = None;
+            self.inactive_scroll_offset = 0.0;
+            self.sync_file_monitor_with_open_tabs();
+            self.status = "已移动标签并自动收起空编辑器组".into();
+            return true;
+        }
+        let Some((path, state, preview)) = self.tabs.detach(from, &mut self.document) else {
+            self.inactive_tabs = Some(target_tabs);
+            self.inactive_document = Some(target_document);
+            return false;
+        };
+        let display_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if let Some(existing) = target_tabs.index_of(&path) {
+            // Same-path duplicates are kept in sync already; moving one into
+            // a group that already shows it activates the existing tab rather
+            // than creating two tabs for the same file.
+            target_tabs.activate(existing, &mut target_document);
+            drop(state);
+        } else {
+            target_tabs.insert_and_activate(to, path, state, preview, &mut target_document);
+        }
+        self.inactive_tabs = Some(target_tabs);
+        self.inactive_document = Some(target_document);
+        self.reset_document_ui();
+        self.sync_lsp_document();
+        self.focus_editor_group(target, None, Some(0.0));
+        self.status = format!("已将 {display_name} 移动到另一编辑器组");
+        true
+    }
+
     pub(super) fn focus_editor_group(
         &mut self,
         side: EditorGroupSide,
@@ -6206,6 +6287,7 @@ impl EditorApp {
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
             "workbench.action.splitEditor" => self.split_editor(),
             "workbench.action.joinAllGroups" => self.join_all_editor_groups(),
+            "workbench.action.moveEditorToNextGroup" => self.move_active_tab_to_other_group(),
             "workbench.action.focusFirstEditorGroup" => {
                 self.focus_editor_group(EditorGroupSide::Left, None, None)
             }
@@ -14434,6 +14516,176 @@ fn main() {
         let prompt = app.rename_prompt.as_ref().expect("local fallback prompt");
         assert_eq!(prompt.line, 1);
         assert_eq!(prompt.old_name, "old_name");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn move_tab_between_groups_preserves_document_state_and_activates_target() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-move-tab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let c = root.join("c.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "beta\n").unwrap();
+        std::fs::write(&c, "gamma\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let c = std::fs::canonicalize(c).unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        app.open_path(b.clone());
+        app.document.cursor = Point::new(0, 4);
+        app.document.anchor = app.document.cursor;
+        app.insert_text("!");
+        assert_eq!(app.document.buffer.to_string(), "beta!\n");
+        app.open_path(c.clone());
+        app.split_editor();
+        app.focus_editor_group(EditorGroupSide::Left, None, None);
+        assert_eq!(app.tabs.paths(), vec![a.clone(), b.clone(), c.clone()]);
+
+        assert!(app.move_tab_between_groups(EditorGroupSide::Left, 1, EditorGroupSide::Right, 0));
+        assert_eq!(app.active_editor_group, EditorGroupSide::Right);
+        assert_eq!(app.document.path, b);
+        assert_eq!(app.document.buffer.to_string(), "beta!\n");
+        assert_eq!(app.document.cursor, Point::new(0, 5));
+        assert!(app.document.dirty);
+        assert!(app.document.history.can_undo());
+        let inactive_tabs = app.inactive_tabs.as_ref().unwrap();
+        assert_eq!(inactive_tabs.paths(), vec![a, c.clone()]);
+        assert_eq!(
+            app.tabs.paths(),
+            vec![b, c],
+            "target group should contain moved B first and its previous tab"
+        );
+        assert_eq!(app.tabs.active_index(), 0);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn moving_single_tab_collapses_source_group_without_duplicates() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-collapse-tab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "beta\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        app.split_editor();
+        app.focus_editor_group(EditorGroupSide::Right, None, None);
+        app.open_path(b.clone());
+        app.focus_editor_group(EditorGroupSide::Left, None, None);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.move_tab_between_groups(EditorGroupSide::Left, 0, EditorGroupSide::Right, 0));
+        assert!(!app.has_split_editor());
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        assert_eq!(app.document.path, a);
+        let paths = app.tabs.paths();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&a));
+        assert!(paths.contains(&b));
+        assert!(app.status.contains("收起空编辑器组"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cross_group_tab_drag_headless_moves_tab_and_focuses_target() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-drag-tab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let c = root.join("c.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "beta\n").unwrap();
+        std::fs::write(&c, "gamma\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let c = std::fs::canonicalize(c).unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        app.open_path(b.clone());
+        app.open_path(c.clone());
+        app.split_editor();
+        app.focus_editor_group(EditorGroupSide::Left, None, None);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            output.textures_delta.clear();
+        }
+        let (left_strip, right_strip) = app.last_tab_pane_rects.expect("tab strip rects");
+        let drag_from = egui::pos2(left_strip.left() + 38.0, left_strip.center().y);
+        let drag_to = egui::pos2(right_strip.right() - 36.0, right_strip.center().y);
+        let pointer_button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut press = frame();
+        press.events = vec![
+            egui::Event::PointerMoved(drag_from),
+            pointer_button(drag_from, true),
+        ];
+        let mut output = ctx.run_ui(press, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let mut drag = frame();
+        drag.events = vec![egui::Event::PointerMoved(drag_to)];
+        let mut output = ctx.run_ui(drag, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert_eq!(app.tab_drag, Some(0));
+        assert_eq!(app.tab_drag_group, EditorGroupSide::Left);
+        let mut release = frame();
+        release.events = vec![pointer_button(drag_to, false)];
+        let mut output = ctx.run_ui(release, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+
+        assert_eq!(app.active_editor_group, EditorGroupSide::Right);
+        assert_eq!(app.document.path, a);
+        assert_eq!(app.tab_drag, None);
+        let left_paths = app.inactive_tabs.as_ref().unwrap().paths();
+        assert_eq!(left_paths, vec![b, c]);
+        let right_paths = app.tabs.paths();
+        assert_eq!(right_paths.len(), 2);
+        assert_eq!(right_paths[1], a);
+        assert_eq!(app.tabs.active_index(), 1);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
