@@ -4412,6 +4412,7 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     if minimap_config.enabled {
         app.minimap.ensure_cache(&app.document, &minimap_config);
     }
+    app.ensure_inline_diff_layout();
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(bg_editor()))
@@ -4425,7 +4426,7 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ),
             );
             let line_height = app.line_height();
-            let line_count = app.document.view.line_count();
+            let row_count = app.editor_row_count();
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt("vscode-editor-scroll")
                 .auto_shrink([false, false]);
@@ -4434,10 +4435,11 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
             let scroll_output = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                    scroll.show_rows(ui, line_height, line_count, |ui, range| {
-                        app.visible_lines = range.start as u32..range.end as u32;
+                    scroll.show_rows(ui, line_height, row_count, |ui, range| {
+                        let visible = app.visible_buffer_lines_for_rows(range.clone());
+                        app.visible_lines = visible;
                         for index in range {
-                            app.render_line(ui, index);
+                            app.render_editor_row(ui, index);
                         }
                     })
                 })
@@ -4516,7 +4518,8 @@ fn render_editor_minimap(
 
     let viewport_height = editor_rect.height().max(1.0);
     let line_height = app.line_height();
-    let content_height = (line_count as f32 * line_height).max(viewport_height);
+    let row_count = app.editor_row_count().max(1);
+    let content_height = (row_count as f32 * line_height).max(viewport_height);
     let max_scroll = (content_height - viewport_height).max(0.0);
     let slider_visible = config.enabled
         && max_scroll > 0.5

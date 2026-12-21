@@ -1,4 +1,4 @@
-//! Background Git working-tree quick diff for editor gutter decorations.
+//! Background Git working-tree quick diff for gutter, inline removed-line and overview decorations.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,9 @@ use rc_workspace::Settings;
 
 #[derive(Debug, Clone, PartialEq)]
 struct QuickDiffConfig {
+    show_decorations: bool,
     show_gutter: bool,
+    inline_deletions: bool,
     gutter_width: f32,
     hover_only: bool,
     open_diff_on_click: bool,
@@ -37,7 +39,9 @@ impl QuickDiffConfig {
             .unwrap_or("diff")
             != "none";
         Self {
+            show_decorations: matches!(mode, "all" | "gutter" | "overview"),
             show_gutter: matches!(mode, "all" | "gutter"),
+            inline_deletions: mode == "all",
             gutter_width,
             hover_only,
             open_diff_on_click,
@@ -61,6 +65,7 @@ pub struct QuickDiffState {
     pub error: Option<String>,
     receiver: Option<Receiver<QuickDiffMessage>>,
     generation: u64,
+    revision: u64,
 }
 
 impl std::fmt::Debug for QuickDiffState {
@@ -87,6 +92,7 @@ impl QuickDiffState {
             error: None,
             receiver: None,
             generation: 0,
+            revision: 0,
         };
         state.refresh();
         state
@@ -98,6 +104,15 @@ impl QuickDiffState {
 
     pub fn open_diff_on_click(&self) -> bool {
         self.config.open_diff_on_click
+    }
+
+    pub fn inline_deletions_visible(&self) -> bool {
+        self.config.inline_deletions && !self.hunks.is_empty()
+    }
+
+    /// Monotonic data revision for editor-side inline diff layout caching.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn kinds_on_line(&self, line: u32) -> &[QuickDiffKind] {
@@ -170,9 +185,9 @@ impl QuickDiffState {
 
     pub fn configure(&mut self, settings: &Settings) {
         let next = QuickDiffConfig::from_settings(settings);
-        let should_refresh = self.config.show_gutter != next.show_gutter;
+        let should_refresh = self.config != next;
         self.config = next;
-        if !self.config.show_gutter {
+        if !self.config.show_decorations {
             self.clear();
         } else if should_refresh {
             self.refresh();
@@ -188,6 +203,7 @@ impl QuickDiffState {
     /// Hide decorations for unsaved edits so stale saved-file line numbers never render.
     pub fn invalidate_dirty(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         self.receiver = None;
         self.loading = false;
         self.entries.clear();
@@ -198,6 +214,7 @@ impl QuickDiffState {
 
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         self.receiver = None;
         self.loading = false;
         self.entries.clear();
@@ -208,6 +225,7 @@ impl QuickDiffState {
 
     pub fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.revision = self.revision.wrapping_add(1);
         let generation = self.generation;
         self.receiver = None;
         self.loading = false;
@@ -215,7 +233,7 @@ impl QuickDiffState {
         self.hunks.clear();
         self.hunk_actions_supported = false;
         self.error = None;
-        if !self.config.show_gutter
+        if !self.config.show_decorations
             || self.workspace.as_os_str().is_empty()
             || self.path.as_os_str().is_empty()
             || !self.workspace.join(".git").exists()
@@ -254,6 +272,7 @@ impl QuickDiffState {
             Err(TryRecvError::Disconnected) => {
                 self.receiver = None;
                 self.loading = false;
+                self.revision = self.revision.wrapping_add(1);
                 self.error = Some("Git Quick Diff 线程意外退出".into());
                 return true;
             }
@@ -263,6 +282,7 @@ impl QuickDiffState {
         if message.generation != self.generation {
             return false;
         }
+        self.revision = self.revision.wrapping_add(1);
         match message.result {
             Ok(diff) => {
                 self.entries.clear();
@@ -303,7 +323,9 @@ mod tests {
     #[test]
     fn parses_quick_diff_settings_and_defaults() {
         let defaults = QuickDiffConfig::from_settings(&Settings::default_settings());
+        assert!(defaults.show_decorations);
         assert!(defaults.show_gutter);
+        assert!(defaults.inline_deletions);
         assert_eq!(defaults.gutter_width, 3.0);
         assert!(!defaults.hover_only);
         assert!(defaults.open_diff_on_click);
@@ -318,15 +340,22 @@ mod tests {
         )
         .unwrap();
         let config = QuickDiffConfig::from_settings(&settings);
+        assert!(!config.show_decorations);
         assert!(!config.show_gutter);
+        assert!(!config.inline_deletions);
         assert_eq!(config.gutter_width, 10.0);
         assert!(config.hover_only);
         assert!(!config.open_diff_on_click);
 
         let gutter = Settings::from_jsonc(r#"{"scm.diffDecorations":"gutter"}"#).unwrap();
-        assert!(QuickDiffConfig::from_settings(&gutter).show_gutter);
+        let gutter = QuickDiffConfig::from_settings(&gutter);
+        assert!(gutter.show_gutter);
+        assert!(!gutter.inline_deletions);
         let overview = Settings::from_jsonc(r#"{"scm.diffDecorations":"overview"}"#).unwrap();
-        assert!(!QuickDiffConfig::from_settings(&overview).show_gutter);
+        let overview = QuickDiffConfig::from_settings(&overview);
+        assert!(!overview.show_gutter);
+        assert!(overview.show_decorations);
+        assert!(!overview.inline_deletions);
     }
 
     #[test]
@@ -342,6 +371,7 @@ mod tests {
             error: None,
             receiver: None,
             generation: 0,
+            revision: 0,
         };
         state
             .entries

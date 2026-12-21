@@ -135,6 +135,139 @@ pub(super) fn side_by_side_diff_rows(hunk: &rc_git::DiffHunk) -> Vec<SideBySideD
     rows
 }
 
+/// One visual editor row: either a real buffer line or a virtual removed line
+/// from a Quick Diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EditorDisplayRow {
+    BufferLine(usize),
+    RemovedLine {
+        hunk_index: usize,
+        old_line: u32,
+        anchor_line: usize,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct VirtualRemovedRow {
+    row_index: usize,
+    hunk_index: usize,
+    old_line: u32,
+    anchor_line: usize,
+    text: String,
+}
+
+/// Cached row-index mapping from the rendered editor back to buffer lines.
+/// Only removed lines are stored; buffer rows are derived by subtracting the
+/// number of virtual rows before them, so large unchanged files stay O(1) in
+/// memory even when inline diff is enabled.
+#[derive(Debug, Clone)]
+struct InlineDiffLayout {
+    revision: u64,
+    line_count: usize,
+    total_rows: usize,
+    virtual_rows: Vec<VirtualRemovedRow>,
+}
+
+impl InlineDiffLayout {
+    fn build(revision: u64, line_count: usize, hunks: &[rc_git::DiffHunk]) -> Self {
+        let line_count = line_count.max(1);
+        let mut grouped: BTreeMap<usize, Vec<(usize, u32, String)>> = BTreeMap::new();
+        for (hunk_index, hunk) in hunks.iter().enumerate() {
+            let mut removed = Vec::new();
+            let mut old_line = hunk.old_start;
+            for line in &hunk.lines {
+                match line.kind {
+                    rc_git::DiffLineKind::Context => {
+                        old_line = old_line.saturating_add(1);
+                    }
+                    rc_git::DiffLineKind::Removed => {
+                        removed.push((hunk_index, old_line, line.text.clone()));
+                        old_line = old_line.saturating_add(1);
+                    }
+                    rc_git::DiffLineKind::Added => {}
+                }
+            }
+            if removed.is_empty() {
+                continue;
+            }
+            let anchor = if hunk.new_lines > 0 {
+                hunk.new_start.saturating_sub(1) as usize
+            } else if hunk.new_start == 0 {
+                0
+            } else {
+                hunk.new_start as usize
+            }
+            .min(line_count);
+            grouped.entry(anchor).or_default().extend(removed);
+        }
+
+        let mut virtual_rows = Vec::new();
+        let mut inserted = 0usize;
+        for (anchor_line, removed) in grouped {
+            for (hunk_index, old_line, text) in removed {
+                virtual_rows.push(VirtualRemovedRow {
+                    row_index: anchor_line.saturating_add(inserted),
+                    hunk_index,
+                    old_line,
+                    anchor_line,
+                    text,
+                });
+                inserted = inserted.saturating_add(1);
+            }
+        }
+        Self {
+            revision,
+            line_count,
+            total_rows: line_count.saturating_add(virtual_rows.len()),
+            virtual_rows,
+        }
+    }
+
+    fn row(&self, row_index: usize) -> Option<EditorDisplayRow> {
+        if row_index >= self.total_rows {
+            return None;
+        }
+        let virtuals_up_to = self
+            .virtual_rows
+            .partition_point(|row| row.row_index <= row_index);
+        if let Some(removed) = virtuals_up_to
+            .checked_sub(1)
+            .and_then(|index| self.virtual_rows.get(index))
+            .filter(|row| row.row_index == row_index)
+        {
+            return Some(EditorDisplayRow::RemovedLine {
+                hunk_index: removed.hunk_index,
+                old_line: removed.old_line,
+                anchor_line: removed.anchor_line,
+                text: removed.text.clone(),
+            });
+        }
+        Some(EditorDisplayRow::BufferLine(
+            row_index.saturating_sub(virtuals_up_to),
+        ))
+    }
+
+    fn buffer_line_for_row(&self, row_index: usize) -> usize {
+        let virtuals_up_to = self
+            .virtual_rows
+            .partition_point(|row| row.row_index <= row_index);
+        row_index
+            .saturating_sub(virtuals_up_to)
+            .min(self.line_count.saturating_sub(1))
+    }
+
+    fn visible_buffer_range(&self, rows: std::ops::Range<usize>) -> std::ops::Range<u32> {
+        let end = rows.end.min(self.total_rows);
+        if rows.start >= end {
+            return 0..0;
+        }
+        let first = self.buffer_line_for_row(rows.start);
+        let last = self.buffer_line_for_row(end - 1);
+        first as u32..last.saturating_add(1) as u32
+    }
+}
+
 /// Anchored inline quick-diff peek for one changed hunk.
 #[derive(Debug, Clone)]
 pub(super) struct GitInlinePeekState {
@@ -538,6 +671,7 @@ pub struct EditorApp {
     pub(super) git: GitState,
     pub(super) git_blame: GitBlameState,
     pub(super) quick_diff: QuickDiffState,
+    inline_diff_layout: Option<InlineDiffLayout>,
     pub(super) minimap: MinimapState,
     pub(super) debug: DebugManager,
     pending_debug_start: Option<PendingDebugStart>,
@@ -747,6 +881,7 @@ impl EditorApp {
             git,
             git_blame,
             quick_diff,
+            inline_diff_layout: None,
             minimap: MinimapState::new(),
             debug,
             pending_debug_start: None,
@@ -3008,6 +3143,141 @@ impl EditorApp {
         };
     }
 
+    fn ensure_inline_diff_layout(&mut self) {
+        let revision = self.quick_diff.revision();
+        let line_count = self.document.view.line_count().max(1);
+        let reusable = self
+            .inline_diff_layout
+            .as_ref()
+            .is_some_and(|layout| layout.revision == revision && layout.line_count == line_count);
+        if reusable {
+            return;
+        }
+        let hunks: &[rc_git::DiffHunk] = if self.quick_diff.inline_deletions_visible() {
+            self.quick_diff.hunks()
+        } else {
+            &[]
+        };
+        let layout = InlineDiffLayout::build(revision, line_count, hunks);
+        self.inline_diff_layout = Some(layout);
+    }
+
+    pub(super) fn editor_row_count(&self) -> usize {
+        self.inline_diff_layout.as_ref().map_or_else(
+            || self.document.view.line_count().max(1),
+            |layout| layout.total_rows,
+        )
+    }
+
+    pub(super) fn visible_buffer_lines_for_rows(
+        &self,
+        rows: std::ops::Range<usize>,
+    ) -> std::ops::Range<u32> {
+        if let Some(layout) = &self.inline_diff_layout {
+            return layout.visible_buffer_range(rows);
+        }
+        let line_count = self.document.view.line_count().max(1);
+        let start = rows.start.min(line_count.saturating_sub(1)) as u32;
+        let end = rows
+            .end
+            .min(line_count)
+            .max(rows.start.saturating_add(1))
+            .min(line_count) as u32;
+        start..end
+    }
+
+    pub(super) fn render_editor_row(&mut self, ui: &mut egui::Ui, row_index: usize) {
+        let Some(row) = self
+            .inline_diff_layout
+            .as_ref()
+            .and_then(|layout| layout.row(row_index))
+        else {
+            return;
+        };
+        match row {
+            EditorDisplayRow::BufferLine(line) => {
+                if line < self.document.view.line_count() {
+                    self.render_line(ui, line);
+                }
+            }
+            EditorDisplayRow::RemovedLine {
+                hunk_index,
+                old_line,
+                anchor_line,
+                text,
+            } => self.render_virtual_removed_line(ui, hunk_index, old_line, anchor_line, &text),
+        }
+    }
+
+    fn render_virtual_removed_line(
+        &mut self,
+        ui: &mut egui::Ui,
+        hunk_index: usize,
+        old_line: u32,
+        _anchor_line: usize,
+        text: &str,
+    ) {
+        let line_height = self.line_height();
+        let font_size = self.font_size();
+        let (rect, response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(200.0), line_height),
+            egui::Sense::click(),
+        );
+        let base = Color32::from_rgb(0x3b, 0x22, 0x22);
+        let hovered = Color32::from_rgb(0x4a, 0x28, 0x28);
+        let fg = Color32::from_rgb(0xf4, 0x87, 0x71);
+        let muted = Color32::from_rgb(0xd1, 0x6a, 0x5a);
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::ZERO,
+            if response.hovered() { hovered } else { base },
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.left_top(), egui::vec2(3.0, rect.height())),
+            egui::CornerRadius::ZERO,
+            fg,
+        );
+        if self.show_line_numbers {
+            ui.painter().text(
+                egui::pos2(rect.left() + self.gutter_width() - 14.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                old_line.to_string(),
+                FontId::monospace(font_size),
+                muted,
+            );
+        }
+        let text_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + self.text_x_offset() + 3.0, rect.top()),
+            egui::pos2(rect.right() - 4.0, rect.bottom()),
+        );
+        let display = format!("- {text}");
+        ui.painter().with_clip_rect(text_rect).text(
+            egui::pos2(text_rect.left(), rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            display,
+            FontId::monospace(font_size),
+            fg,
+        );
+        let response = response.on_hover_text("单击打开此删除块的差异预览");
+        if response.clicked() {
+            let anchor_x = rect.left() + self.text_x_offset();
+            self.terminal_keyboard_active = false;
+            if self.open_git_inline_peek_by_index(
+                self.document.path.clone(),
+                hunk_index,
+                anchor_x,
+                rect.bottom() + 4.0,
+            ) {
+                self.status = format!(
+                    "Git 更改 {} / {}（第 {} 行删除）",
+                    hunk_index + 1,
+                    self.quick_diff.hunks().len(),
+                    old_line
+                );
+            }
+        }
+    }
+
     /// Center the active document at a normalized minimap position.
     /// Clicks also move the caret; slider drags only scroll.
     pub(super) fn scroll_to_minimap_fraction(
@@ -3016,9 +3286,21 @@ impl EditorApp {
         viewport_height: f32,
         move_cursor: bool,
     ) {
+        self.ensure_inline_diff_layout();
         let line_count = self.document.view.line_count().max(1);
-        let (target_line, offset) =
-            scroll_target_for_fraction(fraction, line_count, self.line_height(), viewport_height);
+        let row_count = self.editor_row_count().max(1);
+        let (target_row, offset) =
+            scroll_target_for_fraction(fraction, row_count, self.line_height(), viewport_height);
+        let target_line = self
+            .inline_diff_layout
+            .as_ref()
+            .and_then(|layout| layout.row(target_row))
+            .map(|row| match row {
+                EditorDisplayRow::BufferLine(line) => line,
+                EditorDisplayRow::RemovedLine { anchor_line, .. } => anchor_line,
+            })
+            .unwrap_or(target_row)
+            .min(line_count.saturating_sub(1));
         self.pending_editor_scroll = Some(offset);
         if move_cursor {
             self.cancel_snippet_session();
@@ -3043,6 +3325,16 @@ impl EditorApp {
         let Some(hunk_index) = self.quick_diff.hunk_for_line(line) else {
             return false;
         };
+        self.open_git_inline_peek_by_index(path, hunk_index, anchor_x, anchor_y)
+    }
+
+    fn open_git_inline_peek_by_index(
+        &mut self,
+        path: PathBuf,
+        hunk_index: usize,
+        anchor_x: f32,
+        anchor_y: f32,
+    ) -> bool {
         let Some(hunk) = self.quick_diff.hunks().get(hunk_index).cloned() else {
             return false;
         };
@@ -5038,6 +5330,7 @@ impl EditorApp {
         self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
         self.git_inline_peek = None;
+        self.inline_diff_layout = None;
         self.pending_editor_scroll = None;
         self.minimap.invalidate();
         self.git_blame
@@ -13327,6 +13620,188 @@ fn main() {
         assert!((ruler_rect.width() - crate::minimap::OVERVIEW_RULER_WIDTH).abs() < 0.5);
         assert_eq!(app.minimap.last_rendered_samples, 0);
         assert!(app.status.contains("隐藏缩略图"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn inline_diff_layout_maps_removed_lines_before_modifications_and_after_deletions() {
+        let hunk = |old_start, old_lines, new_start, new_lines, lines| rc_git::DiffHunk {
+            old_start,
+            old_lines,
+            new_start,
+            new_lines,
+            lines,
+        };
+        let line = |kind, text: &str| rc_git::DiffLine {
+            kind,
+            text: text.to_string(),
+        };
+        let hunks = vec![
+            hunk(
+                2,
+                2,
+                2,
+                1,
+                vec![
+                    line(rc_git::DiffLineKind::Removed, "old-a"),
+                    line(rc_git::DiffLineKind::Removed, "old-b"),
+                    line(rc_git::DiffLineKind::Added, "new"),
+                ],
+            ),
+            hunk(
+                8,
+                2,
+                7,
+                0,
+                vec![
+                    line(rc_git::DiffLineKind::Removed, "gone-a"),
+                    line(rc_git::DiffLineKind::Removed, "gone-b"),
+                ],
+            ),
+            hunk(1, 1, 0, 0, vec![line(rc_git::DiffLineKind::Removed, "top")]),
+        ];
+        let layout = InlineDiffLayout::build(7, 9, &hunks);
+        assert_eq!(layout.total_rows, 14);
+        assert_eq!(
+            layout.row(0),
+            Some(EditorDisplayRow::RemovedLine {
+                hunk_index: 2,
+                old_line: 1,
+                anchor_line: 0,
+                text: "top".into(),
+            })
+        );
+        assert_eq!(layout.row(1), Some(EditorDisplayRow::BufferLine(0)));
+        assert_eq!(
+            layout.row(2),
+            Some(EditorDisplayRow::RemovedLine {
+                hunk_index: 0,
+                old_line: 2,
+                anchor_line: 1,
+                text: "old-a".into(),
+            })
+        );
+        assert_eq!(
+            layout.row(3),
+            Some(EditorDisplayRow::RemovedLine {
+                hunk_index: 0,
+                old_line: 3,
+                anchor_line: 1,
+                text: "old-b".into(),
+            })
+        );
+        assert_eq!(layout.row(4), Some(EditorDisplayRow::BufferLine(1)));
+        assert_eq!(
+            layout.row(10),
+            Some(EditorDisplayRow::RemovedLine {
+                hunk_index: 1,
+                old_line: 8,
+                anchor_line: 7,
+                text: "gone-a".into(),
+            })
+        );
+        assert_eq!(
+            layout.row(11),
+            Some(EditorDisplayRow::RemovedLine {
+                hunk_index: 1,
+                old_line: 9,
+                anchor_line: 7,
+                text: "gone-b".into(),
+            })
+        );
+        assert_eq!(layout.row(12), Some(EditorDisplayRow::BufferLine(7)));
+        assert_eq!(layout.row(13), Some(EditorDisplayRow::BufferLine(8)));
+        assert_eq!(layout.visible_buffer_range(4..6), 1..3);
+        assert_eq!(layout.visible_buffer_range(1..2), 0..1);
+    }
+
+    #[test]
+    fn inline_diff_renders_virtual_removed_lines_and_clears_on_dirty_edit() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-inline-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "RustCode Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        let file = root.join("inline.txt");
+        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        git_ok(&root, &["add", "inline.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(&file, "one\nTWO\nthree\nfive\nextra-a\nextra-b\n").unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/settings.json"),
+            r#"{"scm.diffDecorations":"all"}"#,
+        )
+        .unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+
+        let mut app = EditorApp::new(file);
+        wait_for_quick_diff_idle(&mut app);
+        assert!(app.quick_diff.inline_deletions_visible());
+        app.ensure_inline_diff_layout();
+        let buffer_lines = app.document.view.line_count();
+        assert_eq!(app.editor_row_count(), buffer_lines + 2);
+        let removed_rows = app
+            .inline_diff_layout
+            .as_ref()
+            .unwrap()
+            .virtual_rows
+            .iter()
+            .map(|row| (row.text.as_str(), row.old_line))
+            .collect::<Vec<_>>();
+        assert_eq!(removed_rows, vec![("two", 2), ("four", 4)]);
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(
+            shapes.contains("- two"),
+            "virtual removed 'two' row missing"
+        );
+        assert!(
+            shapes.contains("- four"),
+            "virtual removed 'four' row missing"
+        );
+        assert!(output
+            .shapes
+            .iter()
+            .any(|clipped| shape_has_fill(&clipped.shape, Color32::from_rgb(0x3b, 0x22, 0x22))));
+
+        assert!(app.open_git_inline_peek_by_index(app.document.path.clone(), 0, 300.0, 100.0));
+        assert_eq!(
+            app.git_inline_peek.as_ref().map(|peek| peek.hunk_index),
+            Some(0)
+        );
+        app.git_inline_peek = None;
+
+        app.insert_text("// edited\n");
+        assert!(!app.quick_diff.inline_deletions_visible());
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), app.document.view.line_count());
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(!format!("{:?}", output.shapes).contains("- two"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
