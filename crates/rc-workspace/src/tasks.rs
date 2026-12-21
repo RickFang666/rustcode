@@ -122,9 +122,23 @@ pub struct CustomProblemMatcher {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseProblemMatcher {
+    pub base: String,
+    pub owner: Option<String>,
+    pub source: Option<String>,
+    pub severity: Option<String>,
+    pub file_location: Option<ProblemFileLocation>,
+    pub patterns: Option<Vec<ProblemPattern>>,
+    pub background: Option<ProblemBackgroundMatcher>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskProblemMatcher {
     /// `$rustc`, `$gcc`, `$tsc` or `$msCompile`.
     Builtin(String),
+    /// A custom matcher that inherits a built-in matcher through `base` and
+    /// overrides selected fields.
+    Base(Box<BaseProblemMatcher>),
     Custom(Box<CustomProblemMatcher>),
 }
 
@@ -154,8 +168,10 @@ impl TaskDefinition {
     /// Background tasks with begins/ends matchers wait for a readiness signal.
     pub fn waits_for_background_ready(&self) -> bool {
         self.is_background
-            && self.problem_matcher.iter().any(|matcher| {
-                matches!(matcher, TaskProblemMatcher::Custom(custom) if custom.background.is_some())
+            && self.problem_matcher.iter().any(|matcher| match matcher {
+                TaskProblemMatcher::Custom(custom) => custom.background.is_some(),
+                TaskProblemMatcher::Base(base) => base.background.is_some(),
+                TaskProblemMatcher::Builtin(_) => false,
             })
     }
 }
@@ -567,9 +583,15 @@ fn parse_problem_matcher(
                     )));
                 }
             }
-            Value::Object(map) => matchers.push(TaskProblemMatcher::Custom(Box::new(
-                parse_custom_problem_matcher(map, task_label, index)?,
-            ))),
+            Value::Object(map) => {
+                if map.contains_key("base") {
+                    matchers.push(parse_base_problem_matcher(map, task_label, index)?);
+                } else {
+                    matchers.push(TaskProblemMatcher::Custom(Box::new(
+                        parse_custom_problem_matcher(map, task_label, index)?,
+                    )));
+                }
+            }
             _ => {
                 return Err(TaskError::Invalid(format!(
                     "task `{task_label}` problemMatcher[{index}] must be a string or object"
@@ -580,25 +602,12 @@ fn parse_problem_matcher(
     Ok(matchers)
 }
 
-fn parse_custom_problem_matcher(
+fn parse_matcher_severity(
     map: &serde_json::Map<String, Value>,
     task_label: &str,
     index: usize,
-) -> Result<CustomProblemMatcher, TaskError> {
-    let source = map
-        .get("source")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let owner = map
-        .get("owner")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|owner| !owner.is_empty())
-        .map(str::to_string)
-        .or_else(|| source.clone())
-        .unwrap_or_else(|| "tasks".into());
-    let severity = map
-        .get("severity")
+) -> Result<Option<String>, TaskError> {
+    map.get("severity")
         .and_then(Value::as_str)
         .map(normalize_matcher_severity)
         .transpose()
@@ -606,17 +615,14 @@ fn parse_custom_problem_matcher(
             TaskError::Invalid(format!(
                 "task `{task_label}` problemMatcher[{index}]: {error}"
             ))
-        })?;
-    let file_location = parse_file_location(map.get("fileLocation")).map_err(|error| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}]: {error}"
-        ))
-    })?;
-    let pattern_value = map.get("pattern").ok_or_else(|| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}] requires a pattern"
-        ))
-    })?;
+        })
+}
+
+fn parse_matcher_patterns(
+    pattern_value: &Value,
+    task_label: &str,
+    index: usize,
+) -> Result<Vec<ProblemPattern>, TaskError> {
     let pattern_maps: Vec<&serde_json::Map<String, Value>> = match pattern_value {
         Value::Object(pattern) => vec![pattern],
         Value::Array(items) if !items.is_empty() => items
@@ -664,13 +670,22 @@ fn parse_custom_problem_matcher(
             "task `{task_label}` problemMatcher[{index}].pattern requires at least one message capture"
         )));
     }
+    Ok(patterns)
+}
+
+fn parse_matcher_background(
+    map: &serde_json::Map<String, Value>,
+    task_label: &str,
+    index: usize,
+) -> Result<Option<ProblemBackgroundMatcher>, TaskError> {
     let monitor = map
         .get("background")
         .filter(|value| !value.is_null())
         .or_else(|| map.get("watching").filter(|value| !value.is_null()));
-    let background = if let Some(monitor) = monitor {
-        parse_background_matcher(Some(monitor), task_label, index)?
-    } else if let (Some(begins), Some(ends)) = (
+    if let Some(monitor) = monitor {
+        return parse_background_matcher(Some(monitor), task_label, index);
+    }
+    if let (Some(begins), Some(ends)) = (
         map.get("watchedTaskBeginsRegExp"),
         map.get("watchedTaskEndsRegExp"),
     ) {
@@ -680,19 +695,108 @@ fn parse_custom_problem_matcher(
         let (ends_pattern, ends_file) =
             parse_watching_pattern(Some(ends), &format!("{base}.watchedTaskEndsRegExp"))?;
         if begins_pattern.is_some() && ends_pattern.is_some() {
-            Some(ProblemBackgroundMatcher {
+            return Ok(Some(ProblemBackgroundMatcher {
                 active_on_start: false,
                 begins_pattern,
                 ends_pattern,
                 begins_file,
                 ends_file,
-            })
-        } else {
-            None
+            }));
         }
-    } else {
-        None
-    };
+    }
+    Ok(None)
+}
+
+fn parse_base_problem_matcher(
+    map: &serde_json::Map<String, Value>,
+    task_label: &str,
+    index: usize,
+) -> Result<TaskProblemMatcher, TaskError> {
+    let base_raw = map
+        .get("base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .ok_or_else(|| {
+            TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}].base must be a non-empty string"
+            ))
+        })?;
+    let base = base_raw.to_ascii_lowercase();
+    if !matches!(base.as_str(), "$rustc" | "$gcc" | "$tsc" | "$mscompile") {
+        return Err(TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}]: unsupported base `{base_raw}`; only built-in $rustc/$gcc/$tsc/$msCompile bases are supported"
+        )));
+    }
+    let source = map
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let owner = map
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+        .map(str::to_string);
+    let severity = parse_matcher_severity(map, task_label, index)?;
+    let file_location = map
+        .get("fileLocation")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            parse_file_location(Some(value)).map_err(|error| {
+                TaskError::Invalid(format!(
+                    "task `{task_label}` problemMatcher[{index}]: {error}"
+                ))
+            })
+        })
+        .transpose()?;
+    let patterns = map
+        .get("pattern")
+        .filter(|value| !value.is_null())
+        .map(|value| parse_matcher_patterns(value, task_label, index))
+        .transpose()?;
+    let background = parse_matcher_background(map, task_label, index)?;
+    Ok(TaskProblemMatcher::Base(Box::new(BaseProblemMatcher {
+        base,
+        owner,
+        source,
+        severity,
+        file_location,
+        patterns,
+        background,
+    })))
+}
+
+fn parse_custom_problem_matcher(
+    map: &serde_json::Map<String, Value>,
+    task_label: &str,
+    index: usize,
+) -> Result<CustomProblemMatcher, TaskError> {
+    let source = map
+        .get("source")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let owner = map
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|owner| !owner.is_empty())
+        .map(str::to_string)
+        .or_else(|| source.clone())
+        .unwrap_or_else(|| "tasks".into());
+    let severity = parse_matcher_severity(map, task_label, index)?;
+    let file_location = parse_file_location(map.get("fileLocation")).map_err(|error| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}]: {error}"
+        ))
+    })?;
+    let pattern_value = map.get("pattern").ok_or_else(|| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}] requires a pattern"
+        ))
+    })?;
+    let patterns = parse_matcher_patterns(pattern_value, task_label, index)?;
+    let background = parse_matcher_background(map, task_label, index)?;
     Ok(CustomProblemMatcher {
         owner,
         source,
@@ -1303,6 +1407,88 @@ mod tests {
             }
             other => panic!("expected custom matcher, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_base_problem_matcher_and_overrides() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [
+                    {
+                        "label": "gcc-based",
+                        "type": "process",
+                        "command": "gcc",
+                        "isBackground": true,
+                        "problemMatcher": {
+                            "base": "$GCC",
+                            "owner": "my-gcc",
+                            "source": "My GCC",
+                            "severity": "warning",
+                            "fileLocation": ["relative", "${workspaceFolder}"],
+                            "background": {
+                                "activeOnStart": true,
+                                "beginsPattern": "start",
+                                "endsPattern": "end"
+                            }
+                        }
+                    },
+                    {
+                        "label": "tsc-pattern-override",
+                        "type": "process",
+                        "command": "tsc",
+                        "problemMatcher": {
+                            "base": "$tsc",
+                            "pattern": {
+                                "regexp": "^(\\S+):(\\d+): (.*)$",
+                                "file": 1,
+                                "line": 2,
+                                "message": 3
+                            }
+                        }
+                    }
+                ]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks[0].waits_for_background_ready());
+        match &tasks[0].problem_matcher[0] {
+            TaskProblemMatcher::Base(base) => {
+                assert_eq!(base.base, "$gcc");
+                assert_eq!(base.owner.as_deref(), Some("my-gcc"));
+                assert_eq!(base.source.as_deref(), Some("My GCC"));
+                assert_eq!(base.severity.as_deref(), Some("warning"));
+                assert_eq!(
+                    base.file_location,
+                    Some(ProblemFileLocation::Relative(Some(
+                        "${workspaceFolder}".into()
+                    )))
+                );
+                assert!(base.patterns.is_none());
+                let background = base.background.as_ref().expect("background override");
+                assert!(background.active_on_start);
+                assert_eq!(background.begins_pattern.as_deref(), Some("start"));
+                assert_eq!(background.ends_pattern.as_deref(), Some("end"));
+            }
+            other => panic!("expected base matcher, got {other:?}"),
+        }
+        match &tasks[1].problem_matcher[0] {
+            TaskProblemMatcher::Base(base) => {
+                assert_eq!(base.base, "$tsc");
+                let patterns = base.patterns.as_ref().expect("pattern override");
+                assert_eq!(patterns.len(), 1);
+                assert_eq!(patterns[0].file, Some(1));
+            }
+            other => panic!("expected overridden base matcher, got {other:?}"),
+        }
+
+        let error = parse_tasks(
+            r#"{"tasks":[{"label":"bad","command":"x","problemMatcher":{"base":"$missing"}}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("unsupported base `$missing`"));
     }
 
     #[test]

@@ -15,9 +15,10 @@ pub use lsp::{LanguageServerConfig, LanguageServerRegistry, LspConfigError};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
 pub use tasks::{
     load_task_inputs, load_tasks, load_tasks_for_platform, parse_task_inputs,
-    parse_tasks_for_platform, CustomProblemMatcher, ProblemBackgroundMatcher, ProblemFileLocation,
-    ProblemPattern, TaskDefinition, TaskDependsOrder, TaskExecution, TaskGroup, TaskInput,
-    TaskInputKind, TaskInputOption, TaskOptions, TaskPresentation, TaskProblemMatcher,
+    parse_tasks_for_platform, BaseProblemMatcher, CustomProblemMatcher, ProblemBackgroundMatcher,
+    ProblemFileLocation, ProblemPattern, TaskDefinition, TaskDependsOrder, TaskExecution,
+    TaskGroup, TaskInput, TaskInputKind, TaskInputOption, TaskOptions, TaskPresentation,
+    TaskProblemMatcher,
 };
 pub use watcher::{FileEvent, Watcher};
 

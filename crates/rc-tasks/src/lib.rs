@@ -13,9 +13,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use rc_workspace::BaseProblemMatcher;
 use rc_workspace::{
-    CustomProblemMatcher, ProblemFileLocation, ProblemPattern, TaskDefinition, TaskDependsOrder,
-    TaskExecution, TaskGroup, TaskProblemMatcher,
+    CustomProblemMatcher, ProblemBackgroundMatcher, ProblemFileLocation, ProblemPattern,
+    TaskDefinition, TaskDependsOrder, TaskExecution, TaskGroup, TaskProblemMatcher,
 };
 use regex::Regex;
 
@@ -428,6 +430,16 @@ pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTas
     }
 }
 
+struct BaseMatcherSpec<'a> {
+    base: &'a str,
+    owner: Option<&'a str>,
+    source: Option<&'a str>,
+    severity: Option<&'a str>,
+    file_location: Option<&'a ProblemFileLocation>,
+    patterns: Option<&'a [ProblemPattern]>,
+    background: Option<&'a ProblemBackgroundMatcher>,
+}
+
 fn compile_problem_matchers(
     specs: &[TaskProblemMatcher],
     cwd: &Path,
@@ -437,9 +449,61 @@ fn compile_problem_matchers(
         .iter()
         .filter_map(|spec| match spec {
             TaskProblemMatcher::Builtin(name) => compile_builtin_matcher(name, cwd),
+            TaskProblemMatcher::Base(base) => compile_base_matcher(
+                &BaseMatcherSpec {
+                    base: &base.base,
+                    owner: base.owner.as_deref(),
+                    source: base.source.as_deref(),
+                    severity: base.severity.as_deref(),
+                    file_location: base.file_location.as_ref(),
+                    patterns: base.patterns.as_deref(),
+                    background: base.background.as_ref(),
+                },
+                cwd,
+                context,
+            ),
             TaskProblemMatcher::Custom(custom) => compile_custom_matcher(custom, cwd, context),
         })
         .collect()
+}
+
+fn compile_base_matcher(
+    spec: &BaseMatcherSpec<'_>,
+    cwd: &Path,
+    context: &TaskContext,
+) -> Option<CompiledProblemMatcher> {
+    let mut compiled = compile_builtin_matcher(spec.base, cwd)?;
+    if let Some(owner) = spec.owner {
+        compiled.owner = owner.to_string();
+    }
+    if let Some(source) = spec.source {
+        compiled.source = Some(source.to_string());
+    }
+    if let Some(severity) = spec.severity {
+        compiled.default_severity = parse_severity_name(severity, TaskDiagnosticSeverity::Error);
+    }
+    if let Some(file_location) = spec.file_location {
+        let (base_dir, absolute) = matcher_file_location(file_location, cwd, context);
+        compiled.base_dir = base_dir;
+        compiled.absolute = absolute;
+    }
+    if let Some(patterns) = spec.patterns {
+        let compiled_patterns = patterns
+            .iter()
+            .map(compiled_custom_pattern)
+            .collect::<Option<Vec<_>>>()?;
+        if compiled_patterns.is_empty() {
+            return None;
+        }
+        compiled.kind = CompiledMatcherKind::Sequence {
+            patterns: compiled_patterns,
+            state: SequenceState::default(),
+        };
+    }
+    if let Some(background) = spec.background {
+        compiled.background = compiled_background_matcher(background);
+    }
+    Some(compiled)
 }
 
 fn compile_builtin_matcher(name: &str, cwd: &Path) -> Option<CompiledProblemMatcher> {
@@ -518,12 +582,12 @@ fn compile_builtin_matcher(name: &str, cwd: &Path) -> Option<CompiledProblemMatc
     })
 }
 
-fn compile_custom_matcher(
-    custom: &CustomProblemMatcher,
+fn matcher_file_location(
+    file_location: &ProblemFileLocation,
     cwd: &Path,
     context: &TaskContext,
-) -> Option<CompiledProblemMatcher> {
-    let (base_dir, absolute) = match &custom.file_location {
+) -> (PathBuf, bool) {
+    match file_location {
         ProblemFileLocation::Absolute => (context.workspace_root.clone(), true),
         ProblemFileLocation::Relative(Some(template)) => {
             let expanded = substitute_variables(template, context);
@@ -537,7 +601,34 @@ fn compile_custom_matcher(
         }
         ProblemFileLocation::Relative(None) => (context.workspace_root.clone(), false),
         ProblemFileLocation::Auto => (cwd.to_path_buf(), false),
+    }
+}
+
+fn compiled_background_matcher(
+    background: &ProblemBackgroundMatcher,
+) -> Option<CompiledBackgroundMatcher> {
+    let begins = match &background.begins_pattern {
+        Some(pattern) => Some(Regex::new(pattern).ok()?),
+        None => None,
     };
+    let ends = match &background.ends_pattern {
+        Some(pattern) => Some(Regex::new(pattern).ok()?),
+        None => None,
+    };
+    Some(CompiledBackgroundMatcher {
+        begins,
+        ends,
+        begins_file: background.begins_file,
+        active: background.active_on_start,
+    })
+}
+
+fn compile_custom_matcher(
+    custom: &CustomProblemMatcher,
+    cwd: &Path,
+    context: &TaskContext,
+) -> Option<CompiledProblemMatcher> {
+    let (base_dir, absolute) = matcher_file_location(&custom.file_location, cwd, context);
     let compiled = custom
         .patterns
         .iter()
@@ -546,22 +637,10 @@ fn compile_custom_matcher(
     if compiled.is_empty() {
         return None;
     }
-    let background = custom.background.as_ref().and_then(|background| {
-        let begins = match &background.begins_pattern {
-            Some(pattern) => Some(Regex::new(pattern).ok()?),
-            None => None,
-        };
-        let ends = match &background.ends_pattern {
-            Some(pattern) => Some(Regex::new(pattern).ok()?),
-            None => None,
-        };
-        Some(CompiledBackgroundMatcher {
-            begins,
-            ends,
-            begins_file: background.begins_file,
-            active: background.active_on_start,
-        })
-    });
+    let background = custom
+        .background
+        .as_ref()
+        .and_then(compiled_background_matcher);
     Some(CompiledProblemMatcher {
         owner: custom.owner.clone(),
         source: custom.source.clone(),
@@ -1873,6 +1952,89 @@ mod tests {
         assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Error);
         assert!(diagnostic.message.contains("expected semicolon"));
         assert_eq!(diagnostic.owner, "gcc");
+    }
+
+    #[test]
+    fn base_problem_matcher_inherits_builtin_and_applies_overrides() {
+        let root = std::env::temp_dir();
+        let context = TaskContext::new(&root, None);
+        let mut inherited = compile_problem_matchers(
+            &[TaskProblemMatcher::Base(Box::new(BaseProblemMatcher {
+                base: "$gcc".into(),
+                owner: None,
+                source: None,
+                severity: None,
+                file_location: None,
+                patterns: None,
+                background: None,
+            }))],
+            &root,
+            &context,
+        );
+        let diagnostic = parse_task_output_line(
+            "src/main.rs:7:3: error: inherited gcc pattern",
+            &mut inherited,
+        )
+        .expect("inherited gcc diagnostic");
+        assert_eq!(diagnostic.path, root.join("src").join("main.rs"));
+        assert_eq!(diagnostic.line, 6);
+        assert_eq!(diagnostic.column, 2);
+        assert_eq!(diagnostic.owner, "gcc");
+        assert_eq!(diagnostic.source.as_deref(), Some("gcc"));
+        assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Error);
+
+        let mut def = {
+            #[cfg(windows)]
+            {
+                task(
+                    "diagnose-base",
+                    "cmd.exe",
+                    &["/D", "/C", "echo src/main.rs:7: expected semicolon"],
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                task(
+                    "diagnose-base",
+                    "/bin/sh",
+                    &["-c", "printf 'src/main.rs:7: expected semicolon\\n'"],
+                )
+            }
+        };
+        def.problem_matcher = vec![TaskProblemMatcher::Base(Box::new(BaseProblemMatcher {
+            base: "$gcc".into(),
+            owner: Some("my-gcc".into()),
+            source: Some("My GCC".into()),
+            severity: Some("warning".into()),
+            file_location: Some(ProblemFileLocation::Relative(None)),
+            patterns: Some(vec![ProblemPattern {
+                regexp: r"^(?P<file>.+?):(?P<line>\d+):\s*(?P<message>.+)$".into(),
+                file: Some(1),
+                line: Some(2),
+                column: None,
+                severity: None,
+                message: Some(3),
+                code: None,
+                loop_pattern: false,
+            }]),
+            background: None,
+        }))];
+        let run =
+            TaskRun::spawn(resolve_task(&def, &context), 4).expect("spawn base diagnose task");
+        let events = collect_until_exit(&run, Duration::from_secs(8));
+        let diagnostic = events
+            .iter()
+            .find_map(|event| match event {
+                TaskEvent::Problem(diagnostic) => Some(diagnostic),
+                _ => None,
+            })
+            .expect("overridden problem event");
+        assert_eq!(diagnostic.path, root.join("src").join("main.rs"));
+        assert_eq!(diagnostic.line, 6);
+        assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Warning);
+        assert_eq!(diagnostic.owner, "my-gcc");
+        assert_eq!(diagnostic.source.as_deref(), Some("My GCC"));
+        assert!(diagnostic.message.contains("expected semicolon"));
     }
 
     #[test]
