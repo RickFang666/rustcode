@@ -47,7 +47,7 @@ impl QuickDiffConfig {
 
 struct QuickDiffMessage {
     generation: u64,
-    result: Result<Vec<rc_git::QuickDiffLine>, String>,
+    result: Result<rc_git::QuickDiff, String>,
 }
 
 pub struct QuickDiffState {
@@ -55,6 +55,8 @@ pub struct QuickDiffState {
     workspace: PathBuf,
     path: PathBuf,
     entries: BTreeMap<u32, Vec<QuickDiffKind>>,
+    hunks: Vec<rc_git::DiffHunk>,
+    hunk_actions_supported: bool,
     pub loading: bool,
     pub error: Option<String>,
     receiver: Option<Receiver<QuickDiffMessage>>,
@@ -79,6 +81,8 @@ impl QuickDiffState {
             workspace,
             path,
             entries: BTreeMap::new(),
+            hunks: Vec::new(),
+            hunk_actions_supported: false,
             loading: false,
             error: None,
             receiver: None,
@@ -98,6 +102,25 @@ impl QuickDiffState {
 
     pub fn kinds_on_line(&self, line: u32) -> &[QuickDiffKind] {
         self.entries.get(&line).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn hunks(&self) -> &[rc_git::DiffHunk] {
+        &self.hunks
+    }
+
+    pub fn hunk_actions_supported(&self) -> bool {
+        self.hunk_actions_supported
+    }
+
+    pub fn hunk_for_line(&self, line: u32) -> Option<usize> {
+        self.hunks.iter().position(|hunk| {
+            let anchor = hunk.new_start.max(1);
+            if hunk.new_lines == 0 {
+                line == anchor
+            } else {
+                line >= anchor && line < anchor.saturating_add(hunk.new_lines)
+            }
+        })
     }
 
     pub fn gutter_visible(&self, row_hovered: bool) -> bool {
@@ -129,6 +152,8 @@ impl QuickDiffState {
         self.receiver = None;
         self.loading = false;
         self.entries.clear();
+        self.hunks.clear();
+        self.hunk_actions_supported = false;
         self.error = None;
     }
 
@@ -137,6 +162,8 @@ impl QuickDiffState {
         self.receiver = None;
         self.loading = false;
         self.entries.clear();
+        self.hunks.clear();
+        self.hunk_actions_supported = false;
         self.error = None;
     }
 
@@ -146,6 +173,8 @@ impl QuickDiffState {
         self.receiver = None;
         self.loading = false;
         self.entries.clear();
+        self.hunks.clear();
+        self.hunk_actions_supported = false;
         self.error = None;
         if !self.config.show_gutter
             || self.workspace.as_os_str().is_empty()
@@ -196,18 +225,22 @@ impl QuickDiffState {
             return false;
         }
         match message.result {
-            Ok(lines) => {
+            Ok(diff) => {
                 self.entries.clear();
-                for line in lines {
+                for line in diff.lines {
                     let kinds = self.entries.entry(line.line).or_default();
                     if !kinds.contains(&line.kind) {
                         kinds.push(line.kind);
                     }
                 }
+                self.hunks = diff.hunks;
+                self.hunk_actions_supported = diff.hunk_actions_supported;
                 self.error = None;
             }
             Err(error) => {
                 self.entries.clear();
+                self.hunks.clear();
+                self.hunk_actions_supported = false;
                 self.error = Some(error);
             }
         }
@@ -215,15 +248,13 @@ impl QuickDiffState {
     }
 }
 
-fn run_quick_diff(workspace: &Path, path: &Path) -> Result<Vec<rc_git::QuickDiffLine>, String> {
+fn run_quick_diff(workspace: &Path, path: &Path) -> Result<rc_git::QuickDiff, String> {
     let repo =
         rc_git::discover_repo(workspace).ok_or_else(|| "当前工作区不是 Git 仓库".to_string())?;
     let relative = path
         .strip_prefix(&repo)
         .map_err(|_| "当前文件不在 Git 仓库根目录内".to_string())?;
-    rc_git::quick_diff(&repo, relative)
-        .map(|diff| diff.lines)
-        .map_err(|error| error.to_string())
+    rc_git::quick_diff(&repo, relative).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -266,6 +297,8 @@ mod tests {
             workspace: PathBuf::new(),
             path: PathBuf::new(),
             entries: BTreeMap::new(),
+            hunks: Vec::new(),
+            hunk_actions_supported: false,
             loading: false,
             error: None,
             receiver: None,
@@ -286,5 +319,26 @@ mod tests {
         assert!(state.gutter_visible(true));
         state.config.show_gutter = false;
         assert!(!state.gutter_visible(true));
+
+        state.hunks = vec![
+            rc_git::DiffHunk {
+                old_start: 2,
+                old_lines: 1,
+                new_start: 2,
+                new_lines: 2,
+                lines: Vec::new(),
+            },
+            rc_git::DiffHunk {
+                old_start: 1,
+                old_lines: 2,
+                new_start: 0,
+                new_lines: 0,
+                lines: Vec::new(),
+            },
+        ];
+        assert_eq!(state.hunk_for_line(2), Some(0));
+        assert_eq!(state.hunk_for_line(3), Some(0));
+        assert_eq!(state.hunk_for_line(4), None);
+        assert_eq!(state.hunk_for_line(1), Some(1));
     }
 }

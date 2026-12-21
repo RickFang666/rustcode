@@ -212,6 +212,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.debug.breakpoint_editor.is_some()
         || app.debug.exception_condition_editor.is_some()
         || app.git_commit_view.is_some()
+        || app.git_inline_peek.is_some()
         || app.conflict_compare.is_some()
         || app.task_close_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
@@ -235,6 +236,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.debug.breakpoint_editor.is_none()
         && app.debug.exception_condition_editor.is_none()
         && app.git_commit_view.is_none()
+        && app.git_inline_peek.is_none()
         && app.conflict_compare.is_none()
         && app.task_close_prompt.is_none()
     {
@@ -288,6 +290,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_find_widget(app, &ctx);
     render_palette(app, &ctx);
     render_lsp_popups(app, &ctx);
+    render_git_inline_peek(app, &ctx);
     render_git_diff_window(app, &ctx);
     render_git_commit_view(app, &ctx);
     render_conflict_compare_window(app, &ctx);
@@ -5831,6 +5834,131 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
         });
     if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
         app.close_git_commit_view();
+    }
+}
+
+fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(peek) = app.git_inline_peek.clone() else {
+        return;
+    };
+    let can_apply = app.quick_diff.hunk_actions_supported();
+    let screen = ctx.content_rect();
+    let width = 640.0;
+    let pos = egui::pos2(
+        peek.anchor_x
+            .min(screen.right() - width - 24.0)
+            .max(screen.left() + 24.0),
+        (peek.anchor_y + 24.0)
+            .min(screen.bottom() - 280.0)
+            .max(screen.top() + 72.0),
+    );
+    let mut close = false;
+    let mut open_full = false;
+    let mut action: Option<rc_git::QuickDiffHunkAction> = None;
+    egui::Area::new(egui::Id::new("vscode-git-inline-peek"))
+        .order(Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(rgb(0x252526))
+                .stroke(Stroke::new(1.0, rgb(0x454545)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "行内差异 · 第 {} 行 · 块 #{}",
+                                peek.hunk.new_start.max(1),
+                                peek.hunk_index + 1
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(fg_bright()),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("关闭").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    if let Some(error) = &peek.error {
+                        ui.label(
+                            RichText::new(error)
+                                .size(11.5)
+                                .color(Color32::from_rgb(0xf4, 0x87, 0x71)),
+                        );
+                    }
+                    ui.separator();
+                    egui::ScrollArea::both()
+                        .id_salt("vscode-git-inline-peek-lines")
+                        .max_height(240.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if peek.hunk.lines.is_empty() {
+                                ui.label(
+                                    RichText::new("该差异块没有可显示的文本行")
+                                        .size(12.0)
+                                        .color(fg_muted()),
+                                );
+                            }
+                            for line in &peek.hunk.lines {
+                                let (prefix, bg, color) = match line.kind {
+                                    rc_git::DiffLineKind::Added => {
+                                        ('+', rgb(0x1e3a24), rgb(0xb5cea8))
+                                    }
+                                    rc_git::DiffLineKind::Removed => {
+                                        ('-', rgb(0x442222), rgb(0xf48771))
+                                    }
+                                    rc_git::DiffLineKind::Context => {
+                                        (' ', Color32::TRANSPARENT, fg_primary())
+                                    }
+                                };
+                                egui::Frame::NONE
+                                    .fill(bg)
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{prefix}{}", line.text))
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(color),
+                                        );
+                                    });
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if can_apply {
+                            if ui.button("暂存此块").clicked() {
+                                action = Some(rc_git::QuickDiffHunkAction::Stage);
+                            }
+                            if ui.button("还原此块").clicked() {
+                                action = Some(rc_git::QuickDiffHunkAction::Revert);
+                            }
+                        }
+                        if ui.button("打开完整差异").clicked() {
+                            open_full = true;
+                        }
+                        ui.label(
+                            RichText::new("逐块操作仅支持普通已跟踪文本文件的未暂存修改")
+                                .size(10.5)
+                                .color(fg_muted()),
+                        );
+                    });
+                });
+        });
+    if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    if let Some(action) = action {
+        app.apply_git_inline_peek_action(action);
+    } else if open_full {
+        app.git_inline_peek = None;
+        app.open_git_diff(peek.path, false);
+    } else if close {
+        app.git_inline_peek = None;
     }
 }
 

@@ -1,9 +1,9 @@
 //! Git 集成：调用本机 git 获取分支与工作区变更，并提供后台刷新状态。
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 /// 单个文件的变更类型。
@@ -488,6 +488,19 @@ pub struct QuickDiffLine {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuickDiff {
     pub lines: Vec<QuickDiffLine>,
+    /// Zero-context hunks from the same `git diff --unified=0` invocation.
+    pub hunks: Vec<DiffHunk>,
+    /// True for regular tracked modifications whose hunks can be staged/reverted individually.
+    pub hunk_actions_supported: bool,
+}
+
+/// Per-hunk operation from the inline diff peek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickDiffHunkAction {
+    /// Apply this hunk to the index (`git apply --cached`).
+    Stage,
+    /// Reverse-apply this hunk in the working tree (`git apply --reverse`).
+    Revert,
 }
 
 impl QuickDiff {
@@ -998,11 +1011,25 @@ pub fn quick_diff(repo_root: &Path, relative_path: &Path) -> Result<QuickDiff, G
     ];
     let output = run_git_os(repo_root, &args)?;
     let files = parse_unified_diff(&output, repo_root);
-    Ok(files
+    let mut result = files
         .into_iter()
         .next()
         .map(|file| quick_diff_from_file_diff(&file))
-        .unwrap_or_default())
+        .unwrap_or_default();
+    result.hunk_actions_supported =
+        !result.hunks.is_empty() && patch_header_supports_hunks(&output);
+    Ok(result)
+}
+
+fn patch_header_supports_hunks(patch: &str) -> bool {
+    let header_end = patch.find("@@ ").unwrap_or(patch.len());
+    let header = &patch[..header_end];
+    header.contains("diff --git ")
+        && !header.contains("rename from ")
+        && !header.contains("rename to ")
+        && !header.contains("new file mode ")
+        && !header.contains("deleted file mode ")
+        && !header.contains("GIT binary patch")
 }
 
 fn quick_diff_from_file_diff(file: &FileDiff) -> QuickDiff {
@@ -1070,7 +1097,129 @@ fn quick_diff_from_file_diff(file: &FileDiff) -> QuickDiff {
         })
     });
     lines.dedup();
-    QuickDiff { lines }
+    QuickDiff {
+        lines,
+        hunks: file.hunks.clone(),
+        hunk_actions_supported: false,
+    }
+}
+
+fn raw_quick_diff_patch(repo_root: &Path, relative_path: &Path) -> Result<String, GitError> {
+    validate_relative_path(relative_path)?;
+    let args: Vec<&std::ffi::OsStr> = vec![
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new("core.quotepath=false"),
+        std::ffi::OsStr::new("diff"),
+        std::ffi::OsStr::new("--no-ext-diff"),
+        std::ffi::OsStr::new("--unified=0"),
+        std::ffi::OsStr::new("--"),
+        relative_path.as_os_str(),
+    ];
+    run_git_os(repo_root, &args)
+}
+
+fn select_patch_hunk(patch: &str, hunk_index: usize) -> Option<String> {
+    let mut hunks: Vec<(usize, usize)> = Vec::new();
+    let mut current_start = None;
+    let mut offset = 0usize;
+    for line in patch.split_inclusive('\n') {
+        if line.starts_with("@@ ") {
+            if let Some(start) = current_start.take() {
+                hunks.push((start, offset));
+            }
+            current_start = Some(offset);
+        }
+        offset += line.len();
+    }
+    if let Some(start) = current_start {
+        hunks.push((start, patch.len()));
+    }
+    let header_end = hunks.first()?.0;
+    let (start, end) = *hunks.get(hunk_index)?;
+    Some(format!("{}{}", &patch[..header_end], &patch[start..end]))
+}
+
+fn apply_hunk_patch(repo_root: &Path, args: &[&str], patch: &str) -> Result<(), GitError> {
+    let mut child = git_command()
+        .args(args)
+        .current_dir(repo_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(patch.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(GitError::Command(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Apply or reverse one unstaged quick-diff hunk selected from the raw patch.
+pub fn apply_quick_diff_hunk(
+    repo_root: &Path,
+    relative_path: &Path,
+    hunk_index: usize,
+    expected: &DiffHunk,
+    action: QuickDiffHunkAction,
+) -> Result<(), GitError> {
+    let patch = raw_quick_diff_patch(repo_root, relative_path)?;
+    let selected = select_patch_hunk(&patch, hunk_index)
+        .ok_or_else(|| GitError::Command("the selected diff hunk no longer exists".into()))?;
+    let header_end = selected.find("@@ ").unwrap_or(0);
+    let header = &selected[..header_end];
+    if header.contains("rename from ")
+        || header.contains("rename to ")
+        || header.contains("new file mode ")
+        || header.contains("deleted file mode ")
+        || header.contains("GIT binary patch")
+    {
+        return Err(GitError::Command(
+            "per-hunk actions are only supported for regular modified files".into(),
+        ));
+    }
+    let actual = selected
+        .lines()
+        .find(|line| line.starts_with("@@ "))
+        .and_then(parse_hunk_header)
+        .ok_or_else(|| GitError::Command("invalid selected diff hunk header".into()))?;
+    if actual.old_start != expected.old_start
+        || actual.old_lines != expected.old_lines
+        || actual.new_start != expected.new_start
+        || actual.new_lines != expected.new_lines
+    {
+        return Err(GitError::Command(
+            "the selected diff hunk changed; reopen the diff".into(),
+        ));
+    }
+    match action {
+        QuickDiffHunkAction::Stage => apply_hunk_patch(
+            repo_root,
+            &[
+                "apply",
+                "--cached",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            &selected,
+        ),
+        QuickDiffHunkAction::Revert => apply_hunk_patch(
+            repo_root,
+            &[
+                "apply",
+                "--reverse",
+                "--unidiff-zero",
+                "--whitespace=nowarn",
+                "-",
+            ],
+            &selected,
+        ),
+    }
 }
 
 fn validate_relative_path(path: &Path) -> Result<(), GitError> {
@@ -1737,6 +1886,85 @@ mod tests {
             .unwrap()
             .lines
             .is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stages_and_reverts_individual_quick_diff_hunks() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-hunk-actions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Hunk Test"]);
+        git_ok(&root, &["config", "user.email", "hunk@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(
+            root.join("sample.txt"),
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+        )
+        .unwrap();
+        git_ok(&root, &["add", "sample.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(
+            root.join("sample.txt"),
+            "one\nTWO\nthree\nfour\nfive\nsix\nSEVEN\n",
+        )
+        .unwrap();
+        let diff = quick_diff(&root, Path::new("sample.txt")).unwrap();
+        assert_eq!(diff.hunks.len(), 2);
+        assert!(diff.hunk_actions_supported);
+
+        apply_quick_diff_hunk(
+            &root,
+            Path::new("sample.txt"),
+            0,
+            &diff.hunks[0],
+            QuickDiffHunkAction::Stage,
+        )
+        .unwrap();
+        assert_eq!(
+            run_git(&root, &["show", ":sample.txt"]).unwrap(),
+            "one\nTWO\nthree\nfour\nfive\nsix\nseven\n"
+        );
+        let remaining = quick_diff(&root, Path::new("sample.txt")).unwrap();
+        assert_eq!(remaining.hunks.len(), 1);
+        assert!(remaining.lines.iter().any(|line| line.line == 7));
+
+        apply_quick_diff_hunk(
+            &root,
+            Path::new("sample.txt"),
+            0,
+            &remaining.hunks[0],
+            QuickDiffHunkAction::Revert,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("sample.txt")).unwrap(),
+            "one\nTWO\nthree\nfour\nfive\nsix\nseven\n"
+        );
+        assert!(quick_diff(&root, Path::new("sample.txt"))
+            .unwrap()
+            .hunks
+            .is_empty());
+
+        // A stale expected hunk must be rejected rather than applying a different hunk.
+        let stale = &diff.hunks[0];
+        assert!(apply_quick_diff_hunk(
+            &root,
+            Path::new("sample.txt"),
+            0,
+            stale,
+            QuickDiffHunkAction::Revert,
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

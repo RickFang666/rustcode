@@ -29,6 +29,17 @@ pub(super) struct GitDiffView {
     pub files: Vec<rc_git::FileDiff>,
 }
 
+/// Anchored inline quick-diff peek for one changed hunk.
+#[derive(Debug, Clone)]
+pub(super) struct GitInlinePeekState {
+    pub path: PathBuf,
+    pub hunk_index: usize,
+    pub hunk: rc_git::DiffHunk,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub error: Option<String>,
+}
+
 /// Background-loaded commit details opened from a Blame line.
 #[derive(Debug, Clone)]
 pub(super) struct GitCommitViewState {
@@ -399,6 +410,7 @@ pub struct EditorApp {
     pending_debug_start: Option<PendingDebugStart>,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
+    pub(super) git_inline_peek: Option<GitInlinePeekState>,
     pub(super) git_commit_view: Option<GitCommitViewState>,
     git_commit_request:
         Option<std::sync::mpsc::Receiver<(String, Result<GitCommitDetails, String>)>>,
@@ -588,6 +600,7 @@ impl EditorApp {
             pending_debug_start: None,
             pending_git_action: None,
             git_diff: None,
+            git_inline_peek: None,
             git_commit_view: None,
             git_commit_request: None,
             conflict_compare: None,
@@ -2702,6 +2715,83 @@ impl EditorApp {
         }
     }
 
+    fn open_git_inline_peek(
+        &mut self,
+        path: PathBuf,
+        line: u32,
+        anchor_x: f32,
+        anchor_y: f32,
+    ) -> bool {
+        let Some(hunk_index) = self.quick_diff.hunk_for_line(line) else {
+            return false;
+        };
+        let Some(hunk) = self.quick_diff.hunks().get(hunk_index).cloned() else {
+            return false;
+        };
+        self.git_inline_peek = Some(GitInlinePeekState {
+            path,
+            hunk_index,
+            hunk,
+            anchor_x,
+            anchor_y,
+            error: None,
+        });
+        true
+    }
+
+    pub(super) fn apply_git_inline_peek_action(&mut self, action: rc_git::QuickDiffHunkAction) {
+        let Some(peek) = self.git_inline_peek.clone() else {
+            return;
+        };
+        if self.quick_diff.hunks().get(peek.hunk_index) != Some(&peek.hunk) {
+            if let Some(state) = self.git_inline_peek.as_mut() {
+                state.error = Some("差异已变化，请关闭并重新打开该差异块".into());
+            }
+            return;
+        }
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            if let Some(state) = self.git_inline_peek.as_mut() {
+                state.error = Some("当前工作区不是 Git 仓库".into());
+            }
+            return;
+        };
+        let Ok(relative) = peek.path.strip_prefix(&repo) else {
+            if let Some(state) = self.git_inline_peek.as_mut() {
+                state.error = Some("当前文件不在 Git 仓库根目录内".into());
+            }
+            return;
+        };
+        match rc_git::apply_quick_diff_hunk(&repo, relative, peek.hunk_index, &peek.hunk, action) {
+            Ok(()) => {
+                self.git_inline_peek = None;
+                self.git.refresh();
+                self.git_blame.refresh();
+                if action == rc_git::QuickDiffHunkAction::Revert && self.document.path == peek.path
+                {
+                    let active_reloaded = self
+                        .tabs
+                        .reload_paths(std::slice::from_ref(&peek.path), &mut self.document);
+                    if active_reloaded {
+                        self.reset_document_ui();
+                        self.refresh_view();
+                        self.sync_lsp_document();
+                    }
+                    self.sync_file_monitor_with_open_tabs();
+                    self.status = format!("已还原差异块 #{}", peek.hunk_index + 1);
+                } else {
+                    self.quick_diff.refresh();
+                    self.status = format!("已暂存差异块 #{}", peek.hunk_index + 1);
+                }
+            }
+            Err(error) => {
+                if let Some(state) = self.git_inline_peek.as_mut() {
+                    state.error = Some(error.to_string());
+                }
+                self.status = format!("逐块操作失败: {error}");
+            }
+        }
+    }
+
     fn open_git_diff(&mut self, path: PathBuf, staged: bool) {
         let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
             self.status = "当前工作区不是 Git 仓库".into();
@@ -4280,6 +4370,7 @@ impl EditorApp {
         self.outline_collapsed.clear();
         self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
+        self.git_inline_peek = None;
         self.git_blame
             .set_document(&self.workspace_root, &self.document.path);
         self.quick_diff
@@ -5559,7 +5650,15 @@ impl EditorApp {
             let breakpoint_gutter =
                 self.show_line_numbers && pointer.is_some_and(|pos| pos.x <= rect.left() + 29.0);
             if quick_diff_gutter {
-                self.open_git_diff(self.document.path.clone(), false);
+                let path = self.document.path.clone();
+                if !self.open_git_inline_peek(
+                    path.clone(),
+                    debug_line_number,
+                    rect.left() + self.text_x_offset(),
+                    rect.top(),
+                ) {
+                    self.open_git_diff(path, false);
+                }
             } else if breakpoint_gutter {
                 let path = self.document.path.clone();
                 let enabled = self.debug.toggle_breakpoint(&path, line.number as u32);
@@ -10151,6 +10250,38 @@ fn main() {
             .shapes
             .iter()
             .any(|clipped| shape_has_fill(&clipped.shape, added_color)));
+        assert!(app.quick_diff.hunk_actions_supported());
+        let hunk_index = app
+            .quick_diff
+            .hunk_for_line(2)
+            .expect("modified line maps to a quick-diff hunk");
+        assert!(app.open_git_inline_peek(canonical_file.clone(), 2, 360.0, 120.0));
+        assert_eq!(
+            app.git_inline_peek.as_ref().map(|peek| peek.hunk_index),
+            Some(hunk_index)
+        );
+        let mut peek_warmup =
+            ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        peek_warmup.textures_delta.clear();
+        let mut peek_output =
+            ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        peek_output.textures_delta.clear();
+        let peek_shapes = format!("{:?}", peek_output.shapes);
+        assert!(
+            peek_shapes.contains("行内差异"),
+            "inline peek title missing"
+        );
+        assert!(
+            peek_shapes.contains("暂存此块"),
+            "stage-hunk action missing"
+        );
+        assert!(
+            peek_shapes.contains("还原此块"),
+            "revert-hunk action missing"
+        );
+        assert!(peek_shapes.contains("-two"), "removed hunk line missing");
+        assert!(peek_shapes.contains("+TWO"), "added hunk line missing");
+        app.git_inline_peek = None;
 
         app.open_git_diff(canonical_file.clone(), false);
         let diff_view = app
