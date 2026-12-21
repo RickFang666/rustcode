@@ -420,6 +420,8 @@ pub struct EditorApp {
     lsp: LspManager,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
     pub(super) lsp_sync_due: Option<Instant>,
+    /// 最近一次编辑后的 Outline 重建截止时间（防抖，避免每键全量扫描）。
+    pub(super) outline_refresh_due: Option<Instant>,
     /// 查找/替换面板状态。
     find: FindReplaceState,
     /// 打开查找面板后只请求一次输入框焦点。
@@ -528,6 +530,7 @@ impl EditorApp {
             keymap,
             lsp,
             lsp_sync_due: None,
+            outline_refresh_due: None,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -707,7 +710,7 @@ impl EditorApp {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
             self.find.refresh(&self.document.buffer, cursor);
         }
-        self.refresh_outline_symbols();
+        self.outline_refresh_due = Some(Instant::now() + Duration::from_millis(120));
         self.schedule_lsp_sync();
     }
 
@@ -2908,9 +2911,27 @@ impl EditorApp {
         let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("plain");
         let text = self.document.buffer.to_string();
         self.outline_symbols = rc_syntax::document_symbols(&text, language);
+        self.outline_refresh_due = None;
+    }
+
+    pub(super) fn flush_outline_refresh_if_due(&mut self) {
+        if self
+            .outline_refresh_due
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.refresh_outline_symbols();
+        }
+    }
+
+    fn flush_outline_refresh_now(&mut self) {
+        if self.outline_refresh_due.take().is_some() {
+            self.refresh_outline_symbols();
+        }
     }
 
     fn open_symbol_palette(&mut self) {
+        // 符号面板必须展示当前缓冲区，即使编辑后的防抖窗口尚未到期。
+        self.flush_outline_refresh_now();
         self.palette_symbols = self
             .outline_symbols
             .iter()
@@ -3560,6 +3581,7 @@ impl EditorApp {
         self.last_cursor_rect = None;
         self.find.close();
         self.lsp_sync_due = None;
+        self.outline_refresh_due = None;
         self.outline_collapsed.clear();
         self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
@@ -5499,11 +5521,18 @@ fn latency_report(
     })
 }
 
+struct TypingBenchOutcome {
+    samples: Vec<Duration>,
+    inserted_chars: usize,
+    outline_flush: Option<Duration>,
+    outline_symbols: usize,
+}
+
 fn run_typing_benchmark(
     path: PathBuf,
     cursor_line: u32,
     iterations: usize,
-) -> Result<(Vec<Duration>, usize), String> {
+) -> Result<TypingBenchOutcome, String> {
     let mut app = EditorApp::new(path.clone());
     app.document.cursor = Point::new(cursor_line, 0);
     app.document.anchor = app.document.cursor;
@@ -5542,7 +5571,31 @@ fn run_typing_benchmark(
             path.display()
         ));
     }
-    Ok((samples, inserted_chars))
+    // Measure the deferred outline catch-up separately so debounce cannot hide its cost.
+    let outline_flush = if app.outline_refresh_due.is_some() {
+        app.outline_refresh_due = Some(Instant::now() - Duration::from_millis(1));
+        let started = Instant::now();
+        let mut output = ctx.run_ui(perf_input(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        let elapsed = started.elapsed();
+        output.textures_delta.clear();
+        Some(elapsed)
+    } else {
+        None
+    };
+    if app.outline_refresh_due.is_some() {
+        return Err(format!(
+            "outline refresh did not flush for `{}`",
+            path.display()
+        ));
+    }
+    Ok(TypingBenchOutcome {
+        samples,
+        inserted_chars,
+        outline_flush,
+        outline_symbols: app.outline_symbols.len(),
+    })
 }
 
 /// Headless CPU-side interactive latency benchmark.
@@ -5575,9 +5628,8 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
     std::fs::write(&scroll_path, scroll_source).map_err(|error| error.to_string())?;
 
     // Typing: RawInput Key(X) -> editor input handling -> rope/syntax/outline -> full workbench frame.
-    let (typing_samples, inserted_chars) = run_typing_benchmark(typing_path, 1_000, iterations)?;
-    let (rust_typing_samples, rust_inserted_chars) =
-        run_typing_benchmark(rust_typing_path, 1_000, iterations)?;
+    let typing = run_typing_benchmark(typing_path, 2_000, iterations)?;
+    let rust_typing = run_typing_benchmark(rust_typing_path, 2_000, iterations)?;
 
     // Scrolling: pointer over editor + alternating mouse-wheel scroll frames on a 10k-line document.
     let mut scroll_app = EditorApp::new(scroll_path);
@@ -5637,21 +5689,24 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
         "viewport": { "width": 1280.0, "height": 800.0 },
         "scenarios": {
             "typingLines": 2_000,
-            "typingInsertedChars": inserted_chars,
+            "typingInsertedChars": typing.inserted_chars,
+            "typingOutlineFlushMs": typing.outline_flush.map(|duration| duration.as_secs_f64() * 1000.0),
             "rustTypingLines": 2_000,
             "rustTypingFunctions": 2_000,
-            "rustTypingInsertedChars": rust_inserted_chars,
+            "rustTypingInsertedChars": rust_typing.inserted_chars,
+            "rustTypingOutlineFlushMs": rust_typing.outline_flush.map(|duration| duration.as_secs_f64() * 1000.0),
+            "rustTypingOutlineSymbolsAfterFlush": rust_typing.outline_symbols,
             "scrollLines": 10_000,
             "scrollMaxOffsetPx": max_scroll_offset,
             "scrollFinalOffsetPx": final_scroll_offset,
         },
         "measurement": {
-            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax/outline refresh -> full headless egui workbench frame for plain .txt and 2k-function .rs; excludes OS event wakeup and GPU present",
+            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; Outline refresh is debounced and its catch-up frame is recorded separately; excludes OS event wakeup and GPU present",
             "scroll": "RawInput PointerMoved + MouseWheel -> full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
         },
         "results": [
-            latency_report("ui/type-key-to-frame-2k-lines", iterations, &typing_samples),
-            latency_report("ui/type-key-to-frame-rust-2k-functions", iterations, &rust_typing_samples),
+            latency_report("ui/type-key-to-frame-2k-lines", iterations, &typing.samples),
+            latency_report("ui/type-key-to-frame-rust-2k-functions", iterations, &rust_typing.samples),
             latency_report("ui/wheel-scroll-frame-10k-lines", iterations, &scroll_samples),
         ],
     }))
@@ -6378,6 +6433,68 @@ mod tests {
     }
 
     #[test]
+    fn outline_refresh_debounces_edits_and_flushes_when_due_or_requested() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-outline-debounce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("lib.rs");
+        std::fs::write(&path, "fn first() {}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        assert!(app.outline_refresh_due.is_none());
+        assert!(app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "first"));
+        app.document.cursor = Point::new(1, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.view.set_cursor(app.document.cursor);
+
+        app.insert_text("fn second() {}\n");
+        assert!(app.outline_refresh_due.is_some());
+        assert!(
+            !app.outline_symbols
+                .iter()
+                .any(|symbol| symbol.name == "second"),
+            "edit path must not synchronously rescan the whole outline"
+        );
+
+        app.open_symbol_palette();
+        assert!(app.outline_refresh_due.is_none());
+        assert!(app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "second"));
+        assert!(app
+            .palette_symbols
+            .iter()
+            .any(|symbol| symbol.name == "second"));
+        app.palette_open = false;
+
+        app.insert_text("fn third() {}\n");
+        assert!(!app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "third"));
+        app.outline_refresh_due = Some(Instant::now() - Duration::from_millis(1));
+        app.flush_outline_refresh_if_due();
+        assert!(app.outline_refresh_due.is_none());
+        assert!(app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "third"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn outline_workspace_symbols_goto_line_and_explorer_render_headlessly() {
         let root = std::env::temp_dir().join(format!("rc-gui-outline-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -7025,6 +7142,16 @@ mod tests {
         assert_eq!(report["schemaVersion"], 1);
         assert_eq!(report["scenarios"]["typingInsertedChars"], 4);
         assert_eq!(report["scenarios"]["rustTypingInsertedChars"], 4);
+        assert!(
+            report["scenarios"]["rustTypingOutlineFlushMs"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            report["scenarios"]["rustTypingOutlineSymbolsAfterFlush"],
+            2_000
+        );
         assert!(report["scenarios"]["scrollMaxOffsetPx"].as_f64().unwrap() > 0.5);
         let results = report["results"].as_array().unwrap();
         assert_eq!(results.len(), 3);

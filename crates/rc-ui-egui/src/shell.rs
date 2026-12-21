@@ -164,6 +164,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.poll_debug();
     app.poll_workspace_symbols();
     app.poll_external_changes();
+    app.flush_outline_refresh_if_due();
     if app.workspace_search.poll() {
         app.status = format!(
             "工作区搜索完成：{} 个结果",
@@ -181,6 +182,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.bottom_panel == Some(BottomPanelTab::Terminal)
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()
+        || app.outline_refresh_due.is_some()
         || app.workspace_symbols.loading
         || app.git_blame.loading
         || app.quick_diff.loading

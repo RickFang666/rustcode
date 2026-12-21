@@ -67,7 +67,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-micro.ps1 -Ru
 
 Raw data: `benchmarks/results/rustcode-micro-20261222-020903.json` / `.csv`. These are RustCode-only microbenchmarks and cannot alone establish a cross-editor ranking.
 
-## 4. RustCode headless interactive render latency (median of 3 runs)
+## 4. RustCode headless interactive render latency and debounced Outline (median of 3 runs)
 
 ```powershell
 cargo build --release -p rc-ui-egui --features gui --example interactive_perf --offline
@@ -76,16 +76,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.p
 
 | Scenario | Workload | Median run mean | P50 | P95 | P99 | Throughput |
 |---|---|---:|---:|---:|---:|---:|
-| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` events | 2.182 ms | 2.171 ms | 2.444 ms | 2.552 ms | 458 ops/s |
-| `ui/type-key-to-frame-rust-2k-functions` | 2,000 Rust functions; 120 synthetic `Key(X)` events (synchronous Outline baseline) | 4.643 ms | 4.611 ms | 5.212 ms | 5.402 ms | 215 ops/s |
-| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 1.127 ms | 1.112 ms | 1.266 ms | 1.376 ms | 887 ops/s |
+| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` events | 2.126 ms | 2.098 ms | 2.266 ms | 2.498 ms | 470 ops/s |
+| `ui/type-key-to-frame-rust-2k-functions` | 2,000 Rust functions; 120 synthetic `Key(X)` events with 120 ms Outline debounce | 2.825 ms | 2.816 ms | 3.090 ms | 3.320 ms | 354 ops/s |
+| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 1.129 ms | 1.118 ms | 1.272 ms | 1.398 ms | 886 ops/s |
+
+### 4.1 Before/after Outline debounce (2,000-function Rust typing)
+
+| Metric | Synchronous baseline | Debounced | Change |
+|---|---:|---:|---:|
+| Median run mean | 4.643 ms | 2.825 ms | **-39.2%** |
+| P50 | 4.611 ms | 2.816 ms | **-38.9%** |
+| P95 | 5.212 ms | 3.090 ms | **-40.7%** |
+| P99 | 5.402 ms | 3.320 ms | **-38.5%** |
+| Throughput | 215 ops/s | 354 ops/s | **+64.4%** |
 
 - Environment: Intel Core i5-14600K, Windows 11 NT 10.0.26200 x64, `rustc 1.100.1`, release profile, 1280×800 viewport; 4 warmup frames + 120 measured samples per scenario per run, 3 runs = 360 measured samples/scenario.
-- Integrity checks: both typing scenarios verified that all 120 synthetic key events changed the buffer; the scroll scenario verified real vertical offset movement with a 745.77 px maximum offset.
-- Boundary: synthetic `RawInput` key/pointer/wheel events enter the real `handle_input`, trigger buffer plus lightweight syntax/Outline refresh, and render a complete headless egui workbench frame; scrolling drives the real row-virtualized `ScrollArea`. This is **CPU-side only** and excludes OS event-loop wakeup, GPU submission/presentation and display refresh, so it is not desktop end-to-end input latency or a cross-editor ranking.
-- Interpretation: plain-text typing and wheel scrolling are below the 8 ms CPU-side target, while a 2,000-function Rust file reaches 5.402 ms P99 under the synchronous Outline rebuild baseline and exposes an edit-path hotspot. Neither result generalizes to real-window input-to-present latency, tree-sitter on a large file, LSP/Git load or long sessions; same-method desktop comparison against RSCode/VS Code remains pending.
+- Integrity checks: both typing scenarios verified that all 120 synthetic key events changed the buffer; the scroll scenario verified real vertical offset movement with a 745.77 px maximum offset; the Rust Outline contained 2,000 symbols after the deferred flush.
+- Debounce behavior: edits schedule a refresh 120 ms ahead and subsequent keys reset the deadline; one catch-up flush runs after idle. The separately measured catch-up frame is 3.197 ms for Rust and 0.556 ms for plain text (one flush per 120-key burst, ~0.027 ms/key amortized). “Go to Symbol in File” forces a fresh refresh before opening; document switches still rebuild immediately.
+- Boundary: synthetic `RawInput` key/pointer/wheel events enter the real `handle_input`, update the buffer and current syntax, and render a complete headless egui workbench frame; scrolling drives the real row-virtualized `ScrollArea`. This is **CPU-side only** and excludes OS event-loop wakeup, GPU submission/presentation and display refresh, so it is not desktop end-to-end input latency or a cross-editor ranking.
+- Interpretation: optimized plain-text, Rust Outline and scrolling CPU-side paths are all below the 8 ms target, though the deferred flush can still cause one short frame. Real-window input-to-present latency, tree-sitter on a large file, LSP/Git load, long sessions and same-method RSCode/VS Code comparisons remain pending.
 
-Raw data: `benchmarks/results/rustcode-interactive-20261222-030659.json` / `.csv` (three raw runs, summary, host and scenario metadata).
+Raw data:
+- Pre-optimization baseline (`7c0eb6e`): `benchmarks/results/rustcode-interactive-20261222-030659.json` / `.csv`
+- Optimized: `benchmarks/results/rustcode-interactive-20261222-031043.json` / `.csv`
 
 ## 5. Metrics still required for a full performance claim
 
@@ -99,6 +112,6 @@ Raw data: `benchmarks/results/rustcode-interactive-20261222-030659.json` / `.csv
 
 - First-window time remains behind RSCode (~9.6%) and VS Code (~22.3%); glutin/OpenGL context creation and first-frame work need profiling.
 - The headless interactive baseline (2.164 ms typing P50 / 2.429 ms P99) covers only the CPU-side `.txt` lightweight path; it does not include real OpenGL/display presentation or RSCode/VS Code comparison yet.
-- Every local edit reparses syntax and rebuilds the Outline; large files need incremental/deferred updates.
+- Every local edit still reparses syntax; Outline rebuilds are debounced by 120 ms but the catch-up still runs synchronously inside a UI frame (~3.197 ms for 2,000 Rust functions), so very large files need incremental/background parsing.
 - Immediate-mode layout/color runs need further caching; terminal history builds up to 2,000 `LayoutJob`s per frame.
 - Disabling `accesskit` by default saves startup/memory cost, but accessibility needs a lazy or separately enabled implementation later.

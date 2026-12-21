@@ -155,7 +155,7 @@ Status also computes upstream ahead/behind counts. Fetch, Pull (`--ff-only`), Pu
 
 Settings load in order: defaults → user config → `.vscode` → `.rustcode`. Keymap evaluation supports common `when` boolean expressions. `tmTheme` files are parsed into global colors and scope colors.
 
-Rust document symbols use a lightweight lexical extractor in `rc-syntax` so they work without tree-sitter. Outline reuses this tree; `Ctrl+Shift+O` flattens the current file; `Ctrl+T` starts a background scan over workspace Rust files (2 MB file cap, 20,000-symbol cap) with generation cancellation and name/path ranking.
+Rust document symbols use a lightweight lexical extractor in `rc-syntax` so they work without tree-sitter. Outline reuses this tree; `Ctrl+Shift+O` flattens the current file and forces any pending debounced refresh first; `Ctrl+T` starts a background scan over workspace Rust files (2 MB file cap, 20,000-symbol cap) with generation cancellation and name/path ranking. Editing schedules a 120 ms Outline rebuild and resets the deadline on subsequent keystrokes; the frame loop performs one catch-up refresh after idle, while opening/switching documents refreshes immediately.
 
 ## 11. Extension host and security model
 
@@ -176,4 +176,4 @@ The test strategy combines:
 - Real process smokes for ConPTY shell output, task execution/termination, rust-analyzer hover/references/rename/formatting Git merge conflicts (including a two-parent merge commit) Git Blame (commit metadata, uncommitted lines, settings, toggles and headless decoration rendering) and Git Quick Diff (line mapping, real-repository gutter shapes, edits, save and staging refresh).
 - Headless egui frame rendering to exercise layout, palettes and bottom panels without a visible window.
 
-Performance work must move from microbenchmarks to a pinned same-machine suite (startup, input latency, frame time, RSS, large files, search, LSP, Git). The protocol and current numbers are in the [Benchmark Report](./benchmark-report.md). Optimization priorities include incremental parsing/highlighting, avoiding full Outline rebuilds on every keystroke, layout/color-run caching, background caches and priority scheduling.
+Performance work must move from microbenchmarks to a pinned same-machine suite (startup, input latency, frame time, RSS, large files, search, LSP, Git). The protocol and current numbers are in the [Benchmark Report](./benchmark-report.md). The 120 ms Outline debounce removed full Outline rescans from every keystroke (CPU-side 2,000-function Rust typing P50 4.611 → 2.816 ms; a 3.197 ms catch-up frame remains). Optimization priorities now include incremental parsing/highlighting, moving the deferred Outline catch-up off the UI thread, layout/color-run caching, background caches and priority scheduling.

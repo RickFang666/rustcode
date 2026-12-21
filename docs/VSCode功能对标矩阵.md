@@ -54,14 +54,14 @@
 - `rc-core` 含 46 项测试，其中冲突模块覆盖两路/diff3、CRLF、Unicode、嵌套/未闭合标记恢复与批量单事务撤销。
 - `rc-workspace` 含 32 项测试、`rc-tasks` 含 15 项测试，覆盖 promptString/pickString/command 输入解析与参数校验、`${input:ID}`、复合任务、`isBackground`/`isWatching` 与 `background`/`watching` 就绪匹配、watching pattern `{regexp, file}` 对象与旧 `watchedTask*RegExp` 映射，以及自定义多 pattern 解析、非末项 loop 清理、跨行状态合并/失配恢复、末 pattern loop 保留基础捕获连续产出多条诊断和真实进程多行 loop 诊断输出。
 - `rc-ext` 启用 `wasm` feature 后含 17 项测试，覆盖 camelCase 清单字段、扩展目录扫描与坏清单隔离、真实示例与临时 `.wasm` 加载、惰性编译缓存、参数/返回值 JSON、`rustcode.log`、`fs.read` 权限/路径穿越/缓冲区/大小限制、无限循环燃料终止、内存上限与非法响应；`rc-ui-egui` 无窗口测试验证扩展命令进入命令面板并在执行后写入 Output。
-- `rc-ui-egui` 含 97 项单元/无窗口渲染测试，覆盖交互性能基准的键入/滚轮样本与偏移校验、预览标签替换/编辑固定、拖拽重排与活动页保持、斜体与拖拽状态无窗口渲染、command 任务输入自动解析/与 promptString 交错/真实进程输出/取消/非法返回值/未知命令、异常断点条件编辑器存储/清除与无窗口弹窗/适配器提示，以及运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条与并排比较窗口无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新、Git Quick Diff 真实仓库 gutter 形状/刷新/暂存、OSC 8 显式链接元数据优先/文件 URI/不支持协议过滤、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、任务 inputs 真实进程/无窗口提示/取消/密码脱敏、复合/后台任务真实进程编排、不阻塞行为与 begins/ends 就绪门控、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
+- `rc-ui-egui` 含 98 项单元/无窗口渲染测试，覆盖交互性能基准的键入/滚轮样本、Outline 去抖与强制刷新/偏移校验、预览标签替换/编辑固定、拖拽重排与活动页保持、斜体与拖拽状态无窗口渲染、command 任务输入自动解析/与 promptString 交错/真实进程输出/取消/非法返回值/未知命令、异常断点条件编辑器存储/清除与无窗口弹窗/适配器提示，以及运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条与并排比较窗口无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新、Git Quick Diff 真实仓库 gutter 形状/刷新/暂存、OSC 8 显式链接元数据优先/文件 URI/不支持协议过滤、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、任务 inputs 真实进程/无窗口提示/取消/密码脱敏、复合/后台任务真实进程编排、不阻塞行为与 begins/ends 就绪门控、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
 
 ## 性能原则与证据状态
 
 1. 无 Electron/Chromium/Node；Rust 原生 + egui/eframe + glow OpenGL 渲染（关闭默认 wgpu/accesskit 特性）。
 2. 搜索、Git、LSP、任务、工作区符号索引与 PTY 读取在后台线程/进程完成。
 3. Rope 不可变快照 + 虚拟化行渲染。
-4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 75.93 MB Working Set（RSCode 311.98 MB、VS Code 1737.62 MB），首窗口 362.57 ms（RSCode 330.68 ms、VS Code 296.37 ms）。内存明显占优，但启动尚未领先；已完成 RustCode-only 无窗口 CPU 侧基线（2k 行键入到整帧 P50/P99 2.164/2.429 ms；10k 行滚轮滚动帧 1.113/1.294 ms，不含 OS 唤醒/GPU 呈现），但真实桌面输入到呈现、GPU 滚动、冷启动/就绪、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
+4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 75.93 MB Working Set（RSCode 311.98 MB、VS Code 1737.62 MB），首窗口 362.57 ms（RSCode 330.68 ms、VS Code 296.37 ms）。内存明显占优，但启动尚未领先；已完成 RustCode-only 无窗口 CPU 侧基准（2k 行键入到整帧 P50/P99 2.098/2.498 ms；2k 函数 Rust 经 120 ms Outline 去抖从 4.611/5.402 ms 降至 2.816/3.320 ms，补刷帧 3.197 ms；10k 行滚轮滚动帧 1.118/1.398 ms，不含 OS 唤醒/GPU 呈现），但真实桌面输入到呈现、GPU 滚动、冷启动/就绪、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
 
 ## 持续推进顺序
 
