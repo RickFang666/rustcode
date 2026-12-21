@@ -1,0 +1,290 @@
+//! Background Git working-tree quick diff for editor gutter decorations.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+use rc_git::QuickDiffKind;
+use rc_workspace::Settings;
+
+#[derive(Debug, Clone, PartialEq)]
+struct QuickDiffConfig {
+    show_gutter: bool,
+    gutter_width: f32,
+    hover_only: bool,
+    open_diff_on_click: bool,
+}
+
+impl QuickDiffConfig {
+    fn from_settings(settings: &Settings) -> Self {
+        let extra = &settings.extra;
+        let mode = extra
+            .get("scm.diffDecorations")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("all");
+        let gutter_width = extra
+            .get("scm.diffDecorationsGutterWidth")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(3.0)
+            .clamp(1.0, 10.0) as f32;
+        let hover_only = extra
+            .get("scm.diffDecorationsGutterVisibility")
+            .and_then(serde_json::Value::as_str)
+            == Some("hover");
+        let open_diff_on_click = extra
+            .get("scm.diffDecorationsGutterAction")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("diff")
+            != "none";
+        Self {
+            show_gutter: matches!(mode, "all" | "gutter"),
+            gutter_width,
+            hover_only,
+            open_diff_on_click,
+        }
+    }
+}
+
+struct QuickDiffMessage {
+    generation: u64,
+    result: Result<Vec<rc_git::QuickDiffLine>, String>,
+}
+
+pub struct QuickDiffState {
+    config: QuickDiffConfig,
+    workspace: PathBuf,
+    path: PathBuf,
+    entries: BTreeMap<u32, Vec<QuickDiffKind>>,
+    pub loading: bool,
+    pub error: Option<String>,
+    receiver: Option<Receiver<QuickDiffMessage>>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for QuickDiffState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuickDiffState")
+            .field("path", &self.path)
+            .field("lines", &self.entries.len())
+            .field("loading", &self.loading)
+            .field("show_gutter", &self.config.show_gutter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl QuickDiffState {
+    pub fn new(workspace: PathBuf, path: PathBuf, settings: &Settings) -> Self {
+        let mut state = Self {
+            config: QuickDiffConfig::from_settings(settings),
+            workspace,
+            path,
+            entries: BTreeMap::new(),
+            loading: false,
+            error: None,
+            receiver: None,
+            generation: 0,
+        };
+        state.refresh();
+        state
+    }
+
+    pub fn gutter_width(&self) -> f32 {
+        self.config.gutter_width
+    }
+
+    pub fn open_diff_on_click(&self) -> bool {
+        self.config.open_diff_on_click
+    }
+
+    pub fn kinds_on_line(&self, line: u32) -> &[QuickDiffKind] {
+        self.entries.get(&line).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn gutter_visible(&self, row_hovered: bool) -> bool {
+        self.config.show_gutter
+            && !self.entries.is_empty()
+            && (!self.config.hover_only || row_hovered)
+    }
+
+    pub fn configure(&mut self, settings: &Settings) {
+        let next = QuickDiffConfig::from_settings(settings);
+        let should_refresh = self.config.show_gutter != next.show_gutter;
+        self.config = next;
+        if !self.config.show_gutter {
+            self.clear();
+        } else if should_refresh {
+            self.refresh();
+        }
+    }
+
+    pub fn set_document(&mut self, workspace: &Path, path: &Path) {
+        self.workspace = workspace.to_path_buf();
+        self.path = path.to_path_buf();
+        self.refresh();
+    }
+
+    /// Hide decorations for unsaved edits so stale saved-file line numbers never render.
+    pub fn invalidate_dirty(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.receiver = None;
+        self.loading = false;
+        self.entries.clear();
+        self.error = None;
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.receiver = None;
+        self.loading = false;
+        self.entries.clear();
+        self.error = None;
+    }
+
+    pub fn refresh(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.receiver = None;
+        self.loading = false;
+        self.entries.clear();
+        self.error = None;
+        if !self.config.show_gutter
+            || self.workspace.as_os_str().is_empty()
+            || self.path.as_os_str().is_empty()
+            || !self.workspace.join(".git").exists()
+        {
+            return;
+        }
+
+        let workspace = self.workspace.clone();
+        let path = self.path.clone();
+        let (sender, receiver) = mpsc::channel();
+        let spawn = std::thread::Builder::new()
+            .name("rc-git-quick-diff".into())
+            .spawn(move || {
+                let result = run_quick_diff(&workspace, &path);
+                let _ = sender.send(QuickDiffMessage { generation, result });
+            });
+        match spawn {
+            Ok(_) => {
+                self.loading = true;
+                self.receiver = Some(receiver);
+            }
+            Err(error) => {
+                self.error = Some(format!("无法启动 Git Quick Diff 线程: {error}"));
+            }
+        }
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let received = match self.receiver.as_ref() {
+            Some(receiver) => receiver.try_recv(),
+            None => return false,
+        };
+        let message = match received {
+            Ok(message) => message,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.receiver = None;
+                self.loading = false;
+                self.error = Some("Git Quick Diff 线程意外退出".into());
+                return true;
+            }
+        };
+        self.receiver = None;
+        self.loading = false;
+        if message.generation != self.generation {
+            return false;
+        }
+        match message.result {
+            Ok(lines) => {
+                self.entries.clear();
+                for line in lines {
+                    let kinds = self.entries.entry(line.line).or_default();
+                    if !kinds.contains(&line.kind) {
+                        kinds.push(line.kind);
+                    }
+                }
+                self.error = None;
+            }
+            Err(error) => {
+                self.entries.clear();
+                self.error = Some(error);
+            }
+        }
+        true
+    }
+}
+
+fn run_quick_diff(workspace: &Path, path: &Path) -> Result<Vec<rc_git::QuickDiffLine>, String> {
+    let repo =
+        rc_git::discover_repo(workspace).ok_or_else(|| "当前工作区不是 Git 仓库".to_string())?;
+    let relative = path
+        .strip_prefix(&repo)
+        .map_err(|_| "当前文件不在 Git 仓库根目录内".to_string())?;
+    rc_git::quick_diff(&repo, relative)
+        .map(|diff| diff.lines)
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_quick_diff_settings_and_defaults() {
+        let defaults = QuickDiffConfig::from_settings(&Settings::default_settings());
+        assert!(defaults.show_gutter);
+        assert_eq!(defaults.gutter_width, 3.0);
+        assert!(!defaults.hover_only);
+        assert!(defaults.open_diff_on_click);
+
+        let settings = Settings::from_jsonc(
+            r#"{
+                "scm.diffDecorations": "none",
+                "scm.diffDecorationsGutterWidth": 99,
+                "scm.diffDecorationsGutterVisibility": "hover",
+                "scm.diffDecorationsGutterAction": "none"
+            }"#,
+        )
+        .unwrap();
+        let config = QuickDiffConfig::from_settings(&settings);
+        assert!(!config.show_gutter);
+        assert_eq!(config.gutter_width, 10.0);
+        assert!(config.hover_only);
+        assert!(!config.open_diff_on_click);
+
+        let gutter = Settings::from_jsonc(r#"{"scm.diffDecorations":"gutter"}"#).unwrap();
+        assert!(QuickDiffConfig::from_settings(&gutter).show_gutter);
+        let overview = Settings::from_jsonc(r#"{"scm.diffDecorations":"overview"}"#).unwrap();
+        assert!(!QuickDiffConfig::from_settings(&overview).show_gutter);
+    }
+
+    #[test]
+    fn hover_visibility_and_multi_kind_lines() {
+        let mut state = QuickDiffState {
+            config: QuickDiffConfig::from_settings(&Settings::default_settings()),
+            workspace: PathBuf::new(),
+            path: PathBuf::new(),
+            entries: BTreeMap::new(),
+            loading: false,
+            error: None,
+            receiver: None,
+            generation: 0,
+        };
+        state
+            .entries
+            .insert(2, vec![QuickDiffKind::Modified, QuickDiffKind::Deleted]);
+        assert!(state.gutter_visible(false));
+        assert_eq!(
+            state.kinds_on_line(2),
+            &[QuickDiffKind::Modified, QuickDiffKind::Deleted]
+        );
+        assert!(state.kinds_on_line(3).is_empty());
+
+        state.config.hover_only = true;
+        assert!(!state.gutter_visible(false));
+        assert!(state.gutter_visible(true));
+        state.config.show_gutter = false;
+        assert!(!state.gutter_visible(true));
+    }
+}

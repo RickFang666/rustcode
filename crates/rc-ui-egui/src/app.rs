@@ -47,6 +47,7 @@ use crate::lsp_client::{
     LspTextEdit,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
+use crate::quick_diff::QuickDiffState;
 use crate::tabs::TabManager;
 use crate::terminals::{terminal_cwd, TerminalManager};
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
@@ -272,6 +273,7 @@ pub struct EditorApp {
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
     pub(super) git_blame: GitBlameState,
+    pub(super) quick_diff: QuickDiffState,
     pub(super) debug: DebugManager,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
@@ -351,6 +353,8 @@ impl EditorApp {
         let settings = Settings::load_for_workspace(&workspace_root);
         let git_blame =
             GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
+        let quick_diff =
+            QuickDiffState::new(workspace_root.clone(), document.path.clone(), &settings);
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
@@ -372,6 +376,7 @@ impl EditorApp {
             workspace_search: WorkspaceSearchState::default(),
             git,
             git_blame,
+            quick_diff,
             debug,
             pending_git_action: None,
             git_diff: None,
@@ -573,6 +578,7 @@ impl EditorApp {
     fn refresh_view(&mut self) {
         if self.document.dirty {
             self.git_blame.invalidate_uncommitted();
+            self.quick_diff.invalidate_dirty();
         }
         let document = parse_document(&self.document.buffer, &self.document.path);
         self.document
@@ -1937,15 +1943,13 @@ impl EditorApp {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         };
-        match rc_git::diff(&repo, staged) {
-            Ok(all) => {
-                let files: Vec<_> = all
-                    .into_iter()
-                    .filter(|file| {
-                        file.path == path
-                            || file.path.ends_with(path.file_name().unwrap_or_default())
-                    })
-                    .collect();
+        let relative = path
+            .strip_prefix(&repo)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| path.file_name().map(PathBuf::from).unwrap_or(path.clone()));
+        match rc_git::diff_path(&repo, &relative, staged) {
+            Ok(file) => {
+                let files = file.into_iter().collect();
                 self.git_diff = Some(GitDiffView {
                     path,
                     staged,
@@ -1992,6 +1996,7 @@ impl EditorApp {
                     "已暂存文件".into()
                 };
                 self.git.refresh();
+                self.quick_diff.refresh();
             }
             Err(error) => self.status = format!("Git 暂存失败: {error}"),
         }
@@ -2210,6 +2215,7 @@ impl EditorApp {
                 self.status = "提交成功".into();
                 self.git.refresh();
                 self.git_blame.refresh();
+                self.quick_diff.refresh();
             }
             Err(error) => self.status = format!("提交失败: {error}"),
         }
@@ -3146,6 +3152,8 @@ impl EditorApp {
         self.ensure_cursor_visible = false;
         self.git_blame
             .set_document(&self.workspace_root, &self.document.path);
+        self.quick_diff
+            .set_document(&self.workspace_root, &self.document.path);
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -3429,6 +3437,7 @@ impl EditorApp {
             "rustcode.reloadConfig" => {
                 self.settings = Settings::load_for_workspace(&self.workspace_root);
                 self.git_blame.configure(&self.settings);
+                self.quick_diff.configure(&self.settings);
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.debug.reload(Some(&self.document.path.clone()));
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
@@ -3891,6 +3900,7 @@ impl EditorApp {
                 self.file_monitor.acknowledge(&path, stamp);
                 self.status = format!("已保存 {}", path.display());
                 self.git_blame.refresh();
+                self.quick_diff.refresh();
             }
             Err(e) => self.status = format!("保存失败: {e}"),
         }
@@ -4023,6 +4033,60 @@ impl EditorApp {
             );
         }
 
+        // Git 工作区快速差异 gutter 装饰（相对暂存区）。
+        let quick_kinds = if self
+            .quick_diff
+            .gutter_visible(ui.rect_contains_pointer(rect))
+        {
+            self.quick_diff.kinds_on_line(debug_line_number).to_vec()
+        } else {
+            Vec::new()
+        };
+        if !quick_kinds.is_empty() {
+            let bar_x = rect.left() + if execution_line { 4.0 } else { 1.0 };
+            let bar_width = self.quick_diff.gutter_width();
+            let added_color = Color32::from_rgb(0x48, 0x7e, 0x02);
+            let modified_color = Color32::from_rgb(0x1b, 0x81, 0xa8);
+            let deleted_color = Color32::from_rgb(0xf4, 0x87, 0x71);
+            for kind in &quick_kinds {
+                match kind {
+                    rc_git::QuickDiffKind::Added => {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(bar_x, rect.top() + 1.0),
+                                egui::pos2(bar_x + bar_width, rect.bottom() - 1.0),
+                            ),
+                            egui::CornerRadius::same(1),
+                            added_color,
+                        );
+                    }
+                    rc_git::QuickDiffKind::Modified => {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(bar_x, rect.top() + 1.0),
+                                egui::pos2(bar_x + bar_width, rect.bottom() - 1.0),
+                            ),
+                            egui::CornerRadius::same(1),
+                            modified_color,
+                        );
+                    }
+                    rc_git::QuickDiffKind::Deleted => {
+                        let x = bar_x + bar_width + 1.0;
+                        let bottom = rect.bottom() - 1.0;
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(x, bottom - 6.0),
+                                egui::pos2(x + 6.0, bottom),
+                                egui::pos2(x, bottom),
+                            ],
+                            deleted_color,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+            }
+        }
+
         // 光标（细竖线，位于真实字符边界）
         if line.is_cursor_line {
             let text = line.text();
@@ -4047,9 +4111,17 @@ impl EditorApp {
         );
         if response.clicked() {
             let pointer = response.interact_pointer_pos();
+            let quick_diff_gutter = !quick_kinds.is_empty()
+                && self.quick_diff.open_diff_on_click()
+                && pointer.is_some_and(|pos| {
+                    pos.x >= rect.left()
+                        && pos.x <= rect.left() + self.quick_diff.gutter_width() + 8.0
+                });
             let breakpoint_gutter =
                 self.show_line_numbers && pointer.is_some_and(|pos| pos.x <= rect.left() + 29.0);
-            if breakpoint_gutter {
+            if quick_diff_gutter {
+                self.open_git_diff(self.document.path.clone(), false);
+            } else if breakpoint_gutter {
                 let path = self.document.path.clone();
                 let enabled = self.debug.toggle_breakpoint(&path, line.number as u32);
                 self.status = if enabled {
@@ -6077,6 +6149,31 @@ mod tests {
         }
     }
 
+    fn wait_for_quick_diff_idle(app: &mut EditorApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.quick_diff.poll();
+            if !app.quick_diff.loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git quick diff timed out: {:?}",
+                app.quick_diff.error
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn shape_has_fill(shape: &egui::Shape, color: Color32) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => rect.fill == color,
+            egui::Shape::Path(path) => path.fill == color,
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| shape_has_fill(shape, color)),
+            _ => false,
+        }
+    }
+
     #[test]
     fn merge_conflict_workflow_resolves_navigates_undoes_and_stages_real_merge() {
         let (root, file, conflicted) = create_merge_conflict_fixture("workflow");
@@ -6413,6 +6510,124 @@ mod tests {
             .tooltip(2)
             .unwrap()
             .contains("second blame subject"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(canonical_root);
+    }
+
+    #[test]
+    fn git_quick_diff_renders_gutter_marks_refreshes_and_stages() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-quick-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "RustCode Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        let file = root.join("quick.txt");
+        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        git_ok(&root, &["add", "quick.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(&file, "one\nTWO\nthree\nfive\nextra-a\nextra-b\n").unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/settings.json"),
+            r#"{
+                "scm.diffDecorations": "gutter",
+                "scm.diffDecorationsGutterWidth": 5,
+                "scm.diffDecorationsGutterVisibility": "always",
+                "scm.diffDecorationsGutterAction": "diff"
+            }"#,
+        )
+        .unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+
+        let mut app = EditorApp::new(canonical_file.clone());
+        wait_for_quick_diff_idle(&mut app);
+        assert!(app.quick_diff.error.is_none(), "{:?}", app.quick_diff.error);
+        assert_eq!(app.quick_diff.gutter_width(), 5.0);
+        assert!(app.quick_diff.open_diff_on_click());
+        assert!(app.quick_diff.gutter_visible(false));
+        assert!(app
+            .quick_diff
+            .kinds_on_line(2)
+            .contains(&rc_git::QuickDiffKind::Modified));
+        assert!(app
+            .quick_diff
+            .kinds_on_line(3)
+            .contains(&rc_git::QuickDiffKind::Deleted));
+        assert!(app
+            .quick_diff
+            .kinds_on_line(5)
+            .contains(&rc_git::QuickDiffKind::Added));
+        assert!(app
+            .quick_diff
+            .kinds_on_line(6)
+            .contains(&rc_git::QuickDiffKind::Added));
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let modified_color = Color32::from_rgb(0x1b, 0x81, 0xa8);
+        let deleted_color = Color32::from_rgb(0xf4, 0x87, 0x71);
+        let added_color = Color32::from_rgb(0x48, 0x7e, 0x02);
+        assert!(output
+            .shapes
+            .iter()
+            .any(|clipped| shape_has_fill(&clipped.shape, modified_color)));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|clipped| shape_has_fill(&clipped.shape, deleted_color)));
+        assert!(output
+            .shapes
+            .iter()
+            .any(|clipped| shape_has_fill(&clipped.shape, added_color)));
+
+        app.open_git_diff(canonical_file.clone(), false);
+        let diff_view = app
+            .git_diff
+            .as_ref()
+            .expect("quick diff gutter opens Git diff");
+        assert!(!diff_view.files.is_empty());
+        app.git_diff = None;
+
+        app.insert_text("// edited\n");
+        assert!(app.quick_diff.kinds_on_line(2).is_empty());
+        assert!(app.quick_diff.kinds_on_line(6).is_empty());
+        app.save();
+        wait_for_quick_diff_idle(&mut app);
+        assert!(app
+            .quick_diff
+            .kinds_on_line(1)
+            .contains(&rc_git::QuickDiffKind::Added));
+        assert!(app
+            .quick_diff
+            .kinds_on_line(3)
+            .contains(&rc_git::QuickDiffKind::Modified));
+
+        app.toggle_git_stage(canonical_file, false);
+        wait_for_quick_diff_idle(&mut app);
+        assert!(app.quick_diff.kinds_on_line(1).is_empty());
+        assert!(app.quick_diff.kinds_on_line(3).is_empty());
+        assert!(!app.quick_diff.gutter_visible(true));
 
         drop(app);
         let _ = std::fs::remove_dir_all(canonical_root);

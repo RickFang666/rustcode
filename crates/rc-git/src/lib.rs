@@ -433,6 +433,51 @@ impl BlameLine {
     }
 }
 
+/// Gutter decoration kind for the working-tree quick diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickDiffKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// One gutter decoration inside the current working file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickDiffLine {
+    /// One-based line number in the current working file.
+    pub line: u32,
+    pub kind: QuickDiffKind,
+}
+
+/// Working-tree decorations relative to the Git index.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QuickDiff {
+    pub lines: Vec<QuickDiffLine>,
+}
+
+impl QuickDiff {
+    pub fn additions(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|line| line.kind == QuickDiffKind::Added)
+            .count()
+    }
+
+    pub fn modifications(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|line| line.kind == QuickDiffKind::Modified)
+            .count()
+    }
+
+    pub fn deletions(&self) -> usize {
+        self.lines
+            .iter()
+            .filter(|line| line.kind == QuickDiffKind::Deleted)
+            .count()
+    }
+}
+
 /// 读取未暂存或已暂存的统一 diff。
 pub fn diff(repo_root: &Path, staged: bool) -> Result<Vec<FileDiff>, GitError> {
     let mut args: Vec<&str> = vec![
@@ -447,6 +492,29 @@ pub fn diff(repo_root: &Path, staged: bool) -> Result<Vec<FileDiff>, GitError> {
     }
     let output = run_git(repo_root, &args)?;
     Ok(parse_unified_diff(&output, repo_root))
+}
+
+/// 读取单个文件相对索引/HEAD 的统一 diff，大仓库中避免扫描整个工作区。
+pub fn diff_path(
+    repo_root: &Path,
+    relative_path: &Path,
+    staged: bool,
+) -> Result<Option<FileDiff>, GitError> {
+    validate_relative_path(relative_path)?;
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new("core.quotepath=false"),
+        std::ffi::OsStr::new("diff"),
+        std::ffi::OsStr::new("--no-ext-diff"),
+        std::ffi::OsStr::new("--unified=3"),
+    ];
+    if staged {
+        args.push(std::ffi::OsStr::new("--cached"));
+    }
+    args.push(std::ffi::OsStr::new("--"));
+    args.push(relative_path.as_os_str());
+    let output = run_git_os(repo_root, &args)?;
+    Ok(parse_unified_diff(&output, repo_root).into_iter().next())
 }
 
 fn parse_unified_diff(output: &str, root: &Path) -> Vec<FileDiff> {
@@ -704,6 +772,97 @@ fn parse_blame_header(line: &str) -> Option<(String, u32, u32)> {
         return None;
     }
     Some((commit.to_string(), original_line, final_line))
+}
+
+/// Read working-tree lines changed relative to the Git index for one file.
+/// Untracked and merge-conflict files yield no decorations, matching VS Code's
+/// primary Git quick-diff behavior.
+pub fn quick_diff(repo_root: &Path, relative_path: &Path) -> Result<QuickDiff, GitError> {
+    validate_relative_path(relative_path)?;
+    let args: Vec<&std::ffi::OsStr> = vec![
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new("core.quotepath=false"),
+        std::ffi::OsStr::new("diff"),
+        std::ffi::OsStr::new("--no-ext-diff"),
+        std::ffi::OsStr::new("--unified=0"),
+        std::ffi::OsStr::new("--"),
+        relative_path.as_os_str(),
+    ];
+    let output = run_git_os(repo_root, &args)?;
+    let files = parse_unified_diff(&output, repo_root);
+    Ok(files
+        .into_iter()
+        .next()
+        .map(|file| quick_diff_from_file_diff(&file))
+        .unwrap_or_default())
+}
+
+fn quick_diff_from_file_diff(file: &FileDiff) -> QuickDiff {
+    if file.binary {
+        return QuickDiff::default();
+    }
+    let mut lines = Vec::new();
+    for hunk in &file.hunks {
+        let mut new_line = i64::from(hunk.new_start);
+        let mut index = 0usize;
+        while index < hunk.lines.len() {
+            if hunk.lines[index].kind == DiffLineKind::Context {
+                new_line += 1;
+                index += 1;
+                continue;
+            }
+            let run_new_start = new_line;
+            let mut added = 0i64;
+            let mut removed = 0i64;
+            while index < hunk.lines.len() && hunk.lines[index].kind != DiffLineKind::Context {
+                match hunk.lines[index].kind {
+                    DiffLineKind::Added => {
+                        added += 1;
+                        new_line += 1;
+                    }
+                    DiffLineKind::Removed => removed += 1,
+                    DiffLineKind::Context => break,
+                }
+                index += 1;
+            }
+            let modified = added.min(removed);
+            for offset in 0..modified {
+                lines.push(QuickDiffLine {
+                    line: (run_new_start + offset).max(1) as u32,
+                    kind: QuickDiffKind::Modified,
+                });
+            }
+            for offset in modified..added {
+                lines.push(QuickDiffLine {
+                    line: (run_new_start + offset).max(1) as u32,
+                    kind: QuickDiffKind::Added,
+                });
+            }
+            if removed > added {
+                let anchor = if added > 0 {
+                    (run_new_start + added - 1).max(1)
+                } else {
+                    run_new_start.max(1)
+                };
+                lines.push(QuickDiffLine {
+                    line: anchor as u32,
+                    kind: QuickDiffKind::Deleted,
+                });
+            }
+        }
+    }
+    lines.sort_by(|a, b| {
+        a.line.cmp(&b.line).then_with(|| {
+            let rank = |kind| match kind {
+                QuickDiffKind::Added => 0,
+                QuickDiffKind::Modified => 1,
+                QuickDiffKind::Deleted => 2,
+            };
+            rank(a.kind).cmp(&rank(b.kind))
+        })
+    });
+    lines.dedup();
+    QuickDiff { lines }
 }
 
 fn validate_relative_path(path: &Path) -> Result<(), GitError> {
@@ -1203,6 +1362,152 @@ mod tests {
         assert_eq!(lines[0].summary, "initial blame subject");
         assert!(!lines[0].is_uncommitted());
         assert!(lines[1].is_uncommitted(), "edited line: {:?}", lines[1]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn quick_diff_maps_added_modified_and_deleted_lines() {
+        let file = FileDiff {
+            path: PathBuf::from("/repo/sample.txt"),
+            old_path: None,
+            binary: false,
+            hunks: vec![
+                DiffHunk {
+                    old_start: 2,
+                    old_lines: 2,
+                    new_start: 2,
+                    new_lines: 1,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            text: "old-a".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            text: "old-b".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            text: "new".into(),
+                        },
+                    ],
+                },
+                DiffHunk {
+                    old_start: 5,
+                    old_lines: 0,
+                    new_start: 5,
+                    new_lines: 2,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            text: "added-a".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            text: "added-b".into(),
+                        },
+                    ],
+                },
+                DiffHunk {
+                    old_start: 8,
+                    old_lines: 2,
+                    new_start: 7,
+                    new_lines: 0,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            text: "gone-a".into(),
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            text: "gone-b".into(),
+                        },
+                    ],
+                },
+            ],
+        };
+        let diff = quick_diff_from_file_diff(&file);
+        assert_eq!(
+            diff.lines,
+            vec![
+                QuickDiffLine {
+                    line: 2,
+                    kind: QuickDiffKind::Modified
+                },
+                QuickDiffLine {
+                    line: 2,
+                    kind: QuickDiffKind::Deleted
+                },
+                QuickDiffLine {
+                    line: 5,
+                    kind: QuickDiffKind::Added
+                },
+                QuickDiffLine {
+                    line: 6,
+                    kind: QuickDiffKind::Added
+                },
+                QuickDiffLine {
+                    line: 7,
+                    kind: QuickDiffKind::Deleted
+                },
+            ]
+        );
+        assert_eq!(diff.additions(), 2);
+        assert_eq!(diff.modifications(), 1);
+        assert_eq!(diff.deletions(), 2);
+    }
+
+    #[test]
+    fn quick_diff_reports_working_tree_changes_and_ignores_untracked() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-quick-diff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Quick Diff Test"]);
+        git_ok(&root, &["config", "user.email", "quick@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(
+            root.join("sample.txt"),
+            "one\ntwo\nthree\nfour\nfive\nsix\nseven\n",
+        )
+        .unwrap();
+        git_ok(&root, &["add", "sample.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(
+            root.join("sample.txt"),
+            "one\nTWO\nthree\nfour\nfive\nsix\nseven\nextra-a\nextra-b\n",
+        )
+        .unwrap();
+        let diff = quick_diff(&root, Path::new("sample.txt")).unwrap();
+        assert!(diff.lines.contains(&QuickDiffLine {
+            line: 2,
+            kind: QuickDiffKind::Modified
+        }));
+        assert!(diff.lines.contains(&QuickDiffLine {
+            line: 8,
+            kind: QuickDiffKind::Added
+        }));
+        assert!(diff.lines.contains(&QuickDiffLine {
+            line: 9,
+            kind: QuickDiffKind::Added
+        }));
+        let full_diff = diff_path(&root, Path::new("sample.txt"), false)
+            .unwrap()
+            .expect("path-limited diff");
+        assert!(!full_diff.hunks.is_empty());
+        std::fs::write(root.join("untracked.txt"), "new\n").unwrap();
+        assert!(quick_diff(&root, Path::new("untracked.txt"))
+            .unwrap()
+            .lines
+            .is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

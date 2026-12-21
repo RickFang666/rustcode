@@ -34,6 +34,8 @@ pub mod lsp_client;
 #[cfg(feature = "gui")]
 pub mod panels;
 #[cfg(feature = "gui")]
+pub mod quick_diff;
+#[cfg(feature = "gui")]
 pub mod tabs;
 #[cfg(feature = "gui")]
 pub mod terminals;

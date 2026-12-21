@@ -35,9 +35,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Git Blame: background `git blame --porcelain`, current-line status-bar attribution, optional current-line editor decoration, VSCode-style templates, short-hash and ignore-whitespace settings, `git.blame.toggleEditorDecoration`/`git.blame.toggleStatusBarItem`, generation-based stale filtering, immediate uncommitted state on edits and refresh after save. / Git Blame：后台 `git blame --porcelain`、当前行状态栏归属、可选当前行编辑器装饰、VSCode 风格模板、短哈希与忽略空白配置、官方切换命令、基于 generation 的过期结果过滤、编辑时立即显示未提交并在保存后刷新。
 
+- Git Quick Diff: background path-limited `git diff --unified=0`, added/modified/deleted gutter markers with VS Code Dark colors, `scm.diffDecorations*` visibility/width/hover/click-to-open settings, stale-mark hiding during edits, refresh after save/stage/commit and path-limited diff viewer reads. / Git Quick Diff：后台单文件 `git diff --unified=0`、VS Code Dark 色板新增/修改/删除 gutter 标记、`scm.diffDecorations*` 可见性/宽度/hover/点击打开设置、编辑中隐藏过期标记、保存/暂存/提交后刷新，以及单文件 diff 查看器读取。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 11 tests and `rc-ui-egui` has 77 unit/headless-render tests, including real Git conflict and Blame workflows.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests and `rc-ui-egui` has 80 unit/headless-render tests, including real Git conflict, Blame and Quick Diff workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

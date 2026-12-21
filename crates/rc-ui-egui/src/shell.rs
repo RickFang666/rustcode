@@ -158,6 +158,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.file_monitor.attach_context(&ctx);
     app.poll_lsp();
     app.git_blame.poll();
+    app.quick_diff.poll();
     app.poll_terminal();
     app.poll_tasks();
     app.poll_debug();
@@ -182,6 +183,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.lsp_sync_due.is_some()
         || app.workspace_symbols.loading
         || app.git_blame.loading
+        || app.quick_diff.loading
         || app.debug.needs_poll()
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
