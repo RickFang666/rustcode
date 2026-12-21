@@ -11,6 +11,15 @@ use rc_core::{
     BufferSearchOptions, Merge, Point, SelectionRange, TextBuffer, Transaction,
 };
 use rc_git::GitState;
+
+/// Git diff 查看器状态。
+#[derive(Debug, Clone)]
+pub(super) struct GitDiffView {
+    pub path: PathBuf,
+    pub staged: bool,
+    pub files: Vec<rc_git::FileDiff>,
+}
+
 use rc_search::{list_files, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::{EditorView, Theme};
@@ -94,6 +103,8 @@ pub struct EditorApp {
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
+    pub(super) git_diff: Option<GitDiffView>,
+    pub(super) commit_message: String,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
@@ -149,6 +160,8 @@ impl EditorApp {
             sidebar_view: SidebarView::Explorer,
             workspace_search: WorkspaceSearchState::default(),
             git,
+            git_diff: None,
+            commit_message: String::new(),
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
@@ -692,6 +705,75 @@ impl EditorApp {
         self.document.view.set_theme(theme);
         self.status = format!("已加载主题 {name}");
         Ok(())
+    }
+
+    fn open_git_diff(&mut self, path: PathBuf, staged: bool) {
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        };
+        match rc_git::diff(&repo, staged) {
+            Ok(all) => {
+                let files: Vec<_> = all
+                    .into_iter()
+                    .filter(|file| {
+                        file.path == path
+                            || file.path.ends_with(path.file_name().unwrap_or_default())
+                    })
+                    .collect();
+                self.git_diff = Some(GitDiffView {
+                    path,
+                    staged,
+                    files,
+                });
+            }
+            Err(error) => self.status = format!("读取 Git diff 失败: {error}"),
+        }
+    }
+
+    fn toggle_git_stage(&mut self, path: PathBuf, currently_staged: bool) {
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            return;
+        };
+        let relative = path
+            .strip_prefix(&repo)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| path.file_name().map(PathBuf::from).unwrap_or(path.clone()));
+        let result = if currently_staged {
+            rc_git::unstage_paths(&repo, &[relative])
+        } else {
+            rc_git::stage_paths(&repo, &[relative])
+        };
+        match result {
+            Ok(()) => {
+                self.status = if currently_staged {
+                    "已取消暂存".into()
+                } else {
+                    "已暂存文件".into()
+                };
+                self.git.refresh();
+            }
+            Err(error) => self.status = format!("Git 暂存失败: {error}"),
+        }
+    }
+
+    fn commit_git(&mut self) {
+        let message = self.commit_message.trim().to_string();
+        if message.is_empty() {
+            self.status = "请输入提交消息".into();
+            return;
+        }
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            return;
+        };
+        match rc_git::commit(&repo, &message) {
+            Ok(()) => {
+                self.commit_message.clear();
+                self.status = "提交成功".into();
+                self.git.refresh();
+            }
+            Err(error) => self.status = format!("提交失败: {error}"),
+        }
     }
 
     fn open_source_control(&mut self) {

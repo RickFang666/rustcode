@@ -705,7 +705,7 @@ fn kinds_for_scope(scope: &str) -> Vec<HighlightKind> {
             for (needle, kind) in SCOPE_KINDS {
                 if scope_atom_matches(token, needle) {
                     let specificity = needle.len();
-                    if best.map_or(true, |(current, _)| specificity > current) {
+                    if best.is_none_or(|(current, _)| specificity > current) {
                         best = Some((specificity, *kind));
                     }
                 }

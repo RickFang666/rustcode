@@ -215,6 +215,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_find_widget(app, &ctx);
     render_palette(app, &ctx);
     render_lsp_popups(app, &ctx);
+    render_git_diff_window(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1082,7 +1083,9 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
 
 fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
     let mut refresh = false;
-    let mut open_file: Option<PathBuf> = None;
+    let mut open_diff: Option<(PathBuf, bool)> = None;
+    let mut stage_action: Option<(PathBuf, bool)> = None;
+    let mut commit_now = false;
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(300.0)
@@ -1124,6 +1127,36 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 return;
             }
 
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let response = ui.add(
+                    TextEdit::singleline(&mut app.commit_message)
+                        .desired_width(170.0)
+                        .margin(Margin::symmetric(8, 5))
+                        .background_color(bg_input())
+                        .text_color(fg_primary())
+                        .hint_text("消息（Ctrl+Enter 提交）"),
+                );
+                if response.has_focus()
+                    && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
+                {
+                    commit_now = true;
+                }
+                let commit_button = egui::Button::new(
+                    RichText::new(icon_glyph("check"))
+                        .font(icon_font(13.0))
+                        .color(fg_bright()),
+                )
+                .fill(rgb(0x0e639c));
+                if ui
+                    .add(commit_button)
+                    .on_hover_text("提交已暂存的更改")
+                    .clicked()
+                {
+                    commit_now = true;
+                }
+            });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
@@ -1232,11 +1265,47 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                                 FontId::proportional(13.0),
                                 fg_primary(),
                             );
-                            if response
+                            let stage_rect = egui::Rect::from_min_size(
+                                egui::pos2(row_rect.right() - 28.0, row_rect.top() + 2.0),
+                                vec2(20.0, 20.0),
+                            );
+                            let stage_response = ui.interact(
+                                stage_rect,
+                                ui.make_persistent_id(("git-stage", &change.path, staged)),
+                                Sense::click(),
+                            );
+                            if stage_response.hovered() {
+                                ui.painter().rect_filled(
+                                    stage_rect,
+                                    CornerRadius::same(3),
+                                    bg_selected(),
+                                );
+                            }
+                            ui.painter().text(
+                                stage_rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon_glyph(if staged { "remove" } else { "add" }),
+                                icon_font(13.0),
+                                if stage_response.hovered() {
+                                    fg_bright()
+                                } else {
+                                    fg_muted()
+                                },
+                            );
+                            if stage_response
+                                .on_hover_text(if staged {
+                                    "取消暂存"
+                                } else {
+                                    "暂存更改"
+                                })
+                                .clicked()
+                            {
+                                stage_action = Some((change.path.clone(), staged));
+                            } else if response
                                 .on_hover_text(format!("{display} · {}", change.path.display()))
                                 .clicked()
                             {
-                                open_file = Some(change.path.clone());
+                                open_diff = Some((change.path.clone(), staged));
                             }
                         }
                     }
@@ -1245,12 +1314,13 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     if refresh {
         app.git.refresh();
     }
-    if let Some(path) = open_file {
-        if path.is_file() {
-            app.open_path(path);
-        } else {
-            app.status = format!("文件不存在或已删除：{}", path.display());
-        }
+    if let Some((path, staged)) = stage_action {
+        app.toggle_git_stage(path, staged);
+    } else if let Some((path, staged)) = open_diff {
+        app.open_git_diff(path, staged);
+    }
+    if commit_now {
+        app.commit_git();
     }
 }
 
@@ -1843,6 +1913,138 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
             state.selected = index;
         }
         app.accept_completion();
+    }
+}
+
+fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(view) = app.git_diff.clone() else {
+        return;
+    };
+    let mut close = false;
+    let mut toggle_stage = false;
+    let title = format!(
+        "{} — {}",
+        relative_display(&view.path, &app.workspace_root),
+        if view.staged {
+            "已暂存的更改"
+        } else {
+            "更改"
+        }
+    );
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(true)
+        .default_width(1080.0)
+        .default_height(640.0)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if view.staged {
+                        "已暂存"
+                    } else {
+                        "工作区"
+                    })
+                    .size(12.0)
+                    .color(fg_muted()),
+                );
+                if ui
+                    .button(if view.staged {
+                        "取消暂存"
+                    } else {
+                        "暂存更改"
+                    })
+                    .clicked()
+                {
+                    toggle_stage = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if view.files.is_empty() {
+                        ui.label(
+                            RichText::new("该文件没有可显示的文本差异")
+                                .size(12.0)
+                                .color(fg_muted()),
+                        );
+                    }
+                    for file in &view.files {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(relative_display(&file.path, &app.workspace_root))
+                                .monospace()
+                                .size(12.0)
+                                .color(accent_light()),
+                        );
+                        if file.binary {
+                            ui.label(
+                                RichText::new("二进制文件无法以文本方式显示")
+                                    .size(12.0)
+                                    .color(fg_muted()),
+                            );
+                            continue;
+                        }
+                        for hunk in &file.hunks {
+                            let header = format!(
+                                "@@ -{},{} +{},{} @@",
+                                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+                            );
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(900.0), 22.0),
+                                Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::ZERO, rgb(0x264f78));
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 8.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                header,
+                                FontId::monospace(12.0),
+                                fg_bright(),
+                            );
+                            for line in &hunk.lines {
+                                let (prefix, bg, color) = match line.kind {
+                                    rc_git::DiffLineKind::Added => {
+                                        ('+', rgb(0x1e3a24), rgb(0xb5cea8))
+                                    }
+                                    rc_git::DiffLineKind::Removed => {
+                                        ('-', rgb(0x442222), rgb(0xf48771))
+                                    }
+                                    rc_git::DiffLineKind::Context => {
+                                        (' ', Color32::TRANSPARENT, fg_primary())
+                                    }
+                                };
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width().max(900.0), 20.0),
+                                    Sense::hover(),
+                                );
+                                if bg != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    format!("{prefix}{}", line.text),
+                                    FontId::monospace(13.0),
+                                    color,
+                                );
+                            }
+                        }
+                    }
+                });
+        });
+    if toggle_stage {
+        app.git_diff = None;
+        app.toggle_git_stage(view.path.clone(), view.staged);
+    } else if close {
+        app.git_diff = None;
     }
 }
 
