@@ -129,7 +129,19 @@ pub fn collect_all_problems(
     diagnostics: &HashMap<PathBuf, Vec<Diagnostic>>,
     task_problems: &BTreeMap<String, Vec<TaskDiagnostic>>,
 ) -> Vec<ProblemItem> {
-    let mut items = collect_problems(diagnostics);
+    collect_all_problems_from_sets(std::iter::once(diagnostics), task_problems)
+}
+
+/// Collect problems from several language-server diagnostic maps without
+/// cloning them into a temporary combined map.
+pub fn collect_all_problems_from_sets<'a>(
+    diagnostics_sets: impl IntoIterator<Item = &'a HashMap<PathBuf, Vec<Diagnostic>>>,
+    task_problems: &BTreeMap<String, Vec<TaskDiagnostic>>,
+) -> Vec<ProblemItem> {
+    let mut items = Vec::new();
+    for diagnostics in diagnostics_sets {
+        items.extend(collect_problems(diagnostics));
+    }
     items.extend(collect_task_problems(task_problems));
     sort_problems(&mut items);
     items
@@ -223,6 +235,25 @@ mod tests {
         assert_eq!(error.line, 6);
         let warning = items.iter().find(|item| item.message == "unused").unwrap();
         assert_eq!(warning.source, "任务 build");
+        assert_eq!(problem_counts(&items), (1, 1));
+    }
+
+    #[test]
+    fn collects_problems_from_multiple_language_server_sets() {
+        let mut rust = HashMap::new();
+        rust.insert(
+            PathBuf::from("src/main.rs"),
+            vec![diagnostic(1, 0, 1, "rust error")],
+        );
+        let mut python = HashMap::new();
+        python.insert(
+            PathBuf::from("app.py"),
+            vec![diagnostic(2, 1, 2, "python warning")],
+        );
+        let items = collect_all_problems_from_sets([&rust, &python], &BTreeMap::new());
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().any(|item| item.message == "rust error"));
+        assert!(items.iter().any(|item| item.message == "python warning"));
         assert_eq!(problem_counts(&items), (1, 1));
     }
 }

@@ -141,9 +141,11 @@ pub fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
         "md" => "markdown",
         "json" => "json",
         "toml" => "toml",
-        "py" => "python",
-        "js" => "javascript",
-        "ts" => "typescript",
+        "py" | "pyi" => "python",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
         "c" | "h" => "c",
         "cpp" | "cc" | "cxx" | "hpp" => "cpp",
         "go" => "go",
@@ -160,6 +162,28 @@ pub fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
 mod tests {
     use super::*;
     use rc_core::Edit;
+
+    #[test]
+    fn language_ids_cover_common_web_and_python_extensions() {
+        for (name, expected) in [
+            ("a.py", "python"),
+            ("a.pyi", "python"),
+            ("a.js", "javascript"),
+            ("a.mjs", "javascript"),
+            ("a.cjs", "javascript"),
+            ("a.jsx", "javascriptreact"),
+            ("a.ts", "typescript"),
+            ("a.mts", "typescript"),
+            ("a.cts", "typescript"),
+            ("a.tsx", "typescriptreact"),
+        ] {
+            assert_eq!(
+                language_for_path(std::path::Path::new(name)),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn source_edit_uses_utf8_byte_columns_and_offsets() {

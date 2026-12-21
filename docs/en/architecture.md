@@ -107,7 +107,13 @@ Implemented methods: hover, completion, signature help, definition, references, 
 
 ### Known gaps
 
-LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s → 8 s capped backoff, clearing opened/version state and resynchronizing the active document after initialization; `lsp_restart_smoke` verifies this with a real killed rust-analyzer process. Incremental sync, snippet expansion/insert-replace/commit characters, semantic tokens and multi-language server discovery are still planned.
+LspManager detects worker exit and restarts with 500 ms → 1 s → 2 s → 4 s → 8 s capped backoff, clearing opened/version state and resynchronizing the active document after initialization; `lsp_restart_smoke` verifies this with a real killed rust-analyzer process. Incremental sync, snippet expansion/insert-replace/commit characters and semantic tokens are still planned.
+
+### Multi-language routing and pooling
+
+`rc-workspace::LanguageServerRegistry` reads the user `lsp.json` and overlays `.rustcode/lsp.json` only when the user-level file sets `allowWorkspaceServers: true`; a workspace file cannot grant itself that trust. Both files are JSONC, later definitions replace earlier ones by server key, and duplicate language IDs across keys are rejected. `rc_syntax::language_for_path` maps common extensions to LSP language IDs (including `javascriptreact`/`typescriptreact` and `python`). The built-in Rust route starts `rust-analyzer` for `Cargo.toml` workspaces unless a configured `rust` server overrides it.
+
+`EditorApp` resolves the active document to a server key and lazily starts that stdio server in the workspace root. Managers are pooled by server key: switching language tabs parks the old manager and restores an existing manager instead of restarting it. The active manager handles requests; inactive managers are polled at roughly 500 ms for background diagnostics, and Problems/status counts aggregate every manager via `lsp_diagnostic_sets()` without cloning maps. Per-server `rootMarkers`, environment/`initializationOptions`, auto-install, transports other than stdio and live config reload remain planned; see [Language server configuration](./language-servers.md).
 
 ## 7. Tasks, Output and Problems
 

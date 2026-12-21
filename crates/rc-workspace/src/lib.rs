@@ -4,12 +4,14 @@
 
 pub mod file_ops;
 pub mod keybindings;
+pub mod lsp;
 pub mod settings;
 pub mod tasks;
 pub mod watcher;
 
 pub use file_ops::{FileOpError, FileOperations};
 pub use keybindings::{ConditionContext, Keybinding, Keymap};
+pub use lsp::{LanguageServerConfig, LanguageServerRegistry, LspConfigError};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
 pub use tasks::{
     load_task_inputs, load_tasks, load_tasks_for_platform, parse_task_inputs,

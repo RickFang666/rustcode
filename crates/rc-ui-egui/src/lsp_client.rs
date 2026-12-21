@@ -193,6 +193,7 @@ struct PendingRequest {
 
 #[derive(Debug, Clone)]
 struct LspLaunchConfig {
+    name: String,
     command: PathBuf,
     args: Vec<String>,
     cwd: PathBuf,
@@ -235,7 +236,7 @@ impl std::fmt::Debug for LspManager {
 }
 
 impl LspManager {
-    fn disabled(status: impl Into<String>) -> Self {
+    pub(crate) fn disabled(status: impl Into<String>) -> Self {
         Self {
             service: None,
             next_id: 1,
@@ -260,7 +261,7 @@ impl LspManager {
         }
     }
 
-    /// Start rust-analyzer for a Cargo workspace (background thread).
+    /// Start the built-in rust-analyzer route for a Cargo workspace.
     pub fn start(root: &Path, _active_path: &Path) -> Self {
         if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
             return Self::disabled("LSP 已禁用");
@@ -268,10 +269,24 @@ impl LspManager {
         if !root.join("Cargo.toml").is_file() {
             return Self::disabled("当前工作区没有已配置的语言服务器");
         }
+        Self::start_command(root, "rust-analyzer", rust_analyzer_command(), Vec::new())
+    }
 
+    /// Start a configured stdio language server in the workspace root.
+    pub fn start_command(
+        root: &Path,
+        name: impl Into<String>,
+        command: PathBuf,
+        args: Vec<String>,
+    ) -> Self {
+        if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
+            return Self::disabled("LSP 已禁用");
+        }
+        let name = name.into();
         let launch = LspLaunchConfig {
-            command: rust_analyzer_command(),
-            args: Vec::new(),
+            name: name.clone(),
+            command,
+            args,
             cwd: root.to_path_buf(),
             root: root.to_path_buf(),
         };
@@ -286,28 +301,37 @@ impl LspManager {
             Ok(service) => {
                 manager.service = Some(service);
                 manager.ready = false;
-                manager.status = "rust-analyzer 启动中…".into();
+                manager.status = format!("{name} 启动中…");
             }
             Err(error) => {
                 manager.restart_attempt = 1;
                 let delay = restart_backoff(1);
                 manager.next_restart_at = Some(Instant::now() + delay);
-                manager.status = format!(
-                    "rust-analyzer 启动失败，{} ms 后重试: {error}",
-                    delay.as_millis()
-                );
+                manager.status =
+                    format!("{name} 启动失败，{} ms 后重试: {error}", delay.as_millis());
             }
         }
         manager
     }
 
-    pub fn busy(&self) -> bool {
+    fn configured_server_name(&self) -> &str {
+        self.launch
+            .as_ref()
+            .map(|launch| launch.name.as_str())
+            .unwrap_or("语言服务器")
+    }
+
+    /// Whether a live worker is starting/finishing or a response is pending.
+    pub fn has_immediate_activity(&self) -> bool {
         let service_exited = self.service.as_ref().is_some_and(LspService::is_finished);
         let service_waiting = self.service.as_ref().is_some_and(|service| {
             !service.is_finished() && (!self.ready || !self.pending.is_empty())
         });
-        service_exited
-            || service_waiting
+        service_exited || service_waiting
+    }
+
+    pub fn busy(&self) -> bool {
+        self.has_immediate_activity()
             || self.next_restart_at.is_some()
             || self.probe_until.is_some()
     }
@@ -368,7 +392,7 @@ impl LspManager {
         ) {
             Ok(service) => {
                 self.restart_count = self.restart_count.saturating_add(1);
-                self.status = format!("rust-analyzer 第 {} 次重启中…", self.restart_count);
+                self.status = format!("{} 第 {} 次重启中…", launch.name, self.restart_count);
                 self.service = Some(service);
                 self.ready = false;
                 self.opened.clear();
@@ -384,7 +408,8 @@ impl LspManager {
                 let delay = restart_backoff(self.restart_attempt);
                 self.next_restart_at = Some(Instant::now() + delay);
                 self.status = format!(
-                    "rust-analyzer 重启失败，{} ms 后重试: {error}",
+                    "{} 重启失败，{} ms 后重试: {error}",
+                    launch.name,
                     delay.as_millis()
                 );
             }
@@ -801,10 +826,11 @@ impl LspManager {
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let server_name = self.configured_server_name().to_string();
                 self.ready = true;
                 self.restart_attempt = 0;
                 self.probe_until = None;
-                self.status = "rust-analyzer 就绪".into();
+                self.status = format!("{server_name} 就绪");
                 Some(LspAction::SyncActive)
             }
             ServiceEvent::Initialized(Err(error)) => {
@@ -1872,6 +1898,7 @@ mod tests {
         let root = std::env::temp_dir();
         let mut manager = LspManager::disabled("test");
         manager.launch = Some(LspLaunchConfig {
+            name: "missing".into(),
             command: root.join("definitely-missing-rustcode-lsp-binary"),
             args: Vec::new(),
             cwd: root.clone(),

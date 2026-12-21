@@ -67,8 +67,8 @@ use rc_search::{list_files, SearchOptions};
 use rc_syntax::language_for_path;
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
-    load_task_inputs, load_tasks, ConditionContext, FileOperations, Keymap, Settings,
-    TaskDefinition, TaskGroup, TaskInput, TaskInputKind,
+    load_task_inputs, load_tasks, ConditionContext, FileOperations, Keymap, LanguageServerRegistry,
+    Settings, TaskDefinition, TaskGroup, TaskInput, TaskInputKind,
 };
 
 use crate::blame::GitBlameState;
@@ -79,8 +79,8 @@ use crate::explorer::FileTree;
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
 use crate::lsp_client::{
-    char_column_from_utf16, utf16_column, CodeActionItem, LspAction, LspLocation, LspManager,
-    LspTextEdit,
+    char_column_from_utf16, utf16_column, CodeActionItem, Diagnostic, LspAction, LspLocation,
+    LspManager, LspTextEdit,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -456,7 +456,13 @@ pub struct EditorApp {
     show_line_numbers: bool,
     settings: Settings,
     keymap: Keymap,
+    /// Currently active language server and its document language ID.
     lsp: LspManager,
+    lsp_registry: LanguageServerRegistry,
+    /// Managers for other languages stay initialized while their tab is inactive.
+    lsp_inactive: BTreeMap<String, LspManager>,
+    lsp_active_key: Option<String>,
+    lsp_language_id: Option<String>,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
     pub(super) lsp_sync_due: Option<Instant>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
@@ -493,27 +499,66 @@ impl EditorApp {
     /// 打开文件（不存在时创建空缓冲）。
     pub fn new(path: PathBuf) -> Self {
         let path = absolutize(path);
+        let workspace_root = discover_workspace_root(&path);
+        let lsp_registry;
+        let lsp_config_error = match LanguageServerRegistry::load_for_workspace(&workspace_root) {
+            Ok(registry) => {
+                lsp_registry = registry;
+                None
+            }
+            Err(error) => {
+                lsp_registry = LanguageServerRegistry::default();
+                Some(error.to_string())
+            }
+        };
+        Self::new_loaded(path, workspace_root, lsp_registry, lsp_config_error)
+    }
+
+    #[cfg(test)]
+    fn new_with_lsp_registry(path: PathBuf, lsp_registry: LanguageServerRegistry) -> Self {
+        let path = absolutize(path);
+        let workspace_root = discover_workspace_root(&path);
+        Self::new_loaded(path, workspace_root, lsp_registry, None)
+    }
+
+    fn new_loaded(
+        path: PathBuf,
+        workspace_root: PathBuf,
+        lsp_registry: LanguageServerRegistry,
+        lsp_config_error: Option<String>,
+    ) -> Self {
         let (document, status) = DocumentState::open(path);
-        let workspace_root = discover_workspace_root(&document.path);
         let workspace_files =
             list_files(&workspace_root, &SearchOptions::default()).unwrap_or_default();
         let explorer = FileTree::new(workspace_root.clone());
         let mut git = GitState::default();
         git.set_workspace(workspace_root.clone());
-        let lsp = LspManager::start(&workspace_root, &document.path);
+        let lsp_selection = resolve_lsp_selection(&workspace_root, &document.path, &lsp_registry);
+        let lsp = lsp_selection
+            .as_ref()
+            .map(|selection| start_lsp_manager(&workspace_root, &document.path, selection))
+            .unwrap_or_else(|| LspManager::disabled("当前文档没有已配置的语言服务器"));
+        let lsp_active_key = lsp_selection
+            .as_ref()
+            .map(|selection| selection.cache_key.clone());
+        let lsp_language_id = language_for_path(&document.path).map(str::to_string);
         let settings = Settings::load_for_workspace(&workspace_root);
         let git_blame =
             GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
         let quick_diff =
             QuickDiffState::new(workspace_root.clone(), document.path.clone(), &settings);
         let (extensions, extension_load_failures) = load_workspace_extensions(&workspace_root);
-        let status = if extension_load_failures.is_empty() {
+        let status = if extension_load_failures.is_empty() && lsp_config_error.is_none() {
             status
         } else {
-            format!(
-                "{status} · {} 个扩展加载失败",
-                extension_load_failures.len()
-            )
+            let mut warnings = Vec::new();
+            if let Some(error) = lsp_config_error {
+                warnings.push(format!("语言服务器配置错误: {error}"));
+            }
+            if !extension_load_failures.is_empty() {
+                warnings.push(format!("{} 个扩展加载失败", extension_load_failures.len()));
+            }
+            format!("{status} · {}", warnings.join(" · "))
         };
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
@@ -583,6 +628,10 @@ impl EditorApp {
             settings,
             keymap,
             lsp,
+            lsp_registry,
+            lsp_inactive: BTreeMap::new(),
+            lsp_active_key,
+            lsp_language_id,
             lsp_sync_due: None,
             signature_help_due: None,
             signature_help_trigger: None,
@@ -3512,8 +3561,64 @@ impl EditorApp {
         )
     }
 
-    fn lsp_language(path: &Path) -> Option<&'static str> {
-        (path.extension().and_then(|ext| ext.to_str()) == Some("rs")).then_some("rust")
+    /// Switch to the configured server for the active document and reuse
+    /// already-initialized managers when returning to a previous language.
+    fn ensure_lsp_for_document(&mut self) {
+        let selection = resolve_lsp_selection(
+            &self.workspace_root,
+            &self.document.path,
+            &self.lsp_registry,
+        );
+        let new_key = selection
+            .as_ref()
+            .map(|selection| selection.cache_key.clone());
+        let new_language = language_for_path(&self.document.path).map(str::to_string);
+        if self.lsp_active_key == new_key {
+            self.lsp_language_id = new_language;
+            return;
+        }
+
+        self.lsp.clear_completions();
+        self.lsp.hover = None;
+        self.lsp.signature_help = None;
+        let old_key = self.lsp_active_key.take();
+        let new_manager = if let Some(selection) = selection {
+            if let Some(existing) = self.lsp_inactive.remove(&selection.cache_key) {
+                existing
+            } else {
+                start_lsp_manager(&self.workspace_root, &self.document.path, &selection)
+            }
+        } else {
+            LspManager::disabled("当前文档没有已配置的语言服务器")
+        };
+        let old_manager = std::mem::replace(&mut self.lsp, new_manager);
+        if let Some(key) = old_key {
+            self.lsp_inactive.insert(key, old_manager);
+        }
+        self.lsp_active_key = new_key;
+        self.lsp_language_id = new_language;
+    }
+
+    pub(super) fn any_lsp_busy(&self) -> bool {
+        self.lsp.busy()
+            || self
+                .lsp_inactive
+                .values()
+                .any(LspManager::has_immediate_activity)
+    }
+
+    pub(super) fn has_inactive_lsp(&self) -> bool {
+        !self.lsp_inactive.is_empty()
+    }
+
+    pub(super) fn lsp_diagnostic_sets(
+        &self,
+    ) -> impl Iterator<Item = &std::collections::HashMap<PathBuf, Vec<Diagnostic>>> + '_ {
+        std::iter::once(&self.lsp.diagnostics).chain(
+            self.lsp_inactive
+                .values()
+                .map(|manager| &manager.diagnostics),
+        )
     }
 
     fn lsp_character(&self) -> (u32, u32) {
@@ -3533,18 +3638,19 @@ impl EditorApp {
 
     /// 把当前文档内容同步给语言服务器。
     fn sync_lsp_document(&mut self) {
-        let Some(language) = Self::lsp_language(&self.document.path) else {
+        self.ensure_lsp_for_document();
+        let Some(language) = self.lsp_language_id.clone() else {
             return;
         };
         if !self.lsp.ready {
             return;
         }
         let text = self.document.buffer.to_string();
-        self.lsp.did_change(&self.document.path, language, &text);
+        self.lsp.did_change(&self.document.path, &language, &text);
     }
 
     fn schedule_lsp_sync(&mut self) {
-        if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
+        if self.lsp_language_id.is_none() || !self.lsp.ready {
             return;
         }
         let signature_was_open = self.lsp.signature_help.is_some();
@@ -3558,7 +3664,7 @@ impl EditorApp {
     }
 
     fn schedule_signature_help(&mut self, trigger: Option<&'static str>) {
-        if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
+        if self.lsp_language_id.is_none() || !self.lsp.ready {
             return;
         }
         self.signature_help_due = Some(Instant::now() + Duration::from_millis(120));
@@ -3607,7 +3713,7 @@ impl EditorApp {
     }
 
     fn request_signature_help_from_cursor(&mut self, trigger_character: Option<&str>) -> bool {
-        if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
+        if self.lsp_language_id.is_none() || !self.lsp.ready {
             self.status = "LSP 尚未就绪".into();
             return false;
         }
@@ -4017,6 +4123,9 @@ impl EditorApp {
         }
         for action in actions {
             self.handle_lsp_action(action);
+        }
+        for manager in self.lsp_inactive.values_mut() {
+            let _ = manager.poll();
         }
     }
 
@@ -5960,6 +6069,60 @@ fn build_completion_transaction(
     Ok((Transaction::from_edits(edits), cursor_after))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LspSelection {
+    cache_key: String,
+    language_id: String,
+    name: String,
+    /// `None` means the built-in rust-analyzer route.
+    command: Option<PathBuf>,
+    args: Vec<String>,
+}
+
+fn resolve_lsp_selection(
+    workspace_root: &Path,
+    path: &Path,
+    registry: &LanguageServerRegistry,
+) -> Option<LspSelection> {
+    let language_id = language_for_path(path)?.to_string();
+    if let Some(server) = registry.for_language(&language_id) {
+        return Some(LspSelection {
+            cache_key: format!("config:{}", server.name),
+            language_id,
+            name: server.name.clone(),
+            command: Some(server.command.clone()),
+            args: server.args.clone(),
+        });
+    }
+    if language_id.eq_ignore_ascii_case("rust") && workspace_root.join("Cargo.toml").is_file() {
+        return Some(LspSelection {
+            cache_key: "builtin:rust-analyzer".into(),
+            language_id,
+            name: "rust-analyzer".into(),
+            command: None,
+            args: Vec::new(),
+        });
+    }
+    None
+}
+
+fn start_lsp_manager(
+    workspace_root: &Path,
+    document_path: &Path,
+    selection: &LspSelection,
+) -> LspManager {
+    if let Some(command) = &selection.command {
+        LspManager::start_command(
+            workspace_root,
+            selection.name.clone(),
+            command.clone(),
+            selection.args.clone(),
+        )
+    } else {
+        LspManager::start(workspace_root, document_path)
+    }
+}
+
 /// 把路径规范化为绝对路径，便于标签页去重。
 fn absolutize(path: PathBuf) -> PathBuf {
     let absolute = if path.is_absolute() {
@@ -6437,6 +6600,119 @@ pub fn run_interactive_benchmarks_with_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_lsp_registry(json: &str) -> LanguageServerRegistry {
+        LanguageServerRegistry::parse_layers(&[(PathBuf::from("test-lsp.json"), json.into())])
+            .unwrap()
+    }
+
+    #[test]
+    fn lsp_selection_prefers_config_and_falls_back_to_builtin_rust() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-select-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let rust = root.join("main.rs");
+        let python = root.join("main.py");
+        let notes = root.join("notes.md");
+        std::fs::write(&rust, "fn main() {}\n").unwrap();
+        std::fs::write(&python, "print(1)\n").unwrap();
+        std::fs::write(&notes, "# notes\n").unwrap();
+
+        let configured = test_lsp_registry(
+            r#"{"servers":{
+                "pyright":{"command":"pyright-langserver","args":["--stdio"],"languageIds":["python"]},
+                "custom-rust":{"command":"custom-rust-analyzer","args":["--stdio"],"languageIds":["rust"]}
+            }}"#,
+        );
+        let python_selection = resolve_lsp_selection(&root, &python, &configured).unwrap();
+        assert_eq!(python_selection.cache_key, "config:pyright");
+        assert_eq!(python_selection.language_id, "python");
+        assert_eq!(
+            python_selection.command,
+            Some(PathBuf::from("pyright-langserver"))
+        );
+        let rust_selection = resolve_lsp_selection(&root, &rust, &configured).unwrap();
+        assert_eq!(rust_selection.cache_key, "config:custom-rust");
+        assert!(resolve_lsp_selection(&root, &notes, &configured).is_none());
+
+        let empty = LanguageServerRegistry::default();
+        let builtin = resolve_lsp_selection(&root, &rust, &empty).unwrap();
+        assert_eq!(builtin.cache_key, "builtin:rust-analyzer");
+        assert_eq!(builtin.language_id, "rust");
+        assert!(builtin.command.is_none());
+        assert!(resolve_lsp_selection(&root, &python, &empty).is_none());
+
+        std::fs::remove_file(root.join("Cargo.toml")).unwrap();
+        assert!(resolve_lsp_selection(&root, &rust, &empty).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn switching_documents_reuses_per_language_lsp_managers() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let python = root.join("main.py");
+        let typescript = root.join("app.ts");
+        let notes = root.join("notes.md");
+        std::fs::write(&python, "print(1)\n").unwrap();
+        std::fs::write(&typescript, "const value = 1;\n").unwrap();
+        std::fs::write(&notes, "# notes\n").unwrap();
+        let registry = test_lsp_registry(
+            r#"{"servers":{
+                "pyright":{"command":"definitely-missing-rustcode-pyright","args":["--stdio"],"languageIds":["python"]},
+                "tsserver":{"command":"definitely-missing-rustcode-tsserver","args":["--stdio"],"languageIds":["typescript"]}
+            }}"#,
+        );
+
+        let mut app = EditorApp::new_with_lsp_registry(python.clone(), registry);
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:pyright"));
+        assert_eq!(app.lsp_language_id.as_deref(), Some("python"));
+        assert!(app.lsp_inactive.is_empty());
+
+        app.open_path(typescript.clone());
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:tsserver"));
+        assert_eq!(app.lsp_language_id.as_deref(), Some("typescript"));
+        assert!(app.lsp_inactive.contains_key("config:pyright"));
+        assert_eq!(app.lsp_inactive.len(), 1);
+
+        app.open_path(notes);
+        assert!(app.lsp_active_key.is_none());
+        assert_eq!(app.lsp_language_id.as_deref(), Some("markdown"));
+        assert!(app.lsp_inactive.contains_key("config:pyright"));
+        assert!(app.lsp_inactive.contains_key("config:tsserver"));
+        assert_eq!(app.lsp_inactive.len(), 2);
+        assert_eq!(app.lsp_diagnostic_sets().count(), 3);
+
+        app.open_path(typescript);
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:tsserver"));
+        assert_eq!(app.lsp_language_id.as_deref(), Some("typescript"));
+        assert!(app.lsp_inactive.contains_key("config:pyright"));
+        assert!(!app.lsp_inactive.contains_key("config:tsserver"));
+        assert_eq!(app.lsp_diagnostic_sets().count(), 2);
+
+        app.open_path(python);
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:pyright"));
+        assert_eq!(app.lsp_language_id.as_deref(), Some("python"));
+        assert!(app.lsp_inactive.contains_key("config:tsserver"));
+        assert!(!app.lsp_inactive.contains_key("config:pyright"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn rust_edits_reuse_incremental_syntax_tree_and_fallback_on_multi_edit() {

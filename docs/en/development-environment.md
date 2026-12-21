@@ -50,10 +50,11 @@ cargo test --workspace --offline
 cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo run -p rc-lsp --example rust_analyzer_smoke --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
+cargo run -p rc-ui-egui --features gui --example configured_lsp_smoke --offline
 cargo run -p rc-app --release --offline -- bench
 ```
 
-`advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits, formatting edits, signature help a completion item whose documentation is resolved lazily with `completionItem/resolve`, and an `Instant` auto-import `additionalTextEdits` result from the real Rust language server.
+`advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits, formatting edits, signature help, a completion item whose documentation is resolved lazily with `completionItem/resolve`, and an `Instant` auto-import `additionalTextEdits` result from the real Rust language server. `configured_lsp_smoke` enables user-level trust in a temporary workspace, loads `.rustcode/lsp.json`, and uses the same executable as an external stdio fake server to verify initialization, document open and diagnostic publication.
 
 ## Optional real debug adapter
 

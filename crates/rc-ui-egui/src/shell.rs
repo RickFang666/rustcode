@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::codicons;
-use crate::panels::{collect_all_problems, problem_counts};
+use crate::panels::{collect_all_problems_from_sets, problem_counts};
 use egui::text::LayoutJob;
 use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
@@ -177,7 +177,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.status = format!("Git：{} 个变更", app.git.status.changes.len());
     }
     app.poll_git_actions();
-    if app.lsp.busy()
+    let immediate_poll = app.any_lsp_busy()
         || app.workspace_search.searching
         || app.git.loading
         || app.git.action_loading
@@ -190,9 +190,13 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.git_blame.loading
         || app.git_commit_loading()
         || app.quick_diff.loading
-        || app.debug.needs_poll()
-    {
+        || app.debug.needs_poll();
+    if immediate_poll {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
+    } else if app.has_inactive_lsp() {
+        // Inactive language servers keep indexing/diagnostics in the
+        // background; a low-frequency poll avoids a permanent 25 Hz wakeup.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     let query_id = egui::Id::new("vscode-search-query");
@@ -685,7 +689,8 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     ui.add_space(8.0);
                 }
                 ui.add_space(10.0);
-                let problems = collect_all_problems(&app.lsp.diagnostics, &app.task_problems);
+                let problems =
+                    collect_all_problems_from_sets(app.lsp_diagnostic_sets(), &app.task_problems);
                 let (errors, warnings) = problem_counts(&problems);
                 ui.add_space(8.0);
                 let error_clicked = ui
@@ -3349,7 +3354,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let Some(active_tab) = app.bottom_panel else {
         return;
     };
-    let problems = collect_all_problems(&app.lsp.diagnostics, &app.task_problems);
+    let problems = collect_all_problems_from_sets(app.lsp_diagnostic_sets(), &app.task_problems);
     let channel_names: Vec<String> = app.task_outputs.keys().cloned().collect();
     let active_channel = app
         .active_output_channel

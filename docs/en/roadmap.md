@@ -18,9 +18,9 @@ Exit: open a medium/large Rust repository and edit, navigate, search and save wi
 
 ## Phase B — Language intelligence (foundation complete)
 
-Done: background worker, non-blocking multiplexed requests, timeout/cancel/stale filtering, full-text debounce, diagnostics, hover, completion, definition, references, formatting, rename WorkspaceEdit, code actions and exponential-backoff crash restart.
+Done: background worker, non-blocking multiplexed requests, timeout/cancel/stale filtering, full-text debounce, diagnostics, hover, completion (including lazy resolve and atomic additional edits/commands), definition, references, formatting, rename WorkspaceEdit, code actions, exponential-backoff crash restart, and trusted `lsp.json` multi-language routing with per-language manager pooling.
 
-Next: incremental didChange, semantic tokens, LSP-powered document/workspace symbols, multi-language server discovery, completion snippet expansion/insert-replace/commit characters and preferred-action ranking.
+Next: incremental didChange, semantic tokens, LSP-powered document/workspace symbols, completion snippet expansion/insert-replace/commit characters and preferred-action ranking; per-server root markers/env/initialization options, auto-install, additional transports and live config reload.
 
 Exit: language-server crash never affects editing/saving; tests cover timeout/cancel/out-of-order/restart; at least two language servers are configurable.
 
