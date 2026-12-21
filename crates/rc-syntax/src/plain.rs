@@ -52,6 +52,10 @@ impl SyntaxEngine for PlainEngine {
         self.language
     }
 
+    fn engine_name(&self) -> &'static str {
+        "plain"
+    }
+
     fn parse(&mut self, source: &str) -> ParsedDocument {
         let line_starts = line_starts(source);
         let bytes = source.as_bytes();

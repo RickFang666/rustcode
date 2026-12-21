@@ -12,7 +12,7 @@
 
 ## Phase A — Editor core and workbench (mostly complete)
 
-Preview tabs (single-click preview, in-place replacement, pin on edit/double-click/Enter, italic label) and drag tab reordering are implemented. Next: split editors, large-file guards, incremental parsing/viewport highlighting, side-by-side external-change comparison and crash recovery.
+Preview tabs (single-click preview, in-place replacement, pin on edit/double-click/Enter, italic label) and drag tab reordering are implemented. Next: split editors, large-file guards, viewport highlighting, side-by-side external-change comparison and crash recovery.
 
 Exit: open a medium/large Rust repository and edit, navigate, search and save without data loss; model tests and headless render tests pass.
 
@@ -42,7 +42,7 @@ Exit: complete edit → task → Problems/Output → debug/terminal → Git comm
 - ✅ Reproducible startup/process-tree benchmark harness with pinned VS Code/rscode/RustCode revisions and published raw results; continue cold-start, ready-time and interaction benchmarks.
 - ✅ Headless CPU-side interactive benchmark (3 rounds × 120 samples) and background Outline optimization: key-to-frame on 2,000 lines P50/P99 2.111/2.344 ms, wheel-scroll frames on 10,000 lines 1.120/1.314 ms, and a 2,000-function Rust scenario reduced by a 120 ms Outline debounce plus generation-guarded background worker from 4.611/5.402 ms to 2.730/3.138 ms (-40.8%/-41.9%, 2.029 ms due UI frame, 2.053 ms overlapped worker completion), with emitted-edit, stale-result rejection, 2,000-symbol Outline and scroll-offset integrity checks; raw JSON/CSV published. This excludes OS wakeup and GPU presentation, so real desktop input-to-present and cross-editor comparisons remain open.
 - Metrics: startup-to-interactive, keystroke P99, scroll frame P99, RSS, large-file open, search throughput, LSP latency, Git latency and package size.
-- Incremental parsing, viewport highlighting, background index caches and priority scheduling.
+- Viewport highlighting, background index caches and priority scheduling.
 - Multi-root/recent workspaces, Remote SSH/WSL/Containers and full TextMate grammars.
 - Cross-platform packages, auto-update and opt-in diagnostics only.
 

@@ -18,6 +18,8 @@ pub struct TreeSitterEngine {
     parser: Parser,
     language: &'static str,
     tree: Option<Tree>,
+    source_len: usize,
+    incremental_reparses: usize,
 }
 
 impl std::fmt::Debug for TreeSitterEngine {
@@ -40,18 +42,29 @@ impl TreeSitterEngine {
             parser,
             language: TS_RUST,
             tree: None,
+            source_len: 0,
+            incremental_reparses: 0,
         }
     }
 
-    /// 解析源码。
+    /// Full parse used to seed a syntax tree or recover from a stale edit.
     ///
-    /// 说明：真正意义上的增量解析需要先用 `Tree::edit()` 标记变更区间，
-    /// 这依赖编辑器提供事务级 diff，将在 M1 接入；当前为全量解析，
-    /// 保证结果永远与文本一致。
+    /// The name is retained for compatibility; subsequent single-edit updates
+    /// should use [`SyntaxEngine::apply_edit`] to reuse this tree.
     pub fn parse_incremental(&mut self, source: &str) -> ParsedDocument {
+        self.parse_fresh(source)
+    }
+
+    /// Number of successful tree-sitter incremental reparses since creation.
+    pub fn incremental_reparses(&self) -> usize {
+        self.incremental_reparses
+    }
+
+    fn parse_fresh(&mut self, source: &str) -> ParsedDocument {
         self.tree = None;
+        self.source_len = 0;
         let tree = match self.parser.parse(source, None) {
-            Some(t) => t,
+            Some(tree) => tree,
             None => {
                 return ParsedDocument {
                     language: self.language,
@@ -61,9 +74,14 @@ impl TreeSitterEngine {
                 }
             }
         };
+        self.source_len = source.len();
         self.tree = Some(tree.clone());
         document_from_tree(self.language, &tree, source)
     }
+}
+
+fn syntax_point(row: usize, column: usize) -> tree_sitter::Point {
+    tree_sitter::Point { row, column }
 }
 
 impl SyntaxEngine for TreeSitterEngine {
@@ -71,13 +89,51 @@ impl SyntaxEngine for TreeSitterEngine {
         self.language
     }
 
+    fn engine_name(&self) -> &'static str {
+        "tree-sitter"
+    }
+
+    fn incremental_reparses(&self) -> usize {
+        self.incremental_reparses
+    }
+
     fn parse(&mut self, source: &str) -> ParsedDocument {
-        self.tree = None;
-        self.parse_incremental(source)
+        self.parse_fresh(source)
     }
 
     fn reparse(&mut self, source: &str) -> ParsedDocument {
-        self.parse_incremental(source)
+        self.parse_fresh(source)
+    }
+
+    fn apply_edit(&mut self, edit: &crate::SourceEdit, source: &str) -> ParsedDocument {
+        if let Some(mut tree) = self.tree.take() {
+            let structurally_valid = edit.start_byte <= edit.old_end_byte
+                && edit.start_byte <= edit.new_end_byte
+                && edit.old_end_byte <= self.source_len
+                && edit.new_end_byte <= source.len()
+                && edit.start_row <= edit.old_end_row
+                && edit.start_row <= edit.new_end_row
+                && (edit.start_row != edit.old_end_row || edit.start_column <= edit.old_end_column)
+                && (edit.start_row != edit.new_end_row || edit.start_column <= edit.new_end_column);
+            if structurally_valid {
+                tree.edit(&tree_sitter::InputEdit {
+                    start_byte: edit.start_byte,
+                    old_end_byte: edit.old_end_byte,
+                    new_end_byte: edit.new_end_byte,
+                    start_position: syntax_point(edit.start_row, edit.start_column),
+                    old_end_position: syntax_point(edit.old_end_row, edit.old_end_column),
+                    new_end_position: syntax_point(edit.new_end_row, edit.new_end_column),
+                });
+                if let Some(parsed) = self.parser.parse(source, Some(&tree)) {
+                    self.tree = Some(parsed.clone());
+                    self.source_len = source.len();
+                    self.incremental_reparses += 1;
+                    return document_from_tree(self.language, &parsed, source);
+                }
+            }
+        }
+        self.source_len = 0;
+        self.parse_fresh(source)
     }
 }
 
@@ -305,6 +361,60 @@ mod tests {
                 .any(|h| h.kind == HighlightKind::Number),
             "incremental parse must pick up newly added tokens"
         );
+    }
+
+    #[test]
+    fn applies_single_edit_incrementally_and_recovers_from_invalid_edit() {
+        use crate::SourceEdit;
+        use rc_core::TextBuffer;
+
+        let mut buffer = TextBuffer::from_str("fn a() {}\n");
+        let mut engine = TreeSitterEngine::rust();
+        let initial = engine.parse(&buffer.to_string());
+        assert!(!initial.has_errors());
+        assert_eq!(engine.incremental_reparses(), 0);
+
+        let transaction = buffer.insert(8, "let x = 1; ");
+        let edit = SourceEdit::from_transaction(&buffer, &transaction).expect("single edit");
+        let edited = engine.apply_edit(&edit, &buffer.to_string());
+        assert_eq!(engine.incremental_reparses(), 1);
+        assert!(!edited.has_errors());
+        assert!(
+            edited
+                .highlights
+                .iter()
+                .any(|h| h.kind == HighlightKind::Number),
+            "incremental tree must include the inserted numeric literal"
+        );
+
+        let inverse = transaction.invert();
+        buffer.revert(&transaction);
+        let undo_edit = SourceEdit::from_transaction(&buffer, &inverse).expect("undo edit");
+        let undone = engine.apply_edit(&undo_edit, &buffer.to_string());
+        assert_eq!(engine.incremental_reparses(), 2);
+        assert!(
+            !undone
+                .highlights
+                .iter()
+                .any(|h| h.kind == HighlightKind::Number),
+            "incremental tree must remove highlights from deleted text"
+        );
+
+        let invalid = SourceEdit {
+            start_byte: 0,
+            old_end_byte: usize::MAX,
+            new_end_byte: 0,
+            start_row: 0,
+            start_column: 0,
+            old_end_row: 0,
+            old_end_column: usize::MAX,
+            new_end_row: 0,
+            new_end_column: 0,
+        };
+        let recovered = engine.apply_edit(&invalid, &buffer.to_string());
+        assert_eq!(engine.incremental_reparses(), 2);
+        assert_eq!(recovered.root_kind, "source_file");
+        assert!(!recovered.has_errors());
     }
 
     #[test]

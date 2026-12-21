@@ -38,7 +38,7 @@ The UI polls background state with non-blocking `try_recv`/`Arc<AtomicBool>` che
 |---|---|---|
 | `rc-proto` | JSON-RPC/LSP `Content-Length` framing and messages | Correct stream framing; request/response/notification separation |
 | `rc-core` | Rope buffer, transactions, history, multi-cursor, motions, encoding | Character-offset coordinates; reversible transactions; atomic encoding-preserving save |
-| `rc-syntax` | Optional tree-sitter Rust engine, lexical fallback, Rust document symbols | Works without tree-sitter feature; char offsets for symbols |
+| `rc-syntax` | Optional tree-sitter Rust engine with incremental edits, lexical fallback, Rust document symbols | Works without tree-sitter feature; `SourceEdit` uses UTF-8 bytes for trees and char offsets for symbols |
 | `rc-search` | Gitignore-aware file walking and parallel regex/literal search | Skipped binaries/ignored paths; char offsets; atomic cross-file replace |
 | `rc-workspace` | JSONC settings, keymaps/when subset, watcher, safe file operations, tasks parsing | Preserve Unicode/comments; refuse unsafe deletion |
 | `rc-tasks` | Task variable expansion and process/shell execution | Background waiter/readers; process-tree kill; captured stdout/stderr |
@@ -154,6 +154,8 @@ Status also computes upstream ahead/behind counts. Fetch, Pull (`--ff-only`), Pu
 ## 10. Configuration, themes and symbols
 
 Settings load in order: defaults → user config → `.vscode` → `.rustcode`. Keymap evaluation supports common `when` boolean expressions. `tmTheme` files are parsed into global colors and scope colors.
+
+When the `tree-sitter` feature is enabled, each `DocumentState` owns a `SyntaxSession` containing the boxed engine and a persistent UTF-8 mirror of the last parsed source. Opening or reloading performs a full parse. For a single-edit transaction, `SourceEdit::from_transaction` derives old/new byte offsets and byte-column row positions from the post-edit rope plus transaction text; the session patches the mirror in place and `TreeSitterEngine::apply_edit` marks the old tree with `Tree::edit` and reparses against it with `Parser::parse(Some(&tree))`. Undo feeds the inverse transaction through the same incremental path; multi-edit transactions (multi-cursor, replace-all, multi-file LSP edits) or any mirror mismatch fall back to a fresh parse. Tab switches move the whole `DocumentState`, keeping the syntax tree alive. `PlainEngine` remains the zero-dependency fallback and always performs its lexical scan.
 
 Rust document symbols use a lightweight lexical extractor in `rc-syntax` so they work without tree-sitter. Outline reuses this tree; `Ctrl+Shift+O` flattens the current file and forces any pending debounced refresh first; `Ctrl+T` starts a background scan over workspace Rust files (2 MB file cap, 20,000-symbol cap) with generation cancellation and name/path ranking. Editing schedules a 120 ms Outline rebuild and resets the deadline on subsequent keystrokes; when due, a named `rc-outline-refresh` thread scans a captured buffer with its document generation, and the frame loop polls and applies the result only if that generation is still current. Edits during a scan discard stale results and reschedule; opening the symbol picker forces a synchronous refresh, while switching documents cancels the old task and rebuilds immediately.
 

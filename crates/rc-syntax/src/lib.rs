@@ -1,4 +1,4 @@
-﻿//! 语法解析与高亮。
+//! 语法解析与高亮。
 //!
 //! - 默认特性 `tree-sitter`：增量解析 + 基于 tree-sitter 节点类型的高亮。
 //! - 关闭该特性时使用 [`plain::PlainEngine`]，一个零依赖的简易词法高亮器，
@@ -20,16 +20,96 @@ pub use symbols::{document_symbols, DocumentSymbol, SymbolKind};
 #[cfg(feature = "tree-sitter")]
 pub use tree_sitter_engine::{TreeSitterEngine, TS_RUST};
 
+use rc_core::{TextBuffer, Transaction};
+
+/// A single post-edit source change converted to byte offsets and byte-column
+/// positions for tree-sitter's `InputEdit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceEdit {
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    pub start_row: usize,
+    pub start_column: usize,
+    pub old_end_row: usize,
+    pub old_end_column: usize,
+    pub new_end_row: usize,
+    pub new_end_column: usize,
+}
+
+impl SourceEdit {
+    /// Convert a single applied transaction edit into a syntax-tree edit.
+    ///
+    /// `buffer` must already contain the post-edit text. Multi-edit
+    /// transactions return `None` so callers fall back to a full parse rather
+    /// than invalidating an over-broad range.
+    pub fn from_transaction(buffer: &TextBuffer, transaction: &Transaction) -> Option<Self> {
+        let [edit] = transaction.edits.as_slice() else {
+            return None;
+        };
+        if edit.old_text == edit.new_text || edit.start > buffer.len_chars() {
+            return None;
+        }
+        let rope = buffer.rope();
+        let start_row = rope.char_to_line(edit.start);
+        let line_start = rope.line_to_char(start_row);
+        let start_column = rope.slice(line_start..edit.start).to_string().len();
+        let start_byte = rope.char_to_byte(edit.start);
+        let (old_end_row, old_end_column) =
+            advance_byte_position(start_row, start_column, &edit.old_text);
+        let (new_end_row, new_end_column) =
+            advance_byte_position(start_row, start_column, &edit.new_text);
+        Some(Self {
+            start_byte,
+            old_end_byte: start_byte.saturating_add(edit.old_text.len()),
+            new_end_byte: start_byte.saturating_add(edit.new_text.len()),
+            start_row,
+            start_column,
+            old_end_row,
+            old_end_column,
+            new_end_row,
+            new_end_column,
+        })
+    }
+}
+
+fn advance_byte_position(mut row: usize, mut column: usize, text: &str) -> (usize, usize) {
+    if let Some(last_newline) = text.rfind('\n') {
+        row += text.bytes().filter(|byte| *byte == b'\n').count();
+        column = text.len().saturating_sub(last_newline + 1);
+    } else {
+        column = column.saturating_add(text.len());
+    }
+    (row, column)
+}
+
 /// 语法引擎统一接口，UI 层只依赖这个 trait。
 pub trait SyntaxEngine {
     /// 语言标识，例如 `rust`。
     fn language(&self) -> &'static str;
+
+    /// 引擎实现名称，用于基准报告与诊断。
+    fn engine_name(&self) -> &'static str {
+        "custom"
+    }
+
+    /// Number of successful incremental reparses; non-incremental engines stay at zero.
+    fn incremental_reparses(&self) -> usize {
+        0
+    }
 
     /// 解析并返回高亮片段与诊断信息。
     fn parse(&mut self, source: &str) -> ParsedDocument;
 
     /// 基于旧语法树的增量解析（未实现时退化为全量解析）。
     fn reparse(&mut self, source: &str) -> ParsedDocument {
+        self.parse(source)
+    }
+
+    /// Apply one source edit to the previous syntax tree and return fresh
+    /// highlighting. Engines without incremental state fall back to parsing.
+    fn apply_edit(&mut self, edit: &SourceEdit, source: &str) -> ParsedDocument {
+        let _ = edit;
         self.parse(source)
     }
 }
@@ -40,6 +120,16 @@ pub fn engine_for(language: &str) -> Option<Box<dyn SyntaxEngine>> {
         #[cfg(feature = "tree-sitter")]
         "rust" | "rs" => Some(Box::new(TreeSitterEngine::rust())),
         _ => None,
+    }
+}
+
+/// Name of the engine selected for a language without allocating an instance
+/// when no semantic engine exists. Used in benchmark metadata and diagnostics.
+pub fn engine_name_for(language: &str) -> &'static str {
+    match language {
+        #[cfg(feature = "tree-sitter")]
+        "rust" | "rs" => "tree-sitter",
+        _ => "plain",
     }
 }
 
@@ -64,4 +154,43 @@ pub fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
         "sh" => "shell",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rc_core::Edit;
+
+    #[test]
+    fn source_edit_uses_utf8_byte_columns_and_offsets() {
+        let mut buffer = TextBuffer::from_str("a\n界x\n");
+        let transaction = buffer.insert(3, "中");
+        let edit = SourceEdit::from_transaction(&buffer, &transaction).expect("single edit");
+        assert_eq!(edit.start_byte, 5);
+        assert_eq!(edit.old_end_byte, 5);
+        assert_eq!(edit.new_end_byte, 8);
+        assert_eq!((edit.start_row, edit.start_column), (1, 3));
+        assert_eq!((edit.old_end_row, edit.old_end_column), (1, 3));
+        assert_eq!((edit.new_end_row, edit.new_end_column), (1, 6));
+    }
+
+    #[test]
+    fn source_edit_tracks_multiline_new_text() {
+        let mut buffer = TextBuffer::from_str("fn a() {}\n");
+        let transaction = buffer.insert(8, "\n    let x = 1;\n");
+        let edit = SourceEdit::from_transaction(&buffer, &transaction).expect("single edit");
+        assert_eq!((edit.start_row, edit.start_column), (0, 8));
+        assert_eq!((edit.new_end_row, edit.new_end_column), (2, 0));
+        assert_eq!(edit.old_end_byte, 8);
+        assert_eq!(edit.new_end_byte, 8 + "\n    let x = 1;\n".len());
+    }
+
+    #[test]
+    fn source_edit_rejects_multi_edits_and_noops() {
+        let buffer = TextBuffer::from_str("abc");
+        let multi = Transaction::from_edits(vec![Edit::insert(0, "x"), Edit::insert(2, "y")]);
+        assert!(SourceEdit::from_transaction(&buffer, &multi).is_none());
+        let noop = Transaction::from_edit(Edit::replace(1, 2, "b", "b"));
+        assert!(SourceEdit::from_transaction(&buffer, &noop).is_none());
+    }
 }

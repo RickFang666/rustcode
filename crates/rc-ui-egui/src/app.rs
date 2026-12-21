@@ -64,7 +64,7 @@ pub(super) struct ConflictCompareView {
 }
 
 use rc_search::{list_files, SearchOptions};
-use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
+use rc_syntax::language_for_path;
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
     load_task_inputs, load_tasks, ConditionContext, FileOperations, Keymap, Settings,
@@ -718,15 +718,30 @@ impl EditorApp {
         columns
     }
 
-    /// 重新解析并刷新视图（每次编辑后调用；后续改为增量解析）。
+    /// 全量刷新视图；用于打开、重载或多编辑回退。
     fn refresh_view(&mut self) {
+        self.refresh_view_impl(None);
+    }
+
+    /// 用已应用的单条编辑驱动引擎增量更新语法树。
+    fn refresh_view_with_transaction(&mut self, transaction: &Transaction) {
+        self.refresh_view_impl(Some(transaction));
+    }
+
+    fn refresh_view_impl(&mut self, transaction: Option<&Transaction>) {
         if self.document.dirty {
             // VSCode 语义：预览标签一旦被编辑就自动固定，避免后续预览替换。
             self.tabs.pin_active();
             self.git_blame.invalidate_uncommitted();
             self.quick_diff.invalidate_dirty();
         }
-        let document = parse_document(&self.document.buffer, &self.document.path);
+        let document = {
+            let DocumentState { syntax, buffer, .. } = &mut self.document;
+            match transaction {
+                Some(transaction) => syntax.apply_edit(buffer, transaction),
+                None => syntax.parse(buffer),
+            }
+        };
         self.document
             .view
             .set_document(self.document.buffer.snapshot(), document);
@@ -746,7 +761,8 @@ impl EditorApp {
         if result.transaction.is_empty() {
             return;
         }
-        self.document.history.push(result.transaction, Merge::None);
+        let transaction = result.transaction;
+        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
         let count = self.document.extra_selections.len() + 1;
@@ -755,7 +771,7 @@ impl EditorApp {
         } else {
             format!("输入 {} 字符", text.chars().count())
         };
-        self.refresh_view();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     /// 输入普通字符或配对符号；已有配对闭符号时只越过，不重复插入。
@@ -806,7 +822,7 @@ impl EditorApp {
             let selected = self.document.buffer.text_range(start..end);
             let wrapped = format!("{open}{selected}{close}");
             let tx = self.document.buffer.replace_range(start..end, &wrapped);
-            self.document.history.push(tx, Merge::None);
+            self.document.history.push(tx.clone(), Merge::None);
             self.document.anchor = self.document.buffer.char_to_point(start + 1);
             self.document.cursor = self
                 .document
@@ -815,7 +831,7 @@ impl EditorApp {
             self.document.dirty = true;
             self.document.view.set_cursor(self.document.cursor);
             self.ensure_cursor_visible = true;
-            self.refresh_view();
+            self.refresh_view_with_transaction(&tx);
             self.status = format!("用 {open}{close} 包裹选区");
             return;
         }
@@ -835,11 +851,12 @@ impl EditorApp {
         if result.transaction.is_empty() {
             return;
         }
-        self.document.history.push(result.transaction, Merge::None);
+        let transaction = result.transaction;
+        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
         self.status = "删除".into();
-        self.refresh_view();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     /// 删除光标处字符（多光标/多选区为单事务）。
@@ -849,11 +866,12 @@ impl EditorApp {
         if result.transaction.is_empty() {
             return;
         }
-        self.document.history.push(result.transaction, Merge::None);
+        let transaction = result.transaction;
+        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
         self.status = "删除".into();
-        self.refresh_view();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     /// Ctrl+D：无选区时选中当前词，再次触发时添加下一个相同文本选区。
@@ -1055,9 +1073,9 @@ impl EditorApp {
                 .buffer
                 .char_to_point(edit.start + edit.new_text.chars().count())
         });
-        self.document.history.push(tx, Merge::None);
+        self.document.history.push(tx.clone(), Merge::None);
         self.document.dirty = true;
-        self.refresh_view();
+        self.refresh_view_with_transaction(&tx);
         if let Some(range) = self.find.selected_range() {
             self.select_match(range);
         } else if let Some(point) = fallback {
@@ -1072,9 +1090,9 @@ impl EditorApp {
         let Some(tx) = self.find.replace_all(&mut self.document.buffer) else {
             return;
         };
-        self.document.history.push(tx, Merge::None);
+        self.document.history.push(tx.clone(), Merge::None);
         self.document.dirty = true;
-        self.refresh_view();
+        self.refresh_view_with_transaction(&tx);
         if let Some(range) = self.find.selected_range() {
             self.select_match(range);
         }
@@ -2428,14 +2446,14 @@ impl EditorApp {
         self.conflict_compare = None;
         let target = target.min(self.document.buffer.len_chars());
         let point = self.document.buffer.char_to_point(target);
-        self.document.history.push(transaction, Merge::None);
+        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.document.cursor = point;
         self.document.anchor = point;
         self.document.extra_selections.clear();
         self.document.view.set_cursor(point);
         self.ensure_cursor_visible = true;
-        self.refresh_view();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     fn resolve_git_conflict_at_index(
@@ -3571,10 +3589,12 @@ impl EditorApp {
             changed_paths.push(path.clone());
         }
 
+        let mut applied_transaction = None;
         if changes_active {
             let transaction = active_transaction.expect("checked active transaction");
             self.document.buffer.apply(&transaction);
-            self.document.history.push(transaction, Merge::None);
+            self.document.history.push(transaction.clone(), Merge::None);
+            applied_transaction = Some(transaction);
             self.document.dirty = true;
             let offset = self
                 .document
@@ -3590,7 +3610,10 @@ impl EditorApp {
             self.tabs.reload_paths(&changed_paths, &mut self.document);
             self.sync_file_monitor_with_open_tabs();
         }
-        self.refresh_view();
+        match applied_transaction.as_ref() {
+            Some(transaction) => self.refresh_view_with_transaction(transaction),
+            None => self.refresh_view(),
+        }
         let file_count = changed_paths.len() + usize::from(changes_active);
         self.status = format!("{label}（{file_count} 个文件）");
     }
@@ -3607,11 +3630,12 @@ impl EditorApp {
         let range = SelectionRange::new(start, cursor_offset);
         let text = item.insert_text.replace("$0", "");
         let result = replace_selections(&mut self.document.buffer, &[range], &text);
-        self.document.history.push(result.transaction, Merge::None);
+        let transaction = result.transaction;
+        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
         self.status = format!("已补全 {}", item.label);
-        self.refresh_view();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     fn poll_lsp(&mut self) {
@@ -4223,7 +4247,8 @@ impl EditorApp {
                     self.document.anchor = self.document.cursor;
                     self.document.extra_selections.clear();
                     self.document.dirty = true;
-                    self.refresh_view();
+                    let applied = tx.invert();
+                    self.refresh_view_with_transaction(&applied);
                 }
             }
             "edit.redo" => {
@@ -4232,7 +4257,7 @@ impl EditorApp {
                     self.document.anchor = self.document.cursor;
                     self.document.extra_selections.clear();
                     self.document.dirty = true;
-                    self.refresh_view();
+                    self.refresh_view_with_transaction(&tx);
                 }
             }
             "edit.selectAll" => self.select_all(),
@@ -4254,10 +4279,10 @@ impl EditorApp {
                     .document
                     .buffer
                     .toggle_line_comments(start..end, prefix);
-                self.document.history.push(tx, Merge::None);
+                self.document.history.push(tx.clone(), Merge::None);
                 self.document.dirty = true;
                 self.status = "切换行注释".into();
-                self.refresh_view();
+                self.refresh_view_with_transaction(&tx);
             }
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
             "workbench.action.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -4538,7 +4563,8 @@ impl EditorApp {
                                     self.document.anchor = self.document.cursor;
                                     self.document.dirty = true;
                                     self.ensure_cursor_visible = true;
-                                    self.refresh_view();
+                                    let applied = tx.invert();
+                                    self.refresh_view_with_transaction(&applied);
                                 }
                             }
                             egui::Key::Y => {
@@ -4549,7 +4575,7 @@ impl EditorApp {
                                     self.document.anchor = self.document.cursor;
                                     self.document.dirty = true;
                                     self.ensure_cursor_visible = true;
-                                    self.refresh_view();
+                                    self.refresh_view_with_transaction(&tx);
                                 }
                             }
                             egui::Key::A => self.select_all(),
@@ -5490,18 +5516,11 @@ fn absolutize(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&absolute).unwrap_or(absolute)
 }
 
-/// 解析文档生成视图所需的语法数据。
-fn parse_document(buffer: &TextBuffer, path: &Path) -> rc_syntax::ParsedDocument {
-    let text = buffer.to_string();
-    let language = language_for_path(path).unwrap_or("plain");
-    let mut engine: Box<dyn SyntaxEngine> =
-        engine_for(language).unwrap_or_else(|| Box::new(PlainEngine::new(language, &[])));
-    engine.parse(&text)
-}
-
-/// 用缓冲与语法数据构建视图。
-pub(crate) fn build_view(buffer: &TextBuffer, path: &Path) -> EditorView {
-    let document = parse_document(buffer, path);
+/// Build a view from a buffer and an already parsed syntax document.
+pub(crate) fn build_view_with_document(
+    buffer: &TextBuffer,
+    document: rc_syntax::ParsedDocument,
+) -> EditorView {
     let mut view = EditorView::new(buffer.snapshot(), document);
     view.set_visible_lines(100);
     view
@@ -5713,6 +5732,8 @@ struct TypingBenchOutcome {
     outline_flush: Option<Duration>,
     outline_worker: Option<Duration>,
     outline_symbols: usize,
+    syntax_engine: &'static str,
+    incremental_reparses: usize,
 }
 
 fn run_typing_benchmark(
@@ -5805,6 +5826,8 @@ fn run_typing_benchmark(
         outline_flush,
         outline_worker,
         outline_symbols: app.outline_symbols.len(),
+        syntax_engine: app.document.syntax.engine_name(),
+        incremental_reparses: app.document.syntax.incremental_reparses(),
     })
 }
 
@@ -5896,6 +5919,7 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "syntaxEngine": rust_typing.syntax_engine,
         "viewport": { "width": 1280.0, "height": 800.0 },
         "scenarios": {
             "typingLines": 2_000,
@@ -5908,12 +5932,13 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
             "rustTypingOutlineFlushMs": rust_typing.outline_flush.map(|duration| duration.as_secs_f64() * 1000.0),
             "rustTypingOutlineWorkerMs": rust_typing.outline_worker.map(|duration| duration.as_secs_f64() * 1000.0),
             "rustTypingOutlineSymbolsAfterFlush": rust_typing.outline_symbols,
+            "rustTypingIncrementalReparses": rust_typing.incremental_reparses,
             "scrollLines": 10_000,
             "scrollMaxOffsetPx": max_scroll_offset,
             "scrollFinalOffsetPx": final_scroll_offset,
         },
         "measurement": {
-            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; Outline is debounced and computed on a background worker, whose UI dispatch and completion times are recorded separately; excludes OS event wakeup and GPU present",
+            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; Rust uses the persistent tree-sitter engine when enabled and single-cursor edits are applied incrementally, while Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present",
             "scroll": "RawInput PointerMoved + MouseWheel -> full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
         },
         "results": [
@@ -5927,6 +5952,55 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_edits_reuse_incremental_syntax_tree_and_fallback_on_multi_edit() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-incremental-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        let engine = app.document.syntax.engine_name();
+        assert_eq!(engine, rc_syntax::engine_name_for("rust"));
+        let before = app.document.syntax.incremental_reparses();
+
+        app.document.cursor = Point::new(0, 11);
+        app.document.anchor = app.document.cursor;
+        app.insert_text("let x = 1; ");
+        let after_insert = app.document.syntax.incremental_reparses();
+        if engine == "tree-sitter" {
+            assert_eq!(after_insert, before + 1);
+        }
+        assert!(app.document.buffer.to_string().contains("let x = 1;"));
+
+        let ctx = egui::Context::default();
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "fn main() {}\n");
+        let after_undo = app.document.syntax.incremental_reparses();
+        if engine == "tree-sitter" {
+            assert_eq!(after_undo, before + 2);
+        }
+
+        app.document.cursor = Point::ZERO;
+        app.document.anchor = Point::ZERO;
+        app.document.extra_selections = vec![(4, 4)];
+        app.insert_text("Z");
+        assert_eq!(
+            app.document.syntax.incremental_reparses(),
+            after_undo,
+            "multi-cursor fallback must rebuild without counting an incremental reparse"
+        );
+        assert_eq!(app.document.buffer.to_string().matches('Z').count(), 2);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn key_mapping_handles_ascii_subset() {

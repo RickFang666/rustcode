@@ -14,7 +14,7 @@
 
 | Area | Implemented |
 |---|---|
-| Editor core | Rope buffer, transactional undo/redo, multi-cursor `Ctrl+D`, Unicode find/replace, UTF-8 BOM and UTF-16 LE/BE preservation, atomic saves |
+| Editor core | Rope buffer, persistent per-document syntax engine with single-edit incremental tree-sitter reparsing (UTF-8 byte coordinates, incrementally patched source mirror, safe multi-edit fallback), transactional undo/redo, multi-cursor `Ctrl+D`, Unicode find/replace, UTF-8 BOM and UTF-16 LE/BE preservation, atomic saves |
 | Documents & navigation | State-preserving tabs, dirty-tab close confirmation (Save / Don't Save / Cancel), external-change auto-reload/reload/overwrite prompts, Quick Open `Ctrl+P`, Command Palette `Ctrl+Shift+P`, Go to Line `Ctrl+G`, document symbols `Ctrl+Shift+O`, workspace symbols `Ctrl+T`, Outline |
 | Workspace | Lazy explorer tree, nested `.gitignore`, create/rename/safe-delete, background search and atomic replace, JSONC settings and `keybindings.json` |
 | Workbench | egui/eframe + glow OpenGL workbench (default wgpu/accesskit stack disabled), VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |

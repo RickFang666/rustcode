@@ -14,7 +14,7 @@
 
 | 领域 | 已落地能力 |
 |---|---|
-| 编辑器核心 | Rope 文本缓冲、事务撤销/重做、多光标 `Ctrl+D`、Unicode 查找/替换、UTF-8 BOM 与 UTF-16 LE/BE 编码保留、原子保存 |
+| 编辑器核心 | Rope 文本缓冲、每文档持久语法引擎与单编辑 tree-sitter 增量重解析（UTF-8 字节坐标、输入镜像增量更新、多编辑安全回退）、事务撤销/重做、多光标 `Ctrl+D`、Unicode 查找/替换、UTF-8 BOM 与 UTF-16 LE/BE 编码保留、原子保存 |
 | 多文档与导航 | 多标签状态保留、预览标签（单击/Quick Open 预览、斜体提示、替换干净预览、编辑或双击固定）、标签拖拽重排、未保存标签关闭确认（保存/不保存/取消）、外部修改自动重载/覆盖/保留提示、Quick Open `Ctrl+P`、命令面板 `Ctrl+Shift+P`、Go to Line `Ctrl+G`、文件符号 `Ctrl+Shift+O`、工作区符号 `Ctrl+T`、Outline |
 | 工作区 | 惰性文件树、嵌套 `.gitignore`、新建/重命名/安全删除、后台全局搜索与原子替换、JSONC 设置与 `keybindings.json` |
 | 界面 | egui/eframe + glow OpenGL 工作台（关闭默认 wgpu/accesskit 堆栈）、VSCode Dark Modern 布局、无边框标题栏、活动栏/侧边栏/标签/面包屑/状态栏/底部面板、官方 Codicons 图标 |

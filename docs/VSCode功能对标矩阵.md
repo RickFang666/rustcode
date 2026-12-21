@@ -19,7 +19,7 @@
 | 图标 | Codicons 全量映射 | ✅ | 官方字体与 746 项 glyph 映射 |
 | 主题 | Dark Modern、TextMate 颜色主题 | 🟡 | 内置 Dark Modern 与拖入 `.tmTheme` 导入；完整 TextMate 语法规则与主题市场待补 |
 | 资源管理器 | 文件树、忽略规则、文件操作 | 🟡 | 惰性展开、嵌套 `.gitignore`、刷新、新建/重命名/安全删除、底部 Outline；多选、拖拽移动、reveal 待补 |
-| 编辑器 | 选区、多光标、撤销、查找替换、IME、编码 | 🟡 | Rope、事务撤销、多光标、Unicode 查找替换、BOM/UTF-16 保留、自动括号/缩进；代码折叠、列选择、词级命令、宏待补 |
+| 编辑器 | 选区、多光标、撤销、查找替换、IME、编码 | 🟡 | Rope、事务撤销、多光标、Unicode 查找替换、BOM/UTF-16 保留、自动括号/缩进；每文档持久 `SyntaxSession` 与输入镜像，单条编辑以 UTF-8 字节偏移/行列构造 `SourceEdit`，通过 `Tree::edit` + 旧树 `Parser::parse` 增量重解析 Rust，多编辑/缓存不一致安全回退全量解析；代码折叠、列选择、词级命令、宏待补 |
 | 标签页 | 打开、切换、关闭、脏保护、预览与重排 | 🟡 | 状态保留多标签、保存/不保存/取消确认；预览标签（Explorer 单击/Quick Open 鼠标单击预览，干净预览原地替换，编辑、双击或 Quick Open Enter 固定，斜体标题与 tooltip）；标签栏拖拽重排并保持活动文档与预览状态；分屏编辑器待补 |
 | 导航 | Quick Open、命令面板、跳转 | ✅ 首版 | `Ctrl+P`、`Ctrl+Shift+P`、`Ctrl+G` 行/列、`Ctrl+Shift+P` 命令、`Ctrl+Shift+O` 文件符号、`Ctrl+T` 后台工作区符号；最近文件排序和 `@`/`:` 组合语法待补 |
 | 外部修改 | 磁盘修改检测、自动重载、脏缓冲冲突处理 | ✅ 首版 | 后台仅轮询已打开文件；干净标签自动重载，脏标签提供从磁盘重新加载/用编辑器内容覆盖/保留内容，删除文件可提示并重新创建；并排比较视图与同长度同时间戳强制检测待补 |
@@ -42,6 +42,7 @@
 ## 已完成的真实验证
 
 - `cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui` 全部通过。
+- `rc-syntax` 默认含 11 项测试、启用 `tree-sitter` 后 17 项，覆盖 UTF-8 字节列/多行 `SourceEdit`、单编辑增量重解析与撤销、数字高亮增删以及非法编辑回退。
 - `rc-terminal` 真实 ConPTY/portable-pty 会话输出测试通过。
 - `rc-tasks` 真实进程 stdout/stderr、退出码、shell 任务、进程树终止、并行/串行依赖计划、循环/缺失检测及真实输出 `problemMatcher` 诊断测试通过。
 - `rc-lsp` 内存双工测试覆盖并发乱序响应、`$/cancelRequest` 与取消后的陈旧响应丢弃。
@@ -54,7 +55,7 @@
 - `rc-core` 含 46 项测试，其中冲突模块覆盖两路/diff3、CRLF、Unicode、嵌套/未闭合标记恢复与批量单事务撤销。
 - `rc-workspace` 含 32 项测试、`rc-tasks` 含 15 项测试，覆盖 promptString/pickString/command 输入解析与参数校验、`${input:ID}`、复合任务、`isBackground`/`isWatching` 与 `background`/`watching` 就绪匹配、watching pattern `{regexp, file}` 对象与旧 `watchedTask*RegExp` 映射，以及自定义多 pattern 解析、非末项 loop 清理、跨行状态合并/失配恢复、末 pattern loop 保留基础捕获连续产出多条诊断和真实进程多行 loop 诊断输出。
 - `rc-ext` 启用 `wasm` feature 后含 17 项测试，覆盖 camelCase 清单字段、扩展目录扫描与坏清单隔离、真实示例与临时 `.wasm` 加载、惰性编译缓存、参数/返回值 JSON、`rustcode.log`、`fs.read` 权限/路径穿越/缓冲区/大小限制、无限循环燃料终止、内存上限与非法响应；`rc-ui-egui` 无窗口测试验证扩展命令进入命令面板并在执行后写入 Output。
-- `rc-ui-egui` 含 98 项单元/无窗口渲染测试，覆盖交互性能基准的键入/滚轮样本、Outline 去抖/后台 generation 丢弃陈旧结果/强制刷新与偏移校验、预览标签替换/编辑固定、拖拽重排与活动页保持、斜体与拖拽状态无窗口渲染、command 任务输入自动解析/与 promptString 交错/真实进程输出/取消/非法返回值/未知命令、异常断点条件编辑器存储/清除与无窗口弹窗/适配器提示，以及运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条与并排比较窗口无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新/点击提交后台加载/元数据与 patch 校验/无窗口提交弹窗渲染/关闭与未提交拒绝、Git Quick Diff 真实仓库 gutter 形状/刷新/暂存、OSC 8 显式链接元数据优先/文件 URI/不支持协议过滤、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、任务 inputs 真实进程/无窗口提示/取消/密码脱敏、复合/后台任务真实进程编排、不阻塞行为与 begins/ends 就绪门控、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
+- `rc-ui-egui` 含 99 项单元/无窗口渲染测试，覆盖持久 Rust 语法会话单编辑增量重解析/撤销/多光标回退、交互性能基准的键入/滚轮样本、Outline 去抖/后台 generation 丢弃陈旧结果/强制刷新与偏移校验、预览标签替换/编辑固定、拖拽重排与活动页保持、斜体与拖拽状态无窗口渲染、command 任务输入自动解析/与 promptString 交错/真实进程输出/取消/非法返回值/未知命令、异常断点条件编辑器存储/清除与无窗口弹窗/适配器提示，以及运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条与并排比较窗口无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新/点击提交后台加载/元数据与 patch 校验/无窗口提交弹窗渲染/关闭与未提交拒绝、Git Quick Diff 真实仓库 gutter 形状/刷新/暂存、OSC 8 显式链接元数据优先/文件 URI/不支持协议过滤、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、任务 inputs 真实进程/无窗口提示/取消/密码脱敏、复合/后台任务真实进程编排、不阻塞行为与 begins/ends 就绪门控、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
 
 ## 性能原则与证据状态
 
@@ -66,6 +67,6 @@
 ## 持续推进顺序
 
 1. 调试高级能力（compound、多会话、更多真实适配器 inlineValues/异常过滤条件）与 LLDB/GDB/CodeLLDB 真实验收。
-2. 真实桌面输入到呈现 P99/GPU 滚动帧与跨编辑器对照、大文件与增量解析/视口高亮、AccessKit 无障碍与长会话 RSS 基准。
+2. 真实桌面输入到呈现 P99/GPU 滚动帧与跨编辑器对照、大文件与视口高亮查询、AccessKit 无障碍与长会话 RSS 基准。
 3. 扩展宿主进阶（独立进程、激活事件、持久状态、`fs.write`/`process.spawn`/`net` 与 VSCode API 子集）、Git 并排三方合并编辑器。
 4. 分屏编辑器/工作区多根、Remote 开发、安装包与自动更新。
