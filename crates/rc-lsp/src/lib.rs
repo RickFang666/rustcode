@@ -472,6 +472,7 @@ fn client_capabilities() -> Value {
             "applyEdit": true,
             "workspaceFolders": true,
             "configuration": true,
+            "symbol": {},
         },
         "window": { "showMessage": {}, "showDocument": { "support": true } },
     })
@@ -593,6 +594,15 @@ mod tests {
         let token_types = semantic["tokenTypes"].as_array().unwrap();
         assert!(token_types.contains(&json!("struct")));
         assert!(token_types.contains(&json!("keyword")));
+    }
+
+    #[test]
+    fn advertises_document_and_workspace_symbol_capabilities() {
+        let capabilities = client_capabilities();
+        assert!(capabilities
+            .pointer("/textDocument/documentSymbol")
+            .is_some());
+        assert!(capabilities.pointer("/workspace/symbol").is_some());
     }
 
     #[test]

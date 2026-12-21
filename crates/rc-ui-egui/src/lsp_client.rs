@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rc_lsp::{path_to_uri, rust_analyzer_command, uri_to_path, LspService, ServiceEvent};
+use rc_syntax::SymbolKind;
 use serde_json::{json, Value};
 
 /// One LSP diagnostic (0-based line/character, UTF-16 columns).
@@ -129,6 +130,36 @@ pub struct SemanticTokensLegend {
     pub token_modifiers: Vec<String>,
 }
 
+/// A UTF-16 LSP range used by document and workspace symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LspPositionRange {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+}
+
+/// A hierarchical `textDocument/documentSymbol` result item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspDocumentSymbol {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: SymbolKind,
+    pub range: LspPositionRange,
+    pub selection_range: LspPositionRange,
+    pub children: Vec<LspDocumentSymbol>,
+}
+
+/// One `workspace/symbol` result with a resolved file location.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspWorkspaceSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub path: PathBuf,
+    pub line: u32,
+    pub utf16_column: u32,
+}
+
 /// A text edit using LSP's UTF-16 positions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspTextEdit {
@@ -191,6 +222,12 @@ pub enum LspAction {
     },
     /// Open the quick-fix picker.
     ShowCodeActions { actions: Vec<CodeActionItem> },
+    /// Workspace symbol results for the matching palette query.
+    ShowWorkspaceSymbols {
+        query: String,
+        symbols: Vec<LspWorkspaceSymbol>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +235,8 @@ enum RequestFamily {
     Hover,
     Completion,
     CompletionResolve,
+    DocumentSymbols,
+    WorkspaceSymbols,
     SemanticTokens,
     SignatureHelp,
     Definition,
@@ -213,6 +252,8 @@ enum PendingKind {
     Hover,
     Completion { prefix_chars: usize },
     CompletionResolve { item_index: usize, generation: u64 },
+    DocumentSymbols,
+    WorkspaceSymbols { generation: u64, query: String },
     SemanticTokensFull,
     SemanticTokensDelta,
     SignatureHelp,
@@ -230,6 +271,8 @@ impl PendingKind {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
+            PendingKind::DocumentSymbols => RequestFamily::DocumentSymbols,
+            PendingKind::WorkspaceSymbols { .. } => RequestFamily::WorkspaceSymbols,
             PendingKind::SemanticTokensFull | PendingKind::SemanticTokensDelta => {
                 RequestFamily::SemanticTokens
             }
@@ -276,6 +319,11 @@ pub struct LspManager {
     completion_resolve_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
+    document_symbol_provider: bool,
+    document_symbols: HashMap<PathBuf, Vec<LspDocumentSymbol>>,
+    document_symbols_generation: u64,
+    workspace_symbol_provider: bool,
+    workspace_symbol_generation: u64,
     semantic_tokens_legend: Option<SemanticTokensLegend>,
     semantic_tokens: HashMap<PathBuf, SemanticTokensDocument>,
     semantic_tokens_stale: HashSet<PathBuf>,
@@ -320,6 +368,11 @@ impl LspManager {
             completion_resolve_provider: false,
             completion_path: None,
             completion_generation: 0,
+            document_symbol_provider: false,
+            document_symbols: HashMap::new(),
+            document_symbols_generation: 0,
+            workspace_symbol_provider: false,
+            workspace_symbol_generation: 0,
             semantic_tokens_legend: None,
             semantic_tokens: HashMap::new(),
             semantic_tokens_stale: HashSet::new(),
@@ -435,6 +488,36 @@ impl LspManager {
         self.semantic_tokens_delta_provider = false;
     }
 
+    fn clear_symbol_caches(&mut self) {
+        self.document_symbol_provider = false;
+        self.document_symbols.clear();
+        self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
+        self.workspace_symbol_provider = false;
+        self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+    }
+
+    pub fn document_symbols_for(&self, path: &Path) -> Option<&[LspDocumentSymbol]> {
+        self.document_symbols.get(path).map(Vec::as_slice)
+    }
+
+    pub fn document_symbols_generation(&self) -> u64 {
+        self.document_symbols_generation
+    }
+
+    pub fn supports_workspace_symbols(&self) -> bool {
+        self.workspace_symbol_provider
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_document_symbols_for_test(
+        &mut self,
+        path: &Path,
+        symbols: Vec<LspDocumentSymbol>,
+    ) {
+        self.document_symbols.insert(path.to_path_buf(), symbols);
+        self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
+    }
+
     pub fn semantic_tokens_for(&self, path: &Path) -> Option<&SemanticTokensDocument> {
         if self.semantic_tokens_stale.contains(path) {
             return None;
@@ -478,6 +561,7 @@ impl LspManager {
         self.ready = false;
         self.pending.clear();
         self.clear_completions();
+        self.clear_symbol_caches();
         self.clear_semantic_tokens();
         self.completion_resolve_provider = false;
         self.probe_until = None;
@@ -575,7 +659,9 @@ impl LspManager {
         }
         self.semantic_tokens.remove(path);
         self.semantic_tokens_stale.remove(path);
+        self.document_symbols.remove(path);
         self.request_semantic_tokens(path);
+        self.request_document_symbols(path);
     }
 
     /// Synchronize the full document text; opens the document on first use.
@@ -591,6 +677,7 @@ impl LspManager {
         self.hover = None;
         self.clear_completions();
         self.signature_help = None;
+        self.document_symbols.remove(path);
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         let version = *version;
@@ -605,6 +692,7 @@ impl LspManager {
             );
         }
         self.request_semantic_tokens(path);
+        self.request_document_symbols(path);
     }
 
     /// Record a local edit immediately: bump the expected version and cancel
@@ -621,6 +709,7 @@ impl LspManager {
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         self.semantic_tokens_stale.insert(path.to_path_buf());
+        self.document_symbols.remove(path);
     }
 
     fn cancel_pending_for(&mut self, path: &Path) {
@@ -834,6 +923,42 @@ impl LspManager {
         )
     }
 
+    /// Request the server's hierarchical document symbols for `path`.
+    pub fn request_document_symbols(&mut self, path: &Path) -> bool {
+        if !self.document_symbol_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.send_request(
+            "textDocument/documentSymbol",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+            path,
+            PendingKind::DocumentSymbols,
+        )
+    }
+
+    /// Query `workspace/symbol`; older in-flight queries are cancelled.
+    pub fn request_workspace_symbol(&mut self, query: &str) -> bool {
+        if !self.workspace_symbol_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+        let generation = self.workspace_symbol_generation;
+        self.send_request(
+            "workspace/symbol",
+            json!({ "query": query }),
+            Path::new(""),
+            PendingKind::WorkspaceSymbols {
+                generation,
+                query: query.to_string(),
+            },
+        )
+    }
+
+    pub fn cancel_workspace_symbols(&mut self) {
+        self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+        self.cancel_family(RequestFamily::WorkspaceSymbols);
+    }
+
     pub fn is_signature_trigger_character(&self, ch: char) -> bool {
         character_list_contains(&self.signature_trigger_characters, ch)
     }
@@ -1010,6 +1135,13 @@ impl LspManager {
     pub fn handle_event(&mut self, event: ServiceEvent) -> Option<LspAction> {
         match event {
             ServiceEvent::Initialized(Ok(capabilities)) => {
+                self.clear_symbol_caches();
+                self.document_symbol_provider = capabilities
+                    .get("documentSymbolProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.workspace_symbol_provider = capabilities
+                    .get("workspaceSymbolProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.completion_resolve_provider = capabilities
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
@@ -1041,6 +1173,7 @@ impl LspManager {
             }
             ServiceEvent::Initialized(Err(error)) => {
                 self.completion_resolve_provider = false;
+                self.clear_symbol_caches();
                 self.clear_semantic_tokens();
                 self.status = format!("LSP 初始化失败: {error}");
                 None
@@ -1149,6 +1282,37 @@ impl LspManager {
                     Err(error) => self.status = format!("补全详情获取失败: {error}"),
                 }
                 None
+            }
+            PendingKind::DocumentSymbols => {
+                match result.ok().and_then(|value| parse_document_symbols(&value)) {
+                    Some(symbols) => {
+                        self.document_symbols.insert(path, symbols);
+                        self.document_symbols_generation =
+                            self.document_symbols_generation.wrapping_add(1);
+                    }
+                    None => {
+                        self.document_symbols.remove(&path);
+                    }
+                }
+                None
+            }
+            PendingKind::WorkspaceSymbols { generation, query } => {
+                if generation != self.workspace_symbol_generation {
+                    self.stale_dropped = self.stale_dropped.saturating_add(1);
+                    return None;
+                }
+                match result {
+                    Ok(value) => Some(LspAction::ShowWorkspaceSymbols {
+                        query,
+                        symbols: parse_workspace_symbols(&value),
+                        error: None,
+                    }),
+                    Err(error) => Some(LspAction::ShowWorkspaceSymbols {
+                        query,
+                        symbols: Vec::new(),
+                        error: Some(error),
+                    }),
+                }
             }
             PendingKind::SemanticTokensFull => {
                 let parsed = result.ok().and_then(|value| {
@@ -1362,6 +1526,133 @@ fn position(value: &Value) -> Option<(u32, u32)> {
         value.get("line")?.as_u64()? as u32,
         value.get("character")?.as_u64()? as u32,
     ))
+}
+
+fn parse_lsp_position_range(value: &Value) -> Option<LspPositionRange> {
+    let (start_line, start_character) = position(value.get("start")?)?;
+    let (end_line, end_character) = position(value.get("end")?)?;
+    if (end_line, end_character) < (start_line, start_character) {
+        return None;
+    }
+    Some(LspPositionRange {
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+    })
+}
+
+fn parse_lsp_symbol_kind(item: &Value) -> SymbolKind {
+    match item.get("kind").and_then(Value::as_u64).unwrap_or(0) {
+        1..=4 => SymbolKind::Module,
+        5 | 19 => SymbolKind::Class,
+        6 | 9 => SymbolKind::Method,
+        7 | 8 | 20 => SymbolKind::Field,
+        10 => SymbolKind::Enum,
+        11 => SymbolKind::Interface,
+        12 | 25 => SymbolKind::Function,
+        13 | 15 => SymbolKind::Variable,
+        14 | 16 | 17 | 22 => SymbolKind::Constant,
+        23 => SymbolKind::Struct,
+        _ => SymbolKind::Other,
+    }
+}
+
+fn parse_document_symbol_item(item: &Value) -> Option<LspDocumentSymbol> {
+    let name = item.get("name")?.as_str()?.to_string();
+    let range = parse_lsp_position_range(item.get("range")?)?;
+    let selection_range = item
+        .get("selectionRange")
+        .and_then(parse_lsp_position_range)
+        .unwrap_or(range);
+    let detail = item
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|detail| !detail.is_empty())
+        .map(str::to_string);
+    let children = item
+        .get("children")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(parse_document_symbol_item)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(LspDocumentSymbol {
+        name,
+        detail,
+        kind: parse_lsp_symbol_kind(item),
+        range,
+        selection_range,
+        children,
+    })
+}
+
+fn parse_document_symbols(value: &Value) -> Option<Vec<LspDocumentSymbol>> {
+    let items = value.as_array()?;
+    if items.iter().any(|item| item.get("location").is_some()) {
+        // `SymbolInformation[]` is a flat response shape; each location range
+        // becomes both the outline scope and selection target.
+        let mut symbols = Vec::new();
+        for item in items {
+            let Some(name) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(range) = item
+                .get("location")
+                .and_then(|location| location.get("range"))
+                .and_then(parse_lsp_position_range)
+            else {
+                continue;
+            };
+            let detail = item
+                .get("containerName")
+                .and_then(Value::as_str)
+                .filter(|detail| !detail.is_empty())
+                .map(str::to_string);
+            symbols.push(LspDocumentSymbol {
+                name: name.to_string(),
+                detail,
+                kind: parse_lsp_symbol_kind(item),
+                range,
+                selection_range: range,
+                children: Vec::new(),
+            });
+        }
+        return Some(symbols);
+    }
+    Some(
+        items
+            .iter()
+            .filter_map(parse_document_symbol_item)
+            .collect(),
+    )
+}
+
+fn parse_workspace_symbols(value: &Value) -> Vec<LspWorkspaceSymbol> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_string();
+            let location = item.get("location")?;
+            let uri = location.get("uri")?.as_str()?;
+            let path = uri_to_path(uri)?;
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let (line, utf16_column) = position(location.pointer("/range/start")?)?;
+            Some(LspWorkspaceSymbol {
+                name,
+                kind: parse_lsp_symbol_kind(item),
+                path,
+                line,
+                utf16_column,
+            })
+        })
+        .collect()
 }
 
 fn parse_semantic_tokens_legend(capabilities: &Value) -> Option<SemanticTokensLegend> {
@@ -2108,6 +2399,170 @@ mod tests {
         assert_eq!(clamped.active_signature, 0);
         assert_eq!(clamped.active_parameter, 0);
         assert!(parse_signature_help(&json!({"signatures": []})).is_none());
+    }
+
+    #[test]
+    fn parses_hierarchical_and_flat_document_symbols() {
+        let hierarchical = json!([
+            {
+                "name": "Service",
+                "detail": "struct Service",
+                "kind": 23,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 8, "character": 1}},
+                "selectionRange": {"start": {"line": 0, "character": 11}, "end": {"line": 0, "character": 18}},
+                "children": [
+                    {
+                        "name": "run",
+                        "kind": 6,
+                        "range": {"start": {"line": 2, "character": 4}, "end": {"line": 4, "character": 5}},
+                        "selectionRange": {"start": {"line": 2, "character": 11}, "end": {"line": 2, "character": 14}}
+                    }
+                ]
+            }
+        ]);
+        let symbols = parse_document_symbols(&hierarchical).expect("hierarchical symbols");
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "Service");
+        assert_eq!(symbols[0].kind, SymbolKind::Struct);
+        assert_eq!(symbols[0].detail.as_deref(), Some("struct Service"));
+        assert_eq!(symbols[0].selection_range.start_character, 11);
+        assert_eq!(symbols[0].children.len(), 1);
+        assert_eq!(symbols[0].children[0].name, "run");
+        assert_eq!(symbols[0].children[0].kind, SymbolKind::Method);
+
+        let flat = json!([
+            {
+                "name": "Gamma",
+                "kind": 12,
+                "containerName": "module::sub",
+                "location": {
+                    "uri": "file:///tmp/demo.rs",
+                    "range": {"start": {"line": 3, "character": 4}, "end": {"line": 3, "character": 9}}
+                }
+            },
+            {
+                "name": "Broken",
+                "kind": 12,
+                "location": {
+                    "uri": "file:///tmp/demo.rs",
+                    "range": {"start": {"line": 4, "character": 8}, "end": {"line": 4, "character": 2}}
+                }
+            }
+        ]);
+        let symbols = parse_document_symbols(&flat).expect("flat symbols");
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "Gamma");
+        assert_eq!(symbols[0].kind, SymbolKind::Function);
+        assert_eq!(symbols[0].detail.as_deref(), Some("module::sub"));
+        assert_eq!(symbols[0].range.start_line, 3);
+        assert_eq!(symbols[0].selection_range, symbols[0].range);
+        assert_eq!(parse_document_symbols(&json!([])), Some(Vec::new()));
+        assert!(parse_document_symbols(&json!({"not": "an array"})).is_none());
+    }
+
+    #[test]
+    fn parses_workspace_symbols_and_skips_unresolved_locations() {
+        let temp = std::env::temp_dir().join("rc-lsp-workspace-symbol-test.rs");
+        let uri = path_to_uri(&temp);
+        let symbols = parse_workspace_symbols(&json!([
+            {
+                "name": "build_index",
+                "kind": 12,
+                "location": {
+                    "uri": uri,
+                    "range": {"start": {"line": 7, "character": 6}, "end": {"line": 7, "character": 17}}
+                }
+            },
+            {
+                "name": "unresolved",
+                "kind": 13,
+                "location": {"uri": "file:///tmp/unresolved.rs"}
+            },
+            {
+                "name": "virtual",
+                "kind": 13,
+                "location": {"uri": "untitled:demo"}
+            }
+        ]));
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "build_index");
+        assert_eq!(symbols[0].kind, SymbolKind::Function);
+        assert_eq!(symbols[0].line, 7);
+        assert_eq!(symbols[0].utf16_column, 6);
+        assert_eq!(symbols[0].path, uri_to_path(&uri).unwrap());
+    }
+
+    #[test]
+    fn manager_handles_document_and_workspace_symbol_responses() {
+        let document = PathBuf::from("symbol-manager-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "documentSymbolProvider": { "labelOffsetSupport": true },
+            "workspaceSymbolProvider": { "resolveProvider": false }
+        }))));
+        assert!(manager.document_symbol_provider);
+        assert!(manager.supports_workspace_symbols());
+        let generation_before = manager.document_symbols_generation();
+        manager.versions.insert(document.clone(), 1);
+        manager.pending.insert(
+            101,
+            PendingRequest {
+                kind: PendingKind::DocumentSymbols,
+                path: document.clone(),
+                version: 1,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 101,
+            result: Ok(json!([{
+                "name": "Symbols",
+                "kind": 2,
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 0}},
+                "selectionRange": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 16}}
+            }])),
+        });
+        assert!(manager.document_symbols_generation() > generation_before);
+        assert_eq!(
+            manager.document_symbols_for(&document).unwrap()[0].kind,
+            SymbolKind::Module
+        );
+
+        manager.workspace_symbol_generation = 12;
+        manager.pending.insert(
+            102,
+            PendingRequest {
+                kind: PendingKind::WorkspaceSymbols {
+                    generation: 12,
+                    query: "build".into(),
+                },
+                path: PathBuf::new(),
+                version: 0,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 102,
+            result: Ok(json!([{
+                "name": "build",
+                "kind": 12,
+                "location": {
+                    "uri": "file:///tmp/build.rs",
+                    "range": {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 8}}
+                }
+            }])),
+        });
+        let Some(LspAction::ShowWorkspaceSymbols {
+            query,
+            symbols,
+            error,
+        }) = action
+        else {
+            panic!("expected workspace symbol action");
+        };
+        assert_eq!(query, "build");
+        assert!(error.is_none());
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].name, "build");
     }
 
     #[test]

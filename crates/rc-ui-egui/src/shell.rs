@@ -186,7 +186,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.lsp_sync_due.is_some()
         || app.outline_refresh_due.is_some()
         || app.outline_worker_active()
-        || app.workspace_symbols.loading
+        || app.workspace_symbols.needs_repaint()
         || app.git_blame.loading
         || app.git_commit_loading()
         || app.quick_diff.loading
@@ -5036,7 +5036,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                         PaletteMode::WorkspaceSymbols => {
                             let indices = app.workspace_symbol_indices();
                             let current = app.palette_selected.min(indices.len().saturating_sub(1));
-                            if app.workspace_symbols.loading
+                            if (app.workspace_symbols.loading
+                                || app.workspace_symbols.lsp_loading)
                                 && app.workspace_symbols.entries.is_empty()
                             {
                                 ui.add_space(18.0);
@@ -5054,6 +5055,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                         .workspace_symbols
                                         .error
                                         .as_deref()
+                                        .or(app.workspace_symbols.lsp_error.as_deref())
                                         .unwrap_or("没有匹配的工作区符号");
                                     ui.label(RichText::new(text).size(12.0).color(fg_muted()));
                                 });

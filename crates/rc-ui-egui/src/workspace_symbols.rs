@@ -1,8 +1,9 @@
 //! Background workspace symbol index for `Ctrl+T` (Rust files).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rc_syntax::{document_symbols, DocumentSymbol, SymbolKind};
 
@@ -16,6 +17,8 @@ pub struct WorkspaceSymbolEntry {
     pub path: PathBuf,
     pub offset: usize,
     pub line: u32,
+    /// LSP results arrive as UTF-16 columns and are converted after opening the file.
+    pub utf16_column: Option<u32>,
 }
 
 struct WorkspaceSymbolsMessage {
@@ -25,9 +28,16 @@ struct WorkspaceSymbolsMessage {
 
 #[derive(Default)]
 pub struct WorkspaceSymbolsState {
+    /// Local index plus LSP results, deduplicated for the palette UI.
     pub entries: Vec<WorkspaceSymbolEntry>,
     pub loading: bool,
+    pub lsp_loading: bool,
     pub error: Option<String>,
+    pub lsp_error: Option<String>,
+    local_entries: Vec<WorkspaceSymbolEntry>,
+    pub lsp_entries: Vec<WorkspaceSymbolEntry>,
+    lsp_query: Option<String>,
+    lsp_query_due: Option<Instant>,
     receiver: Option<Receiver<WorkspaceSymbolsMessage>>,
     generation: u64,
     pub elapsed_ms: Option<u128>,
@@ -37,7 +47,10 @@ impl std::fmt::Debug for WorkspaceSymbolsState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WorkspaceSymbolsState")
             .field("entries", &self.entries.len())
+            .field("local_entries", &self.local_entries.len())
+            .field("lsp_entries", &self.lsp_entries.len())
             .field("loading", &self.loading)
+            .field("lsp_loading", &self.lsp_loading)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
@@ -49,9 +62,15 @@ impl WorkspaceSymbolsState {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.entries.clear();
+        self.local_entries.clear();
+        self.lsp_entries.clear();
+        self.lsp_query = None;
+        self.lsp_query_due = None;
         self.error = None;
+        self.lsp_error = None;
         self.elapsed_ms = None;
         self.loading = true;
+        self.lsp_loading = false;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         let spawn = std::thread::Builder::new()
@@ -75,6 +94,79 @@ impl WorkspaceSymbolsState {
         self.generation = self.generation.wrapping_add(1);
         self.receiver = None;
         self.loading = false;
+        self.lsp_loading = false;
+        self.lsp_query_due = None;
+    }
+
+    /// Schedule a debounced `workspace/symbol` query when the palette text changes.
+    pub fn schedule_lsp_query(&mut self, query: &str) {
+        if self.lsp_query.as_deref() == Some(query) {
+            return;
+        }
+        self.lsp_query = Some(query.to_string());
+        self.lsp_query_due = Some(Instant::now() + Duration::from_millis(150));
+        self.lsp_loading = true;
+        self.lsp_error = None;
+        self.lsp_entries.clear();
+        self.rebuild_entries();
+    }
+
+    pub fn take_lsp_query_due(&mut self, now: Instant) -> Option<String> {
+        if self.lsp_query_due.is_some_and(|deadline| now >= deadline) {
+            self.lsp_query_due = None;
+            return self.lsp_query.clone();
+        }
+        None
+    }
+
+    pub fn finish_lsp_query_unavailable(&mut self, query: &str) {
+        if self.lsp_query.as_deref() == Some(query) {
+            self.lsp_loading = false;
+            self.lsp_query_due = None;
+        }
+    }
+
+    /// Apply an LSP response only when it belongs to the current palette query.
+    pub fn apply_lsp_results(
+        &mut self,
+        query: &str,
+        entries: Vec<WorkspaceSymbolEntry>,
+        error: Option<String>,
+    ) -> bool {
+        if self.lsp_query.as_deref() != Some(query) {
+            return false;
+        }
+        self.lsp_entries = entries;
+        self.lsp_loading = false;
+        self.lsp_query_due = None;
+        self.lsp_error = error;
+        self.rebuild_entries();
+        true
+    }
+
+    pub fn retry_lsp_query(&mut self) {
+        self.lsp_query = None;
+    }
+
+    pub fn needs_repaint(&self) -> bool {
+        self.loading || self.lsp_loading || self.lsp_query_due.is_some()
+    }
+
+    fn rebuild_entries(&mut self) {
+        let mut seen = BTreeSet::new();
+        let mut merged = Vec::with_capacity(self.local_entries.len() + self.lsp_entries.len());
+        for entry in self.local_entries.iter().chain(self.lsp_entries.iter()) {
+            let key = (
+                entry.name.clone(),
+                entry.path.clone(),
+                entry.line,
+                entry.kind,
+            );
+            if seen.insert(key) {
+                merged.push(entry.clone());
+            }
+        }
+        self.entries = merged;
     }
 
     /// Poll the worker. Returns `true` when entries/error/loading state changed.
@@ -91,12 +183,14 @@ impl WorkspaceSymbolsState {
                 self.loading = false;
                 match message.result {
                     Ok((entries, elapsed)) => {
-                        self.entries = entries;
+                        self.local_entries = entries;
+                        self.rebuild_entries();
                         self.elapsed_ms = Some(elapsed);
                         self.error = None;
                     }
                     Err(error) => {
-                        self.entries.clear();
+                        self.local_entries.clear();
+                        self.rebuild_entries();
                         self.error = Some(error);
                     }
                 }
@@ -166,6 +260,7 @@ fn collect_symbol(
         path: path.to_path_buf(),
         offset,
         line,
+        utf16_column: None,
     });
     for child in &symbol.children {
         collect_symbol(child, path, line_starts, out);
@@ -245,6 +340,7 @@ mod tests {
                 path: root.join("src/z.rs"),
                 offset: 0,
                 line: 0,
+                utf16_column: None,
             },
             WorkspaceSymbolEntry {
                 name: "build".into(),
@@ -252,6 +348,7 @@ mod tests {
                 path: root.join("src/a.rs"),
                 offset: 0,
                 line: 0,
+                utf16_column: None,
             },
         ];
         let indices = filtered_indices("build", &entries, &root);
@@ -278,5 +375,98 @@ mod tests {
         assert!(state.error.is_none());
         assert!(state.entries.iter().any(|entry| entry.name == "main"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lsp_results_merge_with_local_index_and_ignore_stale_queries() {
+        let root = PathBuf::from("repo");
+        let alpha_path = root.join("src/alpha.rs");
+        let beta_path = root.join("src/beta.rs");
+        let mut state = WorkspaceSymbolsState {
+            local_entries: vec![WorkspaceSymbolEntry {
+                name: "Alpha".into(),
+                kind: SymbolKind::Struct,
+                path: alpha_path.clone(),
+                offset: 4,
+                line: 0,
+                utf16_column: None,
+            }],
+            ..Default::default()
+        };
+        state.rebuild_entries();
+
+        state.schedule_lsp_query("alpha");
+        assert!(state.lsp_loading);
+        assert!(state.needs_repaint());
+        state.lsp_query_due = Some(Instant::now());
+        assert_eq!(
+            state.take_lsp_query_due(Instant::now()),
+            Some("alpha".into())
+        );
+        let applied = state.apply_lsp_results(
+            "alpha",
+            vec![
+                WorkspaceSymbolEntry {
+                    name: "Alpha".into(),
+                    kind: SymbolKind::Struct,
+                    path: alpha_path,
+                    offset: 0,
+                    line: 0,
+                    utf16_column: Some(4),
+                },
+                WorkspaceSymbolEntry {
+                    name: "Beta".into(),
+                    kind: SymbolKind::Function,
+                    path: beta_path.clone(),
+                    offset: 0,
+                    line: 2,
+                    utf16_column: Some(7),
+                },
+            ],
+            None,
+        );
+        assert!(applied);
+        assert!(!state.lsp_loading);
+        assert!(!state.needs_repaint());
+        assert_eq!(
+            state
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "Alpha")
+                .count(),
+            1
+        );
+        assert_eq!(
+            state
+                .entries
+                .iter()
+                .filter(|entry| entry.name == "Beta")
+                .count(),
+            1
+        );
+        assert!(state
+            .entries
+            .iter()
+            .any(|entry| entry.utf16_column == Some(7)));
+
+        assert!(!state.apply_lsp_results(
+            "old-query",
+            vec![WorkspaceSymbolEntry {
+                name: "Stale".into(),
+                kind: SymbolKind::Function,
+                path: beta_path,
+                offset: 0,
+                line: 0,
+                utf16_column: Some(0),
+            }],
+            None,
+        ));
+        assert!(state.entries.iter().all(|entry| entry.name != "Stale"));
+
+        state.schedule_lsp_query("beta");
+        assert!(state.lsp_entries.is_empty());
+        assert!(state.lsp_loading);
+        assert!(state.entries.iter().all(|entry| entry.name != "Beta"));
+        assert!(state.entries.iter().any(|entry| entry.name == "Alpha"));
     }
 }

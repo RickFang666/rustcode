@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rc_syntax::SymbolKind;
 use rc_ui_egui::lsp_client::{
-    CodeActionItem, CompletionItem, LspAction, LspLocation, LspManager, LspTextEdit,
+    CodeActionItem, CompletionItem, LspAction, LspDocumentSymbol, LspLocation, LspManager,
+    LspTextEdit, LspWorkspaceSymbol,
 };
 use rc_ui_egui::snippet::{expand_snippet, SnippetContext};
 
@@ -122,6 +124,66 @@ fn wait_for_semantic_tokens(lsp: &mut LspManager, path: &Path, timeout: Duration
     }
 }
 
+fn wait_for_document_symbols(
+    lsp: &mut LspManager,
+    path: &Path,
+    timeout: Duration,
+) -> Vec<LspDocumentSymbol> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(symbols) = lsp.document_symbols_for(path) {
+            if !symbols.is_empty() {
+                return symbols.to_vec();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "document symbols timed out; status={}",
+            lsp.status
+        );
+        let _ = lsp.recv_timeout(Duration::from_millis(200));
+    }
+}
+
+fn wait_for_workspace_symbols(
+    lsp: &mut LspManager,
+    query: &str,
+    timeout: Duration,
+) -> Vec<LspWorkspaceSymbol> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        assert!(
+            lsp.request_workspace_symbol(query),
+            "send workspace/symbol query; status={}",
+            lsp.status
+        );
+        let step_deadline = (Instant::now() + Duration::from_secs(4)).min(deadline);
+        while Instant::now() < step_deadline {
+            if let Some(LspAction::ShowWorkspaceSymbols {
+                query: response_query,
+                symbols,
+                error,
+            }) = lsp.recv_timeout(Duration::from_millis(200))
+            {
+                if response_query == query {
+                    if let Some(error) = error {
+                        panic!("workspace/symbol failed for {query}: {error}");
+                    }
+                    if !symbols.is_empty() {
+                        return symbols;
+                    }
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workspace symbols timed out; status={}",
+            lsp.status
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 fn workspace_root() -> PathBuf {
     if let Some(root) = std::env::var_os("RUSTCODE_SMOKE_ROOT") {
         return PathBuf::from(root)
@@ -166,6 +228,22 @@ fn main() {
         lsp.status
     );
     lsp.did_open(&main_rs, "rust", &source);
+
+    let document_symbols = wait_for_document_symbols(&mut lsp, &main_rs, Duration::from_secs(30));
+    assert!(
+        document_symbols.iter().any(|symbol| {
+            symbol.name == "replace_selections" && symbol.kind == SymbolKind::Function
+        }),
+        "expected replace_selections in textDocument/documentSymbol: {document_symbols:?}"
+    );
+    let workspace_symbols =
+        wait_for_workspace_symbols(&mut lsp, "replace_selections", Duration::from_secs(30));
+    assert!(
+        workspace_symbols
+            .iter()
+            .any(|symbol| symbol.name.contains("replace_selections") && symbol.path == main_rs),
+        "expected replace_selections from workspace/symbol: {workspace_symbols:?}"
+    );
 
     let references = retry_until(
         &mut lsp,
@@ -445,12 +523,14 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
         signature_count,
+        document_symbols.len(),
+        workspace_symbols.len(),
         semantic_count,
         lsp.semantic_tokens_delta_updates(),
         if completion_was_lazy {

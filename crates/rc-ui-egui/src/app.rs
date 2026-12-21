@@ -94,7 +94,8 @@ use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp
 use crate::find::FindReplaceState;
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, Diagnostic,
-    LspAction, LspLocation, LspManager, LspTextEdit, SemanticToken, SemanticTokensLegend,
+    LspAction, LspDocumentSymbol, LspLocation, LspManager, LspPositionRange, LspTextEdit,
+    SemanticToken, SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -103,7 +104,8 @@ use crate::terminals::{terminal_cwd, TerminalManager};
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 use crate::workspace_search::WorkspaceSearchState;
 use crate::workspace_symbols::{
-    filtered_indices as filtered_workspace_symbol_indices, WorkspaceSymbolsState,
+    filtered_indices as filtered_workspace_symbol_indices, WorkspaceSymbolEntry,
+    WorkspaceSymbolsState,
 };
 
 #[path = "shell.rs"]
@@ -513,6 +515,8 @@ pub struct EditorApp {
     /// 当前文档版本号；后台 Outline 结果只有与它一致才会被采用。
     outline_generation: u64,
     outline_applied_generation: u64,
+    /// Last `LspManager` document-symbol generation applied to the Outline.
+    lsp_outline_generation: u64,
     /// 正在后台运行的 Outline 扫描结果通道。
     outline_worker: Option<std::sync::mpsc::Receiver<(u64, Vec<rc_syntax::DocumentSymbol>)>>,
     /// Benchmark-only switch forcing a full syntax parse for A/B latency runs.
@@ -690,6 +694,7 @@ impl EditorApp {
             outline_refresh_due: None,
             outline_generation: 0,
             outline_applied_generation: 0,
+            lsp_outline_generation: 0,
             outline_worker: None,
             benchmark_full_syntax_reparse: false,
             status,
@@ -3568,9 +3573,18 @@ impl EditorApp {
     }
 
     fn refresh_outline_symbols(&mut self) {
-        let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("plain");
-        let text = self.document.buffer.to_string();
-        self.outline_symbols = rc_syntax::document_symbols(&text, language);
+        let lsp_symbols = self
+            .lsp
+            .document_symbols_for(&self.document.path)
+            .map(<[LspDocumentSymbol]>::to_vec);
+        if let Some(symbols) = lsp_symbols {
+            self.outline_symbols = lsp_document_symbols_to_syntax(&self.document.buffer, &symbols);
+        } else {
+            let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("plain");
+            let text = self.document.buffer.to_string();
+            self.outline_symbols = rc_syntax::document_symbols(&text, language);
+        }
+        self.lsp_outline_generation = self.lsp.document_symbols_generation();
         self.outline_applied_generation = self.outline_generation;
         self.outline_refresh_due = None;
         self.outline_worker = None;
@@ -3578,6 +3592,10 @@ impl EditorApp {
 
     fn start_outline_worker(&mut self) {
         if self.outline_worker.is_some() {
+            return;
+        }
+        if self.lsp.document_symbols_for(&self.document.path).is_some() {
+            self.refresh_outline_symbols();
             return;
         }
         self.outline_refresh_due = None;
@@ -3606,9 +3624,13 @@ impl EditorApp {
             Ok((generation, symbols)) => {
                 self.outline_worker = None;
                 if generation == self.outline_generation {
-                    self.outline_symbols = symbols;
-                    self.outline_applied_generation = generation;
-                    self.outline_refresh_due = None;
+                    if self.lsp.document_symbols_for(&self.document.path).is_some() {
+                        self.refresh_outline_symbols();
+                    } else {
+                        self.outline_symbols = symbols;
+                        self.outline_applied_generation = generation;
+                        self.outline_refresh_due = None;
+                    }
                 } else {
                     // The document changed while scanning; reschedule for the newest version.
                     self.outline_refresh_due = Some(Instant::now());
@@ -3764,6 +3786,7 @@ impl EditorApp {
 
     fn open_workspace_symbol_palette(&mut self) {
         self.find.close();
+        self.lsp.cancel_workspace_symbols();
         self.workspace_files =
             list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
         self.workspace_symbols.start(self.workspace_files.clone());
@@ -3776,6 +3799,15 @@ impl EditorApp {
     }
 
     pub(super) fn poll_workspace_symbols(&mut self) {
+        if self.palette_open && self.palette_mode == PaletteMode::WorkspaceSymbols {
+            self.workspace_symbols
+                .schedule_lsp_query(&self.palette_query);
+            if let Some(query) = self.workspace_symbols.take_lsp_query_due(Instant::now()) {
+                if !self.lsp.request_workspace_symbol(&query) {
+                    self.workspace_symbols.finish_lsp_query_unavailable(&query);
+                }
+            }
+        }
         if self.workspace_symbols.poll() {
             if let Some(error) = &self.workspace_symbols.error {
                 self.status = format!("工作区符号索引失败: {error}");
@@ -3803,8 +3835,20 @@ impl EditorApp {
             return;
         };
         self.palette_open = false;
+        self.lsp.cancel_workspace_symbols();
         self.open_path(entry.path);
-        let offset = entry.offset.min(self.document.buffer.len_chars());
+        let offset = if let Some(utf16_column) = entry.utf16_column {
+            let last_line = self.document.buffer.len_lines().saturating_sub(1);
+            let line = (entry.line as usize).min(last_line);
+            let line_text = self.document.buffer.line_text(line);
+            let column = char_column_from_utf16(&line_text, utf16_column)
+                .min(line_text.chars().count() as u32);
+            self.document
+                .buffer
+                .point_to_char(Point::new(line as u32, column))
+        } else {
+            entry.offset.min(self.document.buffer.len_chars())
+        };
         self.select_match(offset..offset);
         self.status = format!("已转到 {}", entry.name);
     }
@@ -3814,6 +3858,7 @@ impl EditorApp {
             && mode != PaletteMode::WorkspaceSymbols
         {
             self.workspace_symbols.cancel();
+            self.lsp.cancel_workspace_symbols();
         }
         self.find.close();
         self.palette_mode = mode;
@@ -4275,7 +4320,12 @@ impl EditorApp {
 
     fn handle_lsp_action(&mut self, action: LspAction) {
         match action {
-            LspAction::SyncActive => self.sync_lsp_document(),
+            LspAction::SyncActive => {
+                self.sync_lsp_document();
+                if self.palette_open && self.palette_mode == PaletteMode::WorkspaceSymbols {
+                    self.workspace_symbols.retry_lsp_query();
+                }
+            }
             LspAction::GotoDefinition {
                 path,
                 line,
@@ -4286,6 +4336,38 @@ impl EditorApp {
                 self.apply_workspace_edit(changes, &label)
             }
             LspAction::ShowCodeActions { actions } => self.open_code_action_palette(actions),
+            LspAction::ShowWorkspaceSymbols {
+                query,
+                symbols,
+                error,
+            } => {
+                let entries = symbols
+                    .into_iter()
+                    .map(|symbol| WorkspaceSymbolEntry {
+                        name: symbol.name,
+                        kind: symbol.kind,
+                        path: symbol.path,
+                        offset: 0,
+                        line: symbol.line,
+                        utf16_column: Some(symbol.utf16_column),
+                    })
+                    .collect();
+                if self
+                    .workspace_symbols
+                    .apply_lsp_results(&query, entries, error.clone())
+                    && self.palette_open
+                    && self.palette_mode == PaletteMode::WorkspaceSymbols
+                {
+                    if let Some(error) = error {
+                        self.status = format!("LSP 工作区符号查询失败: {error}");
+                    } else if !self.workspace_symbols.lsp_entries.is_empty() {
+                        self.status = format!(
+                            "工作区符号：{} 个（含 LSP）",
+                            self.workspace_symbols.entries.len()
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -4634,6 +4716,18 @@ impl EditorApp {
         }
         for manager in self.lsp_inactive.values_mut() {
             let _ = manager.poll();
+        }
+        let lsp_outline_generation = self.lsp.document_symbols_generation();
+        if lsp_outline_generation != self.lsp_outline_generation {
+            self.refresh_outline_symbols();
+            if self.palette_open && self.palette_mode == PaletteMode::Symbols {
+                self.palette_symbols = self
+                    .outline_symbols
+                    .iter()
+                    .flat_map(rc_syntax::DocumentSymbol::flatten)
+                    .cloned()
+                    .collect();
+            }
         }
     }
 
@@ -5340,6 +5434,7 @@ impl EditorApp {
                         egui::Key::Escape => {
                             if self.palette_mode == PaletteMode::WorkspaceSymbols {
                                 self.workspace_symbols.cancel();
+                                self.lsp.cancel_workspace_symbols();
                             }
                             self.palette_open = false;
                         }
@@ -6563,6 +6658,54 @@ fn user_extensions_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".rustcode").join("extensions"))
+}
+
+fn lsp_range_to_char_offsets(buffer: &TextBuffer, range: LspPositionRange) -> (usize, usize) {
+    let last_line = buffer.len_lines().saturating_sub(1);
+    let to_offset = |line: u32, utf16: u32| {
+        let line_index = (line as usize).min(last_line);
+        let line_text = buffer.line_text(line_index);
+        let column =
+            char_column_from_utf16(&line_text, utf16).min(line_text.chars().count() as u32);
+        buffer.point_to_char(Point::new(line_index as u32, column))
+    };
+    let start = to_offset(range.start_line, range.start_character);
+    let end = to_offset(range.end_line, range.end_character);
+    if end < start {
+        (start, start)
+    } else {
+        (start, end)
+    }
+}
+
+fn lsp_document_symbol_to_syntax(
+    buffer: &TextBuffer,
+    symbol: &LspDocumentSymbol,
+) -> rc_syntax::DocumentSymbol {
+    let (range_start, range_end) = lsp_range_to_char_offsets(buffer, symbol.range);
+    let (selection_start, selection_end) =
+        lsp_range_to_char_offsets(buffer, symbol.selection_range);
+    rc_syntax::DocumentSymbol {
+        name: symbol.name.clone(),
+        kind: symbol.kind,
+        range: range_start..range_end,
+        selection_range: selection_start..selection_end,
+        children: symbol
+            .children
+            .iter()
+            .map(|child| lsp_document_symbol_to_syntax(buffer, child))
+            .collect(),
+    }
+}
+
+fn lsp_document_symbols_to_syntax(
+    buffer: &TextBuffer,
+    symbols: &[LspDocumentSymbol],
+) -> Vec<rc_syntax::DocumentSymbol> {
+    symbols
+        .iter()
+        .map(|symbol| lsp_document_symbol_to_syntax(buffer, symbol))
+        .collect()
 }
 
 fn filtered_symbol_indices(query: &str, symbols: &[rc_syntax::DocumentSymbol]) -> Vec<usize> {
@@ -9624,6 +9767,121 @@ fn main() {
         app.submit_goto_line();
         assert_eq!(app.document.cursor, Point::new(1, 2));
         assert!(!app.palette_open);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lsp_document_symbols_drive_outline_and_symbol_palette_with_utf16_ranges() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-outline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "😀 fn server_symbol() {}\n    fn child() {}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        let path = app.document.path.clone();
+        app.lsp.set_document_symbols_for_test(
+            &path,
+            vec![LspDocumentSymbol {
+                name: "server_symbol".into(),
+                detail: Some("fn server_symbol()".into()),
+                kind: rc_syntax::SymbolKind::Function,
+                range: LspPositionRange {
+                    start_line: 0,
+                    start_character: 0,
+                    end_line: 0,
+                    end_character: 24,
+                },
+                selection_range: LspPositionRange {
+                    start_line: 0,
+                    start_character: 6,
+                    end_line: 0,
+                    end_character: 19,
+                },
+                children: vec![LspDocumentSymbol {
+                    name: "child".into(),
+                    detail: None,
+                    kind: rc_syntax::SymbolKind::Method,
+                    range: LspPositionRange {
+                        start_line: 1,
+                        start_character: 0,
+                        end_line: 1,
+                        end_character: 16,
+                    },
+                    selection_range: LspPositionRange {
+                        start_line: 1,
+                        start_character: 7,
+                        end_line: 1,
+                        end_character: 12,
+                    },
+                    children: Vec::new(),
+                }],
+            }],
+        );
+
+        app.poll_lsp();
+        assert_eq!(app.outline_symbols.len(), 1);
+        assert_eq!(app.outline_symbols[0].name, "server_symbol");
+        assert_eq!(
+            app.document
+                .buffer
+                .text_range(app.outline_symbols[0].selection_range.clone()),
+            "server_symbol"
+        );
+        assert_eq!(app.outline_symbols[0].children.len(), 1);
+        assert_eq!(
+            app.document
+                .buffer
+                .text_range(app.outline_symbols[0].children[0].selection_range.clone()),
+            "child"
+        );
+
+        app.open_symbol_palette();
+        let names: Vec<&str> = app
+            .palette_symbols
+            .iter()
+            .map(|symbol| symbol.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["server_symbol", "child"]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lsp_workspace_symbol_utf16_column_navigates_after_emoji() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-workspace-symbol-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "😀 fn target() {}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        let path = app.document.path.clone();
+        app.workspace_symbols.entries = vec![WorkspaceSymbolEntry {
+            name: "target".into(),
+            kind: rc_syntax::SymbolKind::Function,
+            path: path.clone(),
+            offset: 0,
+            line: 0,
+            utf16_column: Some(6),
+        }];
+        app.activate_workspace_symbol(0);
+        let offset = app.document.buffer.point_to_char(app.document.cursor);
+        assert_eq!(offset, 5);
+        assert_eq!(app.document.buffer.text_range(offset..offset + 6), "target");
+        assert_eq!(app.selection_offsets(), None);
+        assert_eq!(app.document.path, path);
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 
