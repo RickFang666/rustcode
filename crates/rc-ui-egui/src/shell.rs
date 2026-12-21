@@ -149,6 +149,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.poll_lsp();
     app.poll_terminal();
     app.poll_tasks();
+    app.poll_workspace_symbols();
     if app.workspace_search.poll() {
         app.status = format!(
             "工作区搜索完成：{} 个结果",
@@ -164,6 +165,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.bottom_panel == Some(BottomPanelTab::Terminal)
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()
+        || app.workspace_symbols.loading
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
@@ -335,12 +337,50 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
                             &mut action,
                         );
                         menu_item(ui, "显示/隐藏行号", "view.toggleLineNumbers", &mut action);
+                        ui.separator();
+                        menu_item(ui, "问题", "workbench.action.problems.focus", &mut action);
+                        menu_item(
+                            ui,
+                            "输出",
+                            "workbench.action.output.toggleOutput",
+                            &mut action,
+                        );
+                        menu_item(ui, "终端", "workbench.action.terminal.toggle", &mut action);
                     },
                 );
                 ui.menu_button(
                     RichText::new("转到").size(13.0).color(fg_primary()),
                     |ui| {
+                        menu_item(
+                            ui,
+                            "转到文件中的符号…",
+                            "workbench.action.gotoSymbol",
+                            &mut action,
+                        );
+                        menu_item(
+                            ui,
+                            "转到工作区中的符号…",
+                            "workbench.action.showAllSymbols",
+                            &mut action,
+                        );
+                        menu_item(ui, "转到行/列…", "workbench.action.gotoLine", &mut action);
+                        ui.separator();
                         menu_item(ui, "转到定义", "rustcode.lsp.definition", &mut action);
+                        menu_item(
+                            ui,
+                            "查找所有引用",
+                            "editor.action.goToReferences",
+                            &mut action,
+                        );
+                        menu_item(ui, "重命名符号", "editor.action.rename", &mut action);
+                        menu_item(ui, "快速修复…", "editor.action.quickFix", &mut action);
+                        ui.separator();
+                        menu_item(
+                            ui,
+                            "格式化文档",
+                            "editor.action.formatDocument",
+                            &mut action,
+                        );
                         menu_item(ui, "显示悬停信息", "rustcode.lsp.hover", &mut action);
                         menu_item(ui, "触发建议", "rustcode.lsp.completion", &mut action);
                     },
@@ -348,19 +388,38 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
                 ui.menu_button(
                     RichText::new("运行").size(13.0).color(fg_primary()),
                     |ui| {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new("运行任务（任务系统将在阶段 C 接入）"),
+                        menu_item(
+                            ui,
+                            "运行生成任务",
+                            "workbench.action.tasks.build",
+                            &mut action,
                         );
+                        menu_item(
+                            ui,
+                            "运行任务…",
+                            "workbench.action.tasks.runTask",
+                            &mut action,
+                        );
+                        menu_item(
+                            ui,
+                            "终止任务",
+                            "workbench.action.tasks.terminate",
+                            &mut action,
+                        );
+                        ui.separator();
+                        ui.add_enabled(false, egui::Button::new("启动调试（阶段 C 接入）"));
                     },
                 );
                 ui.menu_button(
                     RichText::new("终端").size(13.0).color(fg_primary()),
                     |ui| {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new("新建终端（ConPTY 将在阶段 C 接入）"),
+                        menu_item(
+                            ui,
+                            "切换集成终端",
+                            "workbench.action.terminal.toggle",
+                            &mut action,
                         );
+                        menu_item(ui, "新建终端", "workbench.action.terminal.new", &mut action);
                     },
                 );
                 ui.menu_button(
@@ -738,6 +797,9 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
     let mut select_after: Option<PathBuf> = None;
     let mut prompt_action: Option<FilePromptKind> = None;
     let mut refresh = false;
+    let mut outline_goto: Option<usize> = None;
+    let mut outline_toggle: Option<usize> = None;
+    let mut outline_open_toggle = false;
     let selected_before = app.explorer_selected.clone();
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
@@ -817,7 +879,11 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                 FontId::proportional(12.0),
                 fg_primary(),
             );
+            let outline_height = if app.outline_open { 218.0 } else { 30.0 };
+            let tree_height = (ui.available_height() - outline_height).max(100.0);
             egui::ScrollArea::both()
+                .id_salt("vscode-explorer-tree")
+                .max_height(tree_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -890,6 +956,68 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                         }
                     }
                 });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                let chevron = if app.outline_open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(icon_glyph(chevron))
+                                .font(icon_font(13.0))
+                                .color(fg_muted()),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text("折叠/展开大纲")
+                    .clicked()
+                {
+                    outline_open_toggle = true;
+                }
+                ui.label(RichText::new("大纲").size(11.0).color(fg_muted()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("{}", app.outline_symbols.len()))
+                            .size(10.5)
+                            .color(fg_muted()),
+                    );
+                });
+            });
+            if app.outline_open {
+                if app.outline_symbols.is_empty() {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("当前文件没有可显示的符号")
+                                .size(11.5)
+                                .color(fg_muted()),
+                        );
+                    });
+                } else {
+                    let outline_height = ui.available_height().max(80.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("vscode-outline-scroll")
+                        .max_height(outline_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            render_outline_tree(
+                                ui,
+                                &app.outline_symbols,
+                                0,
+                                &app.outline_collapsed,
+                                &mut outline_goto,
+                                &mut outline_toggle,
+                            );
+                        });
+                }
+            }
         });
     if let Some(path) = select_after {
         app.explorer_selected = Some(path);
@@ -908,6 +1036,82 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
     }
     if let Some(path) = open_file {
         app.open_path(path);
+    }
+    if outline_open_toggle {
+        app.outline_open = !app.outline_open;
+    }
+    if let Some(key) = outline_toggle {
+        if !app.outline_collapsed.remove(&key) {
+            app.outline_collapsed.insert(key);
+        }
+    }
+    if let Some(offset) = outline_goto {
+        let offset = offset.min(app.document.buffer.len_chars());
+        app.select_match(offset..offset);
+        app.status = "已从大纲转到符号".into();
+    }
+}
+
+fn render_outline_tree(
+    ui: &mut egui::Ui,
+    symbols: &[rc_syntax::DocumentSymbol],
+    depth: usize,
+    collapsed: &std::collections::HashSet<usize>,
+    goto: &mut Option<usize>,
+    toggle: &mut Option<usize>,
+) {
+    for symbol in symbols {
+        let key = symbol.selection_range.start;
+        let has_children = !symbol.children.is_empty();
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 22.0), Sense::click());
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+        }
+        let x = rect.left() + 8.0 + depth as f32 * 12.0;
+        let collapsed_here = collapsed.contains(&key);
+        if has_children {
+            ui.painter().text(
+                egui::pos2(x, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph(if collapsed_here {
+                    "chevron-right"
+                } else {
+                    "chevron-down"
+                }),
+                icon_font(12.0),
+                fg_muted(),
+            );
+        }
+        ui.painter().text(
+            egui::pos2(x + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            icon_glyph(symbol.kind.codicon()),
+            icon_font(13.0),
+            accent_light(),
+        );
+        ui.painter().text(
+            egui::pos2(x + 32.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            &symbol.name,
+            FontId::proportional(12.5),
+            fg_primary(),
+        );
+        if response.clicked() {
+            let on_chevron = has_children
+                && response
+                    .interact_pointer_pos()
+                    .is_some_and(|pos| pos.x <= x + 13.0);
+            if on_chevron {
+                *toggle = Some(key);
+            } else {
+                *goto = Some(key);
+            }
+        }
+        if has_children && !collapsed_here {
+            render_outline_tree(ui, &symbol.children, depth + 1, collapsed, goto, toggle);
+        }
     }
 }
 
@@ -2130,6 +2334,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut task_action: Option<usize> = None;
     let mut reference_action: Option<usize> = None;
     let mut code_action: Option<usize> = None;
+    let mut workspace_symbol_action: Option<usize> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -2155,6 +2360,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::Tasks => "选择要运行的任务",
                                 PaletteMode::References => "搜索引用位置",
                                 PaletteMode::CodeActions => "选择代码动作",
+                                PaletteMode::WorkspaceSymbols => "按名称搜索工作区符号（Ctrl+T）",
+                                PaletteMode::GoToLine => "输入行号，例如 42 或 42:8",
                             }),
                     );
                     response.request_focus();
@@ -2567,6 +2774,119 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     });
                             }
                         }
+                        PaletteMode::WorkspaceSymbols => {
+                            let indices = app.workspace_symbol_indices();
+                            let current = app.palette_selected.min(indices.len().saturating_sub(1));
+                            if app.workspace_symbols.loading
+                                && app.workspace_symbols.entries.is_empty()
+                            {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("正在索引工作区符号…")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    let text = app
+                                        .workspace_symbols
+                                        .error
+                                        .as_deref()
+                                        .unwrap_or("没有匹配的工作区符号");
+                                    ui.label(RichText::new(text).size(12.0).color(fg_muted()));
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-workspace-symbols-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &symbol_index) in indices.iter().enumerate()
+                                        {
+                                            let symbol =
+                                                &app.workspace_symbols.entries[symbol_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 28.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph(symbol.kind.codicon()),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                &symbol.name,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                format!(
+                                                    "{}:{}",
+                                                    relative_display(
+                                                        &symbol.path,
+                                                        &app.workspace_root
+                                                    ),
+                                                    symbol.line + 1
+                                                ),
+                                                FontId::proportional(10.5),
+                                                fg_muted(),
+                                            );
+                                            if response.clicked() {
+                                                workspace_symbol_action = Some(symbol_index);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                        PaletteMode::GoToLine => {
+                            ui.add_space(8.0);
+                            let valid = parse_goto_line(
+                                &app.palette_query,
+                                app.document.buffer.len_lines(),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                match valid {
+                                    Some((line, column)) => ui.label(
+                                        RichText::new(format!(
+                                            "转到第 {line} 行，第 {column} 列 — 按 Enter 确认"
+                                        ))
+                                        .size(12.0)
+                                        .color(fg_bright()),
+                                    ),
+                                    None => ui.label(
+                                        RichText::new(
+                                            "输入 1 开始的行号；可选 `:列号`，按 Enter 跳转",
+                                        )
+                                        .size(12.0)
+                                        .color(fg_muted()),
+                                    ),
+                                };
+                            });
+                            ui.add_space(8.0);
+                        }
                     }
                 });
         });
@@ -2596,6 +2916,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         let action = app.palette_code_actions[index].clone();
         app.palette_open = false;
         app.trigger_code_action(action);
+    } else if let Some(index) = workspace_symbol_action {
+        app.activate_workspace_symbol(index);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.open_path(path);

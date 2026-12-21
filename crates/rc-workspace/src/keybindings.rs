@@ -77,6 +77,8 @@ impl Keymap {
         let bindings = [
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
+            ("ctrl+t", "workbench.action.showAllSymbols", None),
+            ("ctrl+g", "workbench.action.gotoLine", None),
             ("ctrl+shift+f", "workbench.action.search", None),
             ("ctrl+shift+h", "workbench.action.globalReplace", None),
             ("ctrl+shift+e", "workbench.action.showExplorer", None),
@@ -439,6 +441,18 @@ mod tests {
                 .unwrap()
                 .command,
             "workbench.action.tasks.build"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+t", &ConditionContext::new())
+                .unwrap()
+                .command,
+            "workbench.action.showAllSymbols"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+g", &ConditionContext::new())
+                .unwrap()
+                .command,
+            "workbench.action.gotoLine"
         );
     }
 

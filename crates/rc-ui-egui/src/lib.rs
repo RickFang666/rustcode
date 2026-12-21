@@ -32,6 +32,8 @@ pub mod tabs;
 pub mod workspace;
 #[cfg(feature = "gui")]
 pub mod workspace_search;
+#[cfg(feature = "gui")]
+pub mod workspace_symbols;
 
 #[cfg(feature = "gui")]
 pub use find::FindReplaceState;

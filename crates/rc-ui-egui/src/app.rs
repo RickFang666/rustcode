@@ -1,6 +1,6 @@
 //! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,9 @@ use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTP
 use crate::tabs::TabManager;
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 use crate::workspace_search::WorkspaceSearchState;
+use crate::workspace_symbols::{
+    filtered_indices as filtered_workspace_symbol_indices, WorkspaceSymbolsState,
+};
 
 #[path = "shell.rs"]
 mod shell;
@@ -59,6 +62,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.showExplorer", "显示资源管理器"),
     ("workbench.action.showSourceControl", "显示源代码管理"),
     ("workbench.action.gotoSymbol", "转到文件中的符号"),
+    ("workbench.action.showAllSymbols", "转到工作区中的符号"),
+    ("workbench.action.gotoLine", "转到行/列…"),
     ("editor.action.formatDocument", "格式化文档"),
     ("editor.action.goToReferences", "查找所有引用"),
     ("editor.action.rename", "重命名符号"),
@@ -95,6 +100,8 @@ enum PaletteMode {
     Tasks,
     References,
     CodeActions,
+    WorkspaceSymbols,
+    GoToLine,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -178,6 +185,10 @@ pub struct EditorApp {
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) palette_locations: Vec<LspLocation>,
     pub(super) palette_code_actions: Vec<CodeActionItem>,
+    pub(super) workspace_symbols: WorkspaceSymbolsState,
+    pub(super) outline_symbols: Vec<rc_syntax::DocumentSymbol>,
+    pub(super) outline_collapsed: HashSet<usize>,
+    pub(super) outline_open: bool,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
@@ -225,6 +236,9 @@ impl EditorApp {
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
+        let outline_language = language_for_path(&document.path).unwrap_or("plain");
+        let outline_symbols =
+            rc_syntax::document_symbols(&document.buffer.to_string(), outline_language);
 
         Self {
             tabs: TabManager::new(document.path.clone()),
@@ -257,6 +271,10 @@ impl EditorApp {
             palette_symbols: Vec::new(),
             palette_locations: Vec::new(),
             palette_code_actions: Vec::new(),
+            workspace_symbols: WorkspaceSymbolsState::default(),
+            outline_symbols,
+            outline_collapsed: HashSet::new(),
+            outline_open: true,
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
@@ -431,6 +449,7 @@ impl EditorApp {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
             self.find.refresh(&self.document.buffer, cursor);
         }
+        self.refresh_outline_symbols();
         self.schedule_lsp_sync();
     }
 
@@ -1343,10 +1362,15 @@ impl EditorApp {
         }
     }
 
-    fn open_symbol_palette(&mut self) {
-        let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("rust");
+    fn refresh_outline_symbols(&mut self) {
+        let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("plain");
         let text = self.document.buffer.to_string();
-        self.palette_symbols = rc_syntax::document_symbols(&text, language)
+        self.outline_symbols = rc_syntax::document_symbols(&text, language);
+    }
+
+    fn open_symbol_palette(&mut self) {
+        self.palette_symbols = self
+            .outline_symbols
             .iter()
             .flat_map(rc_syntax::DocumentSymbol::flatten)
             .cloned()
@@ -1355,7 +1379,88 @@ impl EditorApp {
         self.status = format!("{} 个符号", self.palette_symbols.len());
     }
 
+    fn open_goto_line(&mut self) {
+        self.find.close();
+        self.palette_mode = PaletteMode::GoToLine;
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_task_scope = None;
+        self.status = "输入行号，或 行号:列号".into();
+    }
+
+    pub(super) fn submit_goto_line(&mut self) {
+        let line_count = self.document.buffer.len_lines();
+        let Some((line, column)) = parse_goto_line(&self.palette_query, line_count) else {
+            self.status = format!("无效行号；当前文件共 {line_count} 行");
+            return;
+        };
+        let line_index = line.saturating_sub(1).min(line_count.saturating_sub(1));
+        let line_len = self.document.buffer.line_text(line_index).chars().count();
+        let column_index = column.saturating_sub(1).min(line_len);
+        let point = Point::new(line_index as u32, column_index as u32);
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.palette_open = false;
+        self.status = format!("第 {} 行，第 {} 列", line_index + 1, column_index + 1);
+    }
+
+    fn open_workspace_symbol_palette(&mut self) {
+        self.find.close();
+        self.workspace_files =
+            list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        self.workspace_symbols.start(self.workspace_files.clone());
+        self.palette_mode = PaletteMode::WorkspaceSymbols;
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_task_scope = None;
+        self.status = "正在索引工作区符号…".into();
+    }
+
+    pub(super) fn poll_workspace_symbols(&mut self) {
+        if self.workspace_symbols.poll() {
+            if let Some(error) = &self.workspace_symbols.error {
+                self.status = format!("工作区符号索引失败: {error}");
+            } else {
+                let elapsed = self.workspace_symbols.elapsed_ms.unwrap_or_default();
+                self.status = format!(
+                    "工作区符号：{} 个（{} ms）",
+                    self.workspace_symbols.entries.len(),
+                    elapsed
+                );
+            }
+        }
+    }
+
+    pub(super) fn workspace_symbol_indices(&self) -> Vec<usize> {
+        filtered_workspace_symbol_indices(
+            &self.palette_query,
+            &self.workspace_symbols.entries,
+            &self.workspace_root,
+        )
+    }
+
+    pub(super) fn activate_workspace_symbol(&mut self, index: usize) {
+        let Some(entry) = self.workspace_symbols.entries.get(index).cloned() else {
+            return;
+        };
+        self.palette_open = false;
+        self.open_path(entry.path);
+        let offset = entry.offset.min(self.document.buffer.len_chars());
+        self.select_match(offset..offset);
+        self.status = format!("已转到 {}", entry.name);
+    }
+
     fn open_palette(&mut self, mode: PaletteMode) {
+        if self.palette_mode == PaletteMode::WorkspaceSymbols
+            && mode != PaletteMode::WorkspaceSymbols
+        {
+            self.workspace_symbols.cancel();
+        }
         self.find.close();
         self.palette_mode = mode;
         self.palette_open = true;
@@ -1836,6 +1941,8 @@ impl EditorApp {
         self.last_cursor_rect = None;
         self.find.close();
         self.lsp_sync_due = None;
+        self.outline_collapsed.clear();
+        self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
     }
 
@@ -1929,6 +2036,8 @@ impl EditorApp {
                 self.status = "将 .tmTheme 文件拖入窗口即可应用主题".into();
             }
             "workbench.action.gotoSymbol" => self.open_symbol_palette(),
+            "workbench.action.showAllSymbols" => self.open_workspace_symbol_palette(),
+            "workbench.action.gotoLine" => self.open_goto_line(),
             "workbench.action.showSourceControl" => {
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::SourceControl;
@@ -2043,7 +2152,12 @@ impl EditorApp {
                         continue;
                     }
                     match key {
-                        egui::Key::Escape => self.palette_open = false,
+                        egui::Key::Escape => {
+                            if self.palette_mode == PaletteMode::WorkspaceSymbols {
+                                self.workspace_symbols.cancel();
+                            }
+                            self.palette_open = false;
+                        }
                         egui::Key::ArrowDown => {
                             self.palette_selected = self.palette_selected.saturating_add(1);
                         }
@@ -2111,6 +2225,13 @@ impl EditorApp {
                                     self.trigger_code_action(action);
                                 }
                             }
+                            PaletteMode::WorkspaceSymbols => {
+                                let indices = self.workspace_symbol_indices();
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    self.activate_workspace_symbol(index);
+                                }
+                            }
+                            PaletteMode::GoToLine => self.submit_goto_line(),
                         },
                         _ => {}
                     }
@@ -2738,6 +2859,30 @@ fn strip_terminal_sequences(input: &str) -> String {
     output
 }
 
+fn parse_goto_line(input: &str, line_count: usize) -> Option<(usize, usize)> {
+    if line_count == 0 {
+        return None;
+    }
+    let input = input.trim();
+    let (line_text, column_text) = match input.split_once(':') {
+        Some((line, column)) => (line.trim(), Some(column.trim())),
+        None => (input, None),
+    };
+    let line: usize = line_text.parse().ok()?;
+    if line == 0 || line > line_count {
+        return None;
+    }
+    let column: usize = match column_text {
+        Some(text) if !text.is_empty() => text.parse().ok()?,
+        Some(_) => return None,
+        None => 1,
+    };
+    if column == 0 {
+        return None;
+    }
+    Some((line, column))
+}
+
 fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -3326,6 +3471,73 @@ mod tests {
             "// dirty\nfirst\n"
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn goto_line_parser_accepts_line_and_column() {
+        assert_eq!(parse_goto_line("42", 100), Some((42, 1)));
+        assert_eq!(parse_goto_line(" 42:8 ", 100), Some((42, 8)));
+        assert_eq!(parse_goto_line("1:", 100), None);
+        assert_eq!(parse_goto_line("0", 100), None);
+        assert_eq!(parse_goto_line("101", 100), None);
+        assert_eq!(parse_goto_line("2:0", 100), None);
+        assert_eq!(parse_goto_line("abc", 100), None);
+    }
+
+    #[test]
+    fn outline_workspace_symbols_goto_line_and_explorer_render_headlessly() {
+        let root = std::env::temp_dir().join(format!("rc-gui-outline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let path = root.join("src/lib.rs");
+        std::fs::write(&path, "fn alpha() {}\nstruct Beta;\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        assert!(app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "alpha"));
+        assert!(app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "Beta"));
+
+        app.open_workspace_symbol_palette();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        while app.workspace_symbols.loading && std::time::Instant::now() < deadline {
+            app.poll_workspace_symbols();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!app.workspace_symbols.loading);
+        assert!(app.workspace_symbols.error.is_none());
+        assert!(app
+            .workspace_symbols
+            .entries
+            .iter()
+            .any(|entry| entry.name == "Beta"));
+        app.palette_query = "beta".into();
+        assert_eq!(app.workspace_symbol_indices().len(), 1);
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+
+        app.palette_open = false;
+        app.open_goto_line();
+        app.palette_query = "2:3".into();
+        app.submit_goto_line();
+        assert_eq!(app.document.cursor, Point::new(1, 2));
+        assert!(!app.palette_open);
         let _ = std::fs::remove_dir_all(root);
     }
 
