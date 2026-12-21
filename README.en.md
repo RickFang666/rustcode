@@ -8,7 +8,7 @@
 
 [简体中文](./README.md) | **English**
 
-> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). A pinned same-machine Windows startup/idle process-tree memory comparison is complete (RustCode, RSCode 1.151.0.5, VS Code 1.151.1): RustCode's median 5-second process-tree Working Set is 145.25 MB (about 46.5% of RSCode and 8.3% of VS Code), while time to first window is 346.86 ms, still 5.8% slower than RSCode and 17.1% slower than VS Code. Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./docs/en/benchmark-report.md).
+> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). A pinned same-machine Windows startup/idle process-tree memory comparison is complete (RustCode, RSCode 1.151.0.5, VS Code 1.151.1): RustCode's median 5-second process-tree Working Set is 75.93 MB (about 24.3% of RSCode and 4.4% of VS Code), while time to first window is 362.57 ms, still 9.6% slower than RSCode and 22.3% slower than VS Code. Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./docs/en/benchmark-report.md).
 
 ## What works today
 

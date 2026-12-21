@@ -8,7 +8,7 @@
 
 **Still missing:** full VS Code extension ecosystem; advanced debugging (exception-filter conditions, compounds, multi-session, inline values across more adapters and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; side-by-side Git merge editor, inline diff peek and blame commit navigation; non-Rust language-server discovery; crash recovery/auto-update/installers.
 
-**Performance:** a pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode 145.25 MB Working Set (RSCode 312.26 MB, VS Code 1746.16 MB) and 346.86 ms to first window (RSCode 327.89 ms, VS Code 296.17 ms). Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified.
+**Performance:** a pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode 75.93 MB Working Set (RSCode 311.98 MB, VS Code 1737.62 MB) and 362.57 ms to first window (RSCode 330.68 ms, VS Code 296.37 ms). Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified.
 
 ## Phase A — Editor core and workbench (mostly complete)
 

@@ -60,7 +60,7 @@
 1. 无 Electron/Chromium/Node；Rust 原生 + egui/eframe + glow OpenGL 渲染（关闭默认 wgpu/accesskit 特性）。
 2. 搜索、Git、LSP、任务、工作区符号索引与 PTY 读取在后台线程/进程完成。
 3. Rope 不可变快照 + 虚拟化行渲染。
-4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 145.25 MB Working Set（RSCode 312.26 MB、VS Code 1746.16 MB），首窗口 346.86 ms（RSCode 327.89 ms、VS Code 296.17 ms）。内存明显占优，但启动尚未领先；冷启动/就绪时间、输入延迟、滚动、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
+4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 75.93 MB Working Set（RSCode 311.98 MB、VS Code 1737.62 MB），首窗口 362.57 ms（RSCode 330.68 ms、VS Code 296.37 ms）。内存明显占优，但启动尚未领先；冷启动/就绪时间、输入延迟、滚动、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
 
 ## 持续推进顺序
 
