@@ -74,6 +74,7 @@ struct CompiledPattern {
     severity: Option<usize>,
     message: Option<usize>,
     code: Option<usize>,
+    loop_pattern: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -575,6 +576,7 @@ fn compiled_custom_pattern(pattern: &ProblemPattern) -> Option<CompiledPattern> 
         severity: pattern.severity,
         message: pattern.message,
         code: pattern.code,
+        loop_pattern: pattern.loop_pattern,
     })
 }
 
@@ -596,6 +598,7 @@ fn capture_pattern(
         severity,
         message: Some(message),
         code,
+        loop_pattern: false,
     })
 }
 
@@ -681,43 +684,49 @@ impl CompiledProblemMatcher {
                 if patterns.is_empty() {
                     return LineMatch::NoMatch;
                 }
-                let mut matched = false;
+                let apply_match = |state: &mut SequenceState,
+                                   pattern_index: usize,
+                                   captures: &regex::Captures<'_>|
+                 -> LineMatch {
+                    let pattern = &patterns[pattern_index];
+                    let is_final = pattern_index + 1 == patterns.len();
+                    let loop_base = (is_final && patterns.len() > 1 && pattern.loop_pattern)
+                        .then(|| state.fields.clone());
+                    state.fields.apply(pattern, captures, self.default_severity);
+                    if !is_final {
+                        state.next = pattern_index + 1;
+                        return LineMatch::Pending;
+                    }
+                    state.next = 0;
+                    let fields = if let Some(base) = loop_base {
+                        state.next = patterns.len() - 1;
+                        std::mem::replace(&mut state.fields, base)
+                    } else {
+                        std::mem::take(&mut state.fields)
+                    };
+                    fields
+                        .into_diagnostic(
+                            &base_dir,
+                            absolute,
+                            self.default_severity,
+                            source.clone(),
+                            owner.clone(),
+                        )
+                        .map(LineMatch::Diagnostic)
+                        .unwrap_or(LineMatch::NoMatch)
+                };
                 if state.next > 0 && state.next < patterns.len() {
                     if let Some(captures) = patterns[state.next].regex.captures(line) {
-                        state
-                            .fields
-                            .apply(&patterns[state.next], &captures, self.default_severity);
-                        state.next += 1;
-                        matched = true;
-                    } else {
-                        state.next = 0;
-                        state.fields.reset();
+                        let pattern_index = state.next;
+                        return apply_match(state, pattern_index, &captures);
                     }
+                    state.next = 0;
+                    state.fields.reset();
                 }
-                if !matched {
-                    let Some(captures) = patterns[0].regex.captures(line) else {
-                        return LineMatch::NoMatch;
-                    };
-                    state
-                        .fields
-                        .apply(&patterns[0], &captures, self.default_severity);
-                    state.next = 1;
-                }
-                if state.next < patterns.len() {
-                    return LineMatch::Pending;
-                }
-                state.next = 0;
-                let fields = std::mem::take(&mut state.fields);
-                fields
-                    .into_diagnostic(
-                        &base_dir,
-                        absolute,
-                        self.default_severity,
-                        source.clone(),
-                        owner.clone(),
-                    )
-                    .map(LineMatch::Diagnostic)
-                    .unwrap_or(LineMatch::NoMatch)
+                let Some(captures) = patterns[0].regex.captures(line) else {
+                    return LineMatch::NoMatch;
+                };
+                apply_match(state, 0, &captures)
             }
             CompiledMatcherKind::Rustc {
                 header,
@@ -1505,6 +1514,7 @@ mod tests {
                 severity: None,
                 message: Some(4),
                 code: None,
+                loop_pattern: false,
             }],
             background: Some(rc_workspace::ProblemBackgroundMatcher {
                 active_on_start: false,
@@ -1788,7 +1798,7 @@ mod tests {
                     &[
                         "/D",
                         "/C",
-                        "echo CHECK src/main.rs & echo   7:3 warning [W1] & echo   MESSAGE: unused variable",
+                        "echo CHECK src/main.rs & echo   7:3 warning [W1] unused variable & echo   8:5 error [E1] second failure",
                     ],
                 )
             }
@@ -1799,7 +1809,7 @@ mod tests {
                     "/bin/sh",
                     &[
                         "-c",
-                        "printf 'CHECK src/main.rs\\n  7:3 warning [W1]\\n  MESSAGE: unused variable\\n'",
+                        "printf 'CHECK src/main.rs\\n  7:3 warning [W1] unused variable\\n  8:5 error [E1] second failure\\n'",
                     ],
                 )
             }
@@ -1818,44 +1828,52 @@ mod tests {
                     severity: None,
                     message: None,
                     code: None,
+                    loop_pattern: false,
                 },
                 ProblemPattern {
-                    regexp: r"^\s+(\d+):(\d+) (error|warning|info) \[([A-Z0-9]+)\]\s*$".into(),
+                    regexp: r"^\s+(\d+):(\d+) (error|warning|info) \[([A-Z0-9]+)\]\s+(.+?)\s*$"
+                        .into(),
                     file: None,
                     line: Some(1),
                     column: Some(2),
                     severity: Some(3),
-                    message: None,
+                    message: Some(5),
                     code: Some(4),
-                },
-                ProblemPattern {
-                    regexp: r"^\s+MESSAGE: (.+?)\s*$".into(),
-                    file: None,
-                    line: None,
-                    column: None,
-                    severity: None,
-                    message: Some(1),
-                    code: None,
+                    loop_pattern: true,
                 },
             ],
             background: None,
         }))];
         let run = TaskRun::spawn(resolve_task(&def, &context), 4).expect("spawn multi-lint task");
         let events = collect_until_exit(&run, Duration::from_secs(8));
-        let diagnostic = events
+        let diagnostics = events
             .iter()
-            .find_map(|event| match event {
+            .filter_map(|event| match event {
                 TaskEvent::Problem(diagnostic) => Some(diagnostic),
                 _ => None,
             })
-            .expect("multi-pattern diagnostic event");
-        assert_eq!(diagnostic.path, root.join("src").join("main.rs"));
-        assert_eq!(diagnostic.line, 6);
-        assert_eq!(diagnostic.column, 2);
-        assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Warning);
-        assert_eq!(diagnostic.code.as_deref(), Some("W1"));
-        assert_eq!(diagnostic.message, "unused variable");
-        assert_eq!(diagnostic.owner, "mylint");
+            .collect::<Vec<_>>();
+        assert_eq!(
+            diagnostics.len(),
+            2,
+            "loop should emit two diagnostics: {diagnostics:?}"
+        );
+        let first = diagnostics[0];
+        assert_eq!(first.path, root.join("src").join("main.rs"));
+        assert_eq!(first.line, 6);
+        assert_eq!(first.column, 2);
+        assert_eq!(first.severity, TaskDiagnosticSeverity::Warning);
+        assert_eq!(first.code.as_deref(), Some("W1"));
+        assert_eq!(first.message, "unused variable");
+        assert_eq!(first.owner, "mylint");
+        let second = diagnostics[1];
+        assert_eq!(second.path, root.join("src").join("main.rs"));
+        assert_eq!(second.line, 7);
+        assert_eq!(second.column, 4);
+        assert_eq!(second.severity, TaskDiagnosticSeverity::Error);
+        assert_eq!(second.code.as_deref(), Some("E1"));
+        assert_eq!(second.message, "second failure");
+        assert_eq!(second.owner, "mylint");
     }
 
     #[test]
@@ -1889,6 +1907,7 @@ mod tests {
                 severity: None,
                 message: Some(4),
                 code: None,
+                loop_pattern: false,
             }],
         };
         let mut matchers = compile_problem_matchers(
@@ -1924,6 +1943,7 @@ mod tests {
                     severity: None,
                     message: None,
                     code: None,
+                    loop_pattern: false,
                 },
                 ProblemPattern {
                     regexp: r"^\s+(\d+):(\d+) (error|warning|info) \[([A-Z0-9]+)\]$".into(),
@@ -1933,6 +1953,7 @@ mod tests {
                     severity: Some(3),
                     message: None,
                     code: Some(4),
+                    loop_pattern: false,
                 },
                 ProblemPattern {
                     regexp: r"^\s+MESSAGE: (.+)$".into(),
@@ -1942,6 +1963,7 @@ mod tests {
                     severity: None,
                     message: Some(1),
                     code: None,
+                    loop_pattern: false,
                 },
             ],
             background: None,
@@ -1977,5 +1999,76 @@ mod tests {
         assert_eq!(diagnostic.severity, TaskDiagnosticSeverity::Error);
         assert_eq!(diagnostic.code.as_deref(), Some("E001"));
         assert_eq!(diagnostic.message, "fresh error");
+    }
+
+    #[test]
+    fn custom_multi_pattern_loops_only_the_last_pattern_and_keeps_base_captures() {
+        let root = Path::new("/repo");
+        let context = TaskContext::new(root, None);
+        let custom = CustomProblemMatcher {
+            owner: "looping".into(),
+            source: Some("looping".into()),
+            severity: None,
+            file_location: ProblemFileLocation::Relative(None),
+            patterns: vec![
+                ProblemPattern {
+                    regexp: r"^FILE (.+?)\s*$".into(),
+                    file: Some(1),
+                    line: None,
+                    column: None,
+                    severity: None,
+                    message: None,
+                    code: None,
+                    loop_pattern: false,
+                },
+                ProblemPattern {
+                    regexp: r"^\s+(\d+):(\d+) (error|warning) \[([A-Z0-9]+)\]\s+(.+?)\s*$".into(),
+                    file: None,
+                    line: Some(1),
+                    column: Some(2),
+                    severity: Some(3),
+                    message: Some(5),
+                    code: Some(4),
+                    loop_pattern: true,
+                },
+            ],
+            background: None,
+        };
+        let mut matchers = compile_problem_matchers(
+            &[TaskProblemMatcher::Custom(Box::new(custom))],
+            root,
+            &context,
+        );
+
+        assert!(parse_task_output_line("FILE src/a.rs", &mut matchers).is_none());
+        let first =
+            parse_task_output_line("  2:1 warning [W1] first issue", &mut matchers).unwrap();
+        let second =
+            parse_task_output_line("  9:4 error [E2] second issue", &mut matchers).unwrap();
+        assert_eq!(first.path, root.join("src").join("a.rs"));
+        assert_eq!(first.line, 1);
+        assert_eq!(first.column, 0);
+        assert_eq!(first.message, "first issue");
+        assert_eq!(second.path, root.join("src").join("a.rs"));
+        assert_eq!(second.line, 8);
+        assert_eq!(second.column, 3);
+        assert_eq!(second.severity, TaskDiagnosticSeverity::Error);
+        assert_eq!(second.code.as_deref(), Some("E2"));
+        assert_eq!(second.message, "second issue");
+
+        // A new header interrupts the loop and starts a fresh pending sequence.
+        assert!(parse_task_output_line("FILE src/b.rs", &mut matchers).is_none());
+        let third = parse_task_output_line("  1:1 error [E3] on b", &mut matchers).unwrap();
+        assert_eq!(third.path, root.join("src").join("b.rs"));
+        assert_eq!(third.message, "on b");
+
+        // Unrelated output clears loop state until a new header appears.
+        assert!(parse_task_output_line("build finished", &mut matchers).is_none());
+        assert!(parse_task_output_line("  5:2 error [E4] orphan detail", &mut matchers).is_none());
+        assert!(parse_task_output_line("FILE src/c.rs", &mut matchers).is_none());
+        let fourth = parse_task_output_line("  4:3 warning [W4] on c", &mut matchers).unwrap();
+        assert_eq!(fourth.path, root.join("src").join("c.rs"));
+        assert_eq!(fourth.line, 3);
+        assert_eq!(fourth.message, "on c");
     }
 }

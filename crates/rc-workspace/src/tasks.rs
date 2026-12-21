@@ -91,6 +91,9 @@ pub struct ProblemPattern {
     pub severity: Option<usize>,
     pub message: Option<usize>,
     pub code: Option<usize>,
+    /// Only meaningful on the last pattern of a multi-line sequence; keeps
+    /// matching additional lines with the preceding captures retained.
+    pub loop_pattern: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -528,7 +531,8 @@ fn parse_custom_problem_matcher(
         }
     };
     let indexed = matches!(pattern_value, Value::Array(_));
-    let mut patterns = Vec::with_capacity(pattern_maps.len());
+    let pattern_count = pattern_maps.len();
+    let mut patterns = Vec::with_capacity(pattern_count);
     for (pattern_index, pattern_map) in pattern_maps.into_iter().enumerate() {
         let position = if indexed { Some(pattern_index) } else { None };
         patterns.push(parse_problem_pattern(
@@ -536,6 +540,7 @@ fn parse_custom_problem_matcher(
             task_label,
             index,
             position,
+            pattern_index + 1 == pattern_count,
         )?);
     }
     if !patterns.iter().any(|pattern| pattern.file.is_some()) {
@@ -570,6 +575,7 @@ fn parse_problem_pattern(
     task_label: &str,
     matcher_index: usize,
     pattern_index: Option<usize>,
+    is_last: bool,
 ) -> Result<ProblemPattern, TaskError> {
     let location = match pattern_index {
         Some(pattern_index) => {
@@ -593,6 +599,12 @@ fn parse_problem_pattern(
         severity: capture("severity")?,
         message: capture("message")?,
         code: capture("code")?,
+        // VSCode clears `loop` on non-final patterns; only a final pattern can loop.
+        loop_pattern: is_last
+            && pattern_map
+                .get("loop")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
     })
 }
 
@@ -930,7 +942,8 @@ mod tests {
                                 "line": 1,
                                 "column": 2,
                                 "severity": 3,
-                                "message": 4
+                                "message": 4,
+                                "loop": true
                             }
                         ],
                         "watching": {
@@ -957,6 +970,8 @@ mod tests {
                 assert_eq!(custom.patterns[1].column, Some(2));
                 assert_eq!(custom.patterns[1].severity, Some(3));
                 assert_eq!(custom.patterns[1].message, Some(4));
+                assert!(!custom.patterns[0].loop_pattern);
+                assert!(custom.patterns[1].loop_pattern);
                 let background = custom.background.as_ref().unwrap();
                 assert!(background.active_on_start);
                 assert_eq!(background.begins_pattern.as_deref(), Some("checking"));
@@ -981,6 +996,33 @@ mod tests {
         assert!(
             matches!(no_message, TaskError::Invalid(message) if message.contains("message capture"))
         );
+    }
+
+    #[test]
+    fn non_final_pattern_loop_flag_is_cleared() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [{
+                    "label": "loop",
+                    "command": "lint",
+                    "problemMatcher": {
+                        "pattern": [
+                            {"regexp": "^FILE (.+)$", "file": 1, "loop": true},
+                            {"regexp": "^  (.*)$", "message": 1}
+                        ]
+                    }
+                }]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        match &tasks[0].problem_matcher[0] {
+            TaskProblemMatcher::Custom(custom) => {
+                assert!(!custom.patterns[0].loop_pattern);
+                assert!(!custom.patterns[1].loop_pattern);
+            }
+            other => panic!("expected custom matcher, got {other:?}"),
+        }
     }
 
     #[test]
