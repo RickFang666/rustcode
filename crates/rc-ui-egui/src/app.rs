@@ -21,6 +21,8 @@ use rc_tasks::{
     TaskContext, TaskDiagnostic, TaskEvent, TaskProblemCleanup, TaskRun,
 };
 
+use crate::snippet::{expand_snippet, SnippetContext, SnippetStop};
+
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
 pub(super) struct GitDiffView {
@@ -298,6 +300,13 @@ pub(super) struct GitStashPrompt {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct SnippetSession {
+    pub path: PathBuf,
+    pub stops: Vec<SnippetStop>,
+    pub current: usize,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct TaskInputPrompt {
     pub target: String,
     pub stages: Vec<Vec<TaskDefinition>>,
@@ -490,6 +499,8 @@ pub struct EditorApp {
     lsp_inactive: BTreeMap<String, LspManager>,
     lsp_active_key: Option<String>,
     lsp_language_id: Option<String>,
+    /// 当前补全插入的交互式代码片段（Tab/Shift+Tab 导航）。
+    pub(super) snippet_session: Option<SnippetSession>,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
     pub(super) lsp_sync_due: Option<Instant>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
@@ -670,6 +681,7 @@ impl EditorApp {
             lsp_inactive: BTreeMap::new(),
             lsp_active_key,
             lsp_language_id,
+            snippet_session: None,
             lsp_sync_due: None,
             signature_help_due: None,
             signature_help_trigger: None,
@@ -845,6 +857,7 @@ impl EditorApp {
 
     /// 全量刷新视图；用于打开、重载或多编辑回退。
     fn refresh_view(&mut self) {
+        self.snippet_session = None;
         self.refresh_view_impl(None);
     }
 
@@ -886,11 +899,13 @@ impl EditorApp {
     /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
     fn insert_text(&mut self, text: &str) {
         let ranges = self.all_selection_ranges();
+        let multiple_cursors = ranges.len() > 1;
         let result = replace_selections(&mut self.document.buffer, &ranges, text);
         if result.transaction.is_empty() {
             return;
         }
         let transaction = result.transaction;
+        self.update_snippet_session_after_transaction(&transaction, multiple_cursors);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
@@ -967,9 +982,25 @@ impl EditorApp {
         }
 
         if let Some((start, end)) = self.selection_offsets() {
+            if self.snippet_session.is_some() {
+                self.insert_text(&format!("{open}{close}"));
+                let caret = self
+                    .document
+                    .buffer
+                    .point_to_char(self.document.cursor)
+                    .saturating_sub(1);
+                let point = self.document.buffer.char_to_point(caret);
+                self.document.cursor = point;
+                self.document.anchor = point;
+                self.document.view.set_cursor(point);
+                self.ensure_cursor_visible = true;
+                self.status = format!("自动配对 {open}{close}");
+                return;
+            }
             let selected = self.document.buffer.text_range(start..end);
             let wrapped = format!("{open}{selected}{close}");
             let tx = self.document.buffer.replace_range(start..end, &wrapped);
+            self.update_snippet_session_after_transaction(&tx, false);
             self.document.history.push(tx.clone(), Merge::None);
             self.document.anchor = self.document.buffer.char_to_point(start + 1);
             self.document.cursor = self
@@ -995,11 +1026,13 @@ impl EditorApp {
     /// 退格删除光标前一个字符（多光标/多选区为单事务）。
     fn backspace(&mut self) {
         let ranges = self.all_selection_ranges();
+        let multiple_cursors = ranges.len() > 1;
         let result = delete_backward(&mut self.document.buffer, &ranges);
         if result.transaction.is_empty() {
             return;
         }
         let transaction = result.transaction;
+        self.update_snippet_session_after_transaction(&transaction, multiple_cursors);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
@@ -1010,11 +1043,13 @@ impl EditorApp {
     /// 删除光标处字符（多光标/多选区为单事务）。
     fn delete_forward(&mut self) {
         let ranges = self.all_selection_ranges();
+        let multiple_cursors = ranges.len() > 1;
         let result = delete_forward(&mut self.document.buffer, &ranges);
         if result.transaction.is_empty() {
             return;
         }
         let transaction = result.transaction;
+        self.update_snippet_session_after_transaction(&transaction, multiple_cursors);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
@@ -1024,6 +1059,7 @@ impl EditorApp {
 
     /// Ctrl+D：无选区时选中当前词，再次触发时添加下一个相同文本选区。
     fn add_selection_to_next_match(&mut self) {
+        self.snippet_session = None;
         let offset = self.document.buffer.point_to_char(self.document.cursor);
         let has_primary = self.document.anchor != self.document.cursor;
         if !has_primary && !self.has_extra_cursors() {
@@ -1074,6 +1110,15 @@ impl EditorApp {
 
     /// 移动光标；extend 为 true 时扩展选区。
     fn move_cursor(&mut self, dc: i32, dl: i32, extend: bool) {
+        if self.snippet_session.is_some() && self.has_selection() && (dc < 0 || dl < 0) {
+            if let Some((start, _)) = self.selection_offsets() {
+                let point = self.document.buffer.char_to_point(start);
+                self.document.anchor = point;
+                self.document.cursor = point;
+                self.document.view.set_cursor(point);
+            }
+        }
+        self.cancel_snippet_session();
         let last_line = self.document.buffer.len_lines().saturating_sub(1) as i32;
         let mut line = ((self.document.cursor.line as i32) + dl).clamp(0, last_line) as u32;
         let mut col = self.document.cursor.column as i32;
@@ -1130,6 +1175,7 @@ impl EditorApp {
 
     /// 全选。
     fn select_all(&mut self) {
+        self.cancel_snippet_session();
         self.document.extra_selections.clear();
         self.document.anchor = Point::ZERO;
         let last = self.document.buffer.len_lines().saturating_sub(1);
@@ -1191,6 +1237,7 @@ impl EditorApp {
 
     /// 选中一个匹配并滚动到可见区域。
     fn select_match(&mut self, range: std::ops::Range<usize>) {
+        self.snippet_session = None;
         let start = self.document.buffer.char_to_point(range.start);
         let end = self.document.buffer.char_to_point(range.end);
         self.document.extra_selections.clear();
@@ -1213,6 +1260,7 @@ impl EditorApp {
     }
 
     fn replace_current(&mut self) {
+        self.snippet_session = None;
         let Some(tx) = self.find.replace_current(&mut self.document.buffer) else {
             return;
         };
@@ -1235,6 +1283,7 @@ impl EditorApp {
     }
 
     fn replace_all(&mut self) {
+        self.snippet_session = None;
         let Some(tx) = self.find.replace_all(&mut self.document.buffer) else {
             return;
         };
@@ -3010,6 +3059,7 @@ impl EditorApp {
     }
 
     fn finish_conflict_resolution(&mut self, transaction: Transaction, target: usize) {
+        self.snippet_session = None;
         self.conflict_compare = None;
         let target = target.min(self.document.buffer.len_chars());
         let point = self.document.buffer.char_to_point(target);
@@ -4244,6 +4294,7 @@ impl EditorApp {
             self.status = "没有可应用的修改".into();
             return;
         }
+        self.snippet_session = None;
         let active_path = canonical_or_self(&self.document.path);
         let mut normalized: BTreeMap<PathBuf, Vec<LspTextEdit>> = BTreeMap::new();
         for (path, edits) in changes {
@@ -4364,6 +4415,100 @@ impl EditorApp {
             .then_some(ch)
     }
 
+    fn enter_snippet_stop(&mut self, index: usize) {
+        let Some(stop) = self
+            .snippet_session
+            .as_ref()
+            .and_then(|session| session.stops.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        let max = self.document.buffer.len_chars();
+        let start = stop.start.min(max);
+        let end = stop.end.min(max).max(start);
+        if stop.select_text && end > start {
+            self.document.anchor = self.document.buffer.char_to_point(start);
+            self.document.cursor = self.document.buffer.char_to_point(end);
+        } else {
+            let point = self.document.buffer.char_to_point(start);
+            self.document.anchor = point;
+            self.document.cursor = point;
+        }
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        if let Some(session) = self.snippet_session.as_mut() {
+            session.current = index;
+        }
+    }
+
+    fn advance_snippet(&mut self, forward: bool) -> bool {
+        let Some(session) = self.snippet_session.as_ref() else {
+            return false;
+        };
+        let count = session.stops.len();
+        if count == 0 {
+            self.snippet_session = None;
+            return true;
+        }
+        let current = session.current.min(count.saturating_sub(1));
+        let next = if forward {
+            (current + 1 < count).then_some(current + 1)
+        } else {
+            Some(current.saturating_sub(1))
+        };
+        if let Some(next) = next {
+            self.enter_snippet_stop(next);
+            self.status = format!("代码片段 Tab 位 {}/{}", next + 1, count);
+        } else {
+            self.snippet_session = None;
+            if self.has_selection() {
+                self.document.anchor = self.document.cursor;
+                self.document.view.set_cursor(self.document.cursor);
+            }
+            self.status = "已完成代码片段导航".into();
+        }
+        true
+    }
+
+    pub(super) fn cancel_snippet_session(&mut self) {
+        if self.snippet_session.take().is_some() {
+            if self.has_selection() {
+                self.document.anchor = self.document.cursor;
+                self.document.view.set_cursor(self.document.cursor);
+            }
+            self.status = "已退出代码片段导航".into();
+        }
+    }
+
+    fn update_snippet_session_after_transaction(
+        &mut self,
+        transaction: &Transaction,
+        multiple_cursors: bool,
+    ) {
+        if multiple_cursors {
+            self.snippet_session = None;
+            return;
+        }
+        let document_path = self.document.path.clone();
+        let Some(session) = self.snippet_session.as_mut() else {
+            return;
+        };
+        if session.path != document_path {
+            self.snippet_session = None;
+            return;
+        }
+        let max = self.document.buffer.len_chars();
+        for stop in &mut session.stops {
+            stop.start = translate_snippet_offset(stop.start, false, &transaction.edits).min(max);
+            stop.end = translate_snippet_offset(stop.end, true, &transaction.edits).min(max);
+            if stop.end < stop.start {
+                std::mem::swap(&mut stop.start, &mut stop.end);
+            }
+        }
+    }
+
     fn accept_completion(&mut self) {
         let Some(state) = self.lsp.completions.take() else {
             return;
@@ -4385,7 +4530,23 @@ impl EditorApp {
                 return;
             }
         };
-        let text = item.insert_text.replace("$0", "");
+        let expanded_snippet = if item.insert_text_format == 2 {
+            let context = SnippetContext::new(
+                Some(&self.document.path),
+                Some(&self.workspace_root),
+                self.document.cursor.line,
+                self.lsp_language_id
+                    .as_deref()
+                    .or_else(|| language_for_path(&self.document.path)),
+            );
+            Some(expand_snippet(&item.insert_text, &context))
+        } else {
+            None
+        };
+        let text = expanded_snippet
+            .as_ref()
+            .map(|expanded| expanded.text.clone())
+            .unwrap_or_else(|| item.insert_text.clone());
         let (transaction, new_cursor) = match build_completion_transaction(
             &self.document.buffer,
             primary_start,
@@ -4399,11 +4560,47 @@ impl EditorApp {
                 return;
             }
         };
+        let insertion_start = new_cursor.saturating_sub(text.chars().count());
         self.document.buffer.apply(&transaction);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
+        self.snippet_session = None;
+        let mapped_stops: Vec<SnippetStop> = expanded_snippet
+            .as_ref()
+            .filter(|expanded| expanded.has_navigation())
+            .map(|expanded| {
+                let max = self.document.buffer.len_chars();
+                expanded
+                    .stops
+                    .iter()
+                    .map(|stop| {
+                        let start = insertion_start.saturating_add(stop.start).min(max);
+                        SnippetStop {
+                            index: stop.index,
+                            start,
+                            end: insertion_start.saturating_add(stop.end).min(max).max(start),
+                            select_text: stop.select_text,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         self.apply_multi_cursors(&[new_cursor]);
-        self.status = if item.additional_edits.is_empty() {
+        let snippet_active = !mapped_stops.is_empty();
+        if snippet_active {
+            self.snippet_session = Some(SnippetSession {
+                path: self.document.path.clone(),
+                stops: mapped_stops,
+                current: 0,
+            });
+            self.enter_snippet_stop(0);
+        }
+        self.status = if snippet_active {
+            format!(
+                "已补全 {}（代码片段：Tab/Shift+Tab 切换，Esc 退出）",
+                item.label
+            )
+        } else if item.additional_edits.is_empty() {
             format!("已补全 {}", item.label)
         } else {
             format!(
@@ -4472,6 +4669,7 @@ impl EditorApp {
     /// 重置与文档相关的临时 UI 状态。
     fn reset_document_ui(&mut self) {
         self.pending_cursor = None;
+        self.snippet_session = None;
         self.conflict_compare = None;
         self.preedit.clear();
         self.last_cursor_rect = None;
@@ -5049,6 +5247,7 @@ impl EditorApp {
             "workbench.action.nextTab" => self.tabs.next(&mut self.document),
             "workbench.action.previousTab" => self.tabs.previous(&mut self.document),
             "edit.undo" => {
+                self.snippet_session = None;
                 if let Some(tx) = self.document.history.undo(&mut self.document.buffer) {
                     self.document.cursor = self.cursor_after_undo(&tx);
                     self.document.anchor = self.document.cursor;
@@ -5059,6 +5258,7 @@ impl EditorApp {
                 }
             }
             "edit.redo" => {
+                self.snippet_session = None;
                 if let Some(tx) = self.document.history.redo(&mut self.document.buffer) {
                     self.document.cursor = self.cursor_after_redo(&tx);
                     self.document.anchor = self.document.cursor;
@@ -5071,6 +5271,7 @@ impl EditorApp {
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
             "edit.toggleComment" => {
+                self.snippet_session = None;
                 let (start, end) = self.selection_offsets().unwrap_or_else(|| {
                     let line = self.document.cursor.line as usize;
                     (
@@ -5442,6 +5643,7 @@ impl EditorApp {
                             egui::Key::PageDown => self.tabs.next(&mut self.document),
                             egui::Key::PageUp => self.tabs.previous(&mut self.document),
                             egui::Key::Z => {
+                                self.snippet_session = None;
                                 if let Some(tx) =
                                     self.document.history.undo(&mut self.document.buffer)
                                 {
@@ -5454,6 +5656,7 @@ impl EditorApp {
                                 }
                             }
                             egui::Key::Y => {
+                                self.snippet_session = None;
                                 if let Some(tx) =
                                     self.document.history.redo(&mut self.document.buffer)
                                 {
@@ -5480,6 +5683,7 @@ impl EditorApp {
                     }
 
                     match key {
+                        egui::Key::Escape => self.cancel_snippet_session(),
                         egui::Key::F1 => self.request_hover(),
                         egui::Key::F12 => self.request_definition(),
                         egui::Key::F3 if shift => self.find_previous(),
@@ -5491,6 +5695,7 @@ impl EditorApp {
                         egui::Key::PageUp => self.move_cursor(0, -20, shift),
                         egui::Key::PageDown => self.move_cursor(0, 20, shift),
                         egui::Key::Home => {
+                            self.cancel_snippet_session();
                             self.document.cursor.column = 0;
                             if !shift {
                                 self.document.anchor = self.document.cursor;
@@ -5499,6 +5704,7 @@ impl EditorApp {
                             self.document.view.set_cursor(self.document.cursor);
                         }
                         egui::Key::End => {
+                            self.cancel_snippet_session();
                             let line = self.document.cursor.line as usize;
                             self.document.cursor.column =
                                 self.document.buffer.line_text(line).chars().count() as u32;
@@ -5520,8 +5726,12 @@ impl EditorApp {
                             self.insert_text(&text);
                         }
                         egui::Key::Tab => {
-                            let tab_stop = self.tab_stop();
-                            self.insert_text(&tab_stop);
+                            if self.snippet_session.is_some() {
+                                self.advance_snippet(!shift);
+                            } else {
+                                let tab_stop = self.tab_stop();
+                                self.insert_text(&tab_stop);
+                            }
                         }
                         egui::Key::Space => self.insert_text(" "),
                         _ => {
@@ -6621,6 +6831,39 @@ fn completion_primary_range(
     Ok((cursor_offset.saturating_sub(prefix_chars), cursor_offset))
 }
 
+/// Translate a character offset across transaction edits that use pre-edit
+/// coordinates. `is_end` gives a right boundary affinity so a selection over a
+/// replaced range expands to cover the inserted text.
+fn translate_snippet_offset(position: usize, is_end: bool, edits: &[Edit]) -> usize {
+    let mut delta_before = 0isize;
+    for edit in edits {
+        let old_len = edit.end.saturating_sub(edit.start) as isize;
+        let new_len = edit.new_text.chars().count() as isize;
+        let delta = new_len - old_len;
+        if position < edit.start {
+            return (position as isize + delta_before).max(0) as usize;
+        }
+        if position > edit.end {
+            delta_before += delta;
+            continue;
+        }
+        if edit.start == edit.end {
+            let mapped = position as isize + delta_before + if is_end { new_len } else { 0 };
+            return mapped.max(0) as usize;
+        }
+        if position == edit.start {
+            let mapped = position as isize + delta_before + if is_end { new_len } else { 0 };
+            return mapped.max(0) as usize;
+        }
+        if position == edit.end {
+            let mapped = position as isize + delta_before + if is_end { delta } else { new_len };
+            return mapped.max(0) as usize;
+        }
+        return (edit.start as isize + delta_before + new_len).max(0) as usize;
+    }
+    (position as isize + delta_before).max(0) as usize
+}
+
 /// Build one atomic transaction for the primary completion replacement plus
 /// server-provided same-document `additionalTextEdits`, returning the caret
 /// offset after the primary insertion in the resulting document.
@@ -7204,6 +7447,7 @@ mod tests {
             label: label.into(),
             detail: String::new(),
             insert_text: insert_text.into(),
+            insert_text_format: 1,
             kind: 3,
             documentation: None,
             additional_edits: Vec::new(),
@@ -8484,6 +8728,7 @@ mod tests {
                     label: "demo".into(),
                     detail: "fn demo()".into(),
                     insert_text: "demo".into(),
+                    insert_text_format: 1,
                     kind: 3,
                     documentation: Some("Detailed completion docs body".into()),
                     additional_edits: Vec::new(),
@@ -8499,6 +8744,7 @@ mod tests {
                     label: "other".into(),
                     detail: String::new(),
                     insert_text: "other".into(),
+                    insert_text_format: 1,
                     kind: 6,
                     documentation: None,
                     additional_edits: Vec::new(),
@@ -8579,6 +8825,7 @@ mod tests {
                 label: "demo".into(),
                 detail: "fn demo()".into(),
                 insert_text: "demo()".into(),
+                insert_text_format: 1,
                 kind: 3,
                 documentation: None,
                 additional_edits: vec![LspTextEdit {
@@ -8618,6 +8865,207 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn snippet_completion_tracks_placeholder_ranges_with_tab_shift_tab_and_escape() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-snippet-tabs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        let original = "ca\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("call", "call(${1:value}, ${2:count})$0");
+        item.insert_text_format = 2;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 2,
+        });
+
+        app.accept_completion();
+        assert_eq!(app.document.buffer.to_string(), "call(value, count)\n");
+        assert_eq!(app.selection_offsets(), Some((5, 10)));
+        assert_eq!(app.document.anchor, Point::new(0, 5));
+        assert_eq!(app.document.cursor, Point::new(0, 10));
+        assert!(app.snippet_session.is_some());
+        assert!(app.status.contains("Tab/Shift+Tab"));
+
+        app.insert_text("left");
+        assert_eq!(app.document.buffer.to_string(), "call(left, count)\n");
+        assert_eq!(app.snippet_session.as_ref().unwrap().stops[0].start, 5);
+        assert_eq!(app.snippet_session.as_ref().unwrap().stops[0].end, 9);
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.selection_offsets(), Some((11, 16)));
+
+        app.insert_text("42");
+        assert_eq!(app.document.buffer.to_string(), "call(left, 42)\n");
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.selection_offsets(), Some((5, 9)));
+        assert_eq!(app.document.buffer.text_range(5..9), "left");
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.selection_offsets(), Some((11, 13)));
+        assert_eq!(app.document.buffer.text_range(11..13), "42");
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.selection_offsets(), None);
+        assert_eq!(app.document.buffer.point_to_char(app.document.cursor), 14);
+        assert!(app.snippet_session.is_some());
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.snippet_session.is_none());
+        assert!(!app.advance_snippet(true));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn snippet_stops_account_for_additional_edits_and_plain_text_keeps_dollar_literals() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-snippet-additional-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        let original = "fn main() {
+    let value = dem
+}
+";
+        std::fs::write(&path, original).unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 19);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("run", "run(${1:arg})$0");
+        item.insert_text_format = 2;
+        item.additional_edits = vec![LspTextEdit {
+            start_line: 0,
+            start_character: 0,
+            end_line: 0,
+            end_character: 0,
+            new_text: "use demo;\n".into(),
+        }];
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 3,
+        });
+        app.accept_completion();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "use demo;\nfn main() {\n    let value = run(arg)\n}\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((42, 45)));
+        assert_eq!(app.document.buffer.text_range(42..45), "arg");
+        assert_eq!(app.snippet_session.as_ref().unwrap().stops[0].start, 42);
+
+        let mut plain = test_completion_item("dollar", "$0");
+        plain.insert_text_format = 1;
+        app.document.extra_selections.clear();
+        app.document.cursor = app.document.buffer.char_to_point(0);
+        app.document.anchor = app.document.cursor;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![plain],
+            selected: 0,
+            prefix_chars: 0,
+        });
+        app.accept_completion();
+        assert!(app.document.buffer.to_string().starts_with("$0use demo;"));
+        assert!(app.snippet_session.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn snippet_offset_translation_preserves_boundary_affinity_across_edits() {
+        let edits = vec![Edit::replace(5, 10, "12345", "xy"), Edit::insert(12, "z")];
+        assert_eq!(translate_snippet_offset(5, false, &edits), 5);
+        assert_eq!(translate_snippet_offset(5, true, &edits), 7);
+        assert_eq!(translate_snippet_offset(10, true, &edits), 7);
+        assert_eq!(translate_snippet_offset(8, false, &edits), 7);
+        assert_eq!(translate_snippet_offset(12, false, &edits), 9);
+        assert_eq!(translate_snippet_offset(12, true, &edits), 10);
+        assert_eq!(translate_snippet_offset(13, false, &edits), 11);
     }
 
     #[test]

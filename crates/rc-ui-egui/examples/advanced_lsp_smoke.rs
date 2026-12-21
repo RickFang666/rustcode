@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use rc_ui_egui::lsp_client::{
     CodeActionItem, CompletionItem, LspAction, LspLocation, LspManager, LspTextEdit,
 };
+use rc_ui_egui::snippet::{expand_snippet, SnippetContext};
 
 fn retry_until<R, A>(
     lsp: &mut LspManager,
@@ -312,7 +313,7 @@ fn main() {
         &main_rs,
         (completion_line, completion_column),
         marker_prefix.len(),
-        |item| item.label == "smoke_documented_helper",
+        |item| item.label.trim_end_matches("()") == "smoke_documented_helper",
         |item| {
             item.documentation.as_deref().is_some_and(|documentation| {
                 documentation.contains("Smoke docs marker for completion.")
@@ -327,6 +328,23 @@ fn main() {
     assert!(
         completion_docs.contains("Smoke docs marker for completion."),
         "unexpected inline completion documentation: {completion_docs:?}"
+    );
+    assert_eq!(
+        completion_item.insert_text_format, 2,
+        "rust-analyzer should return a snippet after snippetSupport negotiation: {:?}",
+        completion_item.insert_text
+    );
+    let expanded_snippet = expand_snippet(
+        &completion_item.insert_text,
+        &SnippetContext::new(Some(&main_rs), Some(&root), completion_line, Some("rust")),
+    );
+    assert_eq!(expanded_snippet.text, "smoke_documented_helper()");
+    assert_eq!(
+        expanded_snippet
+            .stops
+            .last()
+            .map(|stop| (stop.index, stop.start)),
+        Some((0, expanded_snippet.text.chars().count()))
     );
 
     let import_prefix = "Instant";

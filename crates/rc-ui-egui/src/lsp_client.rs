@@ -35,6 +35,8 @@ pub struct CompletionItem {
     pub label: String,
     pub detail: String,
     pub insert_text: String,
+    /// LSP `insertTextFormat`: 1 = plain text, 2 = snippet.
+    pub insert_text_format: i64,
     pub kind: i64,
     /// Documentation included directly on the completion item or returned by
     /// `completionItem/resolve` (string or MarkupContent).
@@ -1487,6 +1489,12 @@ fn completion_insert_text(item: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn completion_insert_text_format(item: &Value) -> Option<i64> {
+    item.get("insertTextFormat")
+        .and_then(Value::as_i64)
+        .filter(|format| matches!(format, 1 | 2))
+}
+
 fn parse_completion_range(value: &Value) -> Option<CompletionEditRange> {
     let (start_line, start_character) = position(value.get("start")?)?;
     let (end_line, end_character) = position(value.get("end")?)?;
@@ -1544,6 +1552,7 @@ fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
             .unwrap_or_default()
             .to_string(),
         insert_text,
+        insert_text_format: completion_insert_text_format(item).unwrap_or(1),
         kind: item.get("kind").and_then(Value::as_i64).unwrap_or(1),
         documentation: documentation_text(item.get("documentation")),
         additional_edits: item
@@ -1580,6 +1589,9 @@ fn completion_item_payload(item: &CompletionItem) -> Value {
         "kind": item.kind,
         "insertText": item.insert_text,
     });
+    if item.insert_text_format != 1 {
+        value["insertTextFormat"] = json!(item.insert_text_format);
+    }
     if !item.detail.is_empty() {
         value["detail"] = json!(item.detail);
     }
@@ -1637,6 +1649,9 @@ fn merge_resolved_completion(item: &mut CompletionItem, value: &Value) -> bool {
     }
     if let Some(command) = value.get("command") {
         item.command = parse_command(command);
+    }
+    if let Some(format) = completion_insert_text_format(value) {
+        item.insert_text_format = format;
     }
     if value.get("textEdit").is_some() || value.get("insertText").is_some() {
         if let Some(insert_text) = completion_insert_text(value) {
@@ -1972,12 +1987,14 @@ mod tests {
     #[test]
     fn parses_completion_items_and_definition() {
         let completion = json!({"items": [
-            {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout", "commitCharacters": [".", ";"], "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// direct edit\n"}], "command": {"title": "Format", "command": "demo.format", "arguments": [1]}},
+            {"label": "println!", "kind": 15, "insertText": "println!($0)", "insertTextFormat": 2, "documentation": "Print to stdout", "commitCharacters": [".", ";"], "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// direct edit\n"}], "command": {"title": "Format", "command": "demo.format", "arguments": [1]}},
             {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push", "insert": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 4}}, "replace": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 4}}}, "documentation": {"kind": "markdown", "value": "Appends **value**"}, "data": {"resolveId": 42}}
         ]});
         let items = parse_completions(&completion);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].insert_text, "println!($0)");
+        assert_eq!(items[0].insert_text_format, 2);
+        assert_eq!(items[1].insert_text_format, 1);
         assert_eq!(items[0].documentation.as_deref(), Some("Print to stdout"));
         assert_eq!(items[0].additional_edits.len(), 1);
         assert_eq!(items[0].additional_edits[0].new_text, "// direct edit\n");
@@ -2169,6 +2186,7 @@ mod tests {
                 "detail": "Vec::push",
                 "kind": 2,
                 "insertText": "push()",
+                "insertTextFormat": 2,
                 "commitCharacters": [".", ";"],
                 "documentation": {"kind": "markdown", "value": "Appends a value"},
                 "additionalTextEdits": [{
@@ -2190,6 +2208,7 @@ mod tests {
         let item = &manager.completions.as_ref().unwrap().items[0];
         assert_eq!(item.detail, "Vec::push");
         assert_eq!(item.insert_text, "push()");
+        assert_eq!(item.insert_text_format, 2);
         assert_eq!(item.commit_characters, ['.', ';']);
         assert_eq!(item.documentation.as_deref(), Some("Appends a value"));
         assert_eq!(item.additional_edits.len(), 1);

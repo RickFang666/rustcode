@@ -431,7 +431,7 @@ fn client_capabilities() -> Value {
             "hover": { "contentFormat": ["markdown", "plaintext"] },
             "completion": {
                 "completionItem": {
-                    "snippetSupport": false,
+                    "snippetSupport": true,
                     "commitCharactersSupport": true,
                     "insertReplaceSupport": true,
                     "documentationFormat": ["markdown", "plaintext"],
@@ -552,7 +552,7 @@ mod tests {
         let capabilities = client_capabilities();
         assert_eq!(
             capabilities.pointer("/textDocument/completion/completionItem/snippetSupport"),
-            Some(&json!(false))
+            Some(&json!(true))
         );
         assert_eq!(
             capabilities

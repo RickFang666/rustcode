@@ -4419,6 +4419,7 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 );
             app.editor_scroll_offset = scroll_output.state.offset().y;
             if let Some(cursor) = app.pending_cursor.take() {
+                app.cancel_snippet_session();
                 app.document.cursor = cursor;
                 app.document.anchor = cursor;
                 app.document.extra_selections.clear();
