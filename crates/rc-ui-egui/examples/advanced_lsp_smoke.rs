@@ -1,5 +1,5 @@
 //! Real rust-analyzer smoke test for references, rename, formatting, signature help,
-//! inline completion documentation and code actions.
+//! completion documentation, auto-import additional edits and code actions.
 //!
 //! Run from the RustCode workspace:
 //! `cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke`
@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rc_ui_egui::lsp_client::{CodeActionItem, LspAction, LspLocation, LspManager, LspTextEdit};
+use rc_ui_egui::lsp_client::{
+    CodeActionItem, CompletionItem, LspAction, LspLocation, LspManager, LspTextEdit,
+};
 
 fn retry_until<R, A>(
     lsp: &mut LspManager,
@@ -40,15 +42,20 @@ where
     }
 }
 
-fn wait_for_documented_completion(
+fn wait_for_resolved_completion<P, R>(
     lsp: &mut LspManager,
     path: &Path,
-    line: u32,
-    column: u32,
+    position: (u32, u32),
     prefix_chars: usize,
-    label: &str,
+    matches: P,
+    ready: R,
     timeout: Duration,
-) -> (String, bool) {
+) -> (CompletionItem, bool)
+where
+    P: Fn(&CompletionItem) -> bool,
+    R: Fn(&CompletionItem) -> bool,
+{
+    let (line, column) = position;
     let deadline = Instant::now() + timeout;
     loop {
         assert!(
@@ -60,24 +67,24 @@ fn wait_for_documented_completion(
         let mut resolve_requested = false;
         while Instant::now() < attempt_deadline {
             let _ = lsp.recv_timeout(Duration::from_millis(200));
-            let mut direct_docs = None;
+            let mut ready_item = None;
             let mut resolve_index = None;
             if let Some(state) = &lsp.completions {
                 if let Some((index, item)) = state
                     .items
                     .iter()
                     .enumerate()
-                    .find(|(_, item)| item.label == label)
+                    .find(|(_, item)| matches(item))
                 {
-                    if let Some(documentation) = &item.documentation {
-                        direct_docs = Some(documentation.clone());
+                    if ready(item) {
+                        ready_item = Some(item.clone());
                     } else {
                         resolve_index = Some(index);
                     }
                 }
             }
-            if let Some(documentation) = direct_docs {
-                return (documentation, resolve_requested);
+            if let Some(item) = ready_item {
+                return (item, resolve_requested);
             }
             if let Some(index) = resolve_index {
                 if !resolve_requested {
@@ -92,7 +99,7 @@ fn wait_for_documented_completion(
         }
         assert!(
             Instant::now() < deadline,
-            "inline completion documentation timed out; status={}",
+            "completion resolve timed out; status={}",
             lsp.status
         );
         std::thread::sleep(Duration::from_millis(300));
@@ -129,7 +136,7 @@ fn main() {
         .expect("replace_selections not found");
     // Open an unsaved, deliberately unformatted revision: the disk file stays untouched.
     let source = format!(
-        "{base}\n/// Smoke docs marker for completion.\nfn smoke_documented_helper() {{}}\nfn smoke_completion_probe() {{\n    let marker = smoke_documented_;\n}}\nfn smoke_unformatted(){{let x=1+2;}}\n"
+        "{base}\n/// Smoke docs marker for completion.\nfn smoke_documented_helper() {{}}\nfn smoke_completion_probe() {{\n    let marker = smoke_documented_;\n}}\nfn smoke_auto_import_probe() {{\n    let _ = Instant;\n}}\nfn smoke_unformatted(){{let x=1+2;}}\n"
     );
 
     let mut lsp = LspManager::start(&root, &main_rs);
@@ -264,18 +271,58 @@ fn main() {
                 .map(|start| (line as u32, (start + marker_prefix.len()) as u32))
         })
         .expect("completion smoke call");
-    let (completion_docs, completion_was_lazy) = wait_for_documented_completion(
+    let (completion_item, completion_was_lazy) = wait_for_resolved_completion(
         &mut lsp,
         &main_rs,
-        completion_line,
-        completion_column,
+        (completion_line, completion_column),
         marker_prefix.len(),
-        "smoke_documented_helper",
+        |item| item.label == "smoke_documented_helper",
+        |item| {
+            item.documentation.as_deref().is_some_and(|documentation| {
+                documentation.contains("Smoke docs marker for completion.")
+            })
+        },
         Duration::from_secs(30),
     );
+    let completion_docs = completion_item
+        .documentation
+        .clone()
+        .expect("documented completion");
     assert!(
         completion_docs.contains("Smoke docs marker for completion."),
         "unexpected inline completion documentation: {completion_docs:?}"
+    );
+
+    let import_prefix = "Instant";
+    let (import_line, import_column) = source
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            text.find("let _ = Instant").map(|start| {
+                (
+                    line as u32,
+                    (start + "let _ = ".len() + import_prefix.len()) as u32,
+                )
+            })
+        })
+        .expect("auto-import smoke call");
+    let (import_item, import_was_lazy) = wait_for_resolved_completion(
+        &mut lsp,
+        &main_rs,
+        (import_line, import_column),
+        import_prefix.len(),
+        |item| item.label.starts_with("Instant(") || item.label == "Instant",
+        |item| !item.additional_edits.is_empty(),
+        Duration::from_secs(30),
+    );
+    assert_eq!(import_item.insert_text, "Instant");
+    assert!(
+        import_item
+            .additional_edits
+            .iter()
+            .any(|edit| edit.new_text.contains("use std::time::Instant")),
+        "missing auto-import edit: {:?}",
+        import_item.additional_edits
     );
 
     // Code actions depend on the assist context; verify the round-trip works
@@ -304,13 +351,19 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), documented completion `smoke_documented_helper` ({}), {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
         signature_count,
         if completion_was_lazy {
+            "lazy completionItem/resolve"
+        } else {
+            "inline"
+        },
+        import_item.label,
+        if import_was_lazy {
             "lazy completionItem/resolve"
         } else {
             "inline"

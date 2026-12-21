@@ -3967,16 +3967,46 @@ impl EditorApp {
             return;
         };
         let cursor_offset = self.document.buffer.point_to_char(self.document.cursor);
-        let start = cursor_offset.saturating_sub(state.prefix_chars);
-        let range = SelectionRange::new(start, cursor_offset);
+        let prefix_start = cursor_offset.saturating_sub(state.prefix_chars);
         let text = item.insert_text.replace("$0", "");
-        let result = replace_selections(&mut self.document.buffer, &[range], &text);
-        let transaction = result.transaction;
+        let (transaction, new_cursor) = match build_completion_transaction(
+            &self.document.buffer,
+            prefix_start,
+            cursor_offset,
+            &text,
+            &item.additional_edits,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.status = format!("无法应用补全 {}: {error}", item.label);
+                return;
+            }
+        };
+        self.document.buffer.apply(&transaction);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
-        self.apply_multi_cursors(&result.cursors);
-        self.status = format!("已补全 {}", item.label);
+        self.apply_multi_cursors(&[new_cursor]);
+        self.status = if item.additional_edits.is_empty() {
+            format!("已补全 {}", item.label)
+        } else {
+            format!(
+                "已补全 {}（含 {} 个附加编辑）",
+                item.label,
+                item.additional_edits.len()
+            )
+        };
         self.refresh_view_with_transaction(&transaction);
+        if self.lsp.ready {
+            if let Some(command) = item.command.as_ref() {
+                // Execute the completion command against the post-insertion
+                // document version instead of waiting for the sync debounce.
+                self.lsp_sync_due = None;
+                self.sync_lsp_document();
+                let path = self.document.path.clone();
+                self.lsp
+                    .execute_command(command, &path, command.title.clone());
+            }
+        }
     }
 
     fn poll_lsp(&mut self) {
@@ -5838,6 +5868,25 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 }
 
 /// Convert LSP UTF-16 text edits into one non-overlapping core transaction.
+fn lsp_text_edit_range(buffer: &TextBuffer, edit: &LspTextEdit) -> Result<(usize, usize), String> {
+    let last_line = buffer.len_lines().saturating_sub(1) as u32;
+    let start_line = edit.start_line.min(last_line);
+    let end_line = edit.end_line.min(last_line);
+    let start_column =
+        char_column_from_utf16(&buffer.line_text(start_line as usize), edit.start_character);
+    let end_column =
+        char_column_from_utf16(&buffer.line_text(end_line as usize), edit.end_character);
+    let start = buffer.point_to_char(Point::new(start_line, start_column));
+    let end = buffer.point_to_char(Point::new(end_line, end_column));
+    if end < start {
+        return Err(format!(
+            "range end precedes start at line {}",
+            edit.start_line + 1
+        ));
+    }
+    Ok((start, end))
+}
+
 fn build_lsp_transaction(
     buffer: &TextBuffer,
     edits: &[LspTextEdit],
@@ -5845,23 +5894,9 @@ fn build_lsp_transaction(
     if edits.is_empty() {
         return Ok(Transaction::from_edits(Vec::new()));
     }
-    let last_line = buffer.len_lines().saturating_sub(1) as u32;
     let mut ranges = Vec::with_capacity(edits.len());
     for edit in edits {
-        let start_line = edit.start_line.min(last_line);
-        let end_line = edit.end_line.min(last_line);
-        let start_column =
-            char_column_from_utf16(&buffer.line_text(start_line as usize), edit.start_character);
-        let end_column =
-            char_column_from_utf16(&buffer.line_text(end_line as usize), edit.end_character);
-        let start = buffer.point_to_char(Point::new(start_line, start_column));
-        let end = buffer.point_to_char(Point::new(end_line, end_column));
-        if end < start {
-            return Err(format!(
-                "range end precedes start at line {}",
-                edit.start_line + 1
-            ));
-        }
+        let (start, end) = lsp_text_edit_range(buffer, edit)?;
         ranges.push((start, end, edit));
     }
     ranges.sort_by_key(|(start, end, _)| (*start, *end));
@@ -5882,6 +5917,47 @@ fn build_lsp_transaction(
         })
         .collect();
     Ok(Transaction::from_edits(core_edits))
+}
+
+/// Build one atomic transaction for the primary completion replacement plus
+/// server-provided same-document `additionalTextEdits`, returning the caret
+/// offset after the primary insertion in the resulting document.
+fn build_completion_transaction(
+    buffer: &TextBuffer,
+    prefix_start: usize,
+    cursor_offset: usize,
+    insert_text: &str,
+    additional_edits: &[LspTextEdit],
+) -> Result<(Transaction, usize), String> {
+    if prefix_start > cursor_offset {
+        return Err("completion prefix starts after the caret".into());
+    }
+    let mut planned = Vec::with_capacity(additional_edits.len() + 1);
+    for edit in additional_edits {
+        let (start, end) = lsp_text_edit_range(buffer, edit)?;
+        planned.push((start, end, edit.new_text.clone(), false));
+    }
+    planned.push((prefix_start, cursor_offset, insert_text.to_string(), true));
+    planned
+        .sort_by_key(|(start, end, _, primary)| (*start, *end, if *primary { 0u8 } else { 1u8 }));
+    for pair in planned.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping completion edits are not supported".into());
+        }
+    }
+    let mut shift = 0isize;
+    let mut cursor_after = prefix_start + insert_text.chars().count();
+    let mut edits = Vec::with_capacity(planned.len());
+    for (start, end, new_text, primary) in planned {
+        let new_start = (start as isize + shift).max(0) as usize;
+        if primary {
+            cursor_after = new_start + new_text.chars().count();
+        }
+        let old_text = buffer.text_range(start..end);
+        shift += new_text.chars().count() as isize - old_text.chars().count() as isize;
+        edits.push(Edit::replace(start, end, old_text, new_text));
+    }
+    Ok((Transaction::from_edits(edits), cursor_after))
 }
 
 /// 把路径规范化为绝对路径，便于标签页去重。
@@ -7206,6 +7282,8 @@ mod tests {
                     insert_text: "demo".into(),
                     kind: 3,
                     documentation: Some("Detailed completion docs body".into()),
+                    additional_edits: Vec::new(),
+                    command: None,
                     raw: serde_json::Value::Null,
                     resolve_attempted: false,
                 },
@@ -7215,6 +7293,8 @@ mod tests {
                     insert_text: "other".into(),
                     kind: 6,
                     documentation: None,
+                    additional_edits: Vec::new(),
+                    command: None,
                     raw: serde_json::Value::Null,
                     resolve_attempted: false,
                 },
@@ -7263,6 +7343,68 @@ mod tests {
     }
 
     #[test]
+    fn accept_completion_applies_additional_edits_and_undoes_once() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-completion-apply-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        let original = "fn main() {
+    let value = dem
+}
+";
+        std::fs::write(&path, original).unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 19);
+        app.document.anchor = app.document.cursor;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![crate::lsp_client::CompletionItem {
+                label: "demo".into(),
+                detail: "fn demo()".into(),
+                insert_text: "demo()".into(),
+                kind: 3,
+                documentation: None,
+                additional_edits: vec![LspTextEdit {
+                    start_line: 0,
+                    start_character: 0,
+                    end_line: 0,
+                    end_character: 0,
+                    new_text: "use demo;\n".into(),
+                }],
+                command: None,
+                raw: serde_json::Value::Null,
+                resolve_attempted: false,
+            }],
+            selected: 0,
+            prefix_chars: 3,
+        });
+
+        app.accept_completion();
+
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "use demo;\nfn main() {\n    let value = demo()\n}\n"
+        );
+        assert_eq!(app.document.cursor, Point::new(2, 22));
+        assert!(app.status.contains("1 个附加编辑"), "status={}", app.status);
+        assert!(app.lsp.completions.is_none());
+        assert!(app
+            .document
+            .history
+            .undo(&mut app.document.buffer)
+            .is_some());
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn lsp_transaction_applies_multiple_edits_and_rejects_overlaps() {
         let buffer = TextBuffer::from_str("let old = old;\n");
         let edits = vec![
@@ -7303,6 +7445,64 @@ mod tests {
             },
         ];
         assert!(build_lsp_transaction(&buffer, &overlap).is_err());
+    }
+
+    #[test]
+    fn completion_transaction_applies_additional_edits_atomically_and_rejects_overlap() {
+        let original = "// 😀
+fn main() {
+    let value = dem
+}
+";
+        let mut buffer = TextBuffer::from_str(original);
+        let prefix_start = buffer.point_to_char(Point::new(2, 16));
+        let cursor_offset = buffer.point_to_char(Point::new(2, 19));
+        let additional = vec![LspTextEdit {
+            start_line: 0,
+            start_character: 5,
+            end_line: 0,
+            end_character: 5,
+            new_text: "!".into(),
+        }];
+        let (transaction, new_cursor) = build_completion_transaction(
+            &buffer,
+            prefix_start,
+            cursor_offset,
+            "demo()",
+            &additional,
+        )
+        .unwrap();
+        buffer.apply(&transaction);
+        assert_eq!(
+            buffer.to_string(),
+            "// 😀!
+fn main() {
+    let value = demo()
+}
+"
+        );
+        assert_eq!(buffer.char_to_point(new_cursor), Point::new(2, 22));
+        assert_eq!(transaction.edits.len(), 2);
+
+        let inverse = transaction.invert();
+        buffer.apply(&inverse);
+        assert_eq!(buffer.to_string(), original);
+
+        let overlapping = vec![LspTextEdit {
+            start_line: 2,
+            start_character: 16,
+            end_line: 2,
+            end_character: 20,
+            new_text: "bad".into(),
+        }];
+        assert!(build_completion_transaction(
+            &buffer,
+            prefix_start,
+            cursor_offset,
+            "demo()",
+            &overlapping
+        )
+        .is_err());
     }
 
     #[test]

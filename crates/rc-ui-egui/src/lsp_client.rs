@@ -30,6 +30,11 @@ pub struct CompletionItem {
     /// Documentation included directly on the completion item or returned by
     /// `completionItem/resolve` (string or MarkupContent).
     pub documentation: Option<String>,
+    /// Same-document edits applied atomically with the completion insertion
+    /// (typically auto-imports returned directly or by resolve).
+    pub additional_edits: Vec<LspTextEdit>,
+    /// Optional server command executed after the completion is applied.
+    pub command: Option<LspCommand>,
     /// Original LSP item, preserved so lazy resolution sends back server data.
     pub(crate) raw: Value,
     pub(crate) resolve_attempted: bool,
@@ -751,6 +756,23 @@ impl LspManager {
         )
     }
 
+    /// Dispatch a server command. The response may contain a WorkspaceEdit.
+    pub fn execute_command(&mut self, command: &LspCommand, path: &Path, title: String) -> bool {
+        let sent = self.send_request(
+            "workspace/executeCommand",
+            json!({
+                "command": command.command,
+                "arguments": command.arguments,
+            }),
+            path,
+            PendingKind::ExecuteCommand { title },
+        );
+        if !sent {
+            self.status = "无法向语言服务器发送命令".into();
+        }
+        sent
+    }
+
     /// Apply a direct edit or dispatch its server command.
     pub fn execute_code_action(
         &mut self,
@@ -766,20 +788,7 @@ impl LspManager {
             }
         }
         if let Some(command) = &action.command {
-            let sent = self.send_request(
-                "workspace/executeCommand",
-                json!({
-                    "command": command.command,
-                    "arguments": command.arguments,
-                }),
-                path,
-                PendingKind::ExecuteCommand {
-                    title: action.title.clone(),
-                },
-            );
-            if !sent {
-                self.status = "无法向语言服务器发送代码动作".into();
-            }
+            self.execute_command(command, path, action.title.clone());
         }
         None
     }
@@ -1009,20 +1018,20 @@ impl LspManager {
             },
             PendingKind::ExecuteCommand { title } => match result {
                 Err(error) => {
-                    self.status = format!("执行代码动作失败: {error}");
+                    self.status = format!("执行 LSP 命令失败: {error}");
                     None
                 }
                 Ok(value) => {
                     if let Some(edit) = parse_workspace_edit(&value) {
                         if !edit.changes.is_empty() {
-                            self.status = "代码动作已返回编辑".into();
+                            self.status = "LSP 命令返回了工作区编辑".into();
                             return Some(LspAction::ApplyWorkspaceEdit {
                                 changes: edit.changes,
                                 label: format!("已应用: {title}"),
                             });
                         }
                     }
-                    self.status = format!("已执行代码动作: {title}");
+                    self.status = format!("已执行 LSP 命令: {title}");
                     None
                 }
             },
@@ -1215,6 +1224,11 @@ fn parse_completion_item(item: &Value) -> Option<CompletionItem> {
         insert_text,
         kind: item.get("kind").and_then(Value::as_i64).unwrap_or(1),
         documentation: documentation_text(item.get("documentation")),
+        additional_edits: item
+            .get("additionalTextEdits")
+            .map(parse_text_edit_array)
+            .unwrap_or_default(),
+        command: item.get("command").and_then(parse_command),
         raw: item.clone(),
         resolve_attempted: false,
     })
@@ -1246,6 +1260,29 @@ fn completion_item_payload(item: &CompletionItem) -> Value {
     if let Some(documentation) = &item.documentation {
         value["documentation"] = json!(documentation);
     }
+    if !item.additional_edits.is_empty() {
+        value["additionalTextEdits"] = Value::Array(
+            item.additional_edits
+                .iter()
+                .map(|edit| {
+                    json!({
+                        "range": {
+                            "start": {"line": edit.start_line, "character": edit.start_character},
+                            "end": {"line": edit.end_line, "character": edit.end_character},
+                        },
+                        "newText": edit.new_text,
+                    })
+                })
+                .collect(),
+        );
+    }
+    if let Some(command) = &item.command {
+        value["command"] = json!({
+            "title": command.title,
+            "command": command.command,
+            "arguments": command.arguments,
+        });
+    }
     value
 }
 
@@ -1261,6 +1298,12 @@ fn merge_resolved_completion(item: &mut CompletionItem, value: &Value) -> bool {
     }
     if let Some(documentation) = documentation_text(value.get("documentation")) {
         item.documentation = Some(documentation);
+    }
+    if let Some(edits) = value.get("additionalTextEdits") {
+        item.additional_edits = parse_text_edit_array(edits);
+    }
+    if let Some(command) = value.get("command") {
+        item.command = parse_command(command);
     }
     if let Some(insert_text) = completion_insert_text(value) {
         item.insert_text = insert_text;
@@ -1529,13 +1572,22 @@ mod tests {
     #[test]
     fn parses_completion_items_and_definition() {
         let completion = json!({"items": [
-            {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout"},
+            {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout", "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "// direct edit\n"}], "command": {"title": "Format", "command": "demo.format", "arguments": [1]}},
             {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push"}, "documentation": {"kind": "markdown", "value": "Appends **value**"}, "data": {"resolveId": 42}}
         ]});
         let items = parse_completions(&completion);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].insert_text, "println!($0)");
         assert_eq!(items[0].documentation.as_deref(), Some("Print to stdout"));
+        assert_eq!(items[0].additional_edits.len(), 1);
+        assert_eq!(items[0].additional_edits[0].new_text, "// direct edit\n");
+        assert_eq!(
+            items[0]
+                .command
+                .as_ref()
+                .map(|command| command.command.as_str()),
+            Some("demo.format")
+        );
         assert_eq!(items[1].detail, "Vec::push");
         assert_eq!(items[1].documentation.as_deref(), Some("Appends **value**"));
         assert_eq!(items[1].raw.pointer("/data/resolveId"), Some(&json!(42)));
@@ -1698,6 +1750,18 @@ mod tests {
                 "kind": 2,
                 "insertText": "push()",
                 "documentation": {"kind": "markdown", "value": "Appends a value"},
+                "additionalTextEdits": [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 0, "character": 0}
+                    },
+                    "newText": "use demo::Push;\n"
+                }],
+                "command": {
+                    "title": "Organize imports",
+                    "command": "rust-analyzer.organizeImports",
+                    "arguments": []
+                },
                 "data": {"resolveId": 42}
             })),
         });
@@ -1706,6 +1770,14 @@ mod tests {
         assert_eq!(item.detail, "Vec::push");
         assert_eq!(item.insert_text, "push()");
         assert_eq!(item.documentation.as_deref(), Some("Appends a value"));
+        assert_eq!(item.additional_edits.len(), 1);
+        assert_eq!(item.additional_edits[0].new_text, "use demo::Push;\n");
+        assert_eq!(
+            item.command
+                .as_ref()
+                .map(|command| command.command.as_str()),
+            Some("rust-analyzer.organizeImports")
+        );
         assert!(item.resolve_attempted);
         assert_eq!(item.raw.pointer("/data/resolveId"), Some(&json!(42)));
 
