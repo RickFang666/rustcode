@@ -1,12 +1,12 @@
 # RustCode Roadmap
 
-> Updated: 2026-12-21. Every verifiable unit must include tests, documentation and a focused local commit.
+> Updated: 2026-12-22. Every verifiable unit must include tests, documentation and a focused local commit.
 
 ## Current position
 
-**Usable now:** Rust-native editor core, workspace explorer/search, multi-tab workbench, official Codicons, real rust-analyzer diagnostics/hover/completion/definition/references/formatting/rename/code actions, task runner, Problems/Output/Terminal panels, ConPTY + stateful VT terminal, Git status/diff/stage/commit/branch picker, Outline, Go to Line and workspace symbols.
+**Usable now:** Rust-native editor core, workspace explorer/search, multi-tab workbench, official Codicons, real rust-analyzer diagnostics/hover/completion/definition/references/formatting/rename/code actions, task runner, Problems/Output/Terminal/Debug Console panels, ConPTY + stateful VT terminal, Git status/diff/stage/commit/branch/remote sync/stash workflows, DAP debugging (`launch.json`, breakpoints, call stack, variables, Watch, REPL, stepping, with a real debugpy smoke), Outline, Go to Line and workspace symbols.
 
-**Still missing:** full VS Code extension ecosystem, DAP debugging, Remote, multi-root workspaces, split editors/tab drag-reorder, Git remote/conflict workflows, multiple terminal instances/direct keystrokes, non-Rust language servers, crash recovery/auto-update/installers.
+**Still missing:** full VS Code extension ecosystem; advanced debugging (conditional-breakpoint editing UI, exception filters, inline values, restart/compounds, multi-session and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; Git conflict/blame workflows; non-Rust language-server discovery; crash recovery/auto-update/installers.
 
 **Performance:** only microbenchmarks exist. A same-machine comparison against VS Code/rscode is required before making any superiority claim.
 
@@ -26,16 +26,16 @@ Exit: language-server crash never affects editing/saving; tests cover timeout/ca
 
 ## Phase C — Complete developer workflow (in progress)
 
-Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/diff/stage/commit/branch checkout, background Fetch/Pull/Push/Sync with ahead/behind, and stash push/apply/pop/drop management.
+Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/diff/stage/commit/branch checkout, background Fetch/Pull/Push/Sync with ahead/behind, stash push/apply/pop/drop management, and DAP debugging via `rc-dap` with breakpoints, call stack, variables, Watch, Debug Console REPL, stepping, `runInTerminal`, floating toolbar and a real debugpy smoke for both core and GUI controller.
 
 Next, in order:
-1. Terminal selection/copy, link detection and in-terminal search.
-2. Git conflict/three-way merge, blame and inline diff.
-3. DAP client, breakpoints, call stack, variables, watch and REPL.
+1. Advanced debugging: conditional/log breakpoint editing UI, exception filters, inline values, restart/compounds, multi-session and real LLDB/GDB/CodeLLDB validation.
+2. Terminal selection/copy, link detection and in-terminal search.
+3. Git conflict/three-way merge, blame and inline diff.
 4. wasmtime extension host, capability grants and a VS Code API subset.
 5. Task `dependsOn`, `problemMatcher` mapping into Problems.
 
-Exit: complete edit → task → Problems/Output → terminal/debug → Git commit/sync workflow on a real repository with a real DAP adapter.
+Exit: complete edit → task → Problems/Output → debug/terminal → Git commit/sync workflow on a real repository; Python debugging already passes a real debugpy smoke, while other adapters still need real-environment validation.
 
 ## Phase D — Performance and ecosystem
 

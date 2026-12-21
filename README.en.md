@@ -22,12 +22,13 @@
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) and direct keyboard/paste/Ctrl+C input when focused |
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager |
+| Debugging | Background DAP transport and request multiplexing, JSONC `launch.json`, explicit adapter mapping and discovery, breakpoints, call stack, scopes/variables, Watch, debug console REPL, continue/pause/step, `runInTerminal`, floating debug toolbar and breakpoint gutter; real debugpy smoke passes |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
 
 ## Known gaps
 
 - Full VS Code extension API, marketplace and WASM extension host
-- DAP debugging, breakpoints, call stacks, variables and debug console
+- Advanced debugging: conditional-breakpoint editing UI, exception filters, inline values, multi-target/compound sessions and restart; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
 - Git three-way merge/conflict resolution, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
 - Terminal selection/copy, link detection and in-terminal search
@@ -51,6 +52,32 @@ cargo run -p rc-app -- cat crates/rc-core/src/lib.rs
 cargo run -p rc-app --release -- bench
 ```
 
+## Debugging
+
+RustCode reads both `.vscode/launch.json` and `.rustcode/launch.json` (JSONC comments and trailing commas supported), expanding common variables such as `${workspaceFolder}`, `${file}`, `${relativeFile}`, `${fileBasename}` and `${env:...}`. Until the extension host is available, map each `type` to an adapter executable in the configuration or top-level `debugAdapters` map. RustCode also attempts to discover installed CodeLLDB / `lldb-dap`, C/C++ `OpenDebugAD7`, `gdb --interpreter=dap` and Python `debugpy.adapter`.
+
+```jsonc
+{
+  "version": "0.2.0",
+  "debugAdapters": {
+    "debugpy": {
+      "command": "python",
+      "args": ["-m", "debugpy.adapter"]
+    }
+  },
+  "configurations": [{
+    "name": "Debug current Python file",
+    "type": "debugpy",
+    "request": "launch",
+    "program": "${file}",
+    "cwd": "${workspaceFolder}",
+    "console": "internalConsole"
+  }]
+}
+```
+
+While debugging, the workbench provides a VS Code-style Run and Debug sidebar, floating debug toolbar, breakpoint gutter, current execution-line highlight, Variables / Watch / Call Stack / Breakpoints views, and a Debug Console bottom panel. `runInTerminal` reverse requests start the target process in a real integrated terminal. Set `RUSTCODE_DAP_TRACE=1` to print DAP send/receive diagnostics.
+
 ## Shortcuts
 
 | Shortcut | Action |
@@ -66,6 +93,9 @@ cargo run -p rc-app --release -- bench
 | `Ctrl+Shift+B` | Run default build task |
 | `Ctrl+Shift+M` / `Ctrl+Shift+U` / `Ctrl+\`` | Problems / Output / Terminal panel |
 | `Ctrl+\`` / `Ctrl+Shift+\`` | Toggle terminal / New terminal |
+| `F5` / `Shift+F5` / `F6` | Start or continue / Stop / Pause debugging |
+| `F9` / `F10` / `F11` / `Shift+F11` | Toggle breakpoint / Step over / Step into / Step out |
+| `Ctrl+Shift+D` / `Ctrl+Shift+Y` | Run and Debug view / Debug Console |
 
 ## Architecture
 
@@ -79,6 +109,7 @@ egui/eframe workbench (no Electron, Chromium or Node)
   ├─ rc-lsp         stdio/JSON-RPC, multiplexing, cancellation, stale filtering
   ├─ rc-git         status/diff/stage/commit/branches/checkout
   ├─ rc-terminal    portable-pty/ConPTY + stateful VT emulator
+  ├─ rc-dap         DAP framing/multiplexing, launch.json and debug session state machine
   ├─ rc-ui / rc-ui-egui  view models, theme, workbench and interaction
   ├─ rc-ext         extension manifest, permissions and command registry skeleton
   └─ rc-app / rc-bench  CLI and microbenchmarks
@@ -94,9 +125,12 @@ cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/g
 cargo test --workspace --offline
 cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
+# With debugpy installed (adjust paths for your machine):
+cargo run -p rc-dap --example debugpy_smoke --offline -- python <debugpy-site-packages>
+cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke --offline -- python <debugpy-site-packages>
 ```
 
-`advanced_lsp_smoke` launches a real `rust-analyzer` and validates references, cross-file rename edits and formatting; `lsp_restart_smoke` kills the server and verifies backoff restart plus hover recovery. Current measurements are in the [Benchmark Report](./docs/en/benchmark-report.md).
+`advanced_lsp_smoke` launches a real `rust-analyzer` and validates references, cross-file rename edits and formatting; `lsp_restart_smoke` kills the server and verifies backoff restart plus hover recovery. `debugpy_smoke` and `debugpy_workbench_smoke` use a real `debugpy` adapter to verify breakpoints, locals, Watch, REPL evaluation, stepping and clean exit. Current measurements are in the [Benchmark Report](./docs/en/benchmark-report.md).
 
 ## Open-source assets and VS Code reference
 

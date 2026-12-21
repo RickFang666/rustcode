@@ -418,6 +418,11 @@ impl DebugSession {
         self.state.is_active()
     }
 
+    /// Whether the adapter transport is still open (including disconnect cleanup).
+    pub fn has_service(&self) -> bool {
+        self.service.is_some()
+    }
+
     pub fn is_stopped(&self) -> bool {
         self.state.is_stopped()
     }
@@ -452,6 +457,12 @@ impl DebugSession {
 
     pub fn console(&self) -> &[ConsoleLine] {
         &self.console
+    }
+
+    /// Clear the bounded debug console buffer.
+    pub fn clear_console(&mut self) {
+        self.console.clear();
+        self.console_bytes = 0;
     }
 
     pub fn watches(&self) -> &[WatchEntry] {
@@ -736,6 +747,9 @@ impl DebugSession {
         };
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
+        if std::env::var_os("RUSTCODE_DAP_TRACE").is_some() {
+            eprintln!("[DAP ->] request id={id} command={command} args={arguments}");
+        }
         if service.request(id, command, arguments) {
             self.pending.insert(id, pending);
             true
@@ -832,6 +846,27 @@ impl DebugSession {
     }
 
     fn handle_event(&mut self, event: DapEvent) {
+        if std::env::var_os("RUSTCODE_DAP_TRACE").is_some() {
+            match &event {
+                DapEvent::Response {
+                    id,
+                    command,
+                    result,
+                    ..
+                } => eprintln!(
+                    "[DAP <-] response id={id} command={command} success={}",
+                    result.is_ok()
+                ),
+                DapEvent::Event { event, body } => {
+                    eprintln!("[DAP <-] event={event} body={body}")
+                }
+                DapEvent::ReverseRequest { command, .. } => {
+                    eprintln!("[DAP <-] reverse={command}")
+                }
+                DapEvent::Error(error) => eprintln!("[DAP <-] error={error}"),
+                DapEvent::Closed => eprintln!("[DAP <-] closed"),
+            }
+        }
         match event {
             DapEvent::Response {
                 id,
@@ -996,6 +1031,7 @@ impl DebugSession {
                         exit_code: self.exit_code,
                     };
                 }
+                self.service.take();
             }
             Pending::Evaluate { watch_id, repl } => {
                 let result = body
@@ -1070,6 +1106,7 @@ impl DebugSession {
             }
             Pending::Disconnect => {
                 self.last_error = Some(error.clone());
+                self.service.take();
             }
             Pending::Threads
             | Pending::StackTrace { .. }
@@ -1080,10 +1117,15 @@ impl DebugSession {
             | Pending::Next
             | Pending::StepIn
             | Pending::StepOut => {
-                self.push_console(
-                    ConsoleCategory::Stderr,
-                    &format!("{command} failed: {error}\n"),
-                );
+                if !matches!(
+                    self.state,
+                    DebugState::Terminated { .. } | DebugState::Failed(_)
+                ) {
+                    self.push_console(
+                        ConsoleCategory::Stderr,
+                        &format!("{command} failed: {error}\n"),
+                    );
+                }
             }
         }
     }
@@ -1160,6 +1202,15 @@ impl DebugSession {
                 self.maybe_sync_configuration();
             }
             "stopped" => {
+                if self.stopping
+                    || self.terminated_event
+                    || matches!(
+                        self.state,
+                        DebugState::Terminated { .. } | DebugState::Failed(_)
+                    )
+                {
+                    return;
+                }
                 let thread_id = body.get("threadId").and_then(Value::as_u64).unwrap_or(0);
                 let reason = body
                     .get("reason")
@@ -1293,13 +1344,27 @@ impl DebugSession {
             .and_then(Value::as_array)
             .map(|items| items.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        if areas.is_empty() || areas.contains(&"stacks") {
-            if let Some(thread_id) = self.stopped_thread.or(self.selected_thread) {
-                let _ = self.request_stack_trace(thread_id);
+        let refresh_stacks = areas.is_empty() || areas.contains(&"stacks");
+        if refresh_stacks {
+            let pending_stack = self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::StackTrace { .. }));
+            if !pending_stack {
+                if let Some(thread_id) = self.stopped_thread.or(self.selected_thread) {
+                    let _ = self.request_stack_trace(thread_id);
+                }
             }
-        } else if areas.contains(&"variables") {
-            if let Some(frame_id) = self.selected_frame {
-                let _ = self.request_scopes(frame_id);
+            return;
+        }
+        if areas.contains(&"variables") {
+            let pending_inspection = self.pending.values().any(|pending| {
+                matches!(pending, Pending::Scopes { .. } | Pending::Variables { .. })
+            });
+            if !pending_inspection {
+                if let Some(frame_id) = self.selected_frame {
+                    let _ = self.request_scopes(frame_id);
+                }
             }
         }
     }

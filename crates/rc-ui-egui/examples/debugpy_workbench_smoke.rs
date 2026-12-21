@@ -1,0 +1,180 @@
+//! Real debugpy smoke test for the GUI-side Run and Debug controller.
+//! Usage: cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke -- <python> <debugpy_site_packages>
+
+use std::time::{Duration, Instant};
+
+use rc_ui_egui::debug::DebugManager;
+use serde_json::json;
+
+fn variable_value(manager: &DebugManager, name: &str) -> Option<String> {
+    manager
+        .session()?
+        .variables()
+        .values()
+        .flatten()
+        .find(|variable| variable.name == name)
+        .map(|variable| variable.value.clone())
+}
+
+fn wait_for<F>(
+    manager: &mut DebugManager,
+    timeout: Duration,
+    label: &str,
+    mut predicate: F,
+) -> Result<(), String>
+where
+    F: FnMut(&DebugManager) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        manager.poll();
+        if predicate(manager) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for {label}; state={:?}; status={}; frames={:?}; vars={:?}; errors={:?}",
+                manager.state(),
+                manager.status,
+                manager.session().map(|session| session.stack_frames()),
+                manager.session().map(|session| session.variables()),
+                manager.session().map(|session| session.console()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn main() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let python = args
+        .next()
+        .or_else(|| std::env::var("RUSTCODE_PYTHON").ok())
+        .unwrap_or_else(|| "python".into());
+    let site_packages = args
+        .next()
+        .or_else(|| std::env::var("DEBUGPY_PYTHONPATH").ok());
+
+    let unique = format!(
+        "rustcode-gui-debugpy-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos()
+    );
+    let root = std::env::temp_dir().join(unique);
+    std::fs::create_dir_all(root.join(".vscode")).map_err(|error| error.to_string())?;
+    let source = root.join("main.py");
+    std::fs::write(
+        &source,
+        "def add(a, b):\n    total = a + b\n    return total\n\nresult = add(2, 3)\nprint(result)\n",
+    )
+    .map_err(|error| error.to_string())?;
+    let mut adapter = json!({ "command": python, "args": ["-m", "debugpy.adapter"] });
+    if let Some(site_packages) = &site_packages {
+        adapter["env"] = json!({ "PYTHONPATH": site_packages });
+    }
+    let launch = json!({
+        "version": "0.2.0",
+        "debugAdapters": { "debugpy": adapter },
+        "configurations": [{
+            "name": "Debug Python",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "cwd": "${workspaceFolder}",
+            "console": "internalConsole",
+            "justMyCode": true
+        }]
+    });
+    std::fs::write(
+        root.join(".vscode/launch.json"),
+        serde_json::to_string_pretty(&launch).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+
+    let mut manager = DebugManager::new(root.clone());
+    manager.reload(Some(&source));
+    if manager.load_error.is_some() || manager.configurations.len() != 1 {
+        return Err(format!(
+            "launch config failed to load: error={:?}, configs={}",
+            manager.load_error,
+            manager.configurations.len()
+        ));
+    }
+    assert!(manager.toggle_breakpoint(&source, 2));
+    manager.start(Some(&source))?;
+    manager.add_watch("a + b");
+
+    wait_for(
+        &mut manager,
+        Duration::from_secs(20),
+        "breakpoint locals and watch",
+        |manager| {
+            manager.is_stopped()
+                && variable_value(manager, "a").as_deref() == Some("2")
+                && variable_value(manager, "b").as_deref() == Some("3")
+                && manager
+                    .watch_result("a + b")
+                    .is_some_and(|watch| watch.value.as_deref() == Some("5"))
+        },
+    )?;
+    let stop = manager
+        .take_open_location()
+        .ok_or_else(|| "DebugManager did not publish breakpoint stop location".to_string())?;
+    if stop.line != 2 {
+        return Err(format!("expected stop line 2, got {stop:?}"));
+    }
+
+    manager.console_input = "a * 10".into();
+    if !manager.submit_console_input() {
+        return Err("failed to submit debug console expression".into());
+    }
+    wait_for(
+        &mut manager,
+        Duration::from_secs(8),
+        "debug console result",
+        |manager| {
+            manager.session().is_some_and(|session| {
+                session
+                    .console()
+                    .iter()
+                    .any(|line| line.text.trim() == "20")
+            })
+        },
+    )?;
+
+    if !manager.step_over() {
+        return Err("failed to step over".into());
+    }
+    wait_for(
+        &mut manager,
+        Duration::from_secs(12),
+        "step-over local value",
+        |manager| manager.is_stopped() && variable_value(manager, "total").as_deref() == Some("5"),
+    )?;
+
+    manager.continue_or_start(Some(&source))?;
+    wait_for(
+        &mut manager,
+        Duration::from_secs(12),
+        "debuggee exit",
+        |manager| {
+            !manager.is_active()
+                && manager.session().is_some_and(|session| {
+                    session.console().iter().any(|line| line.text.trim() == "5")
+                })
+        },
+    )?;
+    manager.poll();
+    if let Some(rc_dap::DebugState::Failed(error)) = manager.state() {
+        return Err(format!("debug session failed: {error}"));
+    }
+    println!(
+        "GUI debug controller smoke ok: verified breakpoint, stop navigation, watch=5, REPL=20, step-over total=5, debuggee output=5"
+    );
+    drop(manager);
+    let _ = std::fs::remove_dir_all(&root);
+    Ok(())
+}

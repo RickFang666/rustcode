@@ -2814,6 +2814,7 @@ dependencies = [
  "eframe",
  "egui",
  "rc-core",
+ "rc-dap",
  "rc-git",
  "rc-lsp",
  "rc-search",

@@ -96,6 +96,11 @@ impl Keymap {
             ("f2", "editor.action.rename", Some("editorTextFocus")),
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             ("ctrl+shift+b", "workbench.action.tasks.build", None),
+            (
+                "ctrl+shift+d",
+                "workbench.action.debug.showRunAndDebug",
+                None,
+            ),
             ("ctrl+shift+u", "workbench.action.output.toggleOutput", None),
             ("ctrl+shift+m", "workbench.action.problems.focus", None),
             ("ctrl+b", "workbench.action.toggleSidebar", None),
@@ -110,6 +115,29 @@ impl Keymap {
                 Some("editorTextFocus"),
             ),
             ("f5", "workbench.action.debug.start", None),
+            ("shift+f5", "workbench.action.debug.stop", None),
+            ("f6", "workbench.action.debug.pause", None),
+            (
+                "f9",
+                "workbench.action.debug.toggleBreakpoint",
+                Some("editorTextFocus"),
+            ),
+            (
+                "f10",
+                "workbench.action.debug.stepOver",
+                Some("editorTextFocus"),
+            ),
+            (
+                "f11",
+                "workbench.action.debug.stepInto",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+f11",
+                "workbench.action.debug.stepOut",
+                Some("editorTextFocus"),
+            ),
+            ("ctrl+shift+y", "workbench.action.debug.showConsole", None),
             ("ctrl+shift+`", "workbench.action.terminal.new", None),
         ];
 

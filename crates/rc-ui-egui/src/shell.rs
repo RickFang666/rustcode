@@ -11,6 +11,7 @@ use egui::{
     vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Order, RichText, Sense,
     Stroke, TextEdit, TextStyle,
 };
+use rc_dap::{ConsoleCategory, DebugSession, DebugState};
 use rc_terminal::{Cell, TerminalColor};
 
 const H_TITLE: f32 = 28.0;
@@ -22,6 +23,7 @@ const W_SIDEBAR: f32 = 280.0;
 const H_ROW: f32 = 24.0;
 
 type TerminalRunStyle = (Color32, Option<Color32>, bool, bool);
+type DebugFrameSnapshot = (u64, String, Option<(PathBuf, u32, u32)>);
 
 fn icon_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name(codicons::FONT_FAMILY.into()))
@@ -93,6 +95,8 @@ fn warning_orange() -> Color32 {
 
 /// 设置 egui 的基础 Visuals 与字体层级，使其接近 VSCode Dark Modern。
 pub(super) fn configure_style(ctx: &egui::Context) {
+    // egui 0.38 keeps separate dark/light styles; force Dark before customizing.
+    ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         codicons::FONT_FAMILY.to_string(),
@@ -150,10 +154,12 @@ fn frame_fill(fill: Color32) -> egui::Frame {
 /// 工作台入口，每帧由 eframe 调用。
 pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
+    let root_rect = ui.max_rect();
     app.file_monitor.attach_context(&ctx);
     app.poll_lsp();
     app.poll_terminal();
     app.poll_tasks();
+    app.poll_debug();
     app.poll_workspace_symbols();
     app.poll_external_changes();
     if app.workspace_search.poll() {
@@ -174,6 +180,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()
         || app.workspace_symbols.loading
+        || app.debug.needs_poll()
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
@@ -246,6 +253,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_tabs(app, ui, &ctx);
     render_breadcrumb(app, ui);
     render_editor(app, ui, &ctx);
+    render_debug_toolbar(app, root_rect, &ctx);
 
     render_find_widget(app, &ctx);
     render_palette(app, &ctx);
@@ -536,6 +544,7 @@ fn menu_item(
 fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
     let mut branch_clicked = false;
     let mut sync_clicked = false;
+    let mut debug_clicked = false;
     egui::Panel::bottom("vscode-statusbar")
         .exact_size(H_STATUS)
         .frame(frame_fill(rgb(0x181818)))
@@ -566,6 +575,31 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     accent_light(),
                 );
                 status_item(ui, &format!("LSP: {}", app.lsp.status));
+                if app.debug.session().is_some() {
+                    let color = match app.debug.state() {
+                        Some(DebugState::Stopped { .. }) => warning_orange(),
+                        Some(DebugState::Running) => accent_light(),
+                        Some(DebugState::Failed(_)) => error_red(),
+                        _ => fg_primary(),
+                    };
+                    let label = format!("{} {}", icon_glyph("debug-alt"), app.debug.state_label());
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .font(FontId::proportional(11.0))
+                                    .color(color),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("显示运行和调试视图")
+                        .clicked()
+                    {
+                        debug_clicked = true;
+                    }
+                    ui.add_space(8.0);
+                }
                 if let Some(branch) = app.git.status.branch.as_deref() {
                     ui.add_space(8.0);
                     let clicked = ui
@@ -717,6 +751,12 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
     if sync_clicked {
         app.run_git_remote_action(rc_git::GitRemoteAction::Sync);
     }
+    if debug_clicked {
+        app.explorer_open = true;
+        app.sidebar_view = SidebarView::Debug;
+        let active = app.document.path.clone();
+        app.debug.reload(Some(&active));
+    }
 }
 
 fn status_item(ui: &mut egui::Ui, text: &str) {
@@ -751,7 +791,16 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
             if activity_button(ui, "source-control", scm_active, "源代码管理").clicked() {
                 app.open_source_control();
             }
-            activity_button(ui, "run-all", false, "运行和调试（阶段 C 接入）");
+            let debug_active = app.explorer_open && app.sidebar_view == SidebarView::Debug;
+            if activity_button(ui, "run-all", debug_active, "运行和调试 (Ctrl+Shift+D, F5)")
+                .clicked()
+            {
+                if debug_active {
+                    app.explorer_open = false;
+                } else {
+                    activate = Some(SidebarView::Debug);
+                }
+            }
             activity_button(ui, "extensions", false, "扩展（阶段 C 接入）");
 
             let remaining = ui.available_height();
@@ -770,6 +819,8 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
         app.sidebar_view = view;
         if view == SidebarView::Search {
             app.workspace_search.request_focus = true;
+        } else if view == SidebarView::Debug {
+            app.debug.reload(Some(&app.document.path));
         }
     }
     if toggle_settings {
@@ -818,6 +869,981 @@ fn render_sidebar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         SidebarView::Explorer => render_explorer(app, ui, ctx),
         SidebarView::Search => render_workspace_search(app, ui, ctx),
         SidebarView::SourceControl => render_source_control(app, ui, ctx),
+        SidebarView::Debug => render_run_and_debug(app, ui, ctx),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum DebugUiAction {
+    SelectConfig(usize),
+    StartContinue,
+    Pause,
+    Stop,
+    StepOver,
+    StepInto,
+    StepOut,
+    OpenConfig,
+    Reload,
+    ToggleVariable(u64),
+    SelectFrame(u64, Option<(PathBuf, u32, u32)>),
+    SelectThread(u64),
+    AddWatch,
+    RemoveWatch(usize),
+    ToggleBreakpoint(PathBuf, u32),
+    OpenLocation(PathBuf, u32, u32),
+}
+
+fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    let mut actions = Vec::new();
+    egui::Panel::left("vscode-sidebar")
+        .resizable(true)
+        .default_size(300.0)
+        .size_range(240.0..=560.0)
+        .frame(frame_fill(bg_sidebar()))
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.painter()
+                .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
+            render_debug_controls(ui, &mut app.debug, &mut actions);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt("vscode-run-debug-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_debug_variables_section(ui, &mut app.debug, &mut actions);
+                    render_debug_watch_section(ui, &mut app.debug, &mut actions);
+                    render_debug_call_stack_section(ui, &mut app.debug, &mut actions);
+                    render_debug_breakpoints_section(ui, &mut app.debug, &mut actions);
+                    if !app.debug.status.is_empty() {
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(&app.debug.status)
+                                    .size(11.0)
+                                    .color(fg_muted()),
+                            );
+                        });
+                    }
+                });
+        });
+
+    for action in actions {
+        match action {
+            DebugUiAction::SelectConfig(index) => {
+                app.debug.select_configuration(index);
+            }
+            DebugUiAction::StartContinue => app.continue_or_start_debug(),
+            DebugUiAction::Pause => app.pause_debug(),
+            DebugUiAction::Stop => app.stop_debug(),
+            DebugUiAction::StepOver => app.step_over_debug(),
+            DebugUiAction::StepInto => app.step_into_debug(),
+            DebugUiAction::StepOut => app.step_out_debug(),
+            DebugUiAction::OpenConfig => app.open_debug_configuration(),
+            DebugUiAction::Reload => {
+                let active = app.document.path.clone();
+                app.debug.reload(Some(&active));
+            }
+            DebugUiAction::ToggleVariable(reference) => app.debug.toggle_variable(reference),
+            DebugUiAction::SelectFrame(frame_id, location) => {
+                if app.debug.select_frame(frame_id) {
+                    if let Some((path, line, column)) = location {
+                        app.open_debug_location(&DebugStopLocation { path, line, column });
+                    }
+                }
+            }
+            DebugUiAction::SelectThread(thread_id) => {
+                app.debug.select_thread(thread_id);
+            }
+            DebugUiAction::AddWatch => {
+                app.debug.add_watch_input();
+            }
+            DebugUiAction::RemoveWatch(index) => {
+                app.debug.remove_watch(index);
+            }
+            DebugUiAction::ToggleBreakpoint(path, line) => {
+                app.toggle_debug_breakpoint(path, line);
+            }
+            DebugUiAction::OpenLocation(path, line, column) => {
+                app.open_debug_location(&DebugStopLocation { path, line, column });
+            }
+        }
+    }
+}
+
+fn render_debug_controls(
+    ui: &mut egui::Ui,
+    debug: &mut crate::debug::DebugManager,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.add_space(16.0);
+        ui.label(RichText::new("运行和调试").size(11.0).color(fg_muted()));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(8.0);
+            if small_icon_button(ui, "refresh", "重新加载 launch.json").clicked() {
+                actions.push(DebugUiAction::Reload);
+            }
+        });
+    });
+    ui.add_space(6.0);
+
+    if let Some(error) = &debug.load_error {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new(error).size(11.5).color(error_red()));
+        });
+        ui.add_space(4.0);
+    }
+
+    let config_names: Vec<String> = debug
+        .configurations
+        .iter()
+        .map(|config| config.name.clone())
+        .collect();
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        let play_enabled = !debug.is_active() || debug.is_stopped();
+        let play_icon = if debug.is_stopped() {
+            "debug-continue"
+        } else {
+            "debug-start"
+        };
+        let play_fill = if play_enabled {
+            rgb(0x2ea043)
+        } else {
+            rgb(0x2d5d39)
+        };
+        let play = egui::Button::new(
+            RichText::new(icon_glyph(play_icon))
+                .font(icon_font(16.0))
+                .color(if play_enabled {
+                    fg_bright()
+                } else {
+                    fg_muted()
+                }),
+        )
+        .fill(play_fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(3));
+        let response = ui
+            .add_enabled(play_enabled, play)
+            .on_hover_text(if debug.is_stopped() {
+                "继续 (F5)"
+            } else {
+                "开始调试 (F5)"
+            });
+        if response.clicked() {
+            actions.push(DebugUiAction::StartContinue);
+        }
+
+        let selected_label = config_names
+            .get(debug.selected_config)
+            .map(String::as_str)
+            .unwrap_or("未找到调试配置");
+        let combo_width = (ui.available_width() - 34.0).max(96.0);
+        let mut selected = debug.selected_config;
+        egui::ComboBox::from_id_salt("vscode-debug-config")
+            .selected_text(RichText::new(selected_label).size(12.0).color(fg_primary()))
+            .width(combo_width)
+            .show_ui(ui, |ui| {
+                for (index, name) in config_names.iter().enumerate() {
+                    ui.selectable_value(&mut selected, index, name);
+                }
+            });
+        if selected != debug.selected_config && selected < config_names.len() {
+            actions.push(DebugUiAction::SelectConfig(selected));
+        }
+        if small_icon_button(ui, "gear", "打开 launch.json").clicked() {
+            actions.push(DebugUiAction::OpenConfig);
+        }
+    });
+
+    if debug.session().is_some() {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let (dot_color, label) = match debug.state() {
+                Some(DebugState::Starting | DebugState::Configuring) => {
+                    (warning_orange(), "正在启动")
+                }
+                Some(DebugState::Running) => (accent_light(), "正在运行"),
+                Some(DebugState::Stopped { .. }) => (warning_orange(), "已暂停"),
+                Some(DebugState::Terminated { .. }) => (fg_muted(), "已终止"),
+                Some(DebugState::Failed(_)) => (error_red(), "失败"),
+                None => (fg_muted(), "未调试"),
+            };
+            ui.label(RichText::new("●").size(10.0).color(dot_color));
+            ui.label(RichText::new(label).size(11.5).color(fg_primary()));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(6.0);
+                if small_icon_button(ui, "debug-pause", "暂停 (F6)").clicked() && debug.is_running()
+                {
+                    actions.push(DebugUiAction::Pause);
+                }
+                if small_icon_button(ui, "debug-stop", "停止 (Shift+F5)").clicked()
+                    && debug.is_active()
+                {
+                    actions.push(DebugUiAction::Stop);
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let stopped = debug.is_stopped();
+            for (icon, tooltip, action) in [
+                ("debug-step-over", "单步跳过 (F10)", DebugUiAction::StepOver),
+                ("debug-step-into", "单步进入 (F11)", DebugUiAction::StepInto),
+                (
+                    "debug-step-out",
+                    "单步跳出 (Shift+F11)",
+                    DebugUiAction::StepOut,
+                ),
+            ] {
+                let response = ui
+                    .add_enabled_ui(stopped, |ui| small_icon_button(ui, icon, tooltip))
+                    .inner;
+                if response.clicked() {
+                    actions.push(action);
+                }
+            }
+        });
+    } else if debug.configurations.is_empty() && debug.load_error.is_none() {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("未找到 .vscode/launch.json 或 .rustcode/launch.json。")
+                    .size(11.5)
+                    .color(fg_muted()),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            if ui
+                .add(egui::Button::new(
+                    RichText::new("创建 launch.json")
+                        .size(11.5)
+                        .color(fg_bright()),
+                ))
+                .clicked()
+            {
+                actions.push(DebugUiAction::OpenConfig);
+            }
+        });
+    }
+}
+
+fn debug_section_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    open: bool,
+    count: Option<usize>,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 24.0), Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+    }
+    ui.painter().text(
+        egui::pos2(rect.left() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        icon_glyph(if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        }),
+        icon_font(12.0),
+        fg_muted(),
+    );
+    ui.painter().text(
+        egui::pos2(rect.left() + 25.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.0),
+        fg_primary(),
+    );
+    if let Some(count) = count {
+        ui.painter().text(
+            egui::pos2(rect.right() - 10.0, rect.center().y),
+            Align2::RIGHT_CENTER,
+            count.to_string(),
+            FontId::proportional(11.0),
+            fg_muted(),
+        );
+    }
+    response
+}
+
+fn clip_ui_text(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        text.to_string()
+    } else {
+        let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+        clipped.push('…');
+        clipped
+    }
+}
+
+fn render_debug_variables_section(
+    ui: &mut egui::Ui,
+    debug: &mut crate::debug::DebugManager,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    let scope_count = debug
+        .session()
+        .map(|session| session.scopes().len())
+        .unwrap_or(0);
+    if debug_section_header(ui, "变量", debug.variables_open, Some(scope_count)).clicked() {
+        debug.variables_open = !debug.variables_open;
+    }
+    if !debug.variables_open {
+        return;
+    }
+    let Some(session) = debug.session.as_ref() else {
+        debug_hint(ui, "启动调试后在此显示局部变量与作用域");
+        return;
+    };
+    if session.scopes().is_empty() {
+        let hint = if session.is_stopped() {
+            "正在加载作用域…"
+        } else {
+            "程序暂停时显示变量"
+        };
+        debug_hint(ui, hint);
+        return;
+    }
+    for scope in session.scopes() {
+        let reference = scope.variables_reference;
+        let expanded = reference > 0 && debug.expanded_variables.contains(&reference);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 22.0), Sense::click());
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+        }
+        if reference > 0 {
+            ui.painter().text(
+                egui::pos2(rect.left() + 12.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph(if expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                }),
+                icon_font(11.0),
+                fg_muted(),
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 27.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&scope.name, 32),
+            FontId::proportional(12.0),
+            fg_primary(),
+        );
+        if reference > 0 && response.clicked() {
+            actions.push(DebugUiAction::ToggleVariable(reference));
+        }
+        if expanded {
+            let mut visited = std::collections::BTreeSet::new();
+            visited.insert(reference);
+            render_debug_variable_children(
+                ui,
+                session,
+                reference,
+                1,
+                &debug.expanded_variables,
+                &mut visited,
+                actions,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_debug_variable_children(
+    ui: &mut egui::Ui,
+    session: &DebugSession,
+    reference: u64,
+    depth: usize,
+    expanded: &std::collections::BTreeSet<u64>,
+    visited: &mut std::collections::BTreeSet<u64>,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    let Some(variables) = session.variables().get(&reference) else {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 21.0), Sense::hover());
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(rect.left() + 12.0 + depth as f32 * 13.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "正在加载…",
+            FontId::proportional(11.0),
+            fg_muted(),
+        );
+        return;
+    };
+    for variable in variables {
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 22.0), Sense::click());
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+        }
+        let x = rect.left() + 10.0 + depth as f32 * 13.0;
+        let has_children = variable.variables_reference > 0;
+        let is_expanded = has_children && expanded.contains(&variable.variables_reference);
+        if has_children {
+            ui.painter().text(
+                egui::pos2(x, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph(if is_expanded {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                }),
+                icon_font(11.0),
+                fg_muted(),
+            );
+        }
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(x + 14.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&variable.name, 28),
+            FontId::monospace(11.5),
+            rgb(0x9cdcfe),
+        );
+        let value_x = (rect.left() + 148.0)
+            .min(rect.right() - 108.0)
+            .max(x + 96.0);
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(value_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&variable.value, 42),
+            FontId::monospace(11.5),
+            rgb(0xce9178),
+        );
+        if let Some(type_name) = &variable.type_name {
+            ui.painter().with_clip_rect(rect).text(
+                egui::pos2(rect.right() - 8.0, rect.center().y),
+                Align2::RIGHT_CENTER,
+                clip_ui_text(type_name, 16),
+                FontId::proportional(10.5),
+                fg_muted(),
+            );
+        }
+        if response
+            .on_hover_text(format!("{} = {}", variable.name, variable.value))
+            .clicked()
+            && has_children
+        {
+            actions.push(DebugUiAction::ToggleVariable(variable.variables_reference));
+        }
+        if is_expanded && visited.insert(variable.variables_reference) {
+            render_debug_variable_children(
+                ui,
+                session,
+                variable.variables_reference,
+                depth + 1,
+                expanded,
+                visited,
+                actions,
+            );
+            visited.remove(&variable.variables_reference);
+        }
+    }
+}
+
+fn render_debug_watch_section(
+    ui: &mut egui::Ui,
+    debug: &mut crate::debug::DebugManager,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    if debug_section_header(ui, "监视", debug.watch_open, Some(debug.watches.len())).clicked() {
+        debug.watch_open = !debug.watch_open;
+    }
+    if !debug.watch_open {
+        return;
+    }
+    for index in 0..debug.watches.len() {
+        let expression = debug.watches[index].clone();
+        let result = debug.watch_result(&expression).cloned();
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 26.0), Sense::click());
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+        }
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&expression, 38),
+            FontId::monospace(11.5),
+            fg_primary(),
+        );
+        let (value, color) = match result {
+            Some(entry) if entry.pending => ("计算中…".to_string(), fg_muted()),
+            Some(entry) if entry.error.is_some() => (
+                format!("错误: {}", entry.error.unwrap_or_default()),
+                error_red(),
+            ),
+            Some(entry) => (
+                entry.value.unwrap_or_else(|| "未定义".into()),
+                rgb(0xce9178),
+            ),
+            None => ("(尚未求值)".to_string(), fg_muted()),
+        };
+        let value_x = (rect.left() + (rect.width() * 0.42).max(105.0)).min(rect.right() - 82.0);
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(value_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&value, 36),
+            FontId::monospace(11.5),
+            color,
+        );
+        ui.painter().text(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon_glyph("close"),
+            icon_font(11.0),
+            if response.hovered() {
+                fg_primary()
+            } else {
+                fg_muted()
+            },
+        );
+        let remove_hit = response.clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x >= rect.right() - 24.0);
+        if remove_hit {
+            actions.push(DebugUiAction::RemoveWatch(index));
+        }
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let width = (ui.available_width() - 30.0).max(90.0);
+        let response = ui.add(
+            TextEdit::singleline(&mut debug.watch_input)
+                .id(egui::Id::new("vscode-debug-watch-input"))
+                .desired_width(width)
+                .margin(Margin::symmetric(6, 4))
+                .background_color(bg_input())
+                .text_color(fg_primary())
+                .hint_text("添加监视表达式"),
+        );
+        if enter && (response.has_focus() || response.lost_focus()) {
+            actions.push(DebugUiAction::AddWatch);
+        }
+        if small_icon_button(ui, "add", "添加监视表达式").clicked()
+            && !debug.watch_input.trim().is_empty()
+        {
+            actions.push(DebugUiAction::AddWatch);
+        }
+    });
+    ui.add_space(2.0);
+}
+
+fn debug_hint(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(16.0);
+        ui.label(RichText::new(text).size(11.5).color(fg_muted()));
+    });
+    ui.add_space(2.0);
+}
+
+fn render_debug_call_stack_section(
+    ui: &mut egui::Ui,
+    debug: &mut crate::debug::DebugManager,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    let snapshot = debug.session().map(|session| {
+        let threads: Vec<(u64, String)> = session
+            .threads()
+            .iter()
+            .map(|thread| (thread.id, thread.name.clone()))
+            .collect();
+        let frames: Vec<DebugFrameSnapshot> = session
+            .stack_frames()
+            .iter()
+            .map(|frame| {
+                (
+                    frame.id,
+                    frame.name.clone(),
+                    frame
+                        .source_path
+                        .as_ref()
+                        .map(|path| (path.clone(), frame.line.max(1), frame.column.max(1))),
+                )
+            })
+            .collect();
+        (
+            session.is_stopped(),
+            session.selected_thread(),
+            session.selected_frame(),
+            threads,
+            frames,
+        )
+    });
+    let count = snapshot.as_ref().map(|state| state.4.len()).unwrap_or(0);
+    if debug_section_header(ui, "调用堆栈", debug.call_stack_open, Some(count)).clicked() {
+        debug.call_stack_open = !debug.call_stack_open;
+    }
+    if !debug.call_stack_open {
+        return;
+    }
+    let Some((stopped, selected_thread, selected_frame, threads, frames)) = snapshot else {
+        debug_hint(ui, "启动调试后在此显示线程与调用堆栈");
+        return;
+    };
+    if threads.len() > 1 {
+        for (thread_id, name) in &threads {
+            let active = selected_thread == Some(*thread_id);
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 23.0), Sense::click());
+            if active {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, bg_selected());
+            } else if response.hovered() {
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+            }
+            ui.painter().text(
+                egui::pos2(rect.left() + 13.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph(if active {
+                    "circle-filled"
+                } else {
+                    "circle-outline"
+                }),
+                icon_font(10.0),
+                if active { accent_light() } else { fg_muted() },
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 30.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                clip_ui_text(name, 38),
+                FontId::proportional(11.5),
+                if active { fg_bright() } else { fg_primary() },
+            );
+            if response.clicked() {
+                actions.push(DebugUiAction::SelectThread(*thread_id));
+            }
+        }
+        ui.add_space(2.0);
+    }
+    if frames.is_empty() {
+        debug_hint(
+            ui,
+            if stopped {
+                "正在加载调用堆栈…"
+            } else {
+                "程序暂停时显示调用堆栈"
+            },
+        );
+        return;
+    }
+    for (frame_id, name, location) in frames {
+        let active = selected_frame == Some(frame_id);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 34.0), Sense::click());
+        if active {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_selected());
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 14.0, rect.top() + 11.0),
+            Align2::LEFT_CENTER,
+            icon_glyph(if active {
+                "debug-stackframe-focused"
+            } else {
+                "debug-stackframe"
+            }),
+            icon_font(13.0),
+            if active {
+                warning_orange()
+            } else {
+                accent_light()
+            },
+        );
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(rect.left() + 32.0, rect.top() + 10.0),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&name, 38),
+            FontId::proportional(12.0),
+            if active { fg_bright() } else { fg_primary() },
+        );
+        let location_text = location
+            .as_ref()
+            .map(|(path, line, _)| {
+                format!(
+                    "{}:{line}",
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string())
+                )
+            })
+            .unwrap_or_else(|| "无源文件".into());
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(rect.left() + 32.0, rect.top() + 24.0),
+            Align2::LEFT_CENTER,
+            clip_ui_text(&location_text, 42),
+            FontId::proportional(10.5),
+            fg_muted(),
+        );
+        if response.clicked() {
+            actions.push(DebugUiAction::SelectFrame(frame_id, location));
+        }
+    }
+}
+
+fn render_debug_breakpoints_section(
+    ui: &mut egui::Ui,
+    debug: &mut crate::debug::DebugManager,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    let entries = debug.active_breakpoints();
+    if debug_section_header(ui, "断点", debug.breakpoints_open, Some(entries.len())).clicked() {
+        debug.breakpoints_open = !debug.breakpoints_open;
+    }
+    if !debug.breakpoints_open {
+        return;
+    }
+    if entries.is_empty() {
+        debug_hint(ui, "单击编辑器行号左侧或按 F9 添加断点");
+        return;
+    }
+    let workspace_root = debug.workspace_root().to_path_buf();
+    let mut last_path: Option<PathBuf> = None;
+    for (path, breakpoint) in entries {
+        if last_path.as_ref() != Some(&path) {
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 25.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, rgb(0x202020));
+            ui.painter().text(
+                egui::pos2(rect.left() + 11.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph("chevron-down"),
+                icon_font(11.0),
+                fg_muted(),
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 27.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                icon_glyph("file"),
+                icon_font(12.0),
+                accent_light(),
+            );
+            let display = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            ui.painter().with_clip_rect(rect).text(
+                egui::pos2(rect.left() + 43.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                clip_ui_text(&display, 34),
+                FontId::proportional(12.0),
+                fg_bright(),
+            );
+            last_path = Some(path.clone());
+        }
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(220.0), 25.0), Sense::click());
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+        }
+        let icon = if breakpoint.condition.is_some() || breakpoint.log_message.is_some() {
+            "debug-breakpoint-conditional"
+        } else if breakpoint.verified == Some(false) {
+            "debug-breakpoint-unverified"
+        } else {
+            "debug-breakpoint"
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 27.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon_glyph(icon),
+            icon_font(14.0),
+            if breakpoint.verified == Some(false) {
+                rgb(0x8a8a8a)
+            } else {
+                rgb(0xe51400)
+            },
+        );
+        ui.painter().with_clip_rect(rect).text(
+            egui::pos2(rect.left() + 43.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            format!("第 {} 行", breakpoint.line),
+            FontId::proportional(12.0),
+            fg_primary(),
+        );
+        if let Some(condition) = &breakpoint.condition {
+            ui.painter().with_clip_rect(rect).text(
+                egui::pos2(rect.left() + 112.0, rect.center().y),
+                Align2::LEFT_CENTER,
+                clip_ui_text(&format!("条件: {condition}"), 28),
+                FontId::monospace(10.5),
+                fg_muted(),
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.right() - 13.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            icon_glyph("close"),
+            icon_font(11.0),
+            if response.hovered() {
+                fg_primary()
+            } else {
+                fg_muted()
+            },
+        );
+        let remove_hit = response.clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x >= rect.right() - 24.0);
+        if remove_hit {
+            actions.push(DebugUiAction::ToggleBreakpoint(
+                path.clone(),
+                breakpoint.line,
+            ));
+        } else if response
+            .on_hover_text(relative_display(&path, &workspace_root))
+            .clicked()
+        {
+            actions.push(DebugUiAction::OpenLocation(path, breakpoint.line, 1));
+        }
+    }
+    ui.add_space(2.0);
+}
+
+fn debug_toolbar_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    tooltip: &str,
+    enabled: bool,
+    color: Color32,
+) -> egui::Response {
+    let button = egui::Button::new(
+        RichText::new(icon_glyph(icon))
+            .font(icon_font(16.0))
+            .color(if enabled { color } else { fg_muted() }),
+    )
+    .frame(false);
+    ui.add_enabled(enabled, button).on_hover_text(tooltip)
+}
+
+fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Context) {
+    if !app.debug.is_active() {
+        return;
+    }
+    let stopped = app.debug.is_stopped();
+    let running = app.debug.is_running();
+    let mut action: Option<DebugUiAction> = None;
+    egui::Area::new(egui::Id::new("vscode-debug-toolbar"))
+        .order(Order::Foreground)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(egui::pos2(screen.center().x, screen.top() + 94.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(rgb(0x252526))
+                .stroke(Stroke::new(1.0, rgb(0x454545)))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(5, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        let (continue_icon, continue_tip) = ("debug-continue", "继续 (F5)");
+                        if debug_toolbar_button(
+                            ui,
+                            continue_icon,
+                            continue_tip,
+                            stopped,
+                            rgb(0x89d185),
+                        )
+                        .clicked()
+                        {
+                            action = Some(DebugUiAction::StartContinue);
+                        }
+                        if debug_toolbar_button(
+                            ui,
+                            "debug-pause",
+                            "暂停 (F6)",
+                            running,
+                            accent_light(),
+                        )
+                        .clicked()
+                        {
+                            action = Some(DebugUiAction::Pause);
+                        }
+                        if debug_toolbar_button(
+                            ui,
+                            "debug-step-over",
+                            "单步跳过 (F10)",
+                            stopped,
+                            fg_primary(),
+                        )
+                        .clicked()
+                        {
+                            action = Some(DebugUiAction::StepOver);
+                        }
+                        if debug_toolbar_button(
+                            ui,
+                            "debug-step-into",
+                            "单步进入 (F11)",
+                            stopped,
+                            fg_primary(),
+                        )
+                        .clicked()
+                        {
+                            action = Some(DebugUiAction::StepInto);
+                        }
+                        if debug_toolbar_button(
+                            ui,
+                            "debug-step-out",
+                            "单步跳出 (Shift+F11)",
+                            stopped,
+                            fg_primary(),
+                        )
+                        .clicked()
+                        {
+                            action = Some(DebugUiAction::StepOut);
+                        }
+                        ui.add_space(3.0);
+                        if debug_toolbar_button(
+                            ui,
+                            "debug-stop",
+                            "停止 (Shift+F5)",
+                            true,
+                            error_red(),
+                        )
+                        .clicked()
+                        {
+                            action = Some(DebugUiAction::Stop);
+                        }
+                    });
+                });
+        });
+    match action {
+        Some(DebugUiAction::StartContinue) => app.continue_or_start_debug(),
+        Some(DebugUiAction::Pause) => app.pause_debug(),
+        Some(DebugUiAction::Stop) => app.stop_debug(),
+        Some(DebugUiAction::StepOver) => app.step_over_debug(),
+        Some(DebugUiAction::StepInto) => app.step_into_debug(),
+        Some(DebugUiAction::StepOut) => app.step_out_debug(),
+        _ => {}
     }
 }
 
@@ -1923,6 +2949,8 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let mut new_terminal = false;
     let mut select_terminal: Option<usize> = None;
     let mut close_terminal: Option<usize> = None;
+    let mut clear_debug_console = false;
+    let mut submit_debug_console = false;
 
     egui::Panel::bottom("vscode-bottom-panel")
         .resizable(true)
@@ -1957,6 +2985,18 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 {
                     select_tab = Some(BottomPanelTab::Output);
                 }
+                if (app.debug.session().is_some()
+                    || active_tab == BottomPanelTab::DebugConsole)
+                    && bottom_tab_button(
+                        ui,
+                        "调试控制台",
+                        None,
+                        active_tab == BottomPanelTab::DebugConsole,
+                    )
+                    .clicked()
+                {
+                    select_tab = Some(BottomPanelTab::DebugConsole);
+                }
                 if bottom_tab_button(ui, "终端", None, active_tab == BottomPanelTab::Terminal)
                     .clicked()
                 {
@@ -1980,6 +3020,11 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         BottomPanelTab::Terminal => {
                             if small_icon_button(ui, "trash", "清空当前终端输出").clicked() {
                                 clear_terminal = true;
+                            }
+                        }
+                        BottomPanelTab::DebugConsole => {
+                            if small_icon_button(ui, "trash", "清空调试控制台").clicked() {
+                                clear_debug_console = true;
                             }
                         }
                     }
@@ -2335,6 +3380,94 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         app.status = "终端已聚焦：直接输入命令，Ctrl+C 中断，Ctrl+` 切换面板".into();
                     }
                 }
+                BottomPanelTab::DebugConsole => {
+                    {
+                        let lines = app
+                            .debug
+                            .session()
+                            .map(|session| session.console())
+                            .unwrap_or(&[]);
+                        let console_height = (ui.available_height() - 38.0).max(36.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("vscode-debug-console-scroll")
+                            .stick_to_bottom(true)
+                            .max_height(console_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if lines.is_empty() {
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "启动调试后，程序输出、适配器消息和表达式求值结果显示在这里。",
+                                            )
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                        );
+                                    });
+                                }
+                                for line in lines {
+                                    let text = line.text.trim_end_matches('\n');
+                                    if text.is_empty() {
+                                        continue;
+                                    }
+                                    let color = match line.category {
+                                        ConsoleCategory::Stdout => fg_primary(),
+                                        ConsoleCategory::Stderr => error_red(),
+                                        ConsoleCategory::Important => accent_light(),
+                                        ConsoleCategory::Telemetry => fg_muted(),
+                                        ConsoleCategory::System => rgb(0x9cdcfe),
+                                        ConsoleCategory::Console => rgb(0xd4d4d4),
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(text)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(color),
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(icon_glyph("chevron-right"))
+                                .font(icon_font(12.0))
+                                .color(accent_light()),
+                        );
+                        let active = app.debug.is_active();
+                        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        let input_width = (ui.available_width() - 16.0).max(120.0);
+                        let response = ui.add_enabled(
+                            active,
+                            TextEdit::singleline(&mut app.debug.console_input)
+                                .id(egui::Id::new("vscode-debug-console-input"))
+                                .desired_width(input_width)
+                                .margin(Margin::symmetric(6, 4))
+                                .background_color(rgb(0x1f1f1f))
+                                .text_color(fg_primary())
+                                .font(FontId::monospace(12.0))
+                                .hint_text(if active {
+                                    "输入表达式，按 Enter 求值"
+                                } else {
+                                    "启动调试后可在此输入表达式"
+                                }),
+                        );
+                        if app.debug.console_focus_requested && active {
+                            response.request_focus();
+                            app.debug.console_focus_requested = false;
+                        }
+                        if active && enter && (response.has_focus() || response.lost_focus()) {
+                            submit_debug_console = true;
+                        }
+                    });
+                }
             }
         });
 
@@ -2359,6 +3492,13 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     if clear_terminal {
         app.clear_terminal();
     }
+    if clear_debug_console {
+        app.debug.clear_console();
+    }
+    if submit_debug_console {
+        app.debug.submit_console_input();
+        app.debug.console_focus_requested = true;
+    }
     if new_terminal {
         app.new_terminal();
     }
@@ -2368,6 +3508,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     if close {
         app.bottom_panel = None;
         app.terminal_keyboard_active = false;
+        app.debug.console_focus_requested = false;
         app.overlay_was_open = true;
         ctx.memory_mut(|m| m.request_focus(editor_id()));
     }

@@ -1,12 +1,13 @@
-﻿# Development Environment
+# Development Environment
 
 ## Verified environment
 
-- Date: 2026-12-21
+- Date: 2026-12-22
 - OS: Windows 11 x64
 - Rust: stable `x86_64-pc-windows-msvc`
 - GUI: egui/eframe 0.38
 - Language server: real `rust-analyzer` + rustfmt
+- Debug adapter: real `debugpy` 1.8.23 (Python 3.13, optionally installed on drive D)
 
 RustCode does not depend on Node, Electron or Chromium. `rc-ui` stays renderer-agnostic; `rc-ui-egui` is the current backend.
 
@@ -17,6 +18,7 @@ RustCode does not depend on Node, Electron or Chromium. `rc-ui` stays renderer-a
 - `--features rc-syntax/tree-sitter`: a C compiler
 - `advanced_lsp_smoke`: `rust-analyzer` and `rustfmt` rustup components
 - Git for source control features
+- Optional real-debug smoke: `debugpy` (install under `D:\rust\python-packages` and set `PYTHONPATH`)
 
 ## Build and run
 
@@ -52,6 +54,18 @@ cargo run -p rc-app --release --offline -- bench
 ```
 
 `advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits and formatting edits returned by the real Rust language server.
+
+## Optional real debug adapter
+
+DAP protocol and state-machine tests do not require an external debugger; the real Python debug smoke uses debugpy. Install it into a directory on drive D without modifying the global Python environment:
+
+```powershell
+python -m pip install --index-url https://pypi.org/simple --target D:\rust\python-packages debugpy
+cargo run -p rc-dap --example debugpy_smoke --offline -- python D:\rust\python-packages
+cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke --offline -- python D:\rust\python-packages
+```
+
+Both smokes create a temporary Python file and verify a real breakpoint, locals, Watch, REPL, stepping and clean shutdown; the temporary directory is removed afterwards. A `launch.json` can point `debugAdapters.debugpy.env.PYTHONPATH` at the same directory.
 
 ## VS Code reference checkout
 

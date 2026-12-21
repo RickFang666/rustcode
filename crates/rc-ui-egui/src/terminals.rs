@@ -136,6 +136,52 @@ impl TerminalManager {
             },
             ..Default::default()
         };
+        self.spawn_config(
+            config,
+            None,
+            "RustCode 集成终端（ConPTY / portable-pty）\r\n",
+        )
+    }
+
+    /// Spawn a direct process in a PTY, used for DAP `runInTerminal` requests.
+    pub fn spawn_command(
+        &mut self,
+        label: Option<&str>,
+        cwd: Option<&Path>,
+        command: &str,
+        args: &[String],
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> (usize, Result<(), String>) {
+        if command.trim().is_empty() {
+            return (self.active, Err("调试终端缺少可执行命令".into()));
+        }
+        let config = TerminalConfig {
+            shell: Some(PathBuf::from(command)),
+            args: args.to_vec(),
+            cwd: cwd.map(Path::to_path_buf),
+            env: env
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+            size: TerminalSize {
+                rows: TERMINAL_ROWS as u16,
+                cols: TERMINAL_COLS as u16,
+            },
+            ..Default::default()
+        };
+        self.spawn_config(
+            config,
+            label,
+            "RustCode 调试终端（DAP runInTerminal / ConPTY）\r\n",
+        )
+    }
+
+    fn spawn_config(
+        &mut self,
+        config: TerminalConfig,
+        label_override: Option<&str>,
+        banner: &str,
+    ) -> (usize, Result<(), String>) {
         let shell = config
             .shell
             .clone()
@@ -147,7 +193,12 @@ impl TerminalManager {
             .unwrap_or_else(|| "terminal".into());
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let label = if id == 1 {
+        let explicit = label_override
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let label = if let Some(label) = explicit {
+            label.to_string()
+        } else if id == 1 {
             shell_name
         } else {
             format!("{shell_name} ({id})")
@@ -155,7 +206,7 @@ impl TerminalManager {
         let mut emulator = TerminalEmulator::new(TERMINAL_ROWS, TERMINAL_COLS);
         let (session, error) = match PtySession::spawn(&config) {
             Ok(session) => {
-                emulator.process_text("RustCode 集成终端（ConPTY / portable-pty）\r\n");
+                emulator.process_text(banner);
                 (Some(session), None)
             }
             Err(error) => (None, Some(error.to_string())),
@@ -280,5 +331,52 @@ mod tests {
             manager.instances()[0].emulator.screen_lines_text()[0],
             "first"
         );
+    }
+    #[test]
+    fn spawn_command_runs_debug_target_with_label_and_environment() {
+        let mut manager = TerminalManager::new();
+        let cwd = std::env::temp_dir();
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("RUSTCODE_DAP_TEST".into(), "42".into());
+        #[cfg(windows)]
+        let (command, args) = (
+            "cmd.exe",
+            vec![
+                "/C".to_string(),
+                "echo debug-run-in-terminal-ok %RUSTCODE_DAP_TEST%".to_string(),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = (
+            "/bin/sh",
+            vec![
+                "-c".to_string(),
+                "echo debug-run-in-terminal-ok $RUSTCODE_DAP_TEST".to_string(),
+            ],
+        );
+        let (_, result) =
+            manager.spawn_command(Some("Debug target"), Some(&cwd), command, &args, &env);
+        assert!(result.is_ok(), "spawn_command failed: {result:?}");
+        assert_eq!(manager.active().unwrap().label, "Debug target");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut output = String::new();
+        while std::time::Instant::now() < deadline {
+            manager.poll_all();
+            output = manager
+                .active()
+                .unwrap()
+                .emulator
+                .screen_lines_text()
+                .join("\n");
+            if output.contains("debug-run-in-terminal-ok 42") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            output.contains("debug-run-in-terminal-ok 42"),
+            "terminal output={output:?}"
+        );
+        manager.close(0);
     }
 }

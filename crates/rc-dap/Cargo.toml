@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "rc-dap"
 description = "Debug Adapter Protocol framing, service worker and client events."
 version.workspace = true
@@ -9,3 +9,6 @@ license.workspace = true
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 
+[[example]]
+name = "debugpy_smoke"
+path = "examples/debugpy_smoke.rs"

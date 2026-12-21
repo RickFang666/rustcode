@@ -22,12 +22,13 @@
 | 任务与面板 | 兼容 `tasks.json`、变量替换、Process/Shell 任务、默认生成任务 `Ctrl+Shift+B`、终止进程树、输出通道、问题列表 |
 | 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8、多终端标签、新建/切换/关闭/退出状态、聚焦后直接键盘输入/粘贴/Ctrl+C |
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支/↑↓同步状态、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏/应用/弹出/删除与管理面板 |
+| 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、调试控制台 REPL、继续/暂停/单步、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 冒烟通过 |
 | 主题 | 内置 Dark Modern，拖入 `.tmTheme` 导入 TextMate 颜色主题 |
 
 ## 还没有完成什么
 
 - 完整 VSCode 扩展 API、扩展市场与 WASM 扩展宿主
-- DAP 调试、断点、调用栈、变量与调试控制台
+- 调试高级能力：条件断点编辑 UI、异常过滤器、内联值、多目标/compound、restart；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
 - Git 三方合并与冲突解决、blame、行内 diff
 - 分屏编辑、标签拖拽排序、预览标签、多根工作区
 - 终端选区/复制、链接识别与终端内搜索
@@ -63,6 +64,32 @@ $env:CARGO_HOME  = 'D:\rust\cargo'
 $env:PATH        = "D:\rust\cargo\bin;$env:PATH"
 ```
 
+## 调试
+
+`.vscode/launch.json` 与 `.rustcode/launch.json` 均可直接读取（支持 JSONC 注释与尾逗号），并提供 `${workspaceFolder}`、`${file}`、`${relativeFile}`、`${fileBasename}`、`${env:...}` 等常见变量。由于扩展宿主尚未完成，可在配置或顶层 `debugAdapters` 中显式映射 `type` 到适配器可执行文件；也会尝试发现已安装的 CodeLLDB / `lldb-dap`、C/C++ `OpenDebugAD7`、`gdb --interpreter=dap` 与 Python `debugpy.adapter`。
+
+```jsonc
+{
+  "version": "0.2.0",
+  "debugAdapters": {
+    "debugpy": {
+      "command": "python",
+      "args": ["-m", "debugpy.adapter"]
+    }
+  },
+  "configurations": [{
+    "name": "调试当前 Python 文件",
+    "type": "debugpy",
+    "request": "launch",
+    "program": "${file}",
+    "cwd": "${workspaceFolder}",
+    "console": "internalConsole"
+  }]
+}
+```
+
+启动后工作台提供 VSCode 风格的运行与调试侧栏、浮动调试工具条、行号区断点、当前执行行高亮、变量/监视/调用堆栈/断点视图和“调试控制台”底部面板。`runInTerminal` 请求会在真实集成终端中启动目标进程。设置环境变量 `RUSTCODE_DAP_TRACE=1` 可输出 DAP 收发诊断日志。
+
 ## 常用快捷键
 
 | 快捷键 | 功能 |
@@ -78,6 +105,9 @@ $env:PATH        = "D:\rust\cargo\bin;$env:PATH"
 | `Ctrl+Shift+B` | 运行默认生成任务 |
 | `Ctrl+Shift+M` / `Ctrl+Shift+U` / `Ctrl+\`` | 问题 / 输出 / 终端面板 |
 | `Ctrl+\`` / `Ctrl+Shift+\`` | 切换终端 / 新建终端 |
+| `F5` / `Shift+F5` / `F6` | 启动或继续 / 停止 / 暂停调试 |
+| `F9` / `F10` / `F11` / `Shift+F11` | 切换断点 / 单步跳过 / 单步进入 / 单步跳出 |
+| `Ctrl+Shift+D` / `Ctrl+Shift+Y` | 运行和调试视图 / 调试控制台 |
 
 ## 架构
 
@@ -91,6 +121,7 @@ egui/eframe 工作台（无 Electron / Chromium / Node）
   ├─ rc-lsp         stdio/JSON-RPC、多路复用、取消与过期响应过滤
   ├─ rc-git         status/diff/stage/commit/branches/checkout
   ├─ rc-terminal    portable-pty/ConPTY + 有状态 VT 仿真器
+  ├─ rc-dap         DAP 分帧/请求多路复用、launch.json 与调试会话状态机
   ├─ rc-ui / rc-ui-egui  视图模型、主题、工作台和交互
   ├─ rc-ext         扩展清单、权限与命令注册表骨架
   └─ rc-app / rc-bench   CLI 与微基准
@@ -106,9 +137,12 @@ cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/g
 cargo test --workspace --offline
 cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
+# 安装 debugpy 后（路径按本机调整）：
+cargo run -p rc-dap --example debugpy_smoke --offline -- python <debugpy-site-packages>
+cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke --offline -- python <debugpy-site-packages>
 ```
 
-`advanced_lsp_smoke` 会启动真实 `rust-analyzer`，验证引用、跨文件重命名与格式化的完整往返；`lsp_restart_smoke` 会强制终止服务并验证退避重启与 hover 恢复。基准口径和当前数字见 [基准报告](./docs/基准报告.md)。
+`advanced_lsp_smoke` 会启动真实 `rust-analyzer`，验证引用、跨文件重命名与格式化的完整往返；`lsp_restart_smoke` 会强制终止服务并验证退避重启与 hover 恢复。`debugpy_smoke` 与 `debugpy_workbench_smoke` 使用真实 `debugpy` 适配器验证断点、局部变量、Watch、REPL、单步与退出流程。基准口径和当前数字见 [基准报告](./docs/基准报告.md)。
 
 ## 开源资产与 VSCode 参考
 

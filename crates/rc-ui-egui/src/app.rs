@@ -30,6 +30,7 @@ use rc_workspace::{
     load_tasks, ConditionContext, FileOperations, Keymap, Settings, TaskDefinition, TaskGroup,
 };
 
+use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
 use crate::explorer::FileTree;
@@ -82,6 +83,22 @@ const COMMANDS: &[(&str, &str)] = &[
     ("git.push", "Git: 推送"),
     ("git.sync", "Git: 同步（拉取后推送）"),
     ("git.refresh", "刷新 Git 状态"),
+    ("workbench.action.debug.start", "运行/继续调试 (F5)"),
+    ("workbench.action.debug.pause", "暂停调试 (F6)"),
+    ("workbench.action.debug.stop", "停止调试 (Shift+F5)"),
+    ("workbench.action.debug.stepOver", "单步跳过 (F10)"),
+    ("workbench.action.debug.stepInto", "单步进入 (F11)"),
+    ("workbench.action.debug.stepOut", "单步跳出 (Shift+F11)"),
+    ("workbench.action.debug.toggleBreakpoint", "切换断点 (F9)"),
+    (
+        "workbench.action.debug.configure",
+        "打开调试配置 (launch.json)",
+    ),
+    ("workbench.action.debug.showConsole", "显示调试控制台"),
+    (
+        "workbench.action.debug.showRunAndDebug",
+        "显示运行和调试视图 (Ctrl+Shift+D)",
+    ),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
     ("workbench.action.nextTab", "下一个标签页"),
@@ -183,6 +200,7 @@ pub(super) enum SidebarView {
     Explorer,
     Search,
     SourceControl,
+    Debug,
 }
 
 /// 编辑器控件 id（用于焦点与 IME 归属）。
@@ -207,6 +225,7 @@ pub struct EditorApp {
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
+    pub(super) debug: DebugManager,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
     pub(super) git_stash_prompt: Option<GitStashPrompt>,
@@ -284,6 +303,7 @@ impl EditorApp {
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
+        let debug = DebugManager::new(workspace_root.clone());
         let file_monitor = FileMonitor::new();
         file_monitor.watch(&document.path, document.disk_stamp);
         let outline_language = language_for_path(&document.path).unwrap_or("plain");
@@ -300,6 +320,7 @@ impl EditorApp {
             sidebar_view: SidebarView::Explorer,
             workspace_search: WorkspaceSearchState::default(),
             git,
+            debug,
             pending_git_action: None,
             git_diff: None,
             git_stash_prompt: None,
@@ -1055,6 +1076,10 @@ impl EditorApp {
         } else {
             self.terminal_keyboard_active = false;
         }
+        if tab == BottomPanelTab::DebugConsole {
+            self.debug.console_focus_requested = true;
+            self.overlay_was_open = true;
+        }
     }
 
     fn toggle_bottom_panel(&mut self, tab: BottomPanelTab) {
@@ -1078,6 +1103,175 @@ impl EditorApp {
 
     fn toggle_problems_panel(&mut self) {
         self.toggle_bottom_panel(BottomPanelTab::Problems);
+    }
+
+    fn show_debug_console(&mut self) {
+        self.show_bottom_panel(BottomPanelTab::DebugConsole);
+    }
+
+    pub(super) fn continue_or_start_debug(&mut self) {
+        let was_stopped = self.debug.is_stopped();
+        let active_file = self.document.path.clone();
+        match self.debug.continue_or_start(Some(&active_file)) {
+            Ok(name) => {
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::Debug;
+                if was_stopped {
+                    self.status = format!("继续调试: {name}");
+                } else {
+                    self.bottom_panel = Some(BottomPanelTab::DebugConsole);
+                    self.debug.console_focus_requested = true;
+                    self.terminal_keyboard_active = false;
+                    self.overlay_was_open = true;
+                    self.status = format!("开始调试: {name}");
+                }
+            }
+            Err(error) => {
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::Debug;
+                self.status = error;
+            }
+        }
+    }
+
+    fn pause_debug(&mut self) {
+        if self.debug.pause() {
+            self.status = self.debug.status.clone();
+        } else {
+            self.status = "当前无法暂停调试".into();
+        }
+    }
+
+    fn stop_debug(&mut self) {
+        self.debug.stop();
+        if !self.debug.status.is_empty() {
+            self.status = self.debug.status.clone();
+        }
+    }
+
+    fn step_over_debug(&mut self) {
+        if self.debug.step_over() {
+            self.status = self.debug.status.clone();
+        } else {
+            self.status = "当前无法单步跳过".into();
+        }
+    }
+
+    fn step_into_debug(&mut self) {
+        if self.debug.step_into() {
+            self.status = self.debug.status.clone();
+        } else {
+            self.status = "当前无法单步进入".into();
+        }
+    }
+
+    fn step_out_debug(&mut self) {
+        if self.debug.step_out() {
+            self.status = self.debug.status.clone();
+        } else {
+            self.status = "当前无法单步跳出".into();
+        }
+    }
+
+    pub(super) fn toggle_debug_breakpoint_at_cursor(&mut self) {
+        let line = self.document.cursor.line + 1;
+        let path = self.document.path.clone();
+        let enabled = self.debug.toggle_breakpoint(&path, line);
+        self.status = if enabled {
+            format!("已添加断点：第 {line} 行")
+        } else {
+            format!("已移除断点：第 {line} 行")
+        };
+    }
+
+    pub(super) fn toggle_debug_breakpoint(&mut self, path: PathBuf, line: u32) {
+        let enabled = self.debug.toggle_breakpoint(&path, line);
+        self.status = if enabled {
+            format!("已添加断点：{}:{line}", path.display())
+        } else {
+            format!("已移除断点：{}:{line}", path.display())
+        };
+    }
+
+    pub(super) fn open_debug_configuration(&mut self) {
+        let active_file = self.document.path.clone();
+        match self.debug.ensure_launch_file() {
+            Ok(path) => {
+                self.open_path(path.clone());
+                self.debug.reload(Some(&active_file));
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::Debug;
+                self.status = format!("已打开调试配置 {}", path.display());
+            }
+            Err(error) => self.status = format!("无法创建 launch.json: {error}"),
+        }
+    }
+
+    pub(super) fn open_debug_location(&mut self, location: &DebugStopLocation) {
+        if !location.path.is_file() {
+            self.status = format!("调试源文件不存在: {}", location.path.display());
+            return;
+        }
+        self.open_path(location.path.clone());
+        let last_line = self.document.buffer.len_lines().saturating_sub(1);
+        let line = (location.line.saturating_sub(1) as usize).min(last_line);
+        let text = self.document.buffer.line_text(line);
+        let column = char_column_from_utf16(&text, location.column.saturating_sub(1));
+        let point = Point::new(line as u32, column);
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.lsp.hover = None;
+        self.status = format!(
+            "调试位置 {}:{}:{}",
+            self.document.path.display(),
+            line + 1,
+            column + 1
+        );
+    }
+
+    /// Poll the DAP worker, launch `runInTerminal` targets, and follow stop locations.
+    pub(super) fn poll_debug(&mut self) {
+        self.debug.poll();
+        let requests = self.debug.take_terminal_requests();
+        for request in requests {
+            let Some(command) = request.args.first().cloned() else {
+                self.debug.status = "调试适配器发起了空的 runInTerminal 请求".into();
+                continue;
+            };
+            let cwd = request
+                .cwd
+                .map(|path| {
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        self.workspace_root.join(path)
+                    }
+                })
+                .unwrap_or_else(|| self.workspace_root.clone());
+            let (_, result) = self.terminals.spawn_command(
+                request.title.as_deref(),
+                Some(&cwd),
+                &command,
+                &request.args[1..],
+                &request.env,
+            );
+            if result.is_ok() {
+                self.bottom_panel = Some(BottomPanelTab::Terminal);
+                self.terminal_keyboard_active = true;
+                self.terminal_focus = true;
+                self.overlay_was_open = true;
+                self.status = format!("已为调试启动终端: {command}");
+            } else if let Err(error) = result {
+                self.debug.status = format!("调试终端启动失败: {error}");
+                self.status = format!("调试终端启动失败: {error}");
+            }
+        }
+        if let Some(location) = self.debug.take_open_location() {
+            self.open_debug_location(&location);
+        }
     }
 
     fn reload_workspace_tasks(&mut self) -> Result<(), String> {
@@ -2636,6 +2830,7 @@ impl EditorApp {
             "rustcode.reloadConfig" => {
                 self.settings = Settings::load_for_workspace(&self.workspace_root);
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
+                self.debug.reload(Some(&self.document.path.clone()));
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
                 let _ = self.reload_workspace_tasks();
                 self.explorer.refresh();
@@ -2645,7 +2840,23 @@ impl EditorApp {
             }
             "workbench.action.terminal.toggle" => self.toggle_terminal(),
             "workbench.action.terminal.new" => self.new_terminal(),
-            "workbench.action.debug.start" => self.status = "调试适配器尚未接入（阶段 C）".into(),
+            "workbench.action.debug.start" | "workbench.action.debug.continue" => {
+                self.continue_or_start_debug()
+            }
+            "workbench.action.debug.pause" => self.pause_debug(),
+            "workbench.action.debug.stop" => self.stop_debug(),
+            "workbench.action.debug.stepOver" => self.step_over_debug(),
+            "workbench.action.debug.stepInto" => self.step_into_debug(),
+            "workbench.action.debug.stepOut" => self.step_out_debug(),
+            "workbench.action.debug.toggleBreakpoint" => self.toggle_debug_breakpoint_at_cursor(),
+            "workbench.action.debug.configure" => self.open_debug_configuration(),
+            "workbench.action.debug.showConsole" => self.show_debug_console(),
+            "workbench.action.debug.showRunAndDebug" => {
+                self.explorer_open = true;
+                self.sidebar_view = SidebarView::Debug;
+                let active = self.document.path.clone();
+                self.debug.reload(Some(&active));
+            }
             "edit.addSelectionToNextFindMatch" => self.add_selection_to_next_match(),
             "workbench.action.toggleExplorer" => self.explorer_open = !self.explorer_open,
             "workbench.action.closeTab" => {
@@ -2861,6 +3072,24 @@ impl EditorApp {
             return;
         }
 
+        // F5/F9/F10/F11 等调试快捷键在侧栏、监视输入框和调试控制台中同样有效。
+        for event in &events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = event
+            {
+                if let Some(command) = self.keybinding_command(*key, modifiers) {
+                    if command.starts_with("workbench.action.debug.") {
+                        self.execute_command(&command, ctx);
+                        return;
+                    }
+                }
+            }
+        }
+
         // 终端聚焦时把文本、粘贴和按键序列直接写入 PTY，保留全局面板/快速打开快捷键。
         if self.bottom_panel == Some(BottomPanelTab::Terminal)
             && self.terminal_keyboard_active
@@ -3067,7 +3296,8 @@ impl EditorApp {
         let font_size = self.font_size();
         let line = self.document.view.render_line(index);
 
-        let rect = ui.available_rect_before_wrap();
+        let mut rect = ui.available_rect_before_wrap();
+        rect.max.y = rect.min.y + self.line_height();
         if line.is_cursor_line {
             self.last_cursor_rect = Some(rect);
             if self.ensure_cursor_visible {
@@ -3078,6 +3308,68 @@ impl EditorApp {
                 rect,
                 egui::CornerRadius::ZERO,
                 theme.cursor_line_bg.into_color32(),
+            );
+        }
+
+        let debug_line_number = line.number as u32;
+        let debug_yellow = Color32::from_rgb(0xcc, 0xa7, 0x00);
+        let debug_icon_font = FontId::new(
+            15.0,
+            egui::FontFamily::Name(crate::codicons::FONT_FAMILY.into()),
+        );
+        let debug_icon = |name: &str| crate::codicons::glyph(name).unwrap_or('?').to_string();
+        let execution_line = self.debug.is_stopped()
+            && self
+                .debug
+                .session()
+                .and_then(|session| session.stack_frames().first())
+                .is_some_and(|frame| {
+                    frame.line == debug_line_number
+                        && frame
+                            .source_path
+                            .as_deref()
+                            .is_some_and(|path| same_file_path(path, &self.document.path))
+                });
+        if execution_line {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0xcc, 0xa7, 0x00, 30),
+            );
+            let stripe = egui::Rect::from_min_size(rect.left_top(), egui::vec2(3.0, rect.height()));
+            ui.painter()
+                .rect_filled(stripe, egui::CornerRadius::ZERO, debug_yellow);
+            ui.painter().text(
+                egui::pos2(rect.left() + 4.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                debug_icon("debug-stackframe-focused"),
+                debug_icon_font.clone(),
+                debug_yellow,
+            );
+        }
+        let breakpoint = self
+            .debug
+            .breakpoint(&self.document.path, debug_line_number)
+            .cloned();
+        if let Some(breakpoint) = &breakpoint {
+            let color = if breakpoint.verified == Some(false) {
+                Color32::from_rgb(0x8a, 0x8a, 0x8a)
+            } else {
+                Color32::from_rgb(0xe5, 0x14, 0x00)
+            };
+            let icon = if breakpoint.verified == Some(false) {
+                "debug-breakpoint-unverified"
+            } else if breakpoint.condition.is_some() || breakpoint.log_message.is_some() {
+                "debug-breakpoint-conditional"
+            } else {
+                "debug-breakpoint"
+            };
+            ui.painter().text(
+                egui::pos2(rect.left() + 22.0, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                debug_icon(icon),
+                debug_icon_font,
+                color,
             );
         }
 
@@ -3147,7 +3439,18 @@ impl EditorApp {
             egui::Sense::click(),
         );
         if response.clicked() {
-            if let Some(pos) = response.interact_pointer_pos() {
+            let pointer = response.interact_pointer_pos();
+            let breakpoint_gutter =
+                self.show_line_numbers && pointer.is_some_and(|pos| pos.x <= rect.left() + 29.0);
+            if breakpoint_gutter {
+                let path = self.document.path.clone();
+                let enabled = self.debug.toggle_breakpoint(&path, line.number as u32);
+                self.status = if enabled {
+                    format!("已添加断点：第 {} 行", line.number)
+                } else {
+                    format!("已移除断点：第 {} 行", line.number)
+                };
+            } else if let Some(pos) = pointer {
                 let text_x = pos.x - rect.left() - self.text_x_offset();
                 let col = column_at_x(ui, &line.text(), text_x, font_size);
                 self.pending_cursor = Some(Point::new(index as u32, col));
@@ -3495,6 +3798,16 @@ fn parse_goto_line(input: &str, line_count: usize) -> Option<(usize, usize)> {
     Some((line, column))
 }
 
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    } else {
+        a == b
+    }
+}
+
 fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -3678,7 +3991,8 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
-            .with_inner_size([1440.0, 900.0])
+            .with_inner_size([1280.0, 800.0])
+            .with_maximized(true)
             .with_min_inner_size([900.0, 560.0])
             .with_title(format!("RustCode — {}", path.display())),
         ..Default::default()
@@ -3826,6 +4140,143 @@ mod tests {
             Some("workbench.action.quickOpen")
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct HoldingReader {
+        gate: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl std::io::Read for HoldingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let (lock, cvar) = &*self.gate;
+            let mut closed = lock.lock().unwrap();
+            while !*closed {
+                closed = cvar.wait(closed).unwrap();
+            }
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn debug_sidebar_console_breakpoints_toolbar_and_keybindings_render_headlessly() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-debug-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/launch.json"),
+            r#"{
+                "version": "0.2.0",
+                "configurations": [{
+                    "name": "Run debug demo",
+                    "type": "fake",
+                    "request": "launch",
+                    "program": "${workspaceFolder}/demo",
+                    "debugAdapter": "fake-dap"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {\n    let answer = 42;\n}\n").unwrap();
+
+        let mut app = EditorApp::new(path.clone());
+        let canonical_path = app.document.path.clone();
+        assert_eq!(app.debug.configurations.len(), 1);
+        app.explorer_open = true;
+        app.sidebar_view = SidebarView::Debug;
+        app.document.cursor = Point::new(1, 4);
+        app.toggle_debug_breakpoint_at_cursor();
+        assert!(app.debug.has_breakpoint(&canonical_path, 2));
+        assert!(app.debug.add_watch("answer + 1"));
+        app.debug.watch_input = "frame".into();
+        app.bottom_panel = Some(BottomPanelTab::DebugConsole);
+
+        let default_modifiers = egui::Modifiers::default();
+        assert_eq!(
+            app.keybinding_command(egui::Key::F5, &default_modifiers)
+                .as_deref(),
+            Some("workbench.action.debug.start")
+        );
+        assert_eq!(
+            app.keybinding_command(egui::Key::F9, &default_modifiers)
+                .as_deref(),
+            Some("workbench.action.debug.toggleBreakpoint")
+        );
+        assert_eq!(
+            app.keybinding_command(egui::Key::F10, &default_modifiers)
+                .as_deref(),
+            Some("workbench.action.debug.stepOver")
+        );
+        assert_eq!(
+            app.keybinding_command(egui::Key::F11, &default_modifiers)
+                .as_deref(),
+            Some("workbench.action.debug.stepInto")
+        );
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app.keybinding_command(egui::Key::F11, &shift).as_deref(),
+            Some("workbench.action.debug.stepOut")
+        );
+        assert_eq!(
+            app.keybinding_command(egui::Key::F5, &shift).as_deref(),
+            Some("workbench.action.debug.stop")
+        );
+        assert_eq!(
+            app.keybinding_command(egui::Key::F6, &default_modifiers)
+                .as_deref(),
+            Some("workbench.action.debug.pause")
+        );
+
+        // Install an in-memory session so Starting-state controls, floating
+        // toolbar, Variables, Call Stack and Debug Console render together.
+        let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let service = rc_dap::DapService::from_streams(
+            HoldingReader { gate: gate.clone() },
+            std::io::sink(),
+            "fake-dap",
+            std::time::Duration::from_secs(5),
+        );
+        let config = app.debug.selected_configuration().unwrap().clone();
+        app.debug.session = Some(rc_dap::DebugSession::from_service(
+            service,
+            config,
+            rc_dap::BreakpointMap::new(),
+        ));
+        assert!(app.debug.is_active());
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        app.debug.variables_open = false;
+        app.debug.watch_open = false;
+        app.debug.call_stack_open = false;
+        app.debug.breakpoints_open = false;
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        assert!(app.debug.has_breakpoint(&canonical_path, 2));
+
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -14,6 +14,7 @@ pub enum BottomPanelTab {
     Problems,
     Output,
     Terminal,
+    DebugConsole,
 }
 
 /// Output channel state keyed by task label.

@@ -1,6 +1,6 @@
 # RustCode Technical Architecture
 
-> Status: implementation-oriented architecture as of 2026-12-21. The Chinese [technical plan](../技术方案.md) records the original detailed design; this document maps the design to the current codebase and explicitly separates implemented pieces from planned ones.
+> Status: implementation-oriented architecture as of 2026-12-22. The Chinese [technical plan](../技术方案.md) records the original detailed design; this document maps the design to the current codebase and explicitly separates implemented pieces from planned ones.
 
 ## 1. Goals and constraints
 
@@ -10,7 +10,7 @@ Design constraints:
 
 - UI thread never blocks on search, Git, language servers, task processes or PTY reads.
 - Text integrity is non-negotiable: transactions, undo history, file encoding and failed-read protection are core invariants.
-- VS Code configuration and protocol formats are preferred where practical: JSONC settings, keybindings, `tasks.json`, TextMate themes, LSP, and later DAP.
+- VS Code configuration and protocol formats are preferred where practical: JSONC settings, keybindings, `tasks.json`, TextMate themes, LSP and DAP.
 - Every subsystem is a small workspace crate with a testable non-UI model.
 - Performance claims require benchmarks against pinned VS Code and rscode revisions; architecture alone is not evidence.
 
@@ -26,6 +26,7 @@ UI thread (egui/eframe workbench)
   ├─ TaskRun waiter + stdout/stderr reader threads   child process + capture
   ├─ GitState background status thread              git status
   ├─ PtySession reader thread                       portable-pty/ConPTY
+  ├─ rc-dap worker + adapter process                DAP framing/multiplexing/session
   └─ rust-analyzer child process                    LSP server
 ```
 
@@ -44,6 +45,7 @@ The UI polls background state with non-blocking `try_recv`/`Arc<AtomicBool>` che
 | `rc-lsp` | LSP client transport plus background service loop | Non-blocking multiplexing, request ids, timeout/cancel, stale-response filtering |
 | `rc-git` | Status, unified diff, stage/unstage, commit, branches, checkout | Validate branch names; return structured errors |
 | `rc-terminal` | portable-pty/ConPTY session and stateful VT emulator | Streaming UTF-8, scrollback bounds, cell widths, finite parser state |
+| `rc-dap` | DAP framing/service worker, JSONC launch config/adapter discovery, stateful debug session | Non-blocking request multiplexing, timeout/stale filtering, generation-checked inspection, isolated adapter process |
 | `rc-ui` | Backend-neutral view model, Dark Modern theme, ANSI helper | No egui dependency |
 | `rc-ui-egui` | egui/eframe workbench and interaction wiring | Renderer-only responsibilities; background work via other crates |
 | `rc-ext` | Extension manifest, permissions, command registry skeleton | Least-privilege manifest model |
@@ -68,10 +70,10 @@ The workbench mirrors VS Code Dark Modern structure:
 
 - Frameless title bar with drag/maximize and custom window buttons.
 - Menus that dispatch the same command IDs exposed by the Command Palette and keybindings.
-- Activity bar, lazy Explorer tree, Outline section, Search, Source Control.
+- Activity bar, lazy Explorer tree, Outline section, Search, Source Control and Run and Debug.
 - Tab strip, breadcrumb, virtualized editor lines and status bar.
 - Overlays: find/replace, completion, hover, command palette, Quick Open, references, code actions, Go to Line, rename, file prompts and dirty-tab confirmation.
-- Bottom panel tabs for Problems, Output and Terminal.
+- Bottom panel tabs for Problems, Output, Debug Console and Terminal.
 
 Official Codicons are embedded from `@vscode/codicons` with all 746 glyph mappings. Layout and command naming are checked against the pinned official VS Code checkout described in [VS Code Reference](./vscode-reference.md).
 
@@ -129,6 +131,16 @@ Implemented VT behavior:
 
 The egui renderer converts cells into merged `LayoutJob` runs, applies VS Code terminal colors, renders the cursor cell, and caps rendered history per frame. Focused terminal input sends text/paste, xterm cursor/function key sequences and Ctrl+A/C/D/E/L/U/W/Z bytes directly to the PTY while preserving global palette/panel shortcuts. ConPTY DSR (`ESC[6n`) queries are answered across split reads. `TerminalManager` owns multiple independent PTY + emulator instances, drains all tabs in the background, supports new/switch/close/exit status and renders a VS Code-style terminal tab strip. Selection/copy, hyperlink detection and terminal search remain planned.
 
+## 8.1 Debug Adapter Protocol (DAP)
+
+`rc-dap` keeps protocol transport and debug-session state off the UI thread. `DapService` launches an adapter process (or accepts arbitrary duplex streams), frames `Content-Length` JSON, matches responses by internal request id, enforces timeouts, drops late responses, and forwards adapter events and reverse requests. `DebugSession` drives `initialize → launch/attach → initialized → setBreakpoints → configurationDone`, tracks breakpoint revisions so stale `setBreakpoints` responses cannot overwrite newer edits, refreshes threads/stack frames/scopes/variables with generation checks, re-evaluates watches, sends continue/pause/next/stepIn/stepOut, evaluates REPL expressions, queues `runInTerminal` requests, and handles terminate/disconnect and adapter exit.
+
+Launch definitions load from `.vscode/launch.json` and `.rustcode/launch.json` with JSONC stripping, recursive variable expansion and standard launch arguments. `debugAdapter` / top-level `debugAdapters` map a debugger type to an executable; discovery checks common PATH tools and installed CodeLLDB, C/C++ and debugpy extension locations. Because there is no extension host yet, adapter installation/marketplace integration remains out of scope.
+
+On the workbench side, `DebugManager` persists breakpoints and watch expressions, mirrors verified breakpoint state, exposes stop locations for editor navigation, and turns `runInTerminal` requests into direct processes inside real PTY terminal tabs. The UI renders a Run and Debug sidebar (configuration picker, controls, Variables, Watch, Call Stack, Breakpoints), a floating debug toolbar, breakpoint gutter markers with current execution-line highlighting, a Debug Console bottom panel, a debug status-bar entry, and VS Code-style F5/F6/F9/F10/F11 shortcuts.
+
+Verification combines an in-memory fake adapter (full handshake, reverse request, timeout, inspection, watch, REPL, stepping and shutdown) with real `debugpy` 1.8.23 smokes for both `DebugSession` and `DebugManager`: verified Python breakpoint, locals, Watch, REPL, step-over and clean exit. Conditional/log breakpoint editing UI, exception filters, inline values, restart/compounds, multi-session and real LLDB/GDB/CodeLLDB runs remain planned.
+
 ## 9. Git
 
 `rc-git` runs git as a subprocess. `GitState` refreshes status on a background thread with generation-based stale result rejection. The source-control view groups staged/unstaged changes, opens unified diffs, stages/unstages paths and commits. A branch picker lists local branches; checkout refuses when any editor tab is dirty, then reloads open documents and refreshes explorer/search state.
@@ -153,6 +165,7 @@ The test strategy combines:
 
 - Pure model tests for core editing, JSONC, search, tasks, LSP parsing, VT sequences and workspace symbols.
 - In-memory duplex JSON-RPC tests for LSP cancellation and out-of-order responses.
+- In-memory DAP framing/service/session tests plus real debugpy smokes for the core session and GUI controller.
 - Real process smokes for ConPTY shell output, task execution/termination and rust-analyzer hover/references/rename/formatting.
 - Headless egui frame rendering to exercise layout, palettes and bottom panels without a visible window.
 

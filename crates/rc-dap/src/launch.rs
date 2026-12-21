@@ -546,6 +546,7 @@ mod jsonc {
     }
 
     pub fn strip(input: &str) -> String {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let bytes = input.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
@@ -632,6 +633,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn parses_utf8_bom_launch_json() {
+        let text = "\u{feff}{\"configurations\":[{\"name\":\"bom\",\"type\":\"fake\",\"request\":\"launch\",\"debugAdapter\":\"fake-dap\"}]}";
+        let configs = parse_launch_configurations(
+            text,
+            Path::new("D:/repo/.vscode/launch.json"),
+            Path::new("D:/repo"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].name, "bom");
+    }
     #[test]
     fn parses_jsonc_expands_variables_and_keeps_standard_arguments() {
         let root = Path::new("D:/repo");

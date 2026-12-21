@@ -2,7 +2,7 @@
 
 All notable changes are documented here. The project is pre-1.0; interfaces may change.
 
-## [Unreleased] — 2026-12-21
+## [Unreleased] — 2026-12-22
 
 ### Added / 新增
 
@@ -22,10 +22,15 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Git ahead/behind tracking, background Fetch, fast-forward-only Pull, Push and Sync, SCM toolbar actions, status-bar sync indicator and dirty-tab guard.
 - Git stash prompt (optional message and untracked files), stash manager palette with apply/pop/drop actions, background stash execution and open-file reload.
 - Git branch picker, dirty-tab guard, checkout reload and clickable status-bar branch entry.
+- DAP debugging stack: `rc-dap` framing/background worker, request multiplexing, timeout/stale filtering, JSONC `launch.json` + variable expansion, adapter mapping/discovery, stateful session with breakpoints, threads/stack/scopes/variables, Watch, REPL, stepping, `runInTerminal`, and clean lifecycle. / DAP 调试栈：`rc-dap` 分帧/后台工作线程、请求多路复用、超时与陈旧响应过滤、JSONC `launch.json` 与变量展开、适配器映射/发现、带断点/线程/调用栈/作用域/变量/Watch/REPL/单步/`runInTerminal` 的状态机会话与退出清理。
+- VS Code-style Run and Debug workbench: sidebar with config picker and Variables/Watch/Call Stack/Breakpoints, floating toolbar, gutter breakpoints and current execution-line highlight, Debug Console bottom tab, status-bar debug entry, F5/F6/F9/F10/F11 shortcuts, and real PTY terminal launch for `runInTerminal`. / VSCode 风格运行与调试工作台：配置选择及变量/监视/调用堆栈/断点侧栏、浮动工具条、行号区断点与当前执行行高亮、调试控制台底部标签、状态栏调试入口、F5/F6/F9/F10/F11 快捷键，以及 `runInTerminal` 真实 PTY 终端启动。
+- Real `debugpy` 1.8.23 smoke tests for both `DebugSession` and GUI `DebugManager`: verified breakpoint, locals, Watch, REPL, step-over and clean exit. / 真实 `debugpy` 1.8.23 冒烟同时覆盖 `DebugSession` 与 GUI `DebugManager`：断点验证、局部变量、Watch、REPL、单步与正常退出。
+- Workbench reliability fixes found during live debugging: UTF-8 BOM JSONC parsing for launch/settings files, standalone editor row geometry for cursor/caret/click/breakpoint hit-testing, forced egui Dark theme before styling 0.38 widgets, and maximized HiDPI-friendly startup. / 实机调试中修复的工作台问题：launch/设置 JSONC 的 UTF-8 BOM 解析、编辑器单行几何（光标/点击/断点命中）、egui 0.38 控件样式前强制 Dark 主题，以及高分屏友好的最大化启动。
 - Bilingual README and documentation, dual MIT/Apache-2.0 license files, contribution/security policies, issue/PR templates, Dependabot and expanded CI including real rust-analyzer smokes.
 
 ### Verification / 验证
 
-- Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP real-process tests.
+- Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python breakpoint, locals, Watch, REPL, step-over and exit; `rc-ui-egui` now has 65 unit/headless-render tests.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

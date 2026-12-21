@@ -28,6 +28,7 @@ pub mod jsonc {
     /// 直接复制 UTF-8 字节，且只在字符串外处理语法，
     /// 因而不会破坏中文，也不会误改字符串内容。
     pub fn strip(input: &str) -> String {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         let bytes = input.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0usize;
@@ -119,6 +120,11 @@ mod tests {
     use super::jsonc;
     use serde_json::json;
 
+    #[test]
+    fn strips_utf8_bom_before_json() {
+        let value = jsonc::parse("\u{feff}{\"enabled\": true}").unwrap();
+        assert_eq!(value["enabled"], json!(true));
+    }
     #[test]
     fn strips_comments_and_trailing_commas() {
         let src = r#"{

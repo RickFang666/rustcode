@@ -1,4 +1,4 @@
-﻿[workspace]
+[workspace]
 resolver = "2"
 members = ["crates/*"]
 
@@ -22,6 +22,7 @@ rc-ui-egui = { path = "crates/rc-ui-egui" }
 rc-git = { path = "crates/rc-git" }
 rc-terminal = { path = "crates/rc-terminal" }
 rc-tasks = { path = "crates/rc-tasks" }
+rc-dap = { path = "crates/rc-dap" }
 
 # external
 thiserror = "1"
