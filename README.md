@@ -22,14 +22,14 @@
 | 任务与面板 | 兼容 `tasks.json`、变量替换、`inputs`（`promptString`/`pickString`、`command` 扩展命令输入（可选 `args` 对象/数组/字符串，返回 string 或 null 取消）、密码遮蔽与回显脱敏、`${input:ID}`）、Process/Shell 任务、`dependsOn` 并行/串行计划与循环/缺失检测、复合任务（无 command 仅 dependsOn）与 `isBackground` 长驻任务（`problemMatcher.background` 的 `beginsPattern`/`endsPattern`/`activeOnStart` 就绪门控；无 matcher 时启动即放行；不阻塞新任务）、默认生成任务 `Ctrl+Shift+B`、终止进程树与任务链、`problemMatcher`（`$rustc`/`$gcc`/`$tsc`/`$msCompile`、自定义单行或有序多行 `pattern` 序列）汇入 Problems/状态栏；兼容旧 `isWatching` 与 `problemMatcher.watching` 字段、输出通道 |
 | 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8、多终端标签、新建/切换/关闭/退出状态、聚焦后直接键盘输入/粘贴/Ctrl+C、拖动选区与 `Ctrl+Shift+C` 复制、`Ctrl+F`/`F3` 终端内查找、匹配高亮与定位、Ctrl+Click URL/文件链接（`:行:列` 跳转编辑器）、OSC 8 显式超链接（BEL/ST、`id`/URI 复用、宽字符/回滚保留、HTTP(S) 与 `file://`） |
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支/↑↓同步状态、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏/应用/弹出/删除与管理面板、合并冲突分组与编辑器解决（两路/diff3、当前/传入/双方、采用光标所在侧、上一处/下一处、全部接受、官方 `merge-conflict.*` 命令（含并排 `merge-conflict.compare`）、单事务撤销、自动跳转设置）、未保存脏缓冲暂存保护、后台 Git Blame（当前行状态栏归属、可选编辑器装饰、模板/短哈希/忽略空白配置、`git.blame.toggle*` 命令、编辑中显示未提交、保存后刷新）、后台 Git Quick Diff（单文件 `--unified=0`、增/改/删行槽标记、`scm.diffDecorations*` 显示/宽度/hover/点击打开 diff 设置、保存/暂存/提交后刷新） |
-| 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、条件/命中次数/日志断点编辑、适配器声明的异常断点过滤器与 `setExceptionBreakpoints`、异常停驻 `exceptionInfo` 横幅/状态栏、适配器 `inlineValues` 行内值徽标、调试控制台 REPL、继续/暂停/单步/重启、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 普通/异常停驻冒烟通过 |
+| 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、条件/命中次数/日志断点编辑、适配器声明的异常断点过滤器与 `setExceptionBreakpoints`、按 `supportsExceptionFilterOptions` 发送的 `filterOptions[].condition` 异常过滤条件（侧栏条件摘要/编辑弹窗、重启保留、能力缺失提示）、异常停驻 `exceptionInfo` 横幅/状态栏、适配器 `inlineValues` 行内值徽标、调试控制台 REPL、继续/暂停/单步/重启、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 普通/异常停驻冒烟通过 |
 | 主题 | 内置 Dark Modern，拖入 `.tmTheme` 导入 TextMate 颜色主题 |
 | 扩展宿主 | `package.json` 子集（`displayName`、`activationEvents`、带 `title`/`category` 的 `commands`、`engines.rustcode`、`permissions`）、工作区 `.rustcode/extensions` 与用户扩展目录、wasmi 沙箱命令执行、惰性编译与模块缓存、20M 燃料/16 MiB 内存/4 MiB 模块/调用与 I/O 预算、`rustcode.log` 日志、受 `fs.read` 权限约束的工作区相对路径读取、命令面板搜索执行与 Output 日志/结果展示；完整 VSCode API 与 Marketplace 尚未实现 |
 
 ## 还没有完成什么
 
 - 完整 VSCode 扩展 API、扩展市场、扩展宿主进程隔离与 Rust WASM 扩展 SDK；当前仅有原生 WASM 命令 ABI 首版，不能运行现有 VSCode JavaScript 插件
-- 调试高级能力：异常过滤条件、多目标/compound、多会话、更多真实适配器 inlineValues 验收；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
+- 调试高级能力：多目标/compound、多会话、更多真实适配器 inlineValues 与异常过滤条件验收；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
 - 任务高级能力：条件 `dependsOn`、多 pattern `loop` 与 watching pattern 文件过滤
 - Git 并排三方合并编辑器、内联 diff 预览/概览标尺/minimap、Blame 点击打开提交
 - 分屏编辑、多根工作区

@@ -200,6 +200,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.git_stash_prompt.is_some()
         || app.task_input_prompt.is_some()
         || app.debug.breakpoint_editor.is_some()
+        || app.debug.exception_condition_editor.is_some()
         || app.conflict_compare.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
@@ -220,6 +221,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.git_stash_prompt.is_none()
         && app.task_input_prompt.is_none()
         && app.debug.breakpoint_editor.is_none()
+        && app.debug.exception_condition_editor.is_none()
         && app.conflict_compare.is_none()
     {
         app.handle_input(&ctx);
@@ -278,6 +280,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_git_stash_prompt(app, &ctx);
     render_task_input_prompt(app, &ctx);
     render_breakpoint_editor(app, &ctx);
+    render_exception_condition_editor(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -947,6 +950,7 @@ enum DebugUiAction {
     ToggleBreakpoint(PathBuf, u32),
     EditBreakpoint(PathBuf, u32),
     ToggleExceptionFilter(String),
+    EditExceptionFilter(String),
     OpenLocation(PathBuf, u32, u32),
 }
 
@@ -1036,6 +1040,11 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
                     } else {
                         format!("已停用异常断点过滤器：{filter}")
                     };
+                    app.status = app.debug.status.clone();
+                }
+            }
+            DebugUiAction::EditExceptionFilter(filter) => {
+                if !app.debug.open_exception_condition_editor(&filter) {
                     app.status = app.debug.status.clone();
                 }
             }
@@ -1277,15 +1286,38 @@ fn render_debug_exception_filters_section(
     ui.add_space(2.0);
     for filter in filters {
         let mut checked = debug.exception_filter_enabled(&filter.filter);
+        let condition = debug
+            .exception_filter_condition(&filter.filter)
+            .map(str::to_string);
+        let options_supported = debug.supports_exception_filter_options();
         ui.horizontal(|ui| {
             ui.add_space(16.0);
             let response = ui.checkbox(&mut checked, &filter.label);
+            let response = if let Some(description) = &filter.description {
+                response.on_hover_text(description)
+            } else {
+                response
+            };
             if response.changed() {
                 actions.push(DebugUiAction::ToggleExceptionFilter(filter.filter.clone()));
             }
             if filter.supports_condition {
-                ui.label(RichText::new("条件待补").size(10.0).color(fg_muted()))
-                    .on_hover_text("适配器支持异常过滤条件，条件编辑器尚未接入");
+                if let Some(condition) = condition.as_deref() {
+                    ui.label(
+                        RichText::new(format!("if {}", clip_ui_text(condition, 26)))
+                            .size(10.5)
+                            .color(accent_light()),
+                    )
+                    .on_hover_text(format!("异常断点条件：{condition}"));
+                }
+                let tooltip = if options_supported {
+                    "编辑异常断点条件"
+                } else {
+                    "编辑异常断点条件（适配器未声明 supportsExceptionFilterOptions，当前会话不会发送条件）"
+                };
+                if small_icon_button(ui, "edit", tooltip).clicked() {
+                    actions.push(DebugUiAction::EditExceptionFilter(filter.filter.clone()));
+                }
             }
         });
         ui.add_space(1.0);
@@ -5876,6 +5908,97 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
         app.status = app.debug.status.clone();
     }
 }
+fn render_exception_condition_editor(app: &mut EditorApp, ctx: &egui::Context) {
+    let options_supported = app.debug.supports_exception_filter_options();
+    let has_session = app.debug.session.is_some();
+    let Some(editor) = app.debug.exception_condition_editor.as_mut() else {
+        return;
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Window::new("异常断点条件")
+        .id(egui::Id::new("vscode-exception-condition-editor"))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.label(RichText::new(&editor.label).size(14.0).color(fg_bright()));
+            if let Some(description) = &editor.description {
+                ui.label(RichText::new(description).size(11.5).color(fg_primary()));
+            }
+            ui.label(
+                RichText::new("仅当表达式为真时匹配此异常过滤器；留空表示无条件。")
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            if has_session && !options_supported {
+                ui.label(
+                    RichText::new(
+                        "当前适配器未声明 supportsExceptionFilterOptions：条件会保留，但当前会话不会发送。",
+                    )
+                    .size(11.0)
+                    .color(warning_orange()),
+                );
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("条件表达式（condition）").size(11.5).color(fg_primary()));
+            let response = ui.add(
+                TextEdit::singleline(&mut editor.condition)
+                    .id(egui::Id::new("vscode-exception-condition-input"))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 6))
+                    .background_color(bg_input())
+                    .text_color(fg_primary())
+                    .font(FontId::monospace(12.0))
+                    .hint_text(
+                        editor
+                            .condition_description
+                            .as_deref()
+                            .unwrap_or("例如：exc is not None"),
+                    ),
+            );
+            if editor.focus {
+                response.request_focus();
+                editor.focus = false;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("保存并应用").color(fg_bright()))
+                            .fill(accent()),
+                    )
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("Enter 保存 · Esc 取消")
+                        .size(10.5)
+                        .color(fg_muted()),
+                );
+            });
+            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+        });
+    if cancel {
+        app.debug.cancel_exception_condition_editor();
+        app.status = "已取消编辑异常断点条件".into();
+    } else if submit && app.debug.save_exception_condition_editor() {
+        app.status = app.debug.status.clone();
+    }
+}
+
 fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(prompt) = app.task_input_prompt.as_mut() else {
         return;

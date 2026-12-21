@@ -1,7 +1,7 @@
 //! Run and Debug workbench controller: launch configuration lifecycle,
 //! breakpoints, watches, console input, and editor navigation on stop.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -31,6 +31,17 @@ pub struct BreakpointEditor {
     pub log_message: String,
     pub focus: bool,
 }
+/// Editable condition for an adapter-advertised exception filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionConditionEditor {
+    pub filter: String,
+    pub label: String,
+    pub description: Option<String>,
+    pub condition_description: Option<String>,
+    pub condition: String,
+    pub focus: bool,
+}
+
 /// UI-facing state for the Run and Debug view.
 #[derive(Debug)]
 pub struct DebugManager {
@@ -52,7 +63,9 @@ pub struct DebugManager {
     pub exception_filters_open: bool,
     pub expanded_variables: BTreeSet<u64>,
     pub breakpoint_editor: Option<BreakpointEditor>,
+    pub exception_condition_editor: Option<ExceptionConditionEditor>,
     exception_filter_selection: Option<BTreeSet<String>>,
+    exception_filter_conditions: BTreeMap<String, String>,
     pending_open: Option<DebugStopLocation>,
     last_opened_stop: Option<(PathBuf, u32, u64)>,
 }
@@ -78,7 +91,9 @@ impl DebugManager {
             exception_filters_open: true,
             expanded_variables: BTreeSet::new(),
             breakpoint_editor: None,
+            exception_condition_editor: None,
             exception_filter_selection: None,
+            exception_filter_conditions: BTreeMap::new(),
             pending_open: None,
             last_opened_stop: None,
         };
@@ -197,6 +212,9 @@ impl DebugManager {
                 }
                 if let Some(filters) = &self.exception_filter_selection {
                     session.set_exception_filters(filters.clone());
+                }
+                for (filter, condition) in &self.exception_filter_conditions {
+                    session.set_exception_filter_condition(filter, Some(condition.clone()));
                 }
                 self.session = Some(session);
                 self.expanded_variables.clear();
@@ -357,6 +375,91 @@ impl DebugManager {
         let enabled = session.toggle_exception_filter(filter);
         self.exception_filter_selection = Some(session.exception_filters().clone());
         Some(enabled)
+    }
+
+    pub fn exception_filter_condition(&self, filter: &str) -> Option<&str> {
+        self.session
+            .as_ref()
+            .and_then(|session| session.exception_filter_condition(filter))
+            .or_else(|| {
+                self.exception_filter_conditions
+                    .get(filter)
+                    .map(String::as_str)
+            })
+    }
+
+    pub fn supports_exception_filter_options(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.capabilities().supports_exception_filter_options)
+    }
+
+    pub fn open_exception_condition_editor(&mut self, filter: &str) -> bool {
+        let Some(spec) = self
+            .exception_breakpoint_filters()
+            .iter()
+            .find(|entry| entry.filter == filter && entry.supports_condition)
+            .cloned()
+        else {
+            self.status = "当前适配器不支持该异常断点条件".into();
+            return false;
+        };
+        self.exception_condition_editor = Some(ExceptionConditionEditor {
+            filter: spec.filter.clone(),
+            label: spec.label,
+            description: spec.description,
+            condition_description: spec.condition_description,
+            condition: self
+                .exception_filter_condition(&spec.filter)
+                .unwrap_or_default()
+                .to_string(),
+            focus: true,
+        });
+        true
+    }
+
+    pub fn cancel_exception_condition_editor(&mut self) {
+        self.exception_condition_editor = None;
+    }
+
+    /// Persist an exception-filter condition and resend exception breakpoints.
+    pub fn save_exception_condition_editor(&mut self) -> bool {
+        let Some(editor) = self.exception_condition_editor.take() else {
+            return false;
+        };
+        let condition = (!editor.condition.is_empty()).then(|| editor.condition.clone());
+        let mut live_session = false;
+        let mut options_supported = true;
+        if let Some(session) = self.session.as_mut() {
+            live_session = true;
+            options_supported = session.capabilities().supports_exception_filter_options;
+            if !session.set_exception_filter_condition(&editor.filter, condition.clone()) {
+                self.exception_condition_editor = Some(editor);
+                self.status = "当前适配器不支持该异常断点条件".into();
+                return false;
+            }
+            self.exception_filter_selection = Some(session.exception_filters().clone());
+        }
+        match &condition {
+            Some(condition) => {
+                self.exception_filter_conditions
+                    .insert(editor.filter.clone(), condition.clone());
+            }
+            None => {
+                self.exception_filter_conditions.remove(&editor.filter);
+            }
+        }
+        let mut status = if condition.is_some() {
+            format!("已更新异常断点条件：{}", editor.label)
+        } else {
+            format!("已清除异常断点条件：{}", editor.label)
+        };
+        if live_session && !options_supported {
+            status
+                .push_str("（适配器未声明 supportsExceptionFilterOptions，当前会话不会发送条件）");
+        }
+        self.status = status;
+        true
     }
 
     /// Return adapter-provided inline values for one line of the active stop source.
@@ -658,6 +761,7 @@ impl DebugManager {
         // the isolated adapter process before a fresh session starts.
         self.session = None;
         self.breakpoint_editor = None;
+        self.exception_condition_editor = None;
         self.expanded_variables.clear();
         self.pending_open = None;
         self.last_opened_stop = None;
@@ -815,6 +919,43 @@ mod tests {
         assert!(!manager.open_breakpoint_editor(&path, 99));
         let _ = std::fs::remove_dir_all(root);
     }
+    #[test]
+    fn exception_condition_editor_stores_and_clears_conditions() {
+        let root = temp_workspace("exception-condition");
+        let mut manager = DebugManager::new(root.clone());
+        assert!(!manager.open_exception_condition_editor("uncaught"));
+        assert!(manager.status.contains("不支持"));
+
+        manager.exception_condition_editor = Some(ExceptionConditionEditor {
+            filter: "uncaught".into(),
+            label: "Uncaught Exceptions".into(),
+            description: Some("Break on uncaught exceptions".into()),
+            condition_description: Some("Python exception expression".into()),
+            condition: "exc is not None".into(),
+            focus: true,
+        });
+        assert!(manager.save_exception_condition_editor());
+        assert!(manager.exception_condition_editor.is_none());
+        assert_eq!(
+            manager.exception_filter_condition("uncaught"),
+            Some("exc is not None")
+        );
+        assert!(manager.status.contains("已更新异常断点条件"));
+
+        manager.exception_condition_editor = Some(ExceptionConditionEditor {
+            filter: "uncaught".into(),
+            label: "Uncaught Exceptions".into(),
+            description: None,
+            condition_description: None,
+            condition: String::new(),
+            focus: false,
+        });
+        assert!(manager.save_exception_condition_editor());
+        assert_eq!(manager.exception_filter_condition("uncaught"), None);
+        assert!(manager.status.contains("已清除异常断点条件"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn manager_reports_missing_configs_and_creates_template_without_overwriting() {
         let root = temp_workspace("template");

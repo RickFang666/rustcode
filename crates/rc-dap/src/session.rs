@@ -211,6 +211,8 @@ pub struct TerminalLaunchRequest {
 pub struct ExceptionBreakpointFilter {
     pub filter: String,
     pub label: String,
+    pub description: Option<String>,
+    pub condition_description: Option<String>,
     pub default: bool,
     pub supports_condition: bool,
 }
@@ -262,6 +264,7 @@ pub struct DebugCapabilities {
     pub supports_hit_conditional_breakpoints: bool,
     pub supports_log_points: bool,
     pub supports_evaluate_for_hovers: bool,
+    pub supports_exception_filter_options: bool,
     pub supports_pause_request: bool,
     pub exception_breakpoint_filters: Vec<ExceptionBreakpointFilter>,
 }
@@ -278,6 +281,7 @@ impl Default for DebugCapabilities {
             supports_hit_conditional_breakpoints: false,
             supports_log_points: false,
             supports_evaluate_for_hovers: false,
+            supports_exception_filter_options: false,
             supports_pause_request: true,
             exception_breakpoint_filters: Vec::new(),
         }
@@ -324,6 +328,11 @@ impl DebugCapabilities {
             "supportsEvaluateForHovers",
             &mut self.supports_evaluate_for_hovers,
         );
+        set(
+            body,
+            "supportsExceptionFilterOptions",
+            &mut self.supports_exception_filter_options,
+        );
         let pause = body
             .get("supportsPauseRequest")
             .and_then(Value::as_bool)
@@ -347,6 +356,8 @@ impl DebugCapabilities {
                             .and_then(Value::as_str)
                             .unwrap_or(filter)
                             .to_string(),
+                        description: non_empty_string(entry.get("description")),
+                        condition_description: non_empty_string(entry.get("conditionDescription")),
                         default: entry
                             .get("default")
                             .and_then(Value::as_bool)
@@ -409,6 +420,7 @@ pub struct DebugSession {
     breakpoints: BreakpointMap,
     breakpoint_revisions: HashMap<PathBuf, u64>,
     exception_filters: BTreeSet<String>,
+    exception_conditions: BTreeMap<String, String>,
     exception_filters_customized: bool,
     exception_info: Option<ExceptionInfo>,
     inline_values: Vec<InlineValue>,
@@ -474,6 +486,7 @@ impl DebugSession {
             breakpoints,
             breakpoint_revisions: HashMap::new(),
             exception_filters: BTreeSet::new(),
+            exception_conditions: BTreeMap::new(),
             exception_filters_customized: false,
             exception_info: None,
             inline_values: Vec::new(),
@@ -533,6 +546,42 @@ impl DebugSession {
 
     pub fn exception_filters(&self) -> &BTreeSet<String> {
         &self.exception_filters
+    }
+
+    pub fn exception_filter_condition(&self, filter: &str) -> Option<&str> {
+        self.exception_conditions.get(filter).map(String::as_str)
+    }
+
+    /// Update a condition for an adapter filter that advertises `supportsCondition`.
+    pub fn set_exception_filter_condition(
+        &mut self,
+        filter: &str,
+        condition: Option<String>,
+    ) -> bool {
+        let filters_known = !self.capabilities.exception_breakpoint_filters.is_empty();
+        if filters_known
+            && !self
+                .capabilities
+                .exception_breakpoint_filters
+                .iter()
+                .any(|entry| entry.filter == filter && entry.supports_condition)
+        {
+            return false;
+        }
+        let condition = condition.filter(|value| !value.is_empty());
+        match condition {
+            Some(condition) => {
+                self.exception_conditions
+                    .insert(filter.to_string(), condition);
+            }
+            None => {
+                self.exception_conditions.remove(filter);
+            }
+        }
+        if self.live_exception_sync_ready() {
+            let _ = self.send_set_exception_breakpoints();
+        }
+        true
     }
 
     pub fn exception_info(&self) -> Option<&ExceptionInfo> {
@@ -874,10 +923,26 @@ impl DebugSession {
     }
 
     fn send_set_exception_breakpoints(&mut self) -> bool {
-        let filters: Vec<&str> = self.exception_filters.iter().map(String::as_str).collect();
+        let arguments = if self.capabilities.supports_exception_filter_options {
+            let filter_options = self
+                .exception_filters
+                .iter()
+                .map(|filter| {
+                    let mut option = json!({ "filterId": filter });
+                    if let Some(condition) = self.exception_conditions.get(filter) {
+                        option["condition"] = json!(condition);
+                    }
+                    option
+                })
+                .collect::<Vec<_>>();
+            json!({ "filters": [], "filterOptions": filter_options })
+        } else {
+            let filters: Vec<&str> = self.exception_filters.iter().map(String::as_str).collect();
+            json!({ "filters": filters })
+        };
         self.send_request(
             "setExceptionBreakpoints",
-            json!({ "filters": filters }),
+            arguments,
             Pending::SetExceptionBreakpoints,
         )
     }
@@ -1812,6 +1877,13 @@ fn parse_inline_values(body: &Value) -> Vec<InlineValue> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .map(str::to_string)
 }
 
 fn parse_exception_info(body: &Value) -> ExceptionInfo {

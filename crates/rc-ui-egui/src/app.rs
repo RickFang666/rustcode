@@ -7980,6 +7980,60 @@ mod tests {
     }
 
     #[test]
+    fn exception_condition_editor_renders_headlessly_with_adapter_hint() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-exception-condition-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.py");
+        std::fs::write(&file, "x = 1\n").unwrap();
+        let mut app = EditorApp::new(file);
+        app.debug.exception_condition_editor = Some(crate::debug::ExceptionConditionEditor {
+            filter: "uncaught".into(),
+            label: "Uncaught Exceptions".into(),
+            description: Some("Break on uncaught exceptions".into()),
+            condition_description: Some("Python exception expression".into()),
+            condition: String::new(),
+            focus: true,
+        });
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut pass = ctx.run_ui(frame(), |ui| {
+                super::shell::render_workbench(&mut app, ui);
+            });
+            pass.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| {
+            super::shell::render_workbench(&mut app, ui);
+        });
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(shapes.contains("异常断点条件"), "{shapes}");
+        assert!(shapes.contains("Uncaught Exceptions"), "{shapes}");
+        assert!(shapes.contains("Break on uncaught exceptions"), "{shapes}");
+        assert!(shapes.contains("Python exception expression"), "{shapes}");
+        assert!(app.debug.exception_condition_editor.is_some());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn task_secret_values_are_redacted_from_echo_header_longest_first() {
         assert_eq!(
             redact_secrets(

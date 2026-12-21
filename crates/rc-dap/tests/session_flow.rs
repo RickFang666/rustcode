@@ -131,9 +131,10 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                                     "supportsHitConditionalBreakpoints": true,
                                     "supportsLogPoints": true,
                                     "supportsPauseRequest": true,
+                                    "supportsExceptionFilterOptions": true,
                                     "exceptionBreakpointFilters": [
                                         {"filter": "raised", "label": "Raised Exceptions", "default": true},
-                                        {"filter": "uncaught", "label": "Uncaught Exceptions", "default": false, "supportsCondition": true}
+                                        {"filter": "uncaught", "label": "Uncaught Exceptions", "description": "Break on uncaught exceptions", "conditionDescription": "Python exception expression", "default": false, "supportsCondition": true}
                                     ],
                                 }),
                             );
@@ -152,16 +153,37 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                             write_frame(&mut writer, &msg).unwrap();
                         }
                         "setExceptionBreakpoints" => {
-                            let names = arguments["filters"]
-                                .as_array()
-                                .map(|filters| {
-                                    filters
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join(",")
-                                })
-                                .unwrap_or_default();
+                            let names = if let Some(options) =
+                                arguments.get("filterOptions").and_then(Value::as_array)
+                            {
+                                options
+                                    .iter()
+                                    .filter_map(|option| {
+                                        let filter =
+                                            option.get("filterId").and_then(Value::as_str)?;
+                                        Some(
+                                            match option.get("condition").and_then(Value::as_str) {
+                                                Some(condition) if !condition.is_empty() => {
+                                                    format!("{filter}?{condition}")
+                                                }
+                                                _ => filter.to_string(),
+                                            },
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            } else {
+                                arguments["filters"]
+                                    .as_array()
+                                    .map(|filters| {
+                                        filters
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                    .unwrap_or_default()
+                            };
                             let msg = response(&mut seq, request_seq, command, Value::Null);
                             write_frame(&mut writer, &msg).unwrap();
                             let output = outgoing(
@@ -518,7 +540,20 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         session.exception_breakpoint_filters()[1].label,
         "Uncaught Exceptions"
     );
+    assert!(session.capabilities().supports_exception_filter_options);
     assert!(session.exception_breakpoint_filters()[1].supports_condition);
+    assert_eq!(
+        session.exception_breakpoint_filters()[1]
+            .description
+            .as_deref(),
+        Some("Break on uncaught exceptions")
+    );
+    assert_eq!(
+        session.exception_breakpoint_filters()[1]
+            .condition_description
+            .as_deref(),
+        Some("Python exception expression")
+    );
     wait_for(
         &mut session,
         Duration::from_secs(2),
@@ -544,6 +579,45 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
     );
     assert!(session.exception_filters().contains("uncaught"));
     assert!(!session.toggle_exception_filter("does-not-exist"));
+
+    assert_eq!(session.exception_filter_condition("uncaught"), None);
+    assert!(session.set_exception_filter_condition("uncaught", Some("exc is not None".into())));
+    assert_eq!(
+        session.exception_filter_condition("uncaught"),
+        Some("exc is not None")
+    );
+    wait_for(
+        &mut session,
+        Duration::from_secs(2),
+        "exception condition synced through filterOptions",
+        |session| {
+            session
+                .console()
+                .iter()
+                .rev()
+                .find(|line| line.text.starts_with("exception filters:"))
+                .is_some_and(|line| {
+                    line.text == "exception filters: raised,uncaught?exc is not None\n"
+                })
+        },
+    );
+    assert!(!session.set_exception_filter_condition("raised", Some("x > 1".into())));
+    assert_eq!(session.exception_filter_condition("raised"), None);
+    assert!(session.set_exception_filter_condition("uncaught", None));
+    assert_eq!(session.exception_filter_condition("uncaught"), None);
+    wait_for(
+        &mut session,
+        Duration::from_secs(2),
+        "cleared exception condition synced",
+        |session| {
+            session
+                .console()
+                .iter()
+                .rev()
+                .find(|line| line.text.starts_with("exception filters:"))
+                .is_some_and(|line| line.text == "exception filters: raised,uncaught\n")
+        },
+    );
 
     assert_eq!(session.inline_values()[0].line, 12);
     assert_eq!(session.inline_values()[0].display_text(), "answer = 42");
