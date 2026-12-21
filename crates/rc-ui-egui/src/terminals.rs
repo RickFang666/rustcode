@@ -80,11 +80,28 @@ pub enum TerminalLinkTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TerminalLink {
+pub struct TerminalLinkSegment {
     pub row: usize,
     pub start_col: usize,
     pub end_col: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLink {
+    pub segments: Vec<TerminalLinkSegment>,
     pub target: TerminalLinkTarget,
+}
+
+impl TerminalLink {
+    pub fn contains(&self, row: usize, column: usize) -> bool {
+        self.segments.iter().any(|segment| {
+            segment.row == row && column >= segment.start_col && column < segment.end_col
+        })
+    }
+
+    pub fn touches_row(&self, row: usize) -> bool {
+        self.segments.iter().any(|segment| segment.row == row)
+    }
 }
 impl TerminalSearchState {
     pub fn current_match(&self) -> Option<&TerminalMatch> {
@@ -133,6 +150,35 @@ impl TerminalInstance {
             .scrollback()
             .len()
             .saturating_sub(TERMINAL_HISTORY_RENDER_LIMIT)
+    }
+
+    fn row_wrapped(&self, row: usize) -> bool {
+        let rendered_scrollback = self.rendered_scrollback_len();
+        if row < rendered_scrollback {
+            self.emulator
+                .scrollback_row_wrapped(self.history_skip() + row)
+        } else {
+            self.emulator.screen_row_wrapped(row - rendered_scrollback)
+        }
+    }
+
+    fn wrapped_row_range(&self, row: usize) -> (usize, usize) {
+        let total = self.rendered_row_count();
+        if total == 0 {
+            return (0, 0);
+        }
+        let mut start = row.min(total - 1);
+        while start > 0 && self.row_wrapped(start - 1) {
+            start -= 1;
+        }
+        let mut end = start.max(row.min(total - 1));
+        if row >= total {
+            end = total - 1;
+        }
+        while end + 1 < total && self.row_wrapped(end) {
+            end += 1;
+        }
+        (start, end)
     }
 
     fn row_cells(&self, row: usize) -> Option<&[Cell]> {
@@ -292,18 +338,29 @@ impl TerminalInstance {
         self.search.scroll_to_selected = true;
         true
     }
-    /// Detect URL and file links in one rendered terminal row.
+    /// Detect URL and file links in a rendered row, joining terminal soft-wrapped
+    /// rows into one logical link when a token/OSC 8 run continues across the wrap.
     pub fn links_in_row(&self, row: usize) -> Vec<TerminalLink> {
-        let Some(cells) = self.row_cells(row) else {
+        if row >= self.rendered_row_count() {
             return Vec::new();
-        };
-        detect_links_in_row(row, cells, self.cwd.as_deref(), &self.emulator)
+        }
+        let (start, end) = self.wrapped_row_range(row);
+        let mut rows = Vec::with_capacity(end.saturating_sub(start) + 1);
+        for current in start..=end {
+            if let Some(cells) = self.row_cells(current) {
+                rows.push((current, cells));
+            }
+        }
+        detect_links_in_rows(&rows, self.cwd.as_deref(), &self.emulator)
+            .into_iter()
+            .filter(|link| link.touches_row(row))
+            .collect()
     }
 
     pub fn link_at(&self, row: usize, column: usize) -> Option<TerminalLink> {
         self.links_in_row(row)
             .into_iter()
-            .find(|link| column >= link.start_col && column < link.end_col)
+            .find(|link| link.contains(row, column))
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.exited {
@@ -624,55 +681,86 @@ impl TerminalManager {
     }
 }
 
-fn detect_links_in_row(
+#[derive(Debug, Clone, Copy)]
+struct LogicalCell {
     row: usize,
-    cells: &[Cell],
+    start_col: usize,
+    end_col: usize,
+    ch: char,
+    hyperlink: u16,
+}
+
+fn logical_link_segments(cells: &[LogicalCell]) -> Vec<TerminalLinkSegment> {
+    let mut segments: Vec<TerminalLinkSegment> = Vec::new();
+    for cell in cells {
+        if let Some(last) = segments.last_mut() {
+            if last.row == cell.row && cell.start_col == last.end_col {
+                last.end_col = cell.end_col;
+                continue;
+            }
+        }
+        segments.push(TerminalLinkSegment {
+            row: cell.row,
+            start_col: cell.start_col,
+            end_col: cell.end_col,
+        });
+    }
+    segments
+}
+
+fn detect_links_in_rows(
+    rows: &[(usize, &[Cell])],
     cwd: Option<&Path>,
     emulator: &TerminalEmulator,
 ) -> Vec<TerminalLink> {
+    let mut logical = Vec::new();
+    for &(row, cells) in rows {
+        for (column, cell) in cells.iter().enumerate() {
+            if cell.width == 0 {
+                continue;
+            }
+            let width = usize::from(cell.width.max(1));
+            logical.push(LogicalCell {
+                row,
+                start_col: column,
+                end_col: column + width,
+                ch: cell.ch,
+                hyperlink: cell.hyperlink,
+            });
+        }
+    }
+    if logical.is_empty() {
+        return Vec::new();
+    }
+
     let mut links = Vec::new();
     let mut explicit_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut column = 0usize;
-    while column < cells.len() {
-        let hyperlink_id = cells[column].hyperlink;
+    let mut index = 0usize;
+    while index < logical.len() {
+        let hyperlink_id = logical[index].hyperlink;
         if hyperlink_id == 0 {
-            column += 1;
+            index += 1;
             continue;
         }
-        let start_col = column;
-        while column < cells.len() && cells[column].hyperlink == hyperlink_id {
-            column += 1;
+        let start = index;
+        while index < logical.len() && logical[index].hyperlink == hyperlink_id {
+            index += 1;
         }
-        let end_col = column;
-        explicit_ranges.push((start_col, end_col));
+        explicit_ranges.push((start, index));
         if let Some(uri) = emulator.hyperlink_uri(hyperlink_id) {
             if let Some(target) = terminal_hyperlink_target(uri) {
-                links.push(TerminalLink {
-                    row,
-                    start_col,
-                    end_col,
-                    target,
-                });
+                let segments = logical_link_segments(&logical[start..index]);
+                if !segments.is_empty() {
+                    links.push(TerminalLink { segments, target });
+                }
             }
         }
     }
 
-    let mut text = String::new();
-    let mut char_cells: Vec<(usize, usize)> = Vec::new();
-    for (column, cell) in cells.iter().enumerate() {
-        if cell.width == 0 {
-            continue;
-        }
-        text.push(cell.ch);
-        let width = usize::from(cell.width.max(1));
-        char_cells.push((column, column + width));
-    }
-    if text.is_empty() {
-        return links;
-    }
+    let text: String = logical.iter().map(|cell| cell.ch).collect();
     let lower = text.to_ascii_lowercase();
     let mut url_ranges: Vec<(usize, usize)> = Vec::new();
-    for scheme in ["http://", "https://"] {
+    for scheme in ["http://", "https://", "mailto:"] {
         let mut from = 0usize;
         while from < lower.len() {
             let Some(relative) = lower[from..].find(scheme) else {
@@ -703,21 +791,16 @@ fn detect_links_in_row(
             }
             let char_start = text[..start].chars().count();
             let char_end = text[..end].chars().count();
-            if char_end > char_start {
-                if let (Some(&(start_col, _)), Some(&(_, end_col))) = (
-                    char_cells.get(char_start),
-                    char_cells.get(char_end.saturating_sub(1)),
-                ) {
-                    let overlaps_explicit =
-                        explicit_ranges.iter().any(|(range_start, range_end)| {
-                            start_col < *range_end && end_col > *range_start
-                        });
-                    if !overlaps_explicit {
+            if char_end > char_start && is_allowed_external_url(&text[start..end]) {
+                let overlaps_explicit = explicit_ranges.iter().any(|(range_start, range_end)| {
+                    char_start < *range_end && char_end > *range_start
+                });
+                if !overlaps_explicit {
+                    let segments = logical_link_segments(&logical[char_start..char_end]);
+                    if !segments.is_empty() {
                         url_ranges.push((char_start, char_end));
                         links.push(TerminalLink {
-                            row,
-                            start_col,
-                            end_col,
+                            segments,
                             target: TerminalLinkTarget::Url(text[start..end].to_string()),
                         });
                     }
@@ -742,6 +825,9 @@ fn detect_links_in_row(
             || url_ranges
                 .iter()
                 .any(|(url_start, url_end)| start < *url_end && end > *url_start)
+            || explicit_ranges
+                .iter()
+                .any(|(range_start, range_end)| start < *range_end && end > *range_start)
         {
             continue;
         }
@@ -754,32 +840,54 @@ fn detect_links_in_row(
         if char_end <= char_start {
             continue;
         }
-        if let (Some(&(start_col, _)), Some(&(_, end_col))) = (
-            char_cells.get(char_start),
-            char_cells.get(char_end.saturating_sub(1)),
-        ) {
-            let overlaps_explicit = explicit_ranges
-                .iter()
-                .any(|(range_start, range_end)| start_col < *range_end && end_col > *range_start);
-            if !overlaps_explicit {
-                links.push(TerminalLink {
-                    row,
-                    start_col,
-                    end_col,
-                    target,
-                });
-            }
+        let segments = logical_link_segments(&logical[char_start..char_end]);
+        if !segments.is_empty() {
+            links.push(TerminalLink { segments, target });
         }
     }
-    links.sort_by_key(|link| link.start_col);
+    links.sort_by_key(|link| {
+        link.segments
+            .first()
+            .map(|segment| (segment.row, segment.start_col))
+            .unwrap_or((usize::MAX, usize::MAX))
+    });
     links
+}
+
+fn is_allowed_external_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        return trimmed.len() > 7;
+    }
+    if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        return trimmed.len() > 8;
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
+    {
+        let address = trimmed[7..].split('?').next().unwrap_or("");
+        return !address.is_empty()
+            && address.contains('@')
+            && !address.chars().any(char::is_whitespace);
+    }
+    false
 }
 
 fn terminal_hyperlink_target(uri: &str) -> Option<TerminalLinkTarget> {
     let uri = uri.trim();
     let scheme = uri.split_once(':')?.0;
-    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        return Some(TerminalLinkTarget::Url(uri.to_string()));
+    if scheme.eq_ignore_ascii_case("http")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("mailto")
+    {
+        return is_allowed_external_url(uri).then(|| TerminalLinkTarget::Url(uri.to_string()));
     }
     if scheme.eq_ignore_ascii_case("file") {
         return file_uri_to_path(uri).map(|path| TerminalLinkTarget::File {
@@ -931,8 +1039,8 @@ fn parse_file_link_token(
 
 /// Open a URL with the platform's default protocol handler without a shell.
 pub fn open_external_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("仅支持打开 http/https 链接".into());
+    if !is_allowed_external_url(url) {
+        return Err("仅支持打开 http/https/mailto 链接".into());
     }
     let (command, args) = external_open_command(url);
     let mut child = std::process::Command::new(command)
@@ -1034,12 +1142,14 @@ mod tests {
                 column: Some(2),
             }
         );
+        let first = &links[0].segments[0];
+        let second = &links[1].segments[0];
         assert_eq!(
-            instance.link_at(0, links[0].start_col).unwrap().target,
+            instance.link_at(0, first.start_col).unwrap().target,
             links[0].target
         );
         assert_eq!(
-            instance.link_at(0, links[1].end_col - 1).unwrap().target,
+            instance.link_at(0, second.end_col - 1).unwrap().target,
             links[1].target
         );
         let (command, args) = external_open_command("https://example.com");
@@ -1061,14 +1171,15 @@ mod tests {
             links[0].target,
             TerminalLinkTarget::Url("https://real.example/secret".into())
         );
-        assert_eq!((links[0].start_col, links[0].end_col), (0, 10));
+        let first = &links[0].segments[0];
+        assert_eq!((first.start_col, first.end_col), (0, 10));
         assert_eq!(
             links[1].target,
             TerminalLinkTarget::Url("https://visible.example".into())
         );
-        assert!(links[1].start_col >= 15);
+        assert!(links[1].segments[0].start_col >= 15);
         assert_eq!(
-            instance.link_at(0, links[0].start_col).unwrap().target,
+            instance.link_at(0, first.start_col).unwrap().target,
             links[0].target
         );
     }
@@ -1107,7 +1218,7 @@ mod tests {
         let mut manager = TerminalManager::new();
         manager.push_emulator_for_test("osc8-unsupported", TerminalEmulator::new(3, 120));
         manager.active_mut().unwrap().emulator.process_text(
-            "\x1b]8;;mailto:test@example.com\x07mail\x1b]8;;\x07 https://plain.example/path",
+            "\x1b]8;;javascript:alert(1)\x07click\x1b]8;;\x07 https://plain.example/path",
         );
         let instance = manager.active().unwrap();
         let links = instance.links_in_row(0);
@@ -1116,6 +1227,127 @@ mod tests {
             links[0].target,
             TerminalLinkTarget::Url("https://plain.example/path".into())
         );
+    }
+
+    #[test]
+    fn mailto_links_support_osc8_and_plain_urls_with_address_validation() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("mailto", TerminalEmulator::new(3, 140));
+        manager.active_mut().unwrap().emulator.process_text(
+            "\x1b]8;;mailto:support@example.com?subject=Hi\x07mail\x1b]8;;\x07 mailto:plain@example.com mailto:not-an-address",
+        );
+        let instance = manager.active().unwrap();
+        let links = instance.links_in_row(0);
+        assert_eq!(links.len(), 2, "links={links:?}");
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::Url("mailto:support@example.com?subject=Hi".into())
+        );
+        assert_eq!(
+            links[1].target,
+            TerminalLinkTarget::Url("mailto:plain@example.com".into())
+        );
+        let (_, args) = external_open_command("mailto:plain@example.com");
+        assert!(args.iter().any(|arg| arg == "mailto:plain@example.com"));
+        assert!(open_external_url("javascript:alert(1)").is_err());
+        assert!(open_external_url("ftp://example.com/file").is_err());
+    }
+
+    #[test]
+    fn links_join_across_soft_wrapped_rows_and_respect_explicit_line_breaks() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("wrap-explicit", TerminalEmulator::new(4, 8));
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text("\x1b]8;;https://example.com/wrapped\x07abcdefghijklmnopq\x1b]8;;\x07");
+        let instance = manager.active().unwrap();
+        assert!(instance.row_wrapped(0));
+        assert!(instance.row_wrapped(1));
+        let left = instance.links_in_row(0);
+        let middle = instance.links_in_row(1);
+        let right = instance.links_in_row(2);
+        assert_eq!(left.len(), 1, "left={left:?}");
+        assert_eq!(middle, left);
+        assert_eq!(right, left);
+        assert_eq!(
+            left[0]
+                .segments
+                .iter()
+                .map(|segment| (segment.row, segment.start_col, segment.end_col))
+                .collect::<Vec<_>>(),
+            vec![(0, 0, 8), (1, 0, 8), (2, 0, 1)]
+        );
+        let target = left[0].target.clone();
+        assert_eq!(instance.link_at(0, 7).unwrap().target, target);
+        assert_eq!(instance.link_at(1, 0).unwrap().target, target);
+        assert_eq!(instance.link_at(2, 0).unwrap().target, target);
+
+        manager.push_emulator_for_test("wrap-url", TerminalEmulator::new(4, 8));
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text("http://abcdefghijk");
+        let instance = manager.active().unwrap();
+        let links = instance.links_in_row(1);
+        assert_eq!(links.len(), 1, "links={links:?}");
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::Url("http://abcdefghijk".into())
+        );
+        assert_eq!(
+            links[0]
+                .segments
+                .iter()
+                .map(|segment| (segment.row, segment.start_col, segment.end_col))
+                .collect::<Vec<_>>(),
+            vec![(0, 0, 8), (1, 0, 8), (2, 0, 2)]
+        );
+
+        manager.push_emulator_for_test("non-wrapped", TerminalEmulator::new(4, 24));
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text("https://a.test\r\nhttps://b.test");
+        let instance = manager.active().unwrap();
+        assert!(!instance.row_wrapped(0));
+        assert_eq!(
+            instance.links_in_row(0)[0].target,
+            TerminalLinkTarget::Url("https://a.test".into())
+        );
+        assert_eq!(
+            instance.links_in_row(1)[0].target,
+            TerminalLinkTarget::Url("https://b.test".into())
+        );
+    }
+
+    #[test]
+    fn file_links_join_across_soft_wrap_and_keep_source_location() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("wrap-file", TerminalEmulator::new(3, 8));
+        manager.active_mut().unwrap().cwd = Some(PathBuf::from("/repo"));
+        manager
+            .active_mut()
+            .unwrap()
+            .emulator
+            .process_text("src/main.rs:12:3");
+        let instance = manager.active().unwrap();
+        let links = instance.links_in_row(0);
+        assert_eq!(links.len(), 1, "links={links:?}");
+        assert_eq!(
+            links[0].target,
+            TerminalLinkTarget::File {
+                path: PathBuf::from("/repo").join("src").join("main.rs"),
+                line: Some(11),
+                column: Some(2),
+            }
+        );
+        assert_eq!(links[0].segments.len(), 2);
+        assert_eq!(links[0].segments[0].row, 0);
+        assert_eq!(links[0].segments[1].row, 1);
     }
 
     #[test]

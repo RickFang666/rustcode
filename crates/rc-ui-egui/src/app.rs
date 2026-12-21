@@ -7024,9 +7024,11 @@ mod tests {
         let mut app = EditorApp::new(file);
         let path = app.document.path.clone();
         let link = crate::terminals::TerminalLink {
-            row: 0,
-            start_col: 0,
-            end_col: 3,
+            segments: vec![crate::terminals::TerminalLinkSegment {
+                row: 0,
+                start_col: 0,
+                end_col: 3,
+            }],
             target: crate::terminals::TerminalLinkTarget::File {
                 path,
                 line: Some(1),

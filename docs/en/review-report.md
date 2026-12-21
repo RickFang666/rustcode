@@ -17,7 +17,7 @@
 - Single edits now reuse tree-sitter trees and splice changed byte-highlight ranges, but multi-edit transactions, open/reload and initial large-file parsing still run a full parse; lazy viewport-only extraction and cancellable large-file scanning remain open.
 - WorkspaceEdit file creation/deletion/rename operations are not yet parsed; only text edits are applied.
 - Multi-file disk writes are prepared up front but are not a transactional filesystem rename; a mid-write I/O failure can leave earlier files updated.
-- Terminal multi-tab input, selection/copy, search and OSC 8 links are implemented; unified cross-row link underlines, additional OSC 8 URI schemes and a remote-link policy remain open.
+- Terminal multi-tab input, selection/copy, search, OSC 8 links, soft-wrapped cross-row URL/file/OSC 8 links with unified underlines and validated `mailto:` are implemented; additional URI schemes and a remote-link policy remain open.
 - The WASM extension sandbox and DAP/debugpy paths are implemented but need independent threat modeling; extensions still execute in-process rather than in a separate host process, and Remote execution is not implemented.
 - External-change detection relies on mtime + size; same-size/same-timestamp rewrites can be missed, and side-by-side diff is not yet available.
 - Git Pull intentionally remains `--ff-only`; in-editor conflict resolution exists, but a dedicated three-way merge editor and non-fast-forward Pull flow are still pending.

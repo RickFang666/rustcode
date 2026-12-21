@@ -3946,18 +3946,20 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         None
                     };
                     if let Some(link) = &hovered_link {
-                        if let Some(row_rect) = row_rects.get(link.row) {
-                            let start_x = row_rect.left()
-                                + 10.0
-                                + link.start_col as f32 * cell_width;
-                            let end_x = row_rect.left()
-                                + 10.0
-                                + link.end_col as f32 * cell_width;
-                            ui.painter().hline(
-                                start_x..=end_x,
-                                row_rect.bottom() - 2.0,
-                                Stroke::new(1.0, accent_light()),
-                            );
+                        for segment in &link.segments {
+                            if let Some(row_rect) = row_rects.get(segment.row) {
+                                let start_x = row_rect.left()
+                                    + 10.0
+                                    + segment.start_col as f32 * cell_width;
+                                let end_x = row_rect.left()
+                                    + 10.0
+                                    + segment.end_col as f32 * cell_width;
+                                ui.painter().hline(
+                                    start_x..=end_x,
+                                    row_rect.bottom() - 2.0,
+                                    Stroke::new(1.0, accent_light()),
+                                );
+                            }
                         }
                     }
                     let response = if hovered_link.is_some() {

@@ -78,7 +78,12 @@ enum ParserState {
     Charset,
 }
 
-type SavedMainScreen = (Vec<Vec<Cell>>, (usize, usize));
+#[derive(Debug, Clone)]
+struct SavedMainScreen {
+    screen: Vec<Vec<Cell>>,
+    wrapped: Vec<bool>,
+    cursor: (usize, usize),
+}
 
 #[derive(Debug, Clone)]
 struct HyperlinkEntry {
@@ -92,7 +97,9 @@ pub struct TerminalEmulator {
     cols: usize,
     scrollback_limit: usize,
     scrollback: VecDeque<Vec<Cell>>,
+    scrollback_wrapped: VecDeque<bool>,
     screen: Vec<Vec<Cell>>,
+    screen_wrapped: Vec<bool>,
     saved_main: Option<SavedMainScreen>,
     cursor_row: usize,
     cursor_col: usize,
@@ -125,7 +132,9 @@ impl TerminalEmulator {
             cols,
             scrollback_limit: 10_000,
             scrollback: VecDeque::new(),
+            scrollback_wrapped: VecDeque::new(),
             screen: vec![blank_line(cols); rows],
+            screen_wrapped: vec![false; rows],
             saved_main: None,
             cursor_row: 0,
             cursor_col: 0,
@@ -185,6 +194,16 @@ impl TerminalEmulator {
         &self.scrollback
     }
 
+    /// Whether the visible screen row soft-wrapped into the next row.
+    pub fn screen_row_wrapped(&self, row: usize) -> bool {
+        self.screen_wrapped.get(row).copied().unwrap_or(false)
+    }
+
+    /// Whether a scrollback row soft-wrapped into the following row.
+    pub fn scrollback_row_wrapped(&self, index: usize) -> bool {
+        self.scrollback_wrapped.get(index).copied().unwrap_or(false)
+    }
+
     /// Resolve an OSC 8 hyperlink id stored on cells.
     pub fn hyperlink_uri(&self, id: u16) -> Option<&str> {
         if id == 0 {
@@ -203,6 +222,7 @@ impl TerminalEmulator {
         self.scrollback_limit = limit;
         while self.scrollback.len() > limit {
             self.scrollback.pop_front();
+            self.scrollback_wrapped.pop_front();
         }
     }
 
@@ -222,6 +242,8 @@ impl TerminalEmulator {
         self.cols = cols;
         self.screen.resize_with(rows, || blank_line(cols));
         self.screen.truncate(rows);
+        self.screen_wrapped.resize(rows, false);
+        self.screen_wrapped.truncate(rows);
         for line in &mut self.screen {
             line.resize(cols, Cell::blank());
             line.truncate(cols);
@@ -241,7 +263,9 @@ impl TerminalEmulator {
     /// Clear visible screen, scrollback and cursor state while preserving size.
     pub fn clear(&mut self) {
         self.screen = vec![blank_line(self.cols); self.rows];
+        self.screen_wrapped = vec![false; self.rows];
         self.scrollback.clear();
+        self.scrollback_wrapped.clear();
         self.saved_main = None;
         self.cursor_row = 0;
         self.cursor_col = 0;
@@ -475,11 +499,13 @@ impl TerminalEmulator {
             return;
         }
         if self.wrap_pending && self.auto_wrap {
+            self.mark_current_row_wrapped();
             self.cursor_col = 0;
             self.wrap_pending = false;
             self.line_feed();
         }
         if self.auto_wrap && self.cursor_col + width > self.cols {
+            self.mark_current_row_wrapped();
             self.cursor_col = 0;
             self.wrap_pending = false;
             self.line_feed();
@@ -536,6 +562,13 @@ impl TerminalEmulator {
         }
     }
 
+    fn mark_current_row_wrapped(&mut self) {
+        let row = self.cursor_row.min(self.rows - 1);
+        if let Some(wrapped) = self.screen_wrapped.get_mut(row) {
+            *wrapped = true;
+        }
+    }
+
     fn line_feed(&mut self) {
         self.wrap_pending = false;
         if self.cursor_row == self.scroll_bottom {
@@ -561,10 +594,17 @@ impl TerminalEmulator {
         let full_screen = top == 0 && bottom + 1 == self.rows;
         for _ in 0..count {
             let removed = self.screen.remove(top);
+            let removed_wrapped = if top < self.screen_wrapped.len() {
+                self.screen_wrapped.remove(top)
+            } else {
+                false
+            };
             if allow_scrollback && full_screen && self.saved_main.is_none() {
-                self.push_scrollback(removed);
+                self.push_scrollback(removed, removed_wrapped);
             }
             self.screen.insert(bottom, blank_line(self.cols));
+            self.screen_wrapped
+                .insert(bottom.min(self.screen_wrapped.len()), false);
         }
     }
 
@@ -574,11 +614,16 @@ impl TerminalEmulator {
         let count = count.max(1).min(bottom - top + 1);
         for _ in 0..count {
             self.screen.remove(bottom);
+            if bottom < self.screen_wrapped.len() {
+                self.screen_wrapped.remove(bottom);
+            }
             self.screen.insert(top, blank_line(self.cols));
+            self.screen_wrapped
+                .insert(top.min(self.screen_wrapped.len()), false);
         }
     }
 
-    fn push_scrollback(&mut self, line: Vec<Cell>) {
+    fn push_scrollback(&mut self, line: Vec<Cell>, wrapped: bool) {
         if self.scrollback_limit == 0 {
             return;
         }
@@ -595,8 +640,10 @@ impl TerminalEmulator {
         }
         while self.scrollback.len() >= self.scrollback_limit {
             self.scrollback.pop_front();
+            self.scrollback_wrapped.pop_front();
         }
         self.scrollback.push_back(line);
+        self.scrollback_wrapped.push_back(wrapped);
     }
 
     fn save_cursor(&mut self) {
@@ -750,7 +797,12 @@ impl TerminalEmulator {
         }
         let saved_screen =
             std::mem::replace(&mut self.screen, vec![blank_line(self.cols); self.rows]);
-        self.saved_main = Some((saved_screen, (self.cursor_row, self.cursor_col)));
+        let saved_wrapped = std::mem::replace(&mut self.screen_wrapped, vec![false; self.rows]);
+        self.saved_main = Some(SavedMainScreen {
+            screen: saved_screen,
+            wrapped: saved_wrapped,
+            cursor: (self.cursor_row, self.cursor_col),
+        });
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.active_hyperlink = 0;
@@ -760,10 +812,12 @@ impl TerminalEmulator {
     }
 
     fn leave_alternate_screen(&mut self) {
-        let Some((saved_screen, (row, col))) = self.saved_main.take() else {
+        let Some(saved) = self.saved_main.take() else {
             return;
         };
-        self.screen = saved_screen;
+        self.screen = saved.screen;
+        self.screen_wrapped = saved.wrapped;
+        let (row, col) = saved.cursor;
         self.cursor_row = row.min(self.rows - 1);
         self.cursor_col = col.min(self.cols - 1);
         self.active_hyperlink = 0;
@@ -787,24 +841,29 @@ impl TerminalEmulator {
                 self.erase_line(0);
                 for row in self.cursor_row + 1..self.rows {
                     self.screen[row].fill(blank);
+                    self.screen_wrapped[row] = false;
                 }
             }
             1 => {
                 self.erase_line(1);
                 for row in 0..self.cursor_row {
                     self.screen[row].fill(blank);
+                    self.screen_wrapped[row] = false;
                 }
             }
             2 => {
                 for row in &mut self.screen {
                     row.fill(blank);
                 }
+                self.screen_wrapped.fill(false);
             }
             3 => {
                 self.scrollback.clear();
+                self.scrollback_wrapped.clear();
                 for row in &mut self.screen {
                     row.fill(blank);
                 }
+                self.screen_wrapped.fill(false);
             }
             _ => {}
         }
@@ -820,6 +879,9 @@ impl TerminalEmulator {
             1 => self.screen[row][..=col].fill(blank),
             2 => self.screen[row].fill(blank),
             _ => {}
+        }
+        if mode <= 2 {
+            self.screen_wrapped[row] = false;
         }
     }
 
@@ -869,7 +931,12 @@ impl TerminalEmulator {
         let count = count.max(1).min(self.scroll_bottom - self.cursor_row + 1);
         for _ in 0..count {
             self.screen.remove(self.scroll_bottom);
+            if self.scroll_bottom < self.screen_wrapped.len() {
+                self.screen_wrapped.remove(self.scroll_bottom);
+            }
             self.screen.insert(self.cursor_row, blank_line(self.cols));
+            self.screen_wrapped
+                .insert(self.cursor_row.min(self.screen_wrapped.len()), false);
         }
     }
 
@@ -881,8 +948,13 @@ impl TerminalEmulator {
         let count = count.max(1).min(self.scroll_bottom - self.cursor_row + 1);
         for _ in 0..count {
             self.screen.remove(self.cursor_row);
+            if self.cursor_row < self.screen_wrapped.len() {
+                self.screen_wrapped.remove(self.cursor_row);
+            }
             self.screen
                 .insert(self.scroll_bottom, blank_line(self.cols));
+            self.screen_wrapped
+                .insert(self.scroll_bottom.min(self.screen_wrapped.len()), false);
         }
     }
 
@@ -1172,5 +1244,31 @@ mod tests {
         assert_eq!(term.screen()[1][0].hyperlink, 0);
         assert_eq!(term.screen_lines_text()[1], "after");
         assert_eq!(term.active_hyperlink(), 0);
+    }
+
+    #[test]
+    fn soft_wrap_flags_follow_scrollback_alternate_screen_and_explicit_newlines() {
+        let mut term = TerminalEmulator::new(3, 5);
+        term.process_text("abcdefghijklmnop");
+        assert_eq!(term.scrollback_lines_text(), vec!["abcde"]);
+        assert_eq!(term.screen_lines_text(), vec!["fghij", "klmno", "p"]);
+        assert!(term.scrollback_row_wrapped(0));
+        assert!(term.screen_row_wrapped(0));
+        assert!(term.screen_row_wrapped(1));
+        assert!(!term.screen_row_wrapped(2));
+
+        term.process_text("\x1b[?1049h");
+        assert!(!term.screen_row_wrapped(0));
+        term.process_text("\x1b[?1049l");
+        assert!(term.screen_row_wrapped(0));
+
+        term.process_text("\x1b[2J");
+        assert!(!term.screen_row_wrapped(0));
+        assert!(!term.screen_row_wrapped(1));
+
+        let mut term = TerminalEmulator::new(2, 8);
+        term.process_text("abc\r\ndef");
+        assert!(!term.screen_row_wrapped(0));
+        assert!(!term.screen_row_wrapped(1));
     }
 }
