@@ -125,7 +125,7 @@ Implemented VT behavior:
 - OSC 0/2 window title; `?25` cursor visibility; `?7` auto-wrap; `?1049` alternate screen.
 - Wide CJK/emoji cells, continuation cells and streaming UTF-8 across arbitrary chunks.
 
-The egui renderer converts cells into merged `LayoutJob` runs, applies VS Code terminal colors, renders the cursor cell, and caps rendered history per frame. Focused terminal input sends text/paste, xterm cursor/function key sequences and Ctrl+A/C/D/E/L/U/W/Z bytes directly to the PTY while preserving global palette/panel shortcuts. ConPTY DSR (`ESC[6n`) queries are answered across split reads. Multiple instances, selection/copy, hyperlinks and search remain planned.
+The egui renderer converts cells into merged `LayoutJob` runs, applies VS Code terminal colors, renders the cursor cell, and caps rendered history per frame. Focused terminal input sends text/paste, xterm cursor/function key sequences and Ctrl+A/C/D/E/L/U/W/Z bytes directly to the PTY while preserving global palette/panel shortcuts. ConPTY DSR (`ESC[6n`) queries are answered across split reads. `TerminalManager` owns multiple independent PTY + emulator instances, drains all tabs in the background, supports new/switch/close/exit status and renders a VS Code-style terminal tab strip. Selection/copy, hyperlink detection and terminal search remain planned.
 
 ## 9. Git
 

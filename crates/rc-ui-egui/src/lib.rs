@@ -29,6 +29,8 @@ pub mod panels;
 #[cfg(feature = "gui")]
 pub mod tabs;
 #[cfg(feature = "gui")]
+pub mod terminals;
+#[cfg(feature = "gui")]
 pub mod workspace;
 #[cfg(feature = "gui")]
 pub mod workspace_search;

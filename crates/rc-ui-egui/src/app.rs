@@ -14,7 +14,6 @@ use rc_core::{
 };
 use rc_git::GitState;
 use rc_tasks::{default_build_task, resolve_task, OutputStream, TaskContext, TaskEvent, TaskRun};
-use rc_terminal::{Pty, PtySession, TerminalConfig, TerminalEmulator, TerminalSize};
 
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
@@ -41,6 +40,7 @@ use crate::lsp_client::{
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::tabs::TabManager;
+use crate::terminals::{terminal_cwd, TerminalManager};
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 use crate::workspace_search::WorkspaceSearchState;
 use crate::workspace_symbols::{
@@ -176,7 +176,7 @@ pub struct EditorApp {
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) close_tab_prompt: Option<usize>,
-    pub(super) terminal: Option<PtySession>,
+    pub(super) terminals: TerminalManager,
     pub(super) bottom_panel: Option<BottomPanelTab>,
     pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
     pub(super) running_tasks: Vec<TaskRun>,
@@ -184,11 +184,8 @@ pub struct EditorApp {
     pub(super) workspace_tasks: Vec<TaskDefinition>,
     next_task_id: u64,
     palette_task_scope: Option<TaskGroup>,
-    pub(super) terminal_emulator: TerminalEmulator,
     pub(super) terminal_keyboard_active: bool,
     pub(super) terminal_focus: bool,
-    pub(super) terminal_error: Option<String>,
-    terminal_probe_tail: Vec<u8>,
     pub(super) commit_message: String,
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) palette_locations: Vec<LspLocation>,
@@ -264,7 +261,7 @@ impl EditorApp {
             file_prompt: None,
             rename_prompt: None,
             close_tab_prompt: None,
-            terminal: None,
+            terminals: TerminalManager::new(),
             bottom_panel: None,
             task_outputs: BTreeMap::new(),
             running_tasks: Vec::new(),
@@ -272,11 +269,8 @@ impl EditorApp {
             workspace_tasks,
             next_task_id: 1,
             palette_task_scope: None,
-            terminal_emulator: TerminalEmulator::new(14, 120),
             terminal_keyboard_active: false,
             terminal_focus: false,
-            terminal_error: None,
-            terminal_probe_tail: Vec::new(),
             commit_message: String::new(),
             palette_symbols: Vec::new(),
             palette_locations: Vec::new(),
@@ -954,43 +948,53 @@ impl EditorApp {
     }
 
     fn ensure_terminal(&mut self) {
-        if self.terminal.is_some() {
-            self.terminal_focus = true;
-            return;
-        }
-        let config = TerminalConfig {
-            cwd: Some(self.workspace_root.clone()),
-            size: TerminalSize {
-                rows: 14,
-                cols: 120,
-            },
-            ..Default::default()
-        };
-        match PtySession::spawn(&config) {
-            Ok(session) => {
-                self.terminal = Some(session);
-                self.terminal_error = None;
-                self.terminal_emulator = TerminalEmulator::new(14, 120);
-                self.terminal_probe_tail.clear();
-                self.terminal_emulator
-                    .process_text("RustCode 集成终端（ConPTY / portable-pty）\r\n");
-                self.terminal_focus = true;
+        if self.terminals.is_empty() {
+            let cwd = terminal_cwd(&self.workspace_root);
+            let (_, result) = self.terminals.spawn(Some(&cwd));
+            if let Err(error) = result {
+                self.status = format!("终端启动失败: {error}");
             }
-            Err(error) => self.terminal_error = Some(error.to_string()),
         }
+        self.terminal_focus = true;
     }
 
     fn new_terminal(&mut self) {
-        if let Some(mut session) = self.terminal.take() {
-            let _ = session.terminate();
+        let cwd = terminal_cwd(&self.workspace_root);
+        let (_, result) = self.terminals.spawn(Some(&cwd));
+        if let Err(error) = result {
+            self.status = format!("终端启动失败: {error}");
+        } else if let Some(instance) = self.terminals.active() {
+            self.status = format!("已新建终端 {}", instance.label);
         }
-        self.terminal_emulator = TerminalEmulator::new(14, 120);
-        self.terminal_error = None;
         self.terminal_keyboard_active = true;
-        self.terminal_probe_tail.clear();
+        self.terminal_focus = true;
         self.bottom_panel = Some(BottomPanelTab::Terminal);
-        self.ensure_terminal();
-        self.status = "已新建终端".into();
+    }
+
+    pub(super) fn activate_terminal(&mut self, index: usize) {
+        if self.terminals.activate(index) {
+            self.terminal_keyboard_active = true;
+            self.terminal_focus = true;
+            if let Some(instance) = self.terminals.active() {
+                self.status = format!("终端 {}", instance.label);
+            }
+        }
+    }
+
+    pub(super) fn close_terminal(&mut self, index: usize) {
+        if !self.terminals.close(index) {
+            return;
+        }
+        if self.terminals.is_empty() {
+            self.bottom_panel = None;
+            self.terminal_keyboard_active = false;
+            self.overlay_was_open = true;
+            self.status = "已关闭最后一个终端".into();
+        } else {
+            self.terminal_keyboard_active = true;
+            self.terminal_focus = true;
+            self.status = "已关闭终端".into();
+        }
     }
 
     fn show_bottom_panel(&mut self, tab: BottomPanelTab) {
@@ -1227,45 +1231,21 @@ impl EditorApp {
     }
 
     pub(super) fn poll_terminal(&mut self) {
-        let Some(session) = self.terminal.as_mut() else {
-            return;
-        };
-        let mut bytes = Vec::new();
-        session.read_available(&mut bytes);
-        if bytes.is_empty() {
-            return;
-        }
-        // ConPTY asks for cursor position during startup; the query may be
-        // split across reads, so keep a small tail across chunks.
-        self.terminal_probe_tail.extend_from_slice(&bytes);
-        if self
-            .terminal_probe_tail
-            .windows(4)
-            .any(|window| window == b"\x1b[6n")
-        {
-            let _ = session.write(b"\x1b[1;1R");
-            self.terminal_probe_tail.clear();
-        } else if self.terminal_probe_tail.len() > 32 {
-            let cut = self.terminal_probe_tail.len() - 2;
-            self.terminal_probe_tail.drain(..cut);
-        }
-        self.terminal_emulator.process(&bytes);
+        self.terminals.poll_all();
     }
 
     pub(super) fn clear_terminal(&mut self) {
-        self.terminal_emulator.clear();
+        self.terminals.clear_active();
     }
 
     fn write_terminal(&mut self, bytes: &[u8]) -> bool {
-        let Some(session) = self.terminal.as_mut() else {
-            self.terminal_error = Some("终端尚未启动".into());
-            return false;
-        };
-        if let Err(error) = session.write(bytes) {
-            self.terminal_error = Some(error.to_string());
-            return false;
+        match self.terminals.write_active(bytes) {
+            Ok(()) => true,
+            Err(error) => {
+                self.status = format!("终端输入失败: {error}");
+                false
+            }
         }
-        true
     }
 
     fn handle_terminal_shortcut(
@@ -3529,7 +3509,12 @@ mod tests {
         app.bottom_panel = Some(BottomPanelTab::Problems);
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
-        app.terminal_emulator
+        app.terminals
+            .push_emulator_for_test("test-terminal", rc_terminal::TerminalEmulator::new(14, 120));
+        app.terminals
+            .active_mut()
+            .expect("test terminal")
+            .emulator
             .process_text("\x1b[1;31mred\x1b[0m\r\n\x1b[38;2;1;2;3mrgb\x1b[0m");
         app.bottom_panel = Some(BottomPanelTab::Terminal);
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
@@ -3798,9 +3783,11 @@ mod tests {
         app.bottom_panel = Some(BottomPanelTab::Terminal);
         app.ensure_terminal();
         assert!(
-            app.terminal.is_some(),
+            app.terminals
+                .active()
+                .is_some_and(|instance| instance.is_connected()),
             "terminal error: {:?}",
-            app.terminal_error
+            app.terminals.active().and_then(|instance| instance.error())
         );
         let events = vec![
             egui::Event::Text("echo raw-terminal-ok".into()),
@@ -3818,7 +3805,13 @@ mod tests {
         let mut output = String::new();
         while std::time::Instant::now() < deadline {
             app.poll_terminal();
-            output = app.terminal_emulator.screen_lines_text().join("\n");
+            output = app
+                .terminals
+                .active()
+                .expect("active terminal")
+                .emulator
+                .screen_lines_text()
+                .join("\n");
             if output.contains("raw-terminal-ok") {
                 break;
             }
@@ -3827,8 +3820,85 @@ mod tests {
         assert!(
             output.contains("raw-terminal-ok"),
             "terminal output did not contain command result: {output:?}, error={:?}",
-            app.terminal_error
+            app.terminals.active().and_then(|instance| instance.error())
         );
+        drop(app);
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multiple_terminal_tabs_run_commands_and_close_independently() {
+        let root =
+            std::env::temp_dir().join(format!("rc-gui-terminal-tabs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        app.new_terminal();
+        app.new_terminal();
+        assert_eq!(app.terminals.len(), 2);
+        assert_ne!(
+            app.terminals.instances()[0].label,
+            app.terminals.instances()[1].label
+        );
+        assert_eq!(app.terminals.active_index(), 1);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(14);
+        app.write_terminal(b"echo second-tab-ok\r");
+        loop {
+            app.poll_terminal();
+            let output = app
+                .terminals
+                .active()
+                .unwrap()
+                .emulator
+                .screen_lines_text()
+                .join("\n");
+            if output.contains("second-tab-ok") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "second tab output timed out: {output:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        app.activate_terminal(0);
+        app.write_terminal(b"echo first-tab-ok\r");
+        loop {
+            app.poll_terminal();
+            let output = app
+                .terminals
+                .active()
+                .unwrap()
+                .emulator
+                .screen_lines_text()
+                .join("\n");
+            if output.contains("first-tab-ok") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first tab output timed out: {output:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app.terminals.instances()[1]
+            .emulator
+            .screen_lines_text()
+            .join("\n")
+            .contains("second-tab-ok"));
+
+        app.close_terminal(1);
+        assert_eq!(app.terminals.len(), 1);
+        assert_eq!(app.terminals.active_index(), 0);
+        app.close_terminal(0);
+        assert!(app.terminals.is_empty());
+        assert_eq!(app.bottom_panel, None);
         drop(app);
         std::thread::sleep(std::time::Duration::from_millis(120));
         let _ = std::fs::remove_dir_all(root);

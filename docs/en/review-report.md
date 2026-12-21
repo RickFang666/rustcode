@@ -1,4 +1,4 @@
-﻿# Review Report (Current Summary)
+# Review Report (Current Summary)
 
 > Historical review snapshots live in the Chinese `docs/审查报告.md`; this page tracks the concerns that remain relevant after the recent implementation passes.
 
@@ -17,7 +17,7 @@
 - Large-file editing still performs full parse/Outline refresh on edits; incremental work is a Phase D priority.
 - WorkspaceEdit file creation/deletion/rename operations are not yet parsed; only text edits are applied.
 - Multi-file disk writes are prepared up front but are not a transactional filesystem rename; a mid-write I/O failure can leave earlier files updated.
-- Direct terminal keyboard input is wired; selection/copy, links and multiple terminal instances are still pending.
+- Multi-instance terminal tabs and direct keyboard input are wired; selection/copy and link detection are still pending.
 - Extension sandbox, DAP and Remote execution still need threat modeling before implementation.
 - No formal performance comparison or security audit has been performed.
 

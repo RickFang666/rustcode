@@ -17,6 +17,7 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Stateful VT emulator: screen/scrollback, SGR 16/256/truecolor, cursor movement, erase/insert/delete, scroll regions, alternate screen, wide glyphs and streaming UTF-8.
 - Colored terminal grid renderer with cursor cell and task/terminal output cleanup.
 - Direct terminal keyboard/paste input with xterm sequences, Ctrl+C/control bytes and global terminal shortcuts; fixed split-read ConPTY DSR response so PowerShell reliably starts.
+- Multiple terminal tabs with independent PTY/VT state, background polling, new/switch/close actions, exit status and unique shell labels.
 - Git branch picker, dirty-tab guard, checkout reload and clickable status-bar branch entry.
 - Bilingual README and documentation, dual MIT/Apache-2.0 license files, contribution/security policies, issue/PR templates, Dependabot and expanded CI including real rust-analyzer smokes.
 

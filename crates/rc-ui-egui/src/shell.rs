@@ -1624,10 +1624,14 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
 }
 
 fn build_terminal_jobs(app: &EditorApp) -> Vec<LayoutJob> {
-    let emulator = &app.terminal_emulator;
+    let Some(instance) = app.terminals.active() else {
+        return Vec::new();
+    };
+    let emulator = &instance.emulator;
     let history_skip = emulator.scrollback().len().saturating_sub(2_000);
     let cursor = emulator.cursor();
     let cursor_visible = emulator.cursor_visible()
+        && !instance.exited
         && app.terminal_keyboard_active
         && app.bottom_panel == Some(BottomPanelTab::Terminal);
     let mut jobs = Vec::with_capacity(
@@ -1821,6 +1825,8 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let mut terminate_task = false;
     let mut clear_terminal = false;
     let mut new_terminal = false;
+    let mut select_terminal: Option<usize> = None;
+    let mut close_terminal: Option<usize> = None;
 
     egui::Panel::bottom("vscode-bottom-panel")
         .resizable(true)
@@ -1876,11 +1882,8 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                         }
                         BottomPanelTab::Terminal => {
-                            if small_icon_button(ui, "trash", "清空终端输出").clicked() {
+                            if small_icon_button(ui, "trash", "清空当前终端输出").clicked() {
                                 clear_terminal = true;
-                            }
-                            if small_icon_button(ui, "add", "新建终端").clicked() {
-                                new_terminal = true;
                             }
                         }
                     }
@@ -2074,8 +2077,124 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     }
                 }
                 BottomPanelTab::Terminal => {
+                    let active_index = app.terminals.active_index();
+                    let terminal_tabs: Vec<(usize, String, bool, bool)> = app
+                        .terminals
+                        .instances()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, instance)| {
+                            (
+                                index,
+                                instance.label.clone(),
+                                instance.exited,
+                                instance.error.is_some(),
+                            )
+                        })
+                        .collect();
+                    let terminal_error = app
+                        .terminals
+                        .active()
+                        .and_then(|instance| instance.error().map(str::to_string));
+                    let terminal_exit = app
+                        .terminals
+                        .active()
+                        .filter(|instance| instance.exited)
+                        .and_then(|instance| instance.exit_code);
+
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let tab_area_width = (ui.available_width() - 32.0).max(80.0);
+                        egui::ScrollArea::horizontal()
+                            .id_salt("vscode-terminal-tabs")
+                            .max_width(tab_area_width)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    for (index, label, exited, has_error) in &terminal_tabs {
+                                        let display = if *exited {
+                                            format!("{label} · 退出")
+                                        } else {
+                                            label.clone()
+                                        };
+                                        let width =
+                                            (display.chars().count() as f32 * 7.2 + 54.0)
+                                                .clamp(102.0, 240.0);
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            vec2(width, 25.0),
+                                            Sense::click(),
+                                        );
+                                        let active = *index == active_index;
+                                        if active {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::ZERO,
+                                                rgb(0x1f1f1f),
+                                            );
+                                            ui.painter().hline(
+                                                rect.x_range(),
+                                                rect.bottom(),
+                                                Stroke::new(2.0, accent_light()),
+                                            );
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::ZERO,
+                                                bg_hover(),
+                                            );
+                                        }
+                                        let icon_color = if *has_error {
+                                            error_red()
+                                        } else if active {
+                                            accent_light()
+                                        } else {
+                                            fg_muted()
+                                        };
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 11.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            icon_glyph("terminal"),
+                                            icon_font(13.0),
+                                            icon_color,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 29.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            display,
+                                            FontId::proportional(12.0),
+                                            if active { fg_bright() } else { fg_primary() },
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.right() - 13.0, rect.center().y),
+                                            Align2::CENTER_CENTER,
+                                            icon_glyph("close"),
+                                            icon_font(11.0),
+                                            fg_muted(),
+                                        );
+                                        let close_hit = response.clicked()
+                                            && response
+                                                .interact_pointer_pos()
+                                                .is_some_and(|pos| pos.x >= rect.right() - 24.0);
+                                        if close_hit {
+                                            close_terminal = Some(*index);
+                                        } else if response.clicked() {
+                                            select_terminal = Some(*index);
+                                        }
+                                    }
+                                });
+                            });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            if small_icon_button(ui, "add", "新建终端").clicked() {
+                                new_terminal = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
                     let surface_id = terminal_id();
-                    if app.terminal_focus {
+                    if app.terminal_focus && app.terminals.active().is_some() {
                         app.terminal_keyboard_active = true;
                         app.terminal_focus = false;
                         ctx.memory_mut(|m| m.request_focus(surface_id));
@@ -2090,12 +2209,19 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            if let Some(error) = &app.terminal_error {
+                            if let Some(error) = &terminal_error {
                                 ui.label(
                                     RichText::new(error)
                                         .monospace()
                                         .size(12.0)
                                         .color(error_red()),
+                                );
+                            }
+                            if let Some(code) = terminal_exit {
+                                ui.label(
+                                    RichText::new(format!("进程已退出（退出代码 {code}）"))
+                                        .size(11.5)
+                                        .color(fg_muted()),
                                 );
                             }
                             for job in terminal_jobs {
@@ -2107,7 +2233,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                         });
                     let response = ui.interact(surface_rect, surface_id, Sense::click());
-                    if response.clicked() {
+                    if response.clicked() && app.terminals.active().is_some() {
                         app.terminal_keyboard_active = true;
                         ctx.memory_mut(|m| m.request_focus(surface_id));
                         app.status = "终端已聚焦：直接输入命令，Ctrl+C 中断，Ctrl+` 切换面板".into();
@@ -2127,6 +2253,12 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     }
     if terminate_task {
         app.terminate_active_task();
+    }
+    if let Some(index) = select_terminal {
+        app.activate_terminal(index);
+    }
+    if let Some(index) = close_terminal {
+        app.close_terminal(index);
     }
     if clear_terminal {
         app.clear_terminal();

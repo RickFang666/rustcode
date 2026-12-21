@@ -98,6 +98,15 @@ impl PtySession {
         }
     }
 
+    /// Non-blocking process exit check for UI polling.
+    pub fn try_exit(&mut self) -> Option<Option<u32>> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Some(Some(status.exit_code())),
+            Ok(None) => None,
+            Err(_) => Some(None),
+        }
+    }
+
     pub fn wait(&mut self, timeout: Duration) -> Option<Option<u32>> {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
