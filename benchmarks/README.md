@@ -60,7 +60,7 @@ These are warm-cache startup and idle-memory snapshots. They are not typing late
 powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.ps1 -Runs 3 -Iterations 120
 ```
 
-The harness measures `RawInput Key(X) -> handle_input -> buffer/syntax/Outline refresh -> full headless workbench frame` on a 2,000-line `.txt` and a 2,000-function `.rs`, and pointer+wheel scrolling through the real row-virtualized `ScrollArea` on a 10,000-line `.txt`. It verifies all synthetic typing edits reached the buffer, that the deferred Outline refresh restored 2,000 Rust symbols, and that the scroll offset actually moved. Outline catch-up frames are recorded separately to ensure debounce does not hide their cost. These are CPU-side headless frame timings; OS event-loop wakeup, GPU presentation, display refresh, real tree-sitter/LSP load and cross-editor comparison are out of scope.
+The harness measures `RawInput Key(X) -> handle_input -> buffer/syntax/Outline refresh -> full headless workbench frame` on a 2,000-line `.txt` and a 2,000-function `.rs`, and pointer+wheel scrolling through the real row-virtualized `ScrollArea` on a 10,000-line `.txt`. It verifies all synthetic typing edits reached the buffer, that the generation-guarded background Outline refresh restored 2,000 Rust symbols, and that the scroll offset actually moved. The due UI dispatch frame and background worker completion time are recorded separately to ensure debounce does not hide Outline cost. These are CPU-side headless frame timings; OS event-loop wakeup, GPU presentation, display refresh, real tree-sitter/LSP load and cross-editor comparison are out of scope.
 
 ## 5. Rules
 

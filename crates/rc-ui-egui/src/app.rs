@@ -422,6 +422,11 @@ pub struct EditorApp {
     pub(super) lsp_sync_due: Option<Instant>,
     /// 最近一次编辑后的 Outline 重建截止时间（防抖，避免每键全量扫描）。
     pub(super) outline_refresh_due: Option<Instant>,
+    /// 当前文档版本号；后台 Outline 结果只有与它一致才会被采用。
+    outline_generation: u64,
+    outline_applied_generation: u64,
+    /// 正在后台运行的 Outline 扫描结果通道。
+    outline_worker: Option<std::sync::mpsc::Receiver<(u64, Vec<rc_syntax::DocumentSymbol>)>>,
     /// 查找/替换面板状态。
     find: FindReplaceState,
     /// 打开查找面板后只请求一次输入框焦点。
@@ -531,6 +536,9 @@ impl EditorApp {
             lsp,
             lsp_sync_due: None,
             outline_refresh_due: None,
+            outline_generation: 0,
+            outline_applied_generation: 0,
+            outline_worker: None,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -710,6 +718,7 @@ impl EditorApp {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
             self.find.refresh(&self.document.buffer, cursor);
         }
+        self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_refresh_due = Some(Instant::now() + Duration::from_millis(120));
         self.schedule_lsp_sync();
     }
@@ -2911,20 +2920,76 @@ impl EditorApp {
         let language = rc_syntax::language_for_path(&self.document.path).unwrap_or("plain");
         let text = self.document.buffer.to_string();
         self.outline_symbols = rc_syntax::document_symbols(&text, language);
+        self.outline_applied_generation = self.outline_generation;
         self.outline_refresh_due = None;
+        self.outline_worker = None;
+    }
+
+    fn start_outline_worker(&mut self) {
+        if self.outline_worker.is_some() {
+            return;
+        }
+        self.outline_refresh_due = None;
+        let generation = self.outline_generation;
+        let language = rc_syntax::language_for_path(&self.document.path)
+            .unwrap_or("plain")
+            .to_string();
+        let text = self.document.buffer.to_string();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        match std::thread::Builder::new()
+            .name("rc-outline-refresh".into())
+            .spawn(move || {
+                let symbols = rc_syntax::document_symbols(&text, &language);
+                let _ = sender.send((generation, symbols));
+            }) {
+            Ok(_) => self.outline_worker = Some(receiver),
+            Err(_) => self.refresh_outline_symbols(),
+        }
+    }
+
+    pub(super) fn poll_outline_worker(&mut self) {
+        let Some(worker) = self.outline_worker.as_ref() else {
+            return;
+        };
+        match worker.try_recv() {
+            Ok((generation, symbols)) => {
+                self.outline_worker = None;
+                if generation == self.outline_generation {
+                    self.outline_symbols = symbols;
+                    self.outline_applied_generation = generation;
+                    self.outline_refresh_due = None;
+                } else {
+                    // The document changed while scanning; reschedule for the newest version.
+                    self.outline_refresh_due = Some(Instant::now());
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.outline_worker = None;
+                self.refresh_outline_symbols();
+            }
+        }
+    }
+
+    pub(super) fn outline_worker_active(&self) -> bool {
+        self.outline_worker.is_some()
     }
 
     pub(super) fn flush_outline_refresh_if_due(&mut self) {
-        if self
-            .outline_refresh_due
-            .is_some_and(|deadline| Instant::now() >= deadline)
+        if self.outline_worker.is_none()
+            && self
+                .outline_refresh_due
+                .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            self.refresh_outline_symbols();
+            self.start_outline_worker();
         }
     }
 
     fn flush_outline_refresh_now(&mut self) {
-        if self.outline_refresh_due.take().is_some() {
+        if self.outline_refresh_due.take().is_some()
+            || self.outline_worker.is_some()
+            || self.outline_applied_generation != self.outline_generation
+        {
             self.refresh_outline_symbols();
         }
     }
@@ -3582,6 +3647,8 @@ impl EditorApp {
         self.find.close();
         self.lsp_sync_due = None;
         self.outline_refresh_due = None;
+        self.outline_worker = None;
+        self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_collapsed.clear();
         self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
@@ -5525,6 +5592,7 @@ struct TypingBenchOutcome {
     samples: Vec<Duration>,
     inserted_chars: usize,
     outline_flush: Option<Duration>,
+    outline_worker: Option<Duration>,
     outline_symbols: usize,
 }
 
@@ -5571,22 +5639,44 @@ fn run_typing_benchmark(
             path.display()
         ));
     }
-    // Measure the deferred outline catch-up separately so debounce cannot hide its cost.
+    // Trigger one due refresh: measure the UI dispatch frame separately from the
+    // background worker completion time so debounce cannot hide outline cost.
+    let mut outline_worker = None;
     let outline_flush = if app.outline_refresh_due.is_some() {
         app.outline_refresh_due = Some(Instant::now() - Duration::from_millis(1));
         let started = Instant::now();
         let mut output = ctx.run_ui(perf_input(Vec::new()), |ui| {
             shell::render_workbench(&mut app, ui);
         });
-        let elapsed = started.elapsed();
+        let dispatch_elapsed = started.elapsed();
         output.textures_delta.clear();
-        Some(elapsed)
+        let deadline = started + Duration::from_secs(5);
+        loop {
+            app.poll_outline_worker();
+            if !app.outline_worker_active()
+                && app.outline_applied_generation == app.outline_generation
+            {
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "background outline refresh timed out for `{}`",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        outline_worker = Some(started.elapsed());
+        Some(dispatch_elapsed)
     } else {
         None
     };
-    if app.outline_refresh_due.is_some() {
+    if app.outline_refresh_due.is_some()
+        || app.outline_worker_active()
+        || app.outline_applied_generation != app.outline_generation
+    {
         return Err(format!(
-            "outline refresh did not flush for `{}`",
+            "outline refresh did not complete for `{}`",
             path.display()
         ));
     }
@@ -5594,6 +5684,7 @@ fn run_typing_benchmark(
         samples,
         inserted_chars,
         outline_flush,
+        outline_worker,
         outline_symbols: app.outline_symbols.len(),
     })
 }
@@ -5691,17 +5782,19 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
             "typingLines": 2_000,
             "typingInsertedChars": typing.inserted_chars,
             "typingOutlineFlushMs": typing.outline_flush.map(|duration| duration.as_secs_f64() * 1000.0),
+            "typingOutlineWorkerMs": typing.outline_worker.map(|duration| duration.as_secs_f64() * 1000.0),
             "rustTypingLines": 2_000,
             "rustTypingFunctions": 2_000,
             "rustTypingInsertedChars": rust_typing.inserted_chars,
             "rustTypingOutlineFlushMs": rust_typing.outline_flush.map(|duration| duration.as_secs_f64() * 1000.0),
+            "rustTypingOutlineWorkerMs": rust_typing.outline_worker.map(|duration| duration.as_secs_f64() * 1000.0),
             "rustTypingOutlineSymbolsAfterFlush": rust_typing.outline_symbols,
             "scrollLines": 10_000,
             "scrollMaxOffsetPx": max_scroll_offset,
             "scrollFinalOffsetPx": final_scroll_offset,
         },
         "measurement": {
-            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; Outline refresh is debounced and its catch-up frame is recorded separately; excludes OS event wakeup and GPU present",
+            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; Outline is debounced and computed on a background worker, whose UI dispatch and completion times are recorded separately; excludes OS event wakeup and GPU present",
             "scroll": "RawInput PointerMoved + MouseWheel -> full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
         },
         "results": [
@@ -6484,11 +6577,41 @@ mod tests {
             .any(|symbol| symbol.name == "third"));
         app.outline_refresh_due = Some(Instant::now() - Duration::from_millis(1));
         app.flush_outline_refresh_if_due();
-        assert!(app.outline_refresh_due.is_none());
+        assert!(
+            app.outline_worker_active(),
+            "due refresh should dispatch to the background worker"
+        );
+        assert!(!app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "third"));
+
+        // Mutate while the old worker may still be scanning; its result must be discarded.
+        app.insert_text("fn fourth() {}\n");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.poll_outline_worker();
+            app.flush_outline_refresh_if_due();
+            if !app.outline_worker_active()
+                && app.outline_refresh_due.is_none()
+                && app.outline_applied_generation == app.outline_generation
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background outline refresh timed out"
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
         assert!(app
             .outline_symbols
             .iter()
             .any(|symbol| symbol.name == "third"));
+        assert!(app
+            .outline_symbols
+            .iter()
+            .any(|symbol| symbol.name == "fourth"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -7144,6 +7267,12 @@ mod tests {
         assert_eq!(report["scenarios"]["rustTypingInsertedChars"], 4);
         assert!(
             report["scenarios"]["rustTypingOutlineFlushMs"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(
+            report["scenarios"]["rustTypingOutlineWorkerMs"]
                 .as_f64()
                 .unwrap()
                 > 0.0

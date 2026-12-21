@@ -164,6 +164,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.poll_debug();
     app.poll_workspace_symbols();
     app.poll_external_changes();
+    app.poll_outline_worker();
     app.flush_outline_refresh_if_due();
     if app.workspace_search.poll() {
         app.status = format!(
@@ -183,6 +184,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()
         || app.outline_refresh_due.is_some()
+        || app.outline_worker_active()
         || app.workspace_symbols.loading
         || app.git_blame.loading
         || app.quick_diff.loading

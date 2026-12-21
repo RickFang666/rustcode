@@ -8,7 +8,7 @@
 
 **简体中文** | [English](./README.en.md)
 
-> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（RustCode、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%。另完成 RustCode-only 无窗口 CPU 侧交互基准：2,000 行键入到整帧 P50/P99 为 2.098/2.498 ms，10k 行滚轮滚动帧为 1.118/1.398 ms；2,000 函数 Rust 场景通过 120 ms Outline 去抖将键入 P50/P99 从 4.611/5.402 ms 降至 2.816/3.320 ms（-38.9%/-38.5%），补刷帧约 3.197 ms。以上不含 OS 事件唤醒与 GPU 呈现。内存明显占优但启动尚未领先，真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
+> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（RustCode、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%。另完成 RustCode-only 无窗口 CPU 侧交互基准：2,000 行键入到整帧 P50/P99 为 2.111/2.344 ms，10k 行滚轮滚动帧为 1.120/1.314 ms；2,000 函数 Rust 场景通过 120 ms Outline 去抖 + generation 后台线程将键入 P50/P99 从 4.611/5.402 ms 降至 2.730/3.138 ms（-40.8%/-41.9%），到期 UI 帧 2.029 ms、后台扫描完成 2.053 ms。以上不含 OS 事件唤醒与 GPU 呈现。内存明显占优但启动尚未领先，真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
 
 ## 目前能做什么
 
