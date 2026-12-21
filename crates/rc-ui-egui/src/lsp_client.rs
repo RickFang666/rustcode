@@ -10,6 +10,10 @@ use rc_lsp::{path_to_uri, rust_analyzer_command, uri_to_path, LspService, Servic
 use rc_syntax::SymbolKind;
 use serde_json::{json, Value};
 
+/// Documents at or above this character count use viewport range requests
+/// instead of materializing a full semantic-token payload.
+const SEMANTIC_TOKENS_FULL_CHAR_LIMIT: usize = 400_000;
+
 /// One LSP diagnostic (0-based line/character, UTF-16 columns).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -238,6 +242,7 @@ enum RequestFamily {
     DocumentSymbols,
     WorkspaceSymbols,
     SemanticTokens,
+    SemanticTokensRange,
     SignatureHelp,
     Definition,
     References,
@@ -256,6 +261,7 @@ enum PendingKind {
     WorkspaceSymbols { generation: u64, query: String },
     SemanticTokensFull,
     SemanticTokensDelta,
+    SemanticTokensRange { start_line: u32, end_line: u32 },
     SignatureHelp,
     Definition,
     References,
@@ -276,6 +282,7 @@ impl PendingKind {
             PendingKind::SemanticTokensFull | PendingKind::SemanticTokensDelta => {
                 RequestFamily::SemanticTokens
             }
+            PendingKind::SemanticTokensRange { .. } => RequestFamily::SemanticTokensRange,
             PendingKind::SignatureHelp => RequestFamily::SignatureHelp,
             PendingKind::Definition => RequestFamily::Definition,
             PendingKind::References => RequestFamily::References,
@@ -328,8 +335,13 @@ pub struct LspManager {
     semantic_tokens: HashMap<PathBuf, SemanticTokensDocument>,
     semantic_tokens_stale: HashSet<PathBuf>,
     semantic_tokens_delta_provider: bool,
+    semantic_tokens_range_provider: bool,
+    semantic_tokens_partial: HashSet<PathBuf>,
+    semantic_tokens_ranges: HashMap<PathBuf, Vec<(u32, u32)>>,
+    semantic_tokens_range_inflight: HashMap<PathBuf, (u32, u32)>,
     semantic_tokens_delta_updates: u64,
     semantic_tokens_delta_fallbacks: u64,
+    semantic_tokens_range_updates: u64,
     signature_trigger_characters: Vec<String>,
     signature_retrigger_characters: Vec<String>,
     stale_dropped: usize,
@@ -377,8 +389,13 @@ impl LspManager {
             semantic_tokens: HashMap::new(),
             semantic_tokens_stale: HashSet::new(),
             semantic_tokens_delta_provider: false,
+            semantic_tokens_range_provider: false,
+            semantic_tokens_partial: HashSet::new(),
+            semantic_tokens_ranges: HashMap::new(),
+            semantic_tokens_range_inflight: HashMap::new(),
             semantic_tokens_delta_updates: 0,
             semantic_tokens_delta_fallbacks: 0,
+            semantic_tokens_range_updates: 0,
             signature_trigger_characters: vec!["(".into(), ",".into()],
             signature_retrigger_characters: Vec::new(),
             stale_dropped: 0,
@@ -484,8 +501,12 @@ impl LspManager {
     fn clear_semantic_tokens(&mut self) {
         self.semantic_tokens.clear();
         self.semantic_tokens_stale.clear();
+        self.semantic_tokens_partial.clear();
+        self.semantic_tokens_ranges.clear();
+        self.semantic_tokens_range_inflight.clear();
         self.semantic_tokens_legend = None;
         self.semantic_tokens_delta_provider = false;
+        self.semantic_tokens_range_provider = false;
     }
 
     fn clear_symbol_caches(&mut self) {
@@ -540,6 +561,18 @@ impl LspManager {
         self.semantic_tokens_delta_fallbacks
     }
 
+    pub fn semantic_tokens_range_supported(&self) -> bool {
+        self.semantic_tokens_range_provider
+    }
+
+    pub fn semantic_tokens_range_updates(&self) -> u64 {
+        self.semantic_tokens_range_updates
+    }
+
+    pub fn semantic_tokens_uses_ranges(&self, path: &Path) -> bool {
+        self.semantic_tokens_partial.contains(path)
+    }
+
     pub fn semantic_tokens_legend(&self) -> Option<&SemanticTokensLegend> {
         self.semantic_tokens_legend.as_ref()
     }
@@ -555,6 +588,29 @@ impl LspManager {
         let legend = self.semantic_tokens_legend.as_ref()?;
         let tokens = self.semantic_tokens.get(path)?.lines.get(&line)?.as_slice();
         Some((tokens, legend))
+    }
+
+    /// Select full/delta versus viewport-range semantic tokens for a document.
+    /// Returns `true` when the caller should defer to explicit range requests.
+    fn configure_semantic_token_mode(&mut self, path: &Path, text: &str, mark_stale: bool) -> bool {
+        self.semantic_tokens_ranges.remove(path);
+        self.semantic_tokens_range_inflight.remove(path);
+        let use_ranges = self.semantic_tokens_range_provider
+            && text.chars().count() >= SEMANTIC_TOKENS_FULL_CHAR_LIMIT;
+        if use_ranges {
+            self.semantic_tokens_partial.insert(path.to_path_buf());
+            self.semantic_tokens.remove(path);
+            self.semantic_tokens_stale.remove(path);
+        } else {
+            self.semantic_tokens_partial.remove(path);
+            if mark_stale {
+                self.semantic_tokens_stale.insert(path.to_path_buf());
+            } else {
+                self.semantic_tokens.remove(path);
+                self.semantic_tokens_stale.remove(path);
+            }
+        }
+        use_ranges
     }
 
     fn schedule_restart(&mut self, reason: Option<String>) {
@@ -657,10 +713,11 @@ impl LspManager {
                 }),
             );
         }
-        self.semantic_tokens.remove(path);
-        self.semantic_tokens_stale.remove(path);
+        let use_ranges = self.configure_semantic_token_mode(path, text, false);
         self.document_symbols.remove(path);
-        self.request_semantic_tokens(path);
+        if !use_ranges {
+            self.request_semantic_tokens(path);
+        }
         self.request_document_symbols(path);
     }
 
@@ -681,7 +738,7 @@ impl LspManager {
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
         let version = *version;
-        self.semantic_tokens_stale.insert(path.to_path_buf());
+        let use_ranges = self.configure_semantic_token_mode(path, text, true);
         if let Some(service) = &self.service {
             service.notify(
                 "textDocument/didChange",
@@ -691,7 +748,9 @@ impl LspManager {
                 }),
             );
         }
-        self.request_semantic_tokens(path);
+        if !use_ranges {
+            self.request_semantic_tokens(path);
+        }
         self.request_document_symbols(path);
     }
 
@@ -708,7 +767,14 @@ impl LspManager {
         self.signature_help = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
-        self.semantic_tokens_stale.insert(path.to_path_buf());
+        self.semantic_tokens_range_inflight.remove(path);
+        if self.semantic_tokens_partial.contains(path) {
+            self.semantic_tokens.remove(path);
+            self.semantic_tokens_ranges.remove(path);
+            self.semantic_tokens_stale.remove(path);
+        } else {
+            self.semantic_tokens_stale.insert(path.to_path_buf());
+        }
         self.document_symbols.remove(path);
     }
 
@@ -891,7 +957,11 @@ impl LspManager {
     /// Request semantic tokens for `path`, using `full/delta` when the server
     /// advertised delta support and a previous result id is cached.
     pub fn request_semantic_tokens(&mut self, path: &Path) -> bool {
-        if self.semantic_tokens_legend.is_none() || !self.ready || self.service.is_none() {
+        if self.semantic_tokens_legend.is_none()
+            || self.semantic_tokens_partial.contains(path)
+            || !self.ready
+            || self.service.is_none()
+        {
             return false;
         }
         if self.semantic_tokens_delta_provider {
@@ -921,6 +991,62 @@ impl LspManager {
             path,
             PendingKind::SemanticTokensFull,
         )
+    }
+
+    fn semantic_token_range_covered(&self, path: &Path, start_line: u32, end_line: u32) -> bool {
+        let contains = |range: &(u32, u32)| range.0 <= start_line && end_line <= range.1;
+        self.semantic_tokens_ranges
+            .get(path)
+            .is_some_and(|ranges| ranges.iter().any(contains))
+            || self
+                .semantic_tokens_range_inflight
+                .get(path)
+                .is_some_and(contains)
+    }
+
+    /// Request semantic tokens for a half-open line range on a large document.
+    pub fn request_semantic_tokens_range(
+        &mut self,
+        path: &Path,
+        start_line: u32,
+        end_line: u32,
+    ) -> bool {
+        if start_line >= end_line
+            || !self.semantic_tokens_range_provider
+            || !self.semantic_tokens_partial.contains(path)
+            || self.semantic_tokens_legend.is_none()
+            || !self.ready
+            || self.service.is_none()
+        {
+            return false;
+        }
+        if self.semantic_token_range_covered(path, start_line, end_line) {
+            return false;
+        }
+        let sent = self.send_request(
+            "textDocument/semanticTokens/range",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": {
+                    "start": {"line": start_line, "character": 0},
+                    // `end_line` is exclusive. LSP clamps an oversized character
+                    // to the line length, so this reliably includes the last line.
+                    "end": {"line": end_line.saturating_sub(1), "character": 2_147_483_647u32},
+                },
+            }),
+            path,
+            PendingKind::SemanticTokensRange {
+                start_line,
+                end_line,
+            },
+        );
+        if sent {
+            self.semantic_tokens_range_inflight
+                .insert(path.to_path_buf(), (start_line, end_line));
+        } else {
+            self.semantic_tokens_range_inflight.remove(path);
+        }
+        sent
     }
 
     /// Request the server's hierarchical document symbols for `path`.
@@ -1149,8 +1275,14 @@ impl LspManager {
                 self.semantic_tokens_legend = parse_semantic_tokens_legend(&capabilities);
                 self.semantic_tokens_delta_provider =
                     parse_semantic_tokens_delta_provider(&capabilities);
+                self.semantic_tokens_range_provider = capabilities
+                    .pointer("/semanticTokensProvider/range")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.semantic_tokens.clear();
                 self.semantic_tokens_stale.clear();
+                self.semantic_tokens_partial.clear();
+                self.semantic_tokens_ranges.clear();
+                self.semantic_tokens_range_inflight.clear();
                 if let Some(provider) = capabilities.get("signatureHelpProvider") {
                     self.signature_trigger_characters = provider
                         .get("triggerCharacters")
@@ -1362,6 +1494,36 @@ impl LspManager {
                         // request succeeds, so old positions are never drawn.
                         let _ = self.send_semantic_tokens_full(&path);
                     }
+                }
+                None
+            }
+            PendingKind::SemanticTokensRange {
+                start_line,
+                end_line,
+            } => {
+                self.semantic_tokens_range_inflight.remove(&path);
+                let parsed = result.ok().and_then(|value| {
+                    self.semantic_tokens_legend
+                        .as_ref()
+                        .and_then(|legend| parse_semantic_tokens(&value, legend))
+                });
+                if let Some(document) = parsed {
+                    let entry = self.semantic_tokens.entry(path.clone()).or_default();
+                    entry
+                        .lines
+                        .retain(|line, _| *line < start_line || *line >= end_line);
+                    for (line, tokens) in document.lines {
+                        if line >= start_line && line < end_line {
+                            entry.lines.insert(line, tokens);
+                        }
+                    }
+                    record_semantic_token_coverage(
+                        self.semantic_tokens_ranges.entry(path.clone()).or_default(),
+                        (start_line, end_line),
+                    );
+                    self.semantic_tokens_stale.remove(&path);
+                    self.semantic_tokens_range_updates =
+                        self.semantic_tokens_range_updates.saturating_add(1);
                 }
                 None
             }
@@ -1687,6 +1849,22 @@ fn parse_semantic_tokens_legend(capabilities: &Value) -> Option<SemanticTokensLe
         token_types,
         token_modifiers,
     })
+}
+
+fn record_semantic_token_coverage(ranges: &mut Vec<(u32, u32)>, range: (u32, u32)) {
+    ranges.push(range);
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
 }
 
 fn parse_semantic_tokens_delta_provider(capabilities: &Value) -> bool {
@@ -2571,6 +2749,7 @@ mod tests {
         manager.handle_event(ServiceEvent::Initialized(Ok(json!({
             "semanticTokensProvider": {
                 "full": { "delta": true },
+                "range": true,
                 "legend": {
                     "tokenTypes": ["struct", "function"],
                     "tokenModifiers": ["readonly"]
@@ -2578,6 +2757,7 @@ mod tests {
             }
         }))));
         assert!(manager.semantic_tokens_delta_supported());
+        assert!(manager.semantic_tokens_range_supported());
         let legend = manager.semantic_tokens_legend().expect("semantic legend");
         assert_eq!(legend.token_types, ["struct", "function"]);
         assert_eq!(legend.token_modifiers, ["readonly"]);
@@ -2751,6 +2931,117 @@ mod tests {
         assert_eq!(manager.semantic_tokens_delta_fallbacks(), 1);
         assert!(manager.semantic_tokens_for(&document).is_none());
         assert_eq!(manager.semantic_tokens[&document].result_id(), Some("r2"));
+    }
+
+    #[test]
+    fn large_documents_use_viewport_ranges_and_merge_coverage() {
+        let path = PathBuf::from("large-range-semantic.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "semanticTokensProvider": {
+                "full": { "delta": true },
+                "range": true,
+                "legend": {
+                    "tokenTypes": ["struct", "function"],
+                    "tokenModifiers": ["readonly"]
+                }
+            }
+        }))));
+        assert!(manager.semantic_tokens_range_supported());
+        let large = "x".repeat(SEMANTIC_TOKENS_FULL_CHAR_LIMIT);
+        assert!(manager.configure_semantic_token_mode(&path, &large, false));
+        assert!(manager.semantic_tokens_uses_ranges(&path));
+        assert!(manager.semantic_tokens_for(&path).is_none());
+
+        manager.pending.insert(
+            500,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensRange {
+                    start_line: 100,
+                    end_line: 110,
+                },
+                path: path.clone(),
+                version: 0,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 500,
+            result: Ok(json!({
+                "data": [
+                    100, 0, 3, 0, 0,
+                    1, 2, 2, 1, 0,
+                    898, 0, 1, 1, 0
+                ]
+            })),
+        });
+        assert_eq!(manager.semantic_tokens_range_updates(), 1);
+        {
+            let document = manager.semantic_tokens_for(&path).unwrap();
+            assert!(document.lines.contains_key(&100));
+            assert!(document.lines.contains_key(&101));
+            assert!(!document.lines.contains_key(&999));
+            assert_eq!(document.lines[&101][0].start_utf16, 2);
+        }
+        assert_eq!(manager.semantic_tokens_ranges[&path], vec![(100, 110)]);
+
+        manager.pending.insert(
+            501,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensRange {
+                    start_line: 108,
+                    end_line: 120,
+                },
+                path: path.clone(),
+                version: 0,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 501,
+            result: Ok(json!({"data": [108, 4, 2, 1, 0]})),
+        });
+        assert_eq!(manager.semantic_tokens_range_updates(), 2);
+        assert_eq!(manager.semantic_tokens_ranges[&path], vec![(100, 120)]);
+        assert_eq!(
+            manager.semantic_tokens_for_line(&path, 108).unwrap().0[0].start_utf16,
+            4
+        );
+        assert!(manager.semantic_token_range_covered(&path, 105, 115));
+        assert!(!manager.semantic_token_range_covered(&path, 105, 125));
+        manager
+            .semantic_tokens_range_inflight
+            .insert(path.clone(), (200, 220));
+        assert!(manager.semantic_token_range_covered(&path, 205, 215));
+        assert!(!manager.semantic_token_range_covered(&path, 205, 225));
+        manager.semantic_tokens_range_inflight.remove(&path);
+
+        manager.pending.insert(
+            502,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensRange {
+                    start_line: 130,
+                    end_line: 140,
+                },
+                path: path.clone(),
+                version: 0,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 502,
+            result: Err("range not supported".into()),
+        });
+        assert_eq!(manager.semantic_tokens_range_updates(), 2);
+        assert_eq!(manager.semantic_tokens_ranges[&path], vec![(100, 120)]);
+
+        let mut coverage = vec![(100, 110)];
+        record_semantic_token_coverage(&mut coverage, (110, 120));
+        assert_eq!(coverage, vec![(100, 120)]);
+        record_semantic_token_coverage(&mut coverage, (90, 95));
+        assert_eq!(coverage, vec![(90, 95), (100, 120)]);
+
+        assert!(!manager.configure_semantic_token_mode(&path, "small", false));
+        assert!(!manager.semantic_tokens_uses_ranges(&path));
+        assert!(!manager.semantic_tokens.contains_key(&path));
+        assert!(!manager.semantic_tokens_ranges.contains_key(&path));
     }
 
     #[test]

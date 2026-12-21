@@ -531,6 +531,8 @@ pub struct EditorApp {
     pub(super) overlay_was_open: bool,
     /// 编辑器 ScrollArea 最近一帧的纵向滚动偏移（像素），用于测试与性能观测。
     pub(super) editor_scroll_offset: f32,
+    /// 最近一帧 `show_rows` 的可见行半开范围，用于大文件语义 token 视口请求。
+    pub(super) visible_lines: std::ops::Range<u32>,
     /// 工作区与用户目录中的 WASM 扩展宿主。
     extensions: ExtensionHost,
     /// 启动/重载时加载失败的扩展说明。
@@ -710,6 +712,7 @@ impl EditorApp {
             ensure_cursor_visible: false,
             overlay_was_open: false,
             editor_scroll_offset: 0.0,
+            visible_lines: 0..0,
             extensions,
             extension_load_failures,
             tab_drag: None,
@@ -4717,6 +4720,7 @@ impl EditorApp {
         for manager in self.lsp_inactive.values_mut() {
             let _ = manager.poll();
         }
+        self.request_visible_semantic_tokens();
         let lsp_outline_generation = self.lsp.document_symbols_generation();
         if lsp_outline_generation != self.lsp_outline_generation {
             self.refresh_outline_symbols();
@@ -4728,6 +4732,20 @@ impl EditorApp {
                     .cloned()
                     .collect();
             }
+        }
+    }
+
+    fn request_visible_semantic_tokens(&mut self) {
+        let path = self.document.path.clone();
+        if !self.lsp.ready || !self.lsp.semantic_tokens_uses_ranges(&path) {
+            return;
+        }
+        if let Some((start, end)) = semantic_token_viewport_range(
+            &self.visible_lines,
+            self.document.buffer.len_lines(),
+            100,
+        ) {
+            let _ = self.lsp.request_semantic_tokens_range(&path, start, end);
         }
     }
 
@@ -4777,6 +4795,7 @@ impl EditorApp {
         self.lsp.signature_help = None;
         self.outline_refresh_due = None;
         self.outline_worker = None;
+        self.visible_lines = 0..0;
         self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_collapsed.clear();
         self.refresh_outline_symbols();
@@ -6658,6 +6677,23 @@ fn user_extensions_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|home| !home.is_empty())
         .map(|home| PathBuf::from(home).join(".rustcode").join("extensions"))
+}
+
+fn semantic_token_viewport_range(
+    visible: &std::ops::Range<u32>,
+    line_count: usize,
+    padding: u32,
+) -> Option<(u32, u32)> {
+    let total_lines = u32::try_from(line_count.max(1)).unwrap_or(u32::MAX);
+    let last_line = total_lines.saturating_sub(1);
+    let visible_start = visible.start.min(last_line);
+    let visible_end = visible
+        .end
+        .max(visible_start.saturating_add(1))
+        .min(total_lines);
+    let start = visible_start.saturating_sub(padding);
+    let end = visible_end.saturating_add(padding).min(total_lines);
+    (end > start).then_some((start, end))
 }
 
 fn lsp_range_to_char_offsets(buffer: &TextBuffer, range: LspPositionRange) -> (usize, usize) {
@@ -9199,6 +9235,27 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
+    #[test]
+    fn semantic_token_viewport_range_pads_and_clamps_large_documents() {
+        assert_eq!(
+            semantic_token_viewport_range(&(500..520), 1_000, 100),
+            Some((400, 620))
+        );
+        assert_eq!(
+            semantic_token_viewport_range(&(0..0), 1_000, 100),
+            Some((0, 101))
+        );
+        assert_eq!(
+            semantic_token_viewport_range(&(990..1_000), 1_000, 100),
+            Some((890, 1_000))
+        );
+        assert_eq!(
+            semantic_token_viewport_range(&(20..30), 10, 100),
+            Some((0, 10))
+        );
+        assert_eq!(semantic_token_viewport_range(&(0..1), 1, 100), Some((0, 1)));
+    }
+
     #[test]
     fn snippet_offset_translation_preserves_boundary_affinity_across_edits() {
         let edits = vec![Edit::replace(5, 10, "12345", "xy"), Edit::insert(12, "z")];

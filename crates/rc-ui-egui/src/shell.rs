@@ -4412,6 +4412,7 @@ fn render_editor(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     app.line_height(),
                     app.document.view.line_count(),
                     |ui, range| {
+                        app.visible_lines = range.start as u32..range.end as u32;
                         for index in range {
                             app.render_line(ui, index);
                         }

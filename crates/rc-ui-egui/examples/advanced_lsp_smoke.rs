@@ -470,6 +470,10 @@ fn main() {
         lsp.semantic_tokens_delta_supported(),
         "rust-analyzer should advertise semanticTokensProvider.full.delta after negotiation"
     );
+    assert!(
+        lsp.semantic_tokens_range_supported(),
+        "rust-analyzer should advertise semanticTokensProvider.range after negotiation"
+    );
     let delta_before = lsp.semantic_tokens_delta_updates();
     lsp.did_change(&main_rs, "rust", &source);
     assert!(
