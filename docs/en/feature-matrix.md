@@ -49,7 +49,7 @@
 - `advanced_lsp_smoke`: real references, cross-file rename edits and formatting edits.
 - `lsp_restart_smoke`: kills a real rust-analyzer process, verifies backoff restart, document resync and hover recovery.
 - `rc-dap` in-memory duplex tests cover DAP framing, Unicode, background multiplexing, timeouts, reverse requests, exception filters/`exceptionInfo`, `inlineValues` and the full debug-session state machine; `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke` use a real `debugpy` adapter for conditional breakpoints, locals, Watch, REPL, stepping, restart re-hit, `uncaught` exception stops and clean exit.
-- `rc-git` has 13 tests, including real `git blame --porcelain`, `quick diff` mapping and path-limited `diff_path` verification.
+- `rc-git` has 14 tests, including real `git blame --porcelain`, `quick diff` mapping, path-limited `diff_path` and skipping probes outside repositories.
 - `rc-terminal` has 14 tests, adding OSC 8 BEL/ST, `id`/URI reuse, wide glyphs, scrollback and oversized-sequence protection.
 - `rc-core` has 46 tests; the conflict module covers two-way/diff3 blocks, CRLF, Unicode, nested/unclosed marker recovery and single-undo batch resolution.
 - `rc-workspace` has 26 tests and `rc-tasks` has 10 tests covering promptString/pickString parsing, `${input:ID}` resolution and ordered reference extraction.

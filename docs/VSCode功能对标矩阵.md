@@ -49,7 +49,7 @@
 - `advanced_lsp_smoke`：真实 rust-analyzer 返回引用、跨文件重命名编辑与格式化编辑。
 - `lsp_restart_smoke`：强制终止真实 rust-analyzer 进程后，服务按退避策略重启、重新同步文档并恢复 hover。
 - `rc-dap` 内存双工测试覆盖 DAP 分帧、Unicode、后台多路复用、超时、反向请求、异常过滤器/`exceptionInfo`、`inlineValues` 和完整调试会话状态机；`debugpy_smoke`、`debugpy_workbench_smoke` 与 `debugpy_exception_smoke` 使用真实 `debugpy` 验证条件断点、变量、Watch、REPL、单步、重启后再次命中断点、`uncaught` 异常停驻与退出。
-- `rc-git` 含 13 项测试，新增真实 `git blame --porcelain` 与 `quick diff`/单文件 `diff_path` 验证。
+- `rc-git` 含 14 项测试，覆盖真实 `git blame --porcelain`、`quick diff`/单文件 `diff_path` 以及非 Git 仓库跳过后台探测。
 - `rc-terminal` 含 14 项测试，新增 OSC 8 BEL/ST、`id`/URI 复用、宽字符、滚动缓冲与超长序列保护验证。
 - `rc-core` 含 46 项测试，其中冲突模块覆盖两路/diff3、CRLF、Unicode、嵌套/未闭合标记恢复与批量单事务撤销。
 - `rc-workspace` 含 26 项测试、`rc-tasks` 含 10 项测试，覆盖 promptString/pickString 解析、`${input:ID}` 解析与引用顺序提取。
