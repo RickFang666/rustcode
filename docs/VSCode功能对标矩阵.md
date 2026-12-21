@@ -1,51 +1,63 @@
 # VSCode 功能对标矩阵
 
-> 目标是行为与交互对标开源 VSCode，而不是仅模仿外观。
-> 状态：✅ 已实现并测试；🟡 首版/部分；⬜ 未实现。
+> 更新日期：2026-12-21。状态含义：✅ 已实现并有自动化或真实进程验证；🟡 部分实现/首版；⬜ 未实现。
+> 本矩阵描述真实完成度，不把路线图项目写成已完成，也不宣称已经全面兼容 VSCode。
 
-## 已采用的开源资产
+## 已采用的开源资产与参考
 
-- **Codicons**：VSCode 官方图标字体 @vscode/codicons 0.0.46-24，内嵌 TTF + 746 项 glyph 映射，见 vendor/codicons 与 THIRD_PARTY_NOTICES.md。
-- **Dark Modern 配色**：编辑器背景 #1f1f1f、侧栏/标题 #181818、边框 #2b2b2b、选中 #264f78、强调 #0078d4 等。
-- **协议与配置格式**：LSP、DAP（规划）、JSONC settings、VSCode keybindings 结构、package.json 清单子集。
+- **Codicons**：VSCode 官方 `@vscode/codicons 0.0.46-24`，TTF 内嵌，746 个 glyph 映射，见 `vendor/codicons` 与 `THIRD_PARTY_NOTICES.md`。
+- **Dark Modern 色板**：`#1f1f1f` 编辑器、`#181818` 侧栏/标题、`#2b2b2b` 边框、`#264f78` 选区、`#0078d4` 强调色。
+- **协议与文件格式**：LSP、JSONC settings、keybindings、`tasks.json`、TextMate `.tmTheme`。
+- **官方源码参考**：`microsoft/vscode` 固定提交见 [参考VSCode](./参考VSCode.md)；仅作对照，不混入仓库。
 
 ## 功能矩阵
 
-| 领域 | VSCode 能力 | 状态 | RustCode 实现/差距 |
+| 领域 | VSCode 能力 | 状态 | RustCode 实现与剩余差距 |
 |---|---|---|---|
-| 窗口 | 自定义标题栏、菜单、窗口按钮、拖拽 | ✅ | 无边框 egui 顶栏 + Codicons 控制按钮 |
-| 布局 | 活动栏、主侧边栏、编辑器区、状态栏、面板 | 🟡 | 活动栏/侧边栏/标签/面包屑/状态栏完成；底部面板尚未独立 |
-| 图标 | Codicons | ✅ | 官方字体与 746 映射 |
-| 主题 | Dark Modern 默认色 | 🟡 | 内置配色已对齐；TextMate .tmTheme 已支持拖入导入，完整主题市场/自动补全配色待补 |
-| 资源管理器 | 文件树、展开、忽略规则、刷新 | 🟡 | 新建文件/文件夹、重命名、安全删除已补；拖拽移动、多选、reveal 待补 |
-| 标签页 | 打开、切换、关闭、脏标记 | ✅ 首版 | 分屏、拖动排序、预览标签待补 |
-| Quick Open | Ctrl+P 子序列搜索 | ✅ 首版 | 文件 Quick Open 与 Ctrl+Shift+O 文件符号搜索完成；最近打开排序、:行跳转、工作区符号待补 |
-| 命令面板 | Ctrl+Shift+P，过滤与执行 | ✅ 首版 | 键位提示、最近使用、类别分组、扩展命令待补 |
-| 编辑 | 选区、多光标、撤销、剪贴板、IME | 🟡 | 核心与 Ctrl+D 完成；列选择、词级删除、剪贴板历史、代码折叠待补 |
-| 查找/替换 | 当前文件、工作区、选项 | ✅ 首版 | 正则 UI、保留大小写、选区查找、搜索包含/排除待补 |
-| 设置 | JSONC、层级覆盖、Schema | 🟡 | 用户/.vscode/.rustcode 层级与热重载完成；设置 UI 待补 |
-| 快捷键 | keybindings.json + when | 🟡 | 覆盖与常用 when 完成；多段 chord、完整 when 语法待补 |
-| LSP | 诊断/hover/补全/定义 | 🟡 | 真实 rust-analyzer 冒烟通过；格式化、rename、code action、引用、符号、防抖/取消/重启待补 |
-| Git | 状态、diff、暂存、提交、分支 | 🟡 | 状态/分组、统一 diff 查看器、暂存/取消暂存、提交完成；分支切换 UI、行内 diff、冲突三方待补 |
-| 终端 | ConPTY、VT、多实例 | 🟡 | ConPTY 后端、真实 shell 输出、基础终端面板与输入完成；完整 VT 仿真、多终端实例、链接/选区待补 |
-| 任务/输出 | tasks.json、问题/输出面板 | ⬜ | 阶段 C |
-| 调试 | DAP、断点、变量、调用栈 | ⬜ | 阶段 C |
-| 扩展 | WASM 沙箱、贡献点、API | 🟡 | 清单/权限/命令注册表骨架；wasmtime 宿主阶段 C |
-| Git 生态 | blame、行内 diff、冲突三方 | ⬜ | 阶段 C |
-| 工作区 | 多根、搜索范围、最近工作区 | ⬜ | 阶段 D |
-| 远程开发 | SSH/WSL/容器 | ⬜ | 阶段 D |
+| 窗口 | 自定义标题栏、菜单、窗口按钮 | ✅ 首版 | 无边框 egui 标题栏、菜单、拖拽、最小化/最大化/关闭 |
+| 布局 | 活动栏、主侧边栏、编辑器组、面板、状态栏 | 🟡 | 活动栏、资源管理器/搜索/SCM、顶部标签、底部问题/输出/终端已完成；分屏与可拖拽布局待补 |
+| 图标 | Codicons 全量映射 | ✅ | 官方字体与 746 项 glyph 映射 |
+| 主题 | Dark Modern、TextMate 颜色主题 | 🟡 | 内置 Dark Modern 与拖入 `.tmTheme` 导入；完整 TextMate 语法规则与主题市场待补 |
+| 资源管理器 | 文件树、忽略规则、文件操作 | 🟡 | 惰性展开、嵌套 `.gitignore`、刷新、新建/重命名/安全删除、底部 Outline；多选、拖拽移动、reveal 待补 |
+| 编辑器 | 选区、多光标、撤销、查找替换、IME、编码 | 🟡 | Rope、事务撤销、多光标、Unicode 查找替换、BOM/UTF-16 保留、自动括号/缩进；代码折叠、列选择、词级命令、宏待补 |
+| 标签页 | 打开、切换、关闭、脏保护 | 🟡 | 状态保留多标签与保存/不保存/取消确认完成；分屏、拖动排序、预览标签待补 |
+| 导航 | Quick Open、命令面板、跳转 | ✅ 首版 | `Ctrl+P`、`Ctrl+Shift+P`、`Ctrl+G` 行/列、`Ctrl+Shift+P` 命令、`Ctrl+Shift+O` 文件符号、`Ctrl+T` 后台工作区符号；最近文件排序和 `@`/`:` 组合语法待补 |
+| 大纲 | Explorer 内 Outline | ✅ 首版 | 当前 Rust 文件分层符号、折叠与点击跳转，随编辑刷新 |
+| 查找/替换 | 文件内、工作区内 | ✅ 首版 | 正则、大小写、全词、结果分组、原子全局替换、脏文件保护；包含/排除、保留大小写、选区范围选项待补 |
+| 设置 | JSONC、层级覆盖、热重载 | 🟡 | 用户 + `.vscode` + `.rustcode` 层级；设置 UI 与 schema 补全待补 |
+| 快捷键 | `keybindings.json` 与 `when` | 🟡 | 默认常用快捷键、用户/工作区覆盖和常用 `when`；多段 chord、完整 when 语法待补 |
+| LSP 基础 | 诊断、hover、补全、定义 | ✅ | 后台真实 `rust-analyzer`；诊断下划线、F1/F12/Ctrl+Space；真实 hover 冒烟通过 |
+| LSP 高级 | 引用、格式化、重命名、代码动作 | ✅ 首版 | Shift+F12、Shift+Alt+F、F2 跨文件 WorkspaceEdit、Ctrl+. 代码动作；真实冒烟验证 4 引用、2 文件重命名、2 格式化编辑 |
+| LSP 调度 | 防抖、取消、陈旧响应、恢复 | 🟡 | 120ms 同步防抖、请求家族取消、版本校验、非阻塞多路复用、`$/cancelRequest`；崩溃退避重启与其它语言服务发现待补 |
+| Git | 状态、diff、暂存、提交、分支 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口；push/pull、stash、三方冲突、blame、行内 diff 待补 |
+| 终端 | PTY、VT、颜色、多实例 | 🟡 | ConPTY/portable-pty、VT 屏幕/回滚、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符、流式 UTF-8；多实例标签、直接按键、选区复制、链接、搜索待补 |
+| 任务/输出/问题 | tasks.json、构建任务、输出、问题列表 | ✅ 首版 | Process/Shell、VSCode 变量、`${env:...}`、默认生成任务 Ctrl+Shift+B、任务选择、终止进程树、输出通道与 Problems 跳转；problemMatcher 诊断解析、dependsOn/compound 待补 |
+| 调试 | DAP、断点、调用栈、变量 | ⬜ | 阶段 C 后续 |
+| 扩展 | WASM 沙箱、贡献点、API | 🟡 | 清单/权限/命令注册表骨架；wasmtime 宿主与 VSCode API 子集待补 |
+| 工作区 | 多根、最近工作区、缓存 | ⬜ | 阶段 D |
+| 远程开发 | SSH / WSL / Container | ⬜ | 阶段 D |
+| 发布 | 安装包、自动更新、跨平台打包 | ⬜ | 阶段 E |
 
-## 性能原则（RustCode 对比 VSCode）
+## 已完成的真实验证
 
-1. 无 Electron/Node/Chromium；原生 Rust + GPU 渲染，发布体积与空闲内存以数量级更低为目标。
-2. 所有搜索、Git、LSP、语法解析在后台线程/进程，UI 线程不做同步 IO。
-3. Rope 不可变快照 + 增量布局；只渲染可见行。
-4. 基准门禁：启动、输入延迟 P99、帧时间、打开大文件、搜索吞吐、空闲 RSS；任何回归 >10% 阻止合并。
+- `cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui` 全部通过。
+- `rc-terminal` 真实 ConPTY/portable-pty 会话输出测试通过。
+- `rc-tasks` 真实进程 stdout/stderr、退出码、shell 任务与进程树终止测试通过。
+- `rc-lsp` 内存双工测试覆盖并发乱序响应、`$/cancelRequest` 与取消后的陈旧响应丢弃。
+- `rust_analyzer_smoke`：真实 rust-analyzer 初始化与 hover 通过。
+- `advanced_lsp_smoke`：真实 rust-analyzer 返回引用、跨文件重命名编辑与格式化编辑。
+- `rc-ui-egui` 含 48 项单元/无窗口渲染测试，覆盖工作台、任务面板、问题/终端面板、导航、分支切换等。
+
+## 性能原则与证据状态
+
+1. 无 Electron/Chromium/Node；Rust 原生 + egui 渲染。
+2. 搜索、Git、LSP、任务、工作区符号索引与 PTY 读取在后台线程/进程完成。
+3. Rope 不可变快照 + 虚拟化行渲染。
+4. **尚未完成**与 VSCode/rscode 的同机端到端对比。当前只有 RustCode 微基准，不能提前宣称“远超 VSCode”。
 
 ## 持续推进顺序
 
-1. LSP：补全过滤/Markdown hover、didChange 去抖、取消和陈旧响应丢弃、格式化/rename/references/code action。
-2. Git：diff 视图、stage/unstage、commit、分支切换。
-3. 终端 + 问题/输出面板 + 任务系统。
-4. 资源管理器文件操作与标签交互（新建/重命名/删除、分屏、拖拽）。
-5. 调试 DAP、符号索引、WASM 扩展、TextMate 主题/语法导入。
+1. 大文件与增量解析/视口高亮、输入 P99、滚动帧时间与 RSS 正式基准。
+2. 终端多实例与直接按键模式、Git push/pull/stash/冲突、LSP 重启退避。
+3. DAP 调试、WASM 扩展宿主、VSCode API 兼容子集。
+4. 分屏/标签拖拽/工作区多根、Remote 开发、安装包与自动更新。

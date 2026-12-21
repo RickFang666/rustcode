@@ -1,0 +1,157 @@
+# RustCode Technical Architecture
+
+> Status: implementation-oriented architecture as of 2026-12-21. The Chinese [technical plan](../技术方案.md) records the original detailed design; this document maps the design to the current codebase and explicitly separates implemented pieces from planned ones.
+
+## 1. Goals and constraints
+
+RustCode is a native, open-source code editor written in Rust. The long-term goal is to match the workflows and interaction model of the latest open-source VS Code while keeping a much smaller resource footprint by avoiding Electron, Chromium and Node.
+
+Design constraints:
+
+- UI thread never blocks on search, Git, language servers, task processes or PTY reads.
+- Text integrity is non-negotiable: transactions, undo history, file encoding and failed-read protection are core invariants.
+- VS Code configuration and protocol formats are preferred where practical: JSONC settings, keybindings, `tasks.json`, TextMate themes, LSP, and later DAP.
+- Every subsystem is a small workspace crate with a testable non-UI model.
+- Performance claims require benchmarks against pinned VS Code and rscode revisions; architecture alone is not evidence.
+
+## 2. Process, thread and data-flow model
+
+```text
+UI thread (egui/eframe workbench)
+  │
+  ├─ DocumentState / TabManager / EditorView        in-process UI state
+  ├─ LspService worker thread                       stdio JSON-RPC, multiplexed requests
+  ├─ WorkspaceSearch worker thread                  gitignore-aware parallel search
+  ├─ WorkspaceSymbols worker thread                 Rust symbol index
+  ├─ TaskRun waiter + stdout/stderr reader threads   child process + capture
+  ├─ GitState background status thread              git status
+  ├─ PtySession reader thread                       portable-pty/ConPTY
+  └─ rust-analyzer child process                    LSP server
+```
+
+The UI polls background state with non-blocking `try_recv`/`Arc<AtomicBool>` checks. Repaint requests are scheduled only while work is pending; idle windows do not run a 60 Hz polling loop.
+
+## 3. Crate boundaries
+
+| Crate | Responsibility | Key invariants |
+|---|---|---|
+| `rc-proto` | JSON-RPC/LSP `Content-Length` framing and messages | Correct stream framing; request/response/notification separation |
+| `rc-core` | Rope buffer, transactions, history, multi-cursor, motions, encoding | Character-offset coordinates; reversible transactions; atomic encoding-preserving save |
+| `rc-syntax` | Optional tree-sitter Rust engine, lexical fallback, Rust document symbols | Works without tree-sitter feature; char offsets for symbols |
+| `rc-search` | Gitignore-aware file walking and parallel regex/literal search | Skipped binaries/ignored paths; char offsets; atomic cross-file replace |
+| `rc-workspace` | JSONC settings, keymaps/when subset, watcher, safe file operations, tasks parsing | Preserve Unicode/comments; refuse unsafe deletion |
+| `rc-tasks` | Task variable expansion and process/shell execution | Background waiter/readers; process-tree kill; captured stdout/stderr |
+| `rc-lsp` | LSP client transport plus background service loop | Non-blocking multiplexing, request ids, timeout/cancel, stale-response filtering |
+| `rc-git` | Status, unified diff, stage/unstage, commit, branches, checkout | Validate branch names; return structured errors |
+| `rc-terminal` | portable-pty/ConPTY session and stateful VT emulator | Streaming UTF-8, scrollback bounds, cell widths, finite parser state |
+| `rc-ui` | Backend-neutral view model, Dark Modern theme, ANSI helper | No egui dependency |
+| `rc-ui-egui` | egui/eframe workbench and interaction wiring | Renderer-only responsibilities; background work via other crates |
+| `rc-ext` | Extension manifest, permissions, command registry skeleton | Least-privilege manifest model |
+| `rc-bench` | Microbenchmarks | Stable, repeatable measurements |
+| `rc-app` | CLI and GUI launch entry | GUI optional behind `gui` feature |
+
+## 4. Text and editor core
+
+`TextBuffer` wraps a `ropey::Rope`. Edits are represented as sorted, non-overlapping `Edit` values inside a `Transaction`; undo stores the inverse transaction. Multi-cursor edits are normalized, merged when overlapping, and applied as one transaction so one undo restores every cursor edit.
+
+File loading preserves UTF-8 BOM and UTF-16 LE/BE through `TextEncoding`. A load error is retained in `DocumentState` and blocks saving an empty buffer over unreadable disk content. Saves serialize to a temporary sibling and replace the destination atomically.
+
+`TabManager` stores the active `DocumentState` in `EditorApp` and inactive tabs in tab slots, swapping states on activation. This preserves buffer, viewport, cursor, selections and history. Dirty tabs cannot be closed without an explicit Save / Don't Save / Cancel decision.
+
+## 5. Workbench and interaction model
+
+The current renderer is egui/eframe 0.38. GPUI 0.3.0 was evaluated but its crates.io package omitted `gpui_platform`, so `rc-ui` remains the abstraction layer for a future backend swap.
+
+The workbench mirrors VS Code Dark Modern structure:
+
+- Frameless title bar with drag/maximize and custom window buttons.
+- Menus that dispatch the same command IDs exposed by the Command Palette and keybindings.
+- Activity bar, lazy Explorer tree, Outline section, Search, Source Control.
+- Tab strip, breadcrumb, virtualized editor lines and status bar.
+- Overlays: find/replace, completion, hover, command palette, Quick Open, references, code actions, Go to Line, rename, file prompts and dirty-tab confirmation.
+- Bottom panel tabs for Problems, Output and Terminal.
+
+Official Codicons are embedded from `@vscode/codicons` with all 746 glyph mappings. Layout and command naming are checked against the pinned official VS Code checkout described in [VS Code Reference](./vscode-reference.md).
+
+## 6. Language intelligence (LSP)
+
+### Transport and service loop
+
+`rc-lsp::LspClient` owns stdio pipes and a reader thread. The background `LspService` performs `initialize`/`initialized`, then runs a single event loop that:
+
+1. Drains a bounded batch of `Notify`, `Request`, `Cancel` and `Stop` commands.
+2. Sends requests with caller-assigned ids without blocking.
+3. Polls incoming messages with a short timeout.
+4. Matches responses to pending ids, handles server-originated requests, and forwards notifications/diagnostics.
+5. Expires requests after 8 seconds with `$/cancelRequest`.
+
+Consequences: slow hover/rename/formatting requests do not block `didChange`, diagnostics or other requests; out-of-order responses are handled; cancelled responses are dropped.
+
+### UI-side manager
+
+`LspManager` tracks document versions, opened files, pending request kind/path/version, diagnostics and popups. Local edits immediately invalidate the expected version and cancel in-flight requests; full-text `didChange` is coalesced for 120 ms. Responses from older versions are discarded.
+
+Implemented methods: hover, completion, definition, references, formatting, rename, code actions and `workspace/executeCommand` dispatch. Formatting/rename/code-action text edits are converted from UTF-16 positions into a single `rc-core::Transaction`.
+
+### WorkspaceEdit safety
+
+- All non-active files are loaded and validated before the active buffer is touched.
+- Open dirty tabs not being directly edited cause the workspace edit to abort.
+- Clean other files are written and reloaded in their tabs.
+- Only text edits (`changes`/`documentChanges`) are parsed today; create/rename/delete resource operations remain future work.
+- Multi-file disk writes are prepared up front but are not a filesystem transaction if an I/O failure occurs mid-write.
+
+### Known gaps
+
+Crash detection/backoff restart, incremental sync, semantic tokens, signature help, completion documentation and multi-language server discovery are planned.
+
+## 7. Tasks, Output and Problems
+
+`rc-workspace::tasks` parses `.vscode/tasks.json` and `.rustcode/tasks.json` as JSONC. `rc-tasks` expands `${workspaceFolder}`, `${file}`, `${relativeFile}`, `${fileBasename}`, `${fileDirname}`, `${fileExtname}`, `${workspaceFolderBasename}`, `${pathSeparator}`, `${cwd}` and `${env:NAME}`.
+
+Tasks run as direct processes or via PowerShell/`sh` according to `"type"`. Child handles are shared behind a mutex so the UI can terminate a running task recursively (`taskkill /T /F` on Windows). Reader threads capture stdout/stderr; a waiter thread drains pipes before publishing `Exited` so output is never lost when the handle is dropped.
+
+The bottom panel keeps one bounded output channel per task label, shows running/exited state and duration, and flattens LSP diagnostics into a clickable Problems list. `Ctrl+Shift+B` selects an explicit default build task, a unique build task, or opens a filtered picker.
+
+## 8. Integrated terminal
+
+`rc-terminal::session` wraps `portable-pty` (ConPTY on Windows). A reader thread feeds byte chunks to the UI. `TerminalEmulator` decodes UTF-8 incrementally and parses C0 controls plus ESC/CSI/OSC sequences.
+
+Implemented VT behavior:
+
+- Fixed visible grid + bounded scrollback (`VecDeque<Vec<Cell>>`), cursor and saved cursor.
+- CR/LF/backspace/tab, cursor movement, position, erase display/line, insert/delete chars and lines, scroll up/down and scroll regions.
+- SGR: bold, dim, italic, underline, inverse, reset, 16 colors, 256-color and 24-bit RGB.
+- OSC 0/2 window title; `?25` cursor visibility; `?7` auto-wrap; `?1049` alternate screen.
+- Wide CJK/emoji cells, continuation cells and streaming UTF-8 across arbitrary chunks.
+
+The egui renderer converts cells into merged `LayoutJob` runs, applies VS Code terminal colors, renders the cursor cell, and caps rendered history per frame. Multiple instances, direct keystroke mode, selection/copy, hyperlinks and search remain planned.
+
+## 9. Git
+
+`rc-git` runs git as a subprocess. `GitState` refreshes status on a background thread with generation-based stale result rejection. The source-control view groups staged/unstaged changes, opens unified diffs, stages/unstages paths and commits. A branch picker lists local branches; checkout refuses when any editor tab is dirty, then reloads open documents and refreshes explorer/search state.
+
+Remote operations, stash, conflict resolution and inline diff are future work.
+
+## 10. Configuration, themes and symbols
+
+Settings load in order: defaults → user config → `.vscode` → `.rustcode`. Keymap evaluation supports common `when` boolean expressions. `tmTheme` files are parsed into global colors and scope colors.
+
+Rust document symbols use a lightweight lexical extractor in `rc-syntax` so they work without tree-sitter. Outline reuses this tree; `Ctrl+Shift+O` flattens the current file; `Ctrl+T` starts a background scan over workspace Rust files (2 MB file cap, 20,000-symbol cap) with generation cancellation and name/path ranking.
+
+## 11. Security and extension roadmap
+
+The extension crate currently defines manifests, permissions and command registration only; no untrusted extension code is executed yet. The planned WASM host should run extensions outside the UI thread with explicit capability grants for filesystem, network, process and workspace mutation, plus resource quotas.
+
+Security reporting policy is in [SECURITY.md](../../SECURITY.md). No third-party security audit has been completed.
+
+## 12. Testing and performance strategy
+
+The test strategy combines:
+
+- Pure model tests for core editing, JSONC, search, tasks, LSP parsing, VT sequences and workspace symbols.
+- In-memory duplex JSON-RPC tests for LSP cancellation and out-of-order responses.
+- Real process smokes for ConPTY shell output, task execution/termination and rust-analyzer hover/references/rename/formatting.
+- Headless egui frame rendering to exercise layout, palettes and bottom panels without a visible window.
+
+Performance work must move from microbenchmarks to a pinned same-machine suite (startup, input latency, frame time, RSS, large files, search, LSP, Git). The protocol and current numbers are in the [Benchmark Report](./benchmark-report.md). Optimization priorities include incremental parsing/highlighting, avoiding full Outline rebuilds on every keystroke, layout/color-run caching, background caches and priority scheduling.

@@ -1,0 +1,121 @@
+﻿# RustCode
+
+> An open-source code editor built from scratch in Rust. The goal is to match the UI and workflows of the latest open-source VS Code while validating performance and memory advantages with reproducible benchmarks.
+
+[![CI](https://github.com/RickFang666/rustcode/actions/workflows/ci.yml/badge.svg)](https://github.com/RickFang666/rustcode/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
+
+[简体中文](./README.md) | **English**
+
+> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). Do not claim performance superiority until same-machine benchmarks against VS Code/rscode have been completed and published.
+
+## What works today
+
+| Area | Implemented |
+|---|---|
+| Editor core | Rope buffer, transactional undo/redo, multi-cursor `Ctrl+D`, Unicode find/replace, UTF-8 BOM and UTF-16 LE/BE preservation, atomic saves |
+| Documents & navigation | State-preserving tabs, dirty-tab close confirmation (Save / Don't Save / Cancel), Quick Open `Ctrl+P`, Command Palette `Ctrl+Shift+P`, Go to Line `Ctrl+G`, document symbols `Ctrl+Shift+O`, workspace symbols `Ctrl+T`, Outline |
+| Workspace | Lazy explorer tree, nested `.gitignore`, create/rename/safe-delete, background search and atomic replace, JSONC settings and `keybindings.json` |
+| Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
+| Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation and stale-response dropping |
+| Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
+| Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs and streaming UTF-8 |
+| Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch in status bar |
+| Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
+
+## Known gaps
+
+- Full VS Code extension API, marketplace and WASM extension host
+- DAP debugging, breakpoints, call stacks, variables and debug console
+- Git push/pull, stash, three-way merge/conflict resolution, blame and inline diff
+- Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
+- Multiple terminal instances, terminal selection/copy/links/search and direct key input
+- Full syntax/language-server discovery for non-Rust languages
+- Remote SSH/WSL/Containers, Settings UI, auto-update and installers
+- Formal same-machine benchmarks against VS Code and rscode
+
+See the [Roadmap](./docs/en/roadmap.md).
+
+## Quick start
+
+Rust stable is required. Windows GUI builds use the MSVC toolchain; tree-sitter also needs a C compiler.
+
+```bash
+cargo build --release -p rc-app --features gui
+cargo run --release -p rc-app --features gui -- gui crates/rc-ui-egui/src/app.rs
+
+cargo run -p rc-app -- check crates/rc-core/src/lib.rs
+cargo run -p rc-app -- search "TextBuffer" crates/rc-core
+cargo run -p rc-app -- cat crates/rc-core/src/lib.rs
+cargo run -p rc-app --release -- bench
+```
+
+## Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+P` / `Ctrl+Shift+P` | Quick Open / Command Palette |
+| `Ctrl+Shift+F` / `Ctrl+H` | Workspace search / Replace in file |
+| `Ctrl+Shift+O` / `Ctrl+T` | Document symbols / Workspace symbols |
+| `Ctrl+G` | Go to line or `line:column` |
+| `F1` / `F12` / `Shift+F12` | Hover / Definition / References |
+| `F2` | Rename symbol |
+| `Ctrl+.` | Quick fix / Code actions |
+| `Shift+Alt+F` | Format document |
+| `Ctrl+Shift+B` | Run default build task |
+| `Ctrl+Shift+M` / `Ctrl+Shift+U` / `Ctrl+\`` | Problems / Output / Terminal panel |
+| `Ctrl+\`` / `Ctrl+Shift+\`` | Toggle terminal / New terminal |
+
+## Architecture
+
+```text
+egui/eframe workbench (no Electron, Chromium or Node)
+  ├─ rc-core        Rope, transactions, undo, multi-cursor, encodings
+  ├─ rc-syntax      optional tree-sitter + lexical highlighter + Rust symbols
+  ├─ rc-search      gitignore-aware parallel search and atomic replacement
+  ├─ rc-workspace   JSONC settings, keybindings, file ops, tasks.json
+  ├─ rc-tasks       task variables, background processes, process-tree termination
+  ├─ rc-lsp         stdio/JSON-RPC, multiplexing, cancellation, stale filtering
+  ├─ rc-git         status/diff/stage/commit/branches/checkout
+  ├─ rc-terminal    portable-pty/ConPTY + stateful VT emulator
+  ├─ rc-ui / rc-ui-egui  view models, theme, workbench and interaction
+  ├─ rc-ext         extension manifest, permissions and command registry skeleton
+  └─ rc-app / rc-bench  CLI and microbenchmarks
+```
+
+Read the [English Architecture](./docs/en/architecture.md) or the [Chinese technical plan](./docs/技术方案.md).
+
+## Verification
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/gui,rc-ui-egui/gui -- -D warnings
+cargo test --workspace --offline
+cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
+cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
+```
+
+`advanced_lsp_smoke` launches a real `rust-analyzer` and validates references, cross-file rename edits and formatting. Current measurements are in the [Benchmark Report](./docs/en/benchmark-report.md).
+
+## Open-source assets and VS Code reference
+
+- Uses official **Codicons** (`@vscode/codicons`, CC-BY-4.0 / MIT). See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
+- Layout, interaction and command IDs are informed by [`microsoft/vscode`](https://github.com/microsoft/vscode). The reference checkout stays outside this repository and is never vendored into RustCode. See [VS Code Reference](./docs/en/vscode-reference.md).
+- RustCode does not include Microsoft trademarks, product logos or remote services.
+
+## Documentation
+
+- [Documentation index (Chinese/English)](./docs/README.md)
+- [Feature Matrix (EN)](./docs/en/feature-matrix.md) / [功能对标矩阵](./docs/VSCode功能对标矩阵.md)
+- [Roadmap (EN)](./docs/en/roadmap.md) / [执行计划](./docs/执行计划.md)
+- [Architecture (EN)](./docs/en/architecture.md)
+- [Benchmark Report (EN)](./docs/en/benchmark-report.md)
+
+## Contributing
+
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) and [SECURITY.md](./SECURITY.md) before opening a change. Every verifiable feature should include tests, documentation updates and a focused local commit.
+
+## License
+
+Licensed under **MIT OR Apache-2.0**. See [LICENSE-MIT](./LICENSE-MIT) and [LICENSE-APACHE](./LICENSE-APACHE).

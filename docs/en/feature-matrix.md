@@ -1,0 +1,53 @@
+# Feature Matrix
+
+> Updated: 2026-12-21. ✅ implemented with automated or real-process verification; 🟡 partial/first version; ⬜ not implemented.
+> This matrix reflects actual code, not roadmap intentions. RustCode is not yet a drop-in VS Code replacement.
+
+## Open-source assets and reference
+
+- Official **Codicons** (`@vscode/codicons 0.0.46-24`), embedded TTF with 746 glyph mappings.
+- **Dark Modern palette**: `#1f1f1f` editor, `#181818` chrome, `#2b2b2b` borders, `#264f78` selection, `#0078d4` accent.
+- Formats: LSP, JSONC settings, keybindings, `tasks.json`, TextMate `.tmTheme`.
+- Official `microsoft/vscode` checkout is pinned in [VS Code Reference](./vscode-reference.md) and never vendored into this repository.
+
+## Matrix
+
+| Area | VS Code capability | Status | RustCode implementation / remaining gaps |
+|---|---|---|---|
+| Window | Custom title bar, menus, window controls | ✅ | Frameless egui title bar, menus, drag, minimize/maximize/close |
+| Layout | Activity bar, sidebar, editor group, panel, status bar | 🟡 | Activity bar, Explorer/Search/SCM, tabs, bottom Problems/Output/Terminal; split views and drag layout pending |
+| Icons | Complete Codicons mapping | ✅ | Official font and 746 glyphs |
+| Themes | Dark Modern, TextMate themes | 🟡 | Built-in Dark Modern + `.tmTheme` drag import; full TextMate rules/marketplace pending |
+| Explorer | Tree, ignore rules, file operations | 🟡 | Lazy tree, nested `.gitignore`, refresh, new/rename/safe delete, Outline section; multi-select, drag move, reveal pending |
+| Editor | Selection, multi-cursor, undo, find/replace, IME, encodings | 🟡 | Rope, transactional undo, multi-cursor, Unicode find/replace, BOM/UTF-16 preservation, auto-pairs/indent; folding, column selection, word commands and macros pending |
+| Tabs | Open, switch, close, dirty protection | 🟡 | State-preserving tabs + Save / Don't Save / Cancel confirmation; split view, drag reorder and preview tabs pending |
+| Navigation | Quick Open, Command Palette, Go to | ✅ first | `Ctrl+P`, `Ctrl+Shift+P`, `Ctrl+G` line/column, `Ctrl+Shift+O` symbols, `Ctrl+T` background workspace symbols; recent-file ranking and combined `@`/`:` syntax pending |
+| Outline | Outline in Explorer | ✅ first | Hierarchical Rust symbols, collapse and click-to-jump, refreshed on edits |
+| Find/Replace | File and workspace | ✅ first | Literal/regex, case/whole-word, grouped results, atomic replace, dirty-file protection; include/exclude, preserve-case and selection scope pending |
+| Settings | JSONC, layered overrides, reload | 🟡 | User + `.vscode` + `.rustcode` layers; Settings UI and schema completion pending |
+| Keybindings | `keybindings.json` + `when` | 🟡 | Default shortcuts, user/workspace overrides and common `when`; chord sequences and full when grammar pending |
+| LSP basics | Diagnostics, hover, completion, definition | ✅ | Background real `rust-analyzer`, underlines, F1/F12/Ctrl+Space, real hover smoke passes |
+| LSP advanced | References, formatting, rename, code actions | ✅ first | Shift+F12, Shift+Alt+F, F2 cross-file WorkspaceEdit, Ctrl+. actions; real smoke verified 4 references, rename across 2 files, 2 formatting edits |
+| LSP scheduling | Debounce, cancel, stale responses, recovery | 🟡 | 120 ms sync debounce, request-family cancellation, version validation, non-blocking multiplexing, `$/cancelRequest`; restart backoff and multi-language discovery pending |
+| Git | Status, diff, stage, commit, branches | 🟡 | Background status, groups, unified diff, stage/unstage, commit, local branch picker/safe checkout, status-bar entry; push/pull, stash, conflicts, blame and inline diff pending |
+| Terminal | PTY, VT, colors, multiple instances | 🟡 | ConPTY/portable-pty, VT screen/scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alt-screen, wide glyphs, streaming UTF-8; multi-instance tabs, direct keystrokes, selection/copy, links and search pending |
+| Tasks / Output / Problems | tasks.json, build, output, problem list | ✅ first | Process/shell, VSCode variables, `${env:...}`, default build `Ctrl+Shift+B`, picker, process-tree termination, output channels, clickable Problems; problemMatcher diagnostics, dependsOn/compound pending |
+| Debugging | DAP, breakpoints, call stack, variables | ⬜ | Later Phase C |
+| Extensions | WASM sandbox, contributions, API | 🟡 | Manifest/permissions/command registry skeleton; wasmtime host and VS Code API subset pending |
+| Workspace | Multi-root, recent workspaces, cache | ⬜ | Phase D |
+| Remote | SSH / WSL / Containers | ⬜ | Phase D |
+| Distribution | Installers, auto-update, packaging | ⬜ | Phase E |
+
+## Evidence
+
+- Workspace tests pass with tree-sitter and GUI features enabled.
+- `rc-terminal` runs a real ConPTY/portable-pty shell test.
+- `rc-tasks` verifies real stdout/stderr, exit code, shell execution and process-tree termination.
+- `rc-lsp` tests out-of-order multiplexed responses, `$/cancelRequest` and stale-response dropping.
+- `rust_analyzer_smoke`: real initialization + hover.
+- `advanced_lsp_smoke`: real references, cross-file rename edits and formatting edits.
+- `rc-ui-egui` includes 48 unit/headless-render tests across the workbench, panels, navigation, tasks and branch switching.
+
+## Performance position
+
+No formal same-machine VS Code/rscode benchmark has been completed. Only RustCode microbenchmarks exist. Do not claim performance superiority until the protocol in the [Benchmark Report](./benchmark-report.md) is executed and published.
