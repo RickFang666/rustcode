@@ -2827,9 +2827,15 @@ fn parse_code_actions(value: &Value) -> Vec<CodeActionItem> {
     let Some(items) = value.as_array() else {
         return Vec::new();
     };
-    items
+    let mut actions: Vec<CodeActionItem> = items
         .iter()
         .filter_map(|item| {
+            if item
+                .get("disabled")
+                .is_some_and(|disabled| !disabled.is_null() && disabled != &Value::Bool(false))
+            {
+                return None;
+            }
             let title = item.get("title")?.as_str()?.to_string();
             let edit = item.get("edit").and_then(parse_workspace_edit);
             let command = item.get("command").and_then(|command| {
@@ -2853,7 +2859,10 @@ fn parse_code_actions(value: &Value) -> Vec<CodeActionItem> {
                 command,
             })
         })
-        .collect()
+        .collect();
+    // Stable rank: server-preferred quick fixes win, then original server order.
+    actions.sort_by_key(|action| !action.is_preferred);
+    actions
 }
 
 /// Convert a character column to an LSP UTF-16 column.
@@ -3860,6 +3869,15 @@ mod tests {
     fn parses_code_actions_with_edits_and_commands() {
         let value = json!([
             {
+                "title": "Run assist",
+                "command": {"title": "Run assist", "command": "rust-analyzer.runAssist", "arguments": [{"id": 1}]}
+            },
+            {
+                "title": "Disabled suggestion",
+                "disabled": {"reason": "not applicable now"},
+                "command": {"title": "Disabled", "command": "noop"}
+            },
+            {
                 "title": "Import foo",
                 "kind": "quickfix",
                 "isPreferred": true,
@@ -3871,15 +3889,18 @@ mod tests {
                     }
                 }
             },
-            {
-                "title": "Run assist",
-                "command": {"title": "Run assist", "command": "rust-analyzer.runAssist", "arguments": [{"id": 1}]}
-            },
             {"title": "Unavailable"}
         ]);
         let actions = parse_code_actions(&value);
         assert_eq!(actions.len(), 2);
-        assert!(actions[0].is_preferred);
+        assert!(
+            actions[0].is_preferred,
+            "preferred action should sort first"
+        );
+        assert_eq!(actions[0].title, "Import foo");
+        assert!(actions
+            .iter()
+            .all(|action| action.title != "Disabled suggestion"));
         assert_eq!(actions[0].edit.as_ref().unwrap().changes.len(), 1);
         assert_eq!(
             actions[1].command.as_ref().unwrap().command,

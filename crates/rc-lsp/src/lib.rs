@@ -463,7 +463,18 @@ fn client_capabilities() -> Value {
             "references": {},
             "documentSymbol": {},
             "rename": { "prepareSupport": true },
-            "codeAction": {},
+            "codeAction": {
+                "codeActionLiteralSupport": {
+                    "codeActionKind": {
+                        "valueSet": [
+                            "", "quickfix", "refactor", "refactor.extract",
+                            "refactor.inline", "refactor.rewrite", "source",
+                            "source.organizeImports", "source.fixAll"
+                        ]
+                    }
+                },
+                "isPreferredSupport": true
+            },
             "formatting": {},
             "rangeFormatting": {},
             "publishDiagnostics": { "relatedInformation": true },
@@ -606,6 +617,14 @@ mod tests {
         assert!(capabilities.pointer("/workspace/symbol").is_some());
         assert_eq!(
             capabilities.pointer("/textDocument/rename/prepareSupport"),
+            Some(&json!(true))
+        );
+        assert!(capabilities
+            .pointer("/textDocument/codeAction/codeActionLiteralSupport/codeActionKind/valueSet")
+            .and_then(Value::as_array)
+            .is_some_and(|kinds| kinds.contains(&json!("quickfix"))));
+        assert_eq!(
+            capabilities.pointer("/textDocument/codeAction/isPreferredSupport"),
             Some(&json!(true))
         );
     }

@@ -1,4 +1,4 @@
-//! End-to-end smoke for user/workspace `lsp.json` discovery and a configured
+﻿//! End-to-end smoke for user/workspace `lsp.json` discovery and a configured
 //! external stdio language server. The same executable doubles as a minimal
 //! fake LSP server when spawned with `--fake-lsp`.
 
@@ -128,6 +128,7 @@ fn run_fake_server() {
                             "capabilities": {
                                 "completionProvider": { "resolveProvider": true },
                                 "documentRangeFormattingProvider": true,
+                                "codeActionProvider": true,
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -186,6 +187,44 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write diagnostics");
+            }
+            "textDocument/codeAction" => {
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [
+                            {
+                                "title": "Non-preferred action",
+                                "kind": "quickfix",
+                                "command": {
+                                    "title": "Non-preferred action",
+                                    "command": "fake.nonPreferred"
+                                }
+                            },
+                            {
+                                "title": "Disabled action",
+                                "kind": "quickfix",
+                                "disabled": {"reason": "unavailable"},
+                                "command": {
+                                    "title": "Disabled action",
+                                    "command": "fake.disabled"
+                                }
+                            },
+                            {
+                                "title": "Preferred action",
+                                "kind": "quickfix",
+                                "isPreferred": true,
+                                "command": {
+                                    "title": "Preferred action",
+                                    "command": "fake.preferred"
+                                }
+                            }
+                        ]
+                    }),
+                )
+                .expect("write codeAction response");
             }
             "textDocument/prepareRename" => {
                 write_message(
@@ -381,6 +420,28 @@ fn main() {
         }
     }
     assert!(prepared, "configured server prepareRename timed out");
+    assert!(manager.request_code_actions(&sample, (0, 0), (0, 12)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ranked_actions = false;
+    while Instant::now() < deadline {
+        if let Some(LspAction::ShowCodeActions { actions }) =
+            manager.recv_timeout(Duration::from_millis(200))
+        {
+            assert_eq!(actions.len(), 2);
+            assert!(actions[0].is_preferred);
+            assert_eq!(actions[0].title, "Preferred action");
+            assert_eq!(actions[1].title, "Non-preferred action");
+            assert!(actions
+                .iter()
+                .all(|action| action.title != "Disabled action"));
+            ranked_actions = true;
+            break;
+        }
+    }
+    assert!(
+        ranked_actions,
+        "configured server codeAction ranking timed out"
+    );
     assert!(manager.supports_range_formatting());
     let end_character = source.trim_end().chars().count() as u32;
     assert!(manager.request_range_formatting(&sample, 0, 0, 0, end_character, 4, true));
@@ -406,7 +467,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange, handled prepareRename and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

@@ -563,10 +563,19 @@ fn main() {
     );
     let code_action_deadline = Instant::now() + Duration::from_secs(15);
     let mut action_count = 0usize;
+    let mut preferred_action_count = 0usize;
     while Instant::now() < code_action_deadline {
         match lsp.recv_timeout(Duration::from_millis(200)) {
             Some(LspAction::ShowCodeActions { actions }) => {
+                assert!(
+                    actions
+                        .windows(2)
+                        .all(|pair| pair[0].is_preferred || !pair[1].is_preferred),
+                    "preferred code actions must sort before non-preferred actions"
+                );
                 action_count = actions.len();
+                preferred_action_count =
+                    actions.iter().filter(|action| action.is_preferred).count();
                 let _: Vec<CodeActionItem> = actions;
                 break;
             }
@@ -580,7 +589,7 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: prepareRename range, {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions",
+        "advanced LSP smoke OK: prepareRename range, {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions ({} preferred, sorted)",
         locations.len(),
         edit_count,
         renamed.len(),
@@ -601,7 +610,8 @@ fn main() {
         } else {
             "inline"
         },
-        action_count
+        action_count,
+        preferred_action_count
     );
     drop(lsp);
 }

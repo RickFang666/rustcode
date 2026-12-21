@@ -14690,4 +14690,50 @@ fn main() {
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn code_action_palette_selects_preferred_action_and_renders_headlessly() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-preferred-action-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let mut app = EditorApp::new(file);
+        app.open_code_action_palette(vec![CodeActionItem {
+            title: "Apply preferred fix".into(),
+            kind: Some("quickfix".into()),
+            is_preferred: true,
+            edit: None,
+            command: Some(crate::lsp_client::LspCommand {
+                title: "Apply preferred fix".into(),
+                command: "test.preferred".into(),
+                arguments: Vec::new(),
+            }),
+        }]);
+        assert!(app.palette_open);
+        assert_eq!(app.palette_mode, PaletteMode::CodeActions);
+        assert_eq!(app.code_action_indices(), vec![0]);
+        assert!(app.palette_code_actions[0].is_preferred);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 760.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert_eq!(app.palette_code_actions.len(), 1);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
