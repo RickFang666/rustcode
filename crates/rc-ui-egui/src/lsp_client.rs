@@ -13,6 +13,9 @@ use serde_json::{json, Value};
 /// Documents at or above this character count use viewport range requests
 /// instead of materializing a full semantic-token payload.
 const SEMANTIC_TOKENS_FULL_CHAR_LIMIT: usize = 400_000;
+const SEMANTIC_TOKEN_RANGE_MAX_INTERVALS: usize = 24;
+const SEMANTIC_TOKEN_RANGE_MAX_LINES: usize = 6_000;
+const SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES: u32 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextDocumentSyncMode {
@@ -423,6 +426,7 @@ pub struct LspManager {
     semantic_tokens_delta_updates: u64,
     semantic_tokens_delta_fallbacks: u64,
     semantic_tokens_range_updates: u64,
+    semantic_tokens_range_evictions: u64,
     signature_trigger_characters: Vec<String>,
     signature_retrigger_characters: Vec<String>,
     stale_dropped: usize,
@@ -488,6 +492,7 @@ impl LspManager {
             semantic_tokens_delta_updates: 0,
             semantic_tokens_delta_fallbacks: 0,
             semantic_tokens_range_updates: 0,
+            semantic_tokens_range_evictions: 0,
             signature_trigger_characters: vec!["(".into(), ",".into()],
             signature_retrigger_characters: Vec::new(),
             stale_dropped: 0,
@@ -682,6 +687,11 @@ impl LspManager {
     /// Number of semantic-token deltas applied successfully.
     pub fn semantic_tokens_delta_updates(&self) -> u64 {
         self.semantic_tokens_delta_updates
+    }
+
+    /// Number of semantic-token range intervals evicted to keep the cache bounded.
+    pub fn semantic_tokens_range_evictions(&self) -> u64 {
+        self.semantic_tokens_range_evictions
     }
 
     /// Number of delta responses that were rejected or failed and fell back to full.
@@ -1849,19 +1859,35 @@ impl LspManager {
                         .and_then(|legend| parse_semantic_tokens(&value, legend))
                 });
                 if let Some(document) = parsed {
-                    let entry = self.semantic_tokens.entry(path.clone()).or_default();
-                    entry
-                        .lines
-                        .retain(|line, _| *line < start_line || *line >= end_line);
-                    for (line, tokens) in document.lines {
-                        if line >= start_line && line < end_line {
-                            entry.lines.insert(line, tokens);
+                    {
+                        let entry = self.semantic_tokens.entry(path.clone()).or_default();
+                        entry
+                            .lines
+                            .retain(|line, _| *line < start_line || *line >= end_line);
+                        for (line, tokens) in document.lines {
+                            if line >= start_line && line < end_line {
+                                entry.lines.insert(line, tokens);
+                            }
                         }
                     }
                     record_semantic_token_coverage(
                         self.semantic_tokens_ranges.entry(path.clone()).or_default(),
                         (start_line, end_line),
                     );
+                    let evicted = if let (Some(entry), Some(ranges)) = (
+                        self.semantic_tokens.get_mut(&path),
+                        self.semantic_tokens_ranges.get_mut(&path),
+                    ) {
+                        evict_semantic_token_range_cache(
+                            &mut entry.lines,
+                            ranges,
+                            (start_line, end_line),
+                        )
+                    } else {
+                        0
+                    };
+                    self.semantic_tokens_range_evictions =
+                        self.semantic_tokens_range_evictions.saturating_add(evicted);
                     self.semantic_tokens_stale.remove(&path);
                     self.semantic_tokens_range_updates =
                         self.semantic_tokens_range_updates.saturating_add(1);
@@ -2420,6 +2446,86 @@ fn record_semantic_token_coverage(ranges: &mut Vec<(u32, u32)>, range: (u32, u32
         merged.push((start, end));
     }
     *ranges = merged;
+}
+
+fn evict_semantic_token_range_cache(
+    lines: &mut BTreeMap<u32, Vec<SemanticToken>>,
+    ranges: &mut Vec<(u32, u32)>,
+    anchor: (u32, u32),
+) -> u64 {
+    if ranges.is_empty() {
+        return 0;
+    }
+    let mut evicted = 0u64;
+    let mut evicted_regions: Vec<(u32, u32)> = Vec::new();
+
+    // A long scroll can merge every viewport into one contiguous interval.
+    // Keep a bounded window around the newest response instead of letting a
+    // single interval grow for the whole file.
+    for range in ranges.iter_mut() {
+        if range.0 <= anchor.0 && range.1 >= anchor.1 {
+            let length = range.1.saturating_sub(range.0);
+            if length > SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES {
+                let old = *range;
+                let half_window = SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES / 4;
+                let keep_start = anchor.0.saturating_sub(half_window).max(old.0);
+                let mut keep_end = anchor.1.saturating_add(half_window).min(old.1);
+                if keep_end.saturating_sub(keep_start) > SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES {
+                    keep_end = keep_start.saturating_add(SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES);
+                }
+                *range = (keep_start, keep_end);
+                if old.0 < keep_start {
+                    evicted_regions.push((old.0, keep_start));
+                }
+                if keep_end < old.1 {
+                    evicted_regions.push((keep_end, old.1));
+                }
+                evicted = evicted.saturating_add(1);
+            }
+        }
+    }
+    for (start, end) in evicted_regions {
+        lines.retain(|line, _| *line < start || *line >= end);
+    }
+
+    let total_lines = |ranges: &[(u32, u32)]| -> usize {
+        ranges
+            .iter()
+            .map(|(start, end)| end.saturating_sub(*start) as usize)
+            .sum()
+    };
+    while ranges.len() > SEMANTIC_TOKEN_RANGE_MAX_INTERVALS
+        || total_lines(ranges) > SEMANTIC_TOKEN_RANGE_MAX_LINES
+    {
+        let anchor_index = ranges
+            .iter()
+            .position(|(start, end)| *start <= anchor.0 && *end >= anchor.1);
+        let mut victim = None;
+        let mut best_distance = 0u32;
+        for (index, (start, end)) in ranges.iter().enumerate() {
+            if ranges.len() > 1 && Some(index) == anchor_index {
+                continue;
+            }
+            let distance = if *end <= anchor.0 {
+                anchor.0.saturating_sub(*end)
+            } else if *start >= anchor.1 {
+                start.saturating_sub(anchor.1)
+            } else {
+                0
+            };
+            if victim.is_none() || distance > best_distance {
+                victim = Some(index);
+                best_distance = distance;
+            }
+        }
+        let Some(index) = victim else {
+            break;
+        };
+        let (start, end) = ranges.remove(index);
+        lines.retain(|line, _| *line < start || *line >= end);
+        evicted = evicted.saturating_add(1);
+    }
+    evicted
 }
 
 fn parse_semantic_tokens_delta_provider(capabilities: &Value) -> bool {
@@ -3954,6 +4060,98 @@ mod tests {
         assert!(!manager.semantic_tokens_uses_ranges(&path));
         assert!(!manager.semantic_tokens.contains_key(&path));
         assert!(!manager.semantic_tokens_ranges.contains_key(&path));
+    }
+
+    #[test]
+    fn semantic_token_range_cache_evicts_old_contiguous_and_far_intervals() {
+        let mut lines: BTreeMap<u32, Vec<SemanticToken>> =
+            (100..3100).map(|line| (line, Vec::new())).collect();
+        let mut ranges = vec![(100, 3100)];
+        let evicted = evict_semantic_token_range_cache(&mut lines, &mut ranges, (1000, 1100));
+        assert!(evicted >= 1);
+        assert_eq!(ranges.len(), 1);
+        assert!(ranges[0].0 <= 1000 && ranges[0].1 >= 1100);
+        assert!(ranges[0].1 - ranges[0].0 <= SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES);
+        assert!(lines.contains_key(&1050));
+        assert!(!lines.contains_key(&100));
+        assert!(!lines.contains_key(&3099));
+
+        let mut ranges: Vec<(u32, u32)> = (0..30)
+            .map(|index| (index * 250, index * 250 + 100))
+            .collect();
+        let mut lines: BTreeMap<u32, Vec<SemanticToken>> = ranges
+            .iter()
+            .flat_map(|(start, end)| (*start..*end).map(|line| (line, Vec::new())))
+            .collect();
+        let anchor = (27 * 250, 27 * 250 + 100);
+        let evicted = evict_semantic_token_range_cache(&mut lines, &mut ranges, anchor);
+        assert!(evicted >= 6);
+        assert!(ranges.len() <= SEMANTIC_TOKEN_RANGE_MAX_INTERVALS);
+        assert!(
+            ranges
+                .iter()
+                .map(|(start, end)| (end - start) as usize)
+                .sum::<usize>()
+                <= SEMANTIC_TOKEN_RANGE_MAX_LINES
+        );
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| *start <= anchor.0 && *end >= anchor.1));
+        assert!(!lines.contains_key(&0));
+        assert!(lines.contains_key(&anchor.0));
+    }
+
+    #[test]
+    fn semantic_token_range_response_updates_eviction_counter() {
+        let path = std::env::temp_dir().join("rc-lsp-semantic-eviction.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "semanticTokensProvider": {
+                "full": true,
+                "range": true,
+                "legend": {"tokenTypes": ["keyword"], "tokenModifiers": []}
+            }
+        }))));
+        manager.ready = true;
+        manager.semantic_tokens_partial.insert(path.clone());
+        manager
+            .semantic_tokens_ranges
+            .insert(path.clone(), vec![(0, 3000)]);
+        manager.semantic_tokens.insert(
+            path.clone(),
+            SemanticTokensDocument {
+                lines: (0..3000).map(|line| (line, Vec::new())).collect(),
+                data: Vec::new(),
+                result_id: None,
+            },
+        );
+        manager.pending.insert(
+            601,
+            PendingRequest {
+                kind: PendingKind::SemanticTokensRange {
+                    start_line: 1200,
+                    end_line: 1400,
+                },
+                path: path.clone(),
+                version: 0,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 601,
+            result: Ok(json!({"data": []})),
+        });
+        assert!(manager.semantic_tokens_range_evictions() > 0);
+        let ranges = &manager.semantic_tokens_ranges[&path];
+        assert!(ranges
+            .iter()
+            .any(|(start, end)| *start <= 1200 && *end >= 1400));
+        assert!(
+            ranges
+                .iter()
+                .map(|(start, end)| (end - start) as usize)
+                .sum::<usize>()
+                <= SEMANTIC_TOKEN_RANGE_MAX_LINES
+        );
     }
 
     #[test]
