@@ -291,7 +291,7 @@ impl TaskInputPrompt {
                         || input.default.as_deref() == Some(option.label.as_str())
                 })
                 .unwrap_or(0),
-            TaskInputKind::PromptString { .. } => 0,
+            TaskInputKind::PromptString { .. } | TaskInputKind::Command { .. } => 0,
         };
         self.current = input;
         self.focus = true;
@@ -1590,7 +1590,7 @@ impl EditorApp {
         for id in referenced {
             let Some(input) = definitions.get(&id).cloned() else {
                 self.status = format!(
-                    "任务 `{target}` 引用了未定义或不支持的输入 `{id}`（当前支持 promptString/pickString）"
+                    "任务 `{target}` 引用了未定义或不支持的输入 `{id}`（支持 promptString/pickString/command）"
                 );
                 return;
             };
@@ -1598,11 +1598,100 @@ impl EditorApp {
         }
         if let Some(prompt) = TaskInputPrompt::new(target, stages, inputs) {
             self.task_input_prompt = Some(prompt);
-            self.status = "请填写任务输入".into();
+            self.advance_task_input_prompt();
+        }
+    }
+
+    /// 依次解析 command 输入，遇到 promptString/pickString 时停下交给 UI。
+    fn advance_task_input_prompt(&mut self) {
+        loop {
+            let Some(current) = self
+                .task_input_prompt
+                .as_ref()
+                .map(|prompt| prompt.current.clone())
+            else {
+                return;
+            };
+            match &current.kind {
+                TaskInputKind::PromptString { .. } | TaskInputKind::PickString { .. } => {
+                    self.status = "请填写任务输入".into();
+                    return;
+                }
+                TaskInputKind::Command { command, args } => {
+                    let command = command.clone();
+                    let args = args.clone();
+                    match self.resolve_task_input_command(&current.id, &command, &args) {
+                        Ok(Some(answer)) => {
+                            let finished = if let Some(prompt) = self.task_input_prompt.as_mut() {
+                                prompt.answers.insert(current.id.clone(), answer);
+                                if let Some(next) = prompt.remaining.pop_front() {
+                                    prompt.set_current(next);
+                                    false
+                                } else {
+                                    true
+                                }
+                            } else {
+                                return;
+                            };
+                            if finished {
+                                let Some(prompt) = self.task_input_prompt.take() else {
+                                    return;
+                                };
+                                self.start_task_plan(
+                                    prompt.target,
+                                    prompt.stages,
+                                    prompt.answers,
+                                    prompt.secrets,
+                                );
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            self.task_input_prompt = None;
+                            self.status = "已取消任务输入，未启动任务".into();
+                            return;
+                        }
+                        Err(error) => {
+                            self.task_input_prompt = None;
+                            self.status = format!("任务输入命令 `{command}` 失败: {error}");
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_task_input_command(
+        &mut self,
+        input_id: &str,
+        command: &str,
+        args: &serde_json::Value,
+    ) -> Result<Option<String>, String> {
+        if !self.extensions.registry().contains(command) {
+            return Err(format!(
+                "未找到提供返回值的扩展命令（任务输入 `{input_id}` 引用 `{command}`）"
+            ));
+        }
+        match self.invoke_extension_command(command, args.clone(), false)? {
+            serde_json::Value::String(value) => Ok(Some(value)),
+            serde_json::Value::Null => Ok(None),
+            other => Err(format!(
+                "命令 `{command}` 必须返回 string 或 null，实际为 {}",
+                json_value_kind(&other)
+            )),
         }
     }
 
     pub(super) fn submit_task_input_prompt(&mut self) {
+        if self
+            .task_input_prompt
+            .as_ref()
+            .is_some_and(|prompt| matches!(&prompt.current.kind, TaskInputKind::Command { .. }))
+        {
+            self.advance_task_input_prompt();
+            return;
+        }
         let Some(prompt) = self.task_input_prompt.as_mut() else {
             return;
         };
@@ -1620,11 +1709,13 @@ impl EditorApp {
                 };
                 option.value.clone()
             }
+            TaskInputKind::Command { .. } => return,
         };
         let id = prompt.current.id.clone();
         prompt.answers.insert(id, answer);
         if let Some(next) = prompt.remaining.pop_front() {
             prompt.set_current(next);
+            self.advance_task_input_prompt();
             return;
         }
         let Some(prompt) = self.task_input_prompt.take() else {
@@ -3702,9 +3793,19 @@ impl EditorApp {
 
     /// 执行扩展贡献的命令，把日志和返回值写入 Output 面板。
     fn execute_extension_command(&mut self, id: &str, args: serde_json::Value) {
+        let _ = self.invoke_extension_command(id, args, true);
+    }
+
+    fn invoke_extension_command(
+        &mut self,
+        id: &str,
+        args: serde_json::Value,
+        reveal_output: bool,
+    ) -> Result<serde_json::Value, String> {
         let Some(extension) = self.extensions.extension_for_command(id) else {
-            self.status = format!("未知命令: {id}");
-            return;
+            let message = format!("未知命令: {id}");
+            self.status = message.clone();
+            return Err(message);
         };
         let extension_name = extension
             .manifest
@@ -3746,11 +3847,17 @@ impl EditorApp {
         output.duration_ms = Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64);
 
         self.active_output_channel = Some(channel);
-        self.bottom_panel = Some(BottomPanelTab::Output);
+        if reveal_output || result.is_err() {
+            self.bottom_panel = Some(BottomPanelTab::Output);
+        }
         self.status = match &result {
             Ok(_) => format!("扩展命令完成: {id}"),
             Err(error) => format!("扩展命令失败: {error}"),
         };
+        match result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// 执行一条内置或扩展命令。
@@ -4874,6 +4981,17 @@ fn comment_prefix_for_path(path: &Path) -> Option<&'static str> {
         | "css" | "json" | "jsonc" => Some("//"),
         "py" | "sh" | "toml" | "yaml" | "yml" | "ini" | "conf" => Some("#"),
         _ => None,
+    }
+}
+
+fn json_value_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
     }
 }
 
@@ -7605,6 +7723,260 @@ mod tests {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn command_task_inputs_execute_extension_commands_and_validate_results() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-command-inputs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".rustcode/extensions")).unwrap();
+
+        let write_extension = |folder: &str,
+                               display: &str,
+                               command: &str,
+                               result: serde_json::Value| {
+            let dir = root.join(".rustcode/extensions").join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let response = serde_json::to_string(&serde_json::json!({
+                "ok": true,
+                "result": result
+            }))
+            .unwrap();
+            let escaped: String = response
+                .as_bytes()
+                .iter()
+                .map(|byte| format!("\\{byte:02x}"))
+                .collect();
+            let wat = format!(
+                r#"(module
+                  (memory (export "memory") 1)
+                  (func (export "rustcode_alloc") (param i32) (result i32) i32.const 1024)
+                  (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                    i64.const 256
+                    i64.const 32
+                    i64.shl
+                    i64.const {}
+                    i64.or)
+                  (data (i32.const 256) "{}"))"#,
+                response.len(),
+                escaped
+            );
+            std::fs::write(dir.join("demo.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+            let manifest = serde_json::json!({
+                "name": folder,
+                "displayName": display,
+                "version": "0.1.0",
+                "engines": { "rustcode": "^0.1" },
+                "activationEvents": [format!("onCommand:{command}")],
+                "contributes": {
+                    "commands": [{ "command": command, "title": "Task Input", "category": "Demo" }]
+                },
+                "main": "./demo.wasm",
+                "permissions": []
+            });
+            std::fs::write(
+                dir.join("package.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        };
+        write_extension(
+            "auto",
+            "Auto Input",
+            "demo.auto",
+            serde_json::json!("release"),
+        );
+        write_extension(
+            "after",
+            "After Input",
+            "demo.after",
+            serde_json::json!("done"),
+        );
+        write_extension(
+            "cancel",
+            "Cancel Input",
+            "demo.cancel",
+            serde_json::Value::Null,
+        );
+        write_extension(
+            "bad",
+            "Bad Input",
+            "demo.bad",
+            serde_json::json!(["release", "debug"]),
+        );
+
+        let make_task = |label: &str, input_refs: &[&str]| {
+            let expression = input_refs
+                .iter()
+                .map(|name| format!("{name}=${{input:{name}}}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (command, args) = if cfg!(windows) {
+                (
+                    "cmd.exe",
+                    serde_json::json!(["/D", "/C", format!("echo {expression}")]),
+                )
+            } else {
+                (
+                    "/bin/sh",
+                    serde_json::json!(["-c", format!("echo {expression}")]),
+                )
+            };
+            serde_json::json!({
+                "label": label,
+                "type": "process",
+                "command": command,
+                "args": args
+            })
+        };
+        let tasks = serde_json::json!({
+            "version": "2.0.0",
+            "inputs": [
+                {
+                    "id": "auto",
+                    "type": "command",
+                    "command": "demo.auto",
+                    "args": { "flavor": "fast" }
+                },
+                {
+                    "id": "manual",
+                    "type": "promptString",
+                    "description": "Task label",
+                    "default": "default"
+                },
+                {
+                    "id": "after",
+                    "type": "command",
+                    "command": "demo.after",
+                    "args": ["tail"]
+                },
+                { "id": "cancel", "type": "command", "command": "demo.cancel" },
+                { "id": "bad", "type": "command", "command": "demo.bad" },
+                { "id": "unknown", "type": "command", "command": "demo.missing" }
+            ],
+            "tasks": [
+                make_task("command-input-task", &["auto", "manual", "after"]),
+                make_task("cancel-input-task", &["cancel"]),
+                make_task("bad-input-task", &["bad"]),
+                make_task("unknown-input-task", &["unknown"])
+            ]
+        });
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_vec_pretty(&tasks).unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        assert!(app.extension_load_failures.is_empty());
+        assert_eq!(app.extensions.extensions().len(), 4);
+        assert_eq!(app.workspace_tasks.len(), 4);
+
+        let command_task = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "command-input-task")
+            .cloned()
+            .unwrap();
+        let cancel_task = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "cancel-input-task")
+            .cloned()
+            .unwrap();
+        let bad_task = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "bad-input-task")
+            .cloned()
+            .unwrap();
+        let unknown_task = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "unknown-input-task")
+            .cloned()
+            .unwrap();
+        app.run_task(command_task);
+        let prompt = app.task_input_prompt.as_ref().expect("promptString step");
+        assert_eq!(prompt.current.id, "manual");
+        assert_eq!(
+            prompt.answers.get("auto").map(String::as_str),
+            Some("release")
+        );
+        assert!(app.running_tasks.is_empty());
+
+        app.task_input_prompt.as_mut().unwrap().value = "chosen".into();
+        app.submit_task_input_prompt();
+        assert!(app.task_input_prompt.is_none());
+        assert_eq!(
+            app.task_input_values.get("auto").map(String::as_str),
+            Some("release")
+        );
+        assert_eq!(
+            app.task_input_values.get("manual").map(String::as_str),
+            Some("chosen")
+        );
+        assert_eq!(
+            app.task_input_values.get("after").map(String::as_str),
+            Some("done")
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            if app.running_tasks.is_empty() && app.task_plan.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "command-input task timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = &app.task_outputs["command-input-task"].text;
+        assert!(
+            output.contains("auto=release manual=chosen after=done"),
+            "resolved output: {output:?}"
+        );
+        assert!(!output.contains("${input:"), "unresolved input: {output:?}");
+
+        app.run_task(cancel_task);
+        assert!(app.task_input_prompt.is_none());
+        assert!(app.running_tasks.is_empty());
+        assert!(app.task_plan.is_none());
+        assert!(app.status.contains("已取消任务输入"), "{}", app.status);
+
+        app.run_task(bad_task);
+        assert!(app.task_input_prompt.is_none());
+        assert!(app.running_tasks.is_empty());
+        assert!(
+            app.status.contains("必须返回 string 或 null"),
+            "{}",
+            app.status
+        );
+        assert!(app.status.contains("array"), "{}", app.status);
+
+        app.run_task(unknown_task);
+        assert!(app.task_input_prompt.is_none());
+        assert!(app.running_tasks.is_empty());
+        assert!(
+            app.status.contains("未找到提供返回值的扩展命令"),
+            "{}",
+            app.status
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

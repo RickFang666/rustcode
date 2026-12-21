@@ -81,7 +81,26 @@ Every extension command invocation:
 
 Execution currently runs synchronously on the editor's command-handling path, with fuel and I/O budgets bounding worst-case work; it is not yet a separate extension-host process. Long-running background work, asynchronous events, persistent state and cross-command caches belong to later phases.
 
-## 4. WASM ABI v1
+## 4. Using extension commands as task `command` inputs
+
+Loaded extension commands can be used from `tasks.json` `inputs`:
+
+```json
+{
+  "id": "target",
+  "type": "command",
+  "command": "demo.chooseTarget",
+  "args": { "profile": "dev" }
+}
+```
+
+- `args` may be omitted or be an object, array or string; the host passes it as request `args`;
+- the extension must return `{"ok":true,"result":"..."}` where `result` is a string, which becomes `${input:target}`;
+- `result: null` cancels the task before anything spawns;
+- arrays, objects, numbers, booleans or `ok:false` abort the task with a visible error;
+- inputs resolve in task-plan reference order, interleaving non-interactive commands with `promptString`/`pickString` prompts. Success does not steal focus to Output while logs still go to the extension channel; extension execution failures (error envelopes/traps) open Output, while cancellation or invalid result types are reported by the task-input flow and status bar.
+
+## 5. WASM ABI v1
 
 ### Required exports
 
@@ -149,7 +168,7 @@ Only two imports are currently exposed, both in module `rustcode`:
 
 A guest can retry with a larger destination buffer after receiving `-5`. On success, raw bytes are available at `memory[dst_ptr..dst_ptr+returned_len]`.
 
-## 5. Resource and security limits
+## 6. Resource and security limits
 
 | Resource | Current limit |
 |---|---:|
@@ -166,7 +185,7 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 
 These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn`, `net` and `fs.write` have no host implementation yet, and every future API must validate its permission and workspace boundary per call.
 
-## 6. Complete minimal example
+## 7. Complete minimal example
 
 With `package.json` above, `hello.wat`:
 
@@ -195,7 +214,7 @@ For production extensions written in Rust:
 - enforce explicit size limits and provide a custom allocator/exported functions;
 - until the planned `rustcode-extension-api` guest SDK exists, wire `rustcode_alloc`, `rustcode_dispatch` and host imports manually.
 
-## 7. Testing and troubleshooting
+## 8. Testing and troubleshooting
 
 ```bash
 cargo test -p rc-ext --features wasm --offline
@@ -219,7 +238,7 @@ Troubleshooting:
 - **Fuel exhausted**: look for infinite loops or oversized work; split commands and bound inputs.
 - **`fs_read` always fails**: check `permissions: ["fs.read"]`, use a workspace-relative path and ensure `dst_cap` is large enough.
 
-## 8. Next steps
+## 9. Next steps
 
 1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
 2. Add persistent instances, activation-event gating, command queues and timeout management.

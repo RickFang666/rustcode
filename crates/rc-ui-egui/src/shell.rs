@@ -5920,6 +5920,13 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                         submit = true;
                     }
                 }
+                TaskInputKind::Command { command, .. } => {
+                    ui.label(
+                        RichText::new(format!("正在解析任务输入命令：{command}"))
+                            .size(12.0)
+                            .color(fg_muted()),
+                    );
+                }
                 TaskInputKind::PickString { options } => {
                     for (index, option) in options.iter().enumerate() {
                         let label = if option.label == option.value {

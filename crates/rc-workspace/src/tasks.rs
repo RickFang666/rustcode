@@ -50,15 +50,23 @@ pub struct TaskInputOption {
     pub value: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TaskInputKind {
-    PromptString { password: bool },
-    PickString { options: Vec<TaskInputOption> },
+    PromptString {
+        password: bool,
+    },
+    PickString {
+        options: Vec<TaskInputOption>,
+    },
+    /// Executes a command and uses its returned string as the input value.
+    Command {
+        command: String,
+        args: Value,
+    },
 }
 
-/// A `tasks.json` `inputs` entry. `promptString` and `pickString` are
-/// supported; command-backed inputs remain a later extension.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A `tasks.json` `inputs` entry (`promptString`, `pickString` or `command`).
+#[derive(Debug, Clone, PartialEq)]
 pub struct TaskInput {
     pub id: String,
     pub description: Option<String>,
@@ -179,8 +187,8 @@ pub fn load_task_inputs(root: &Path) -> Result<BTreeMap<String, TaskInput>, Task
     Ok(inputs)
 }
 
-/// Parse supported task inputs. `command` inputs are ignored until the command
-/// input runner is available; malformed supported entries are hard errors.
+/// Parse supported task inputs (`promptString`, `pickString`, `command`).
+/// Malformed entries before a later command input are still hard errors.
 pub fn parse_task_inputs(text: &str, _source: &Path) -> Result<Vec<TaskInput>, TaskError> {
     let value = crate::jsonc::parse(text)?;
     let Some(items) = value.get("inputs").and_then(Value::as_array) else {
@@ -273,7 +281,31 @@ pub fn parse_task_inputs(text: &str, _source: &Path) -> Result<Vec<TaskInput>, T
                 }
                 TaskInputKind::PickString { options }
             }
-            "command" => continue,
+            "command" => {
+                let command = map
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                    .ok_or_else(|| {
+                        TaskError::Invalid(format!(
+                            "task input `{id}` command requires a non-empty command"
+                        ))
+                    })?
+                    .to_string();
+                let args = match map.get("args") {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(value @ (Value::String(_) | Value::Array(_) | Value::Object(_))) => {
+                        value.clone()
+                    }
+                    Some(_) => {
+                        return Err(TaskError::Invalid(format!(
+                            "task input `{id}` command args must be an object, array or string"
+                        )))
+                    }
+                };
+                TaskInputKind::Command { command, args }
+            }
             other => {
                 return Err(TaskError::Invalid(format!(
                     "task input `{id}` has unsupported type `{other}`"
@@ -1028,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_prompt_pick_and_skips_command_task_inputs() {
+    fn parses_prompt_pick_and_command_task_inputs() {
         let inputs = parse_task_inputs(
             r#"{
                 "inputs": [
@@ -1048,8 +1080,8 @@ mod tests {
                     {
                         "id": "dynamic",
                         "type": "command",
-                        "command": "echo",
-                        "args": ["arg"]
+                        "command": "demo.choose",
+                        "args": {"flavor": "fast", "items": [1, 2]}
                     }
                 ],
                 "tasks": []
@@ -1057,7 +1089,7 @@ mod tests {
             Path::new("tasks.json"),
         )
         .unwrap();
-        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs.len(), 3);
         assert_eq!(inputs[0].id, "target");
         assert_eq!(inputs[0].description.as_deref(), Some("Build target"));
         assert_eq!(inputs[0].default.as_deref(), Some("release"));
@@ -1073,12 +1105,56 @@ mod tests {
             }
             other => panic!("expected pickString, got {other:?}"),
         }
+        match &inputs[2].kind {
+            TaskInputKind::Command { command, args } => {
+                assert_eq!(command, "demo.choose");
+                assert_eq!(
+                    args,
+                    &serde_json::json!({"flavor": "fast", "items": [1, 2]})
+                );
+            }
+            other => panic!("expected command input, got {other:?}"),
+        }
 
         let duplicate = parse_task_inputs(
             r#"{"inputs":[{"id":"x","type":"promptString"},{"id":"x","type":"promptString"}]}"#,
             Path::new("tasks.json"),
         )
         .unwrap_err();
-        assert!(matches!(duplicate, TaskError::Invalid(message) if message.contains("duplicate")));
+        assert!(
+            matches!(duplicate, TaskError::Invalid(message) if message.contains("duplicate task input id"))
+        );
+    }
+
+    #[test]
+    fn command_task_input_validates_command_and_args() {
+        for (json, expected) in [
+            (
+                r#"{"inputs":[{"id":"x","type":"command"}]}"#,
+                "requires a non-empty command",
+            ),
+            (
+                r#"{"inputs":[{"id":"x","type":"command","command":"demo.run","args":42}]}"#,
+                "args must be an object, array or string",
+            ),
+        ] {
+            let error = parse_task_inputs(json, Path::new("tasks.json")).unwrap_err();
+            assert!(
+                matches!(error, TaskError::Invalid(message) if message.contains(expected)),
+                "unexpected error for {json}"
+            );
+        }
+        let inputs = parse_task_inputs(
+            r#"{"inputs":[{"id":"a","type":"command","command":"demo.run","args":["--flag"]},{"id":"b","type":"command","command":"demo.run","args":"plain"}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert!(
+            matches!(&inputs[0].kind, TaskInputKind::Command { args, .. } if args == &serde_json::json!(["--flag"]))
+        );
+        assert!(
+            matches!(&inputs[1].kind, TaskInputKind::Command { args, .. } if args == &serde_json::json!("plain"))
+        );
     }
 }
