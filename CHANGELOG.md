@@ -47,6 +47,8 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Debug inline values: advertise `supportsInlineValues`, request `inlineValues` for the selected stack frame, parse variable/expression/type/line metadata, render inline badges on matching editor lines with type/expression tooltips, and refresh/clear on frame changes and resume. / 调试内联值：声明 `supportsInlineValues`、按选中栈帧请求 `inlineValues`、解析变量/表达式/类型/行信息、在对应编辑器行显示徽标及类型/表达式 tooltip，并在切帧/继续运行时刷新或清理。
 
+- Startup/memory optimization: `GitState` skips discovery threads/commands outside Git repositories, and Windows `git` subprocesses use `CREATE_NO_WINDOW` to avoid console-host overhead. / 启动/内存优化：`GitState` 在非 Git 仓库中跳过探测线程与命令，Windows `git` 子进程使用 `CREATE_NO_WINDOW` 避免控制台宿主开销。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.

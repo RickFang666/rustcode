@@ -141,8 +141,19 @@ pub enum GitError {
     Command(String),
 }
 
+fn git_command() -> Command {
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 fn run_git(root: &Path, args: &[&str]) -> Result<String, GitError> {
-    let output = Command::new("git").args(args).current_dir(root).output()?;
+    let output = git_command().args(args).current_dir(root).output()?;
     if !output.status.success() {
         return Err(GitError::Command(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -153,7 +164,7 @@ fn run_git(root: &Path, args: &[&str]) -> Result<String, GitError> {
 
 /// 查找包含指定目录的 Git 仓库根目录。
 pub fn discover_repo(start: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(start)
         .output()
@@ -291,10 +302,15 @@ impl GitState {
     pub fn refresh(&mut self) {
         self.generation += 1;
         let generation = self.generation;
+        self.error = None;
+        if !self.workspace.join(".git").exists() {
+            self.loading = false;
+            self.status = GitStatus::default();
+            return;
+        }
         let workspace = self.workspace.clone();
         let sender = self.sender.clone();
         self.loading = true;
-        self.error = None;
         std::thread::spawn(move || {
             let result = match discover_repo(&workspace) {
                 Some(repo) => status(&repo).map_err(|error| error.to_string()),
@@ -884,7 +900,7 @@ fn validate_relative_path(path: &Path) -> Result<(), GitError> {
 }
 
 fn run_git_os(root: &Path, args: &[&std::ffi::OsStr]) -> Result<String, GitError> {
-    let output = Command::new("git").args(args).current_dir(root).output()?;
+    let output = git_command().args(args).current_dir(root).output()?;
     if !output.status.success() {
         return Err(GitError::Command(
             String::from_utf8_lossy(&output.stderr).trim().to_string(),
@@ -1233,6 +1249,27 @@ mod tests {
             assert!(status.branch.is_some());
         }
     }
+
+    #[test]
+    fn git_state_skips_background_probe_outside_repository() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-nonrepo-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = GitState::default();
+        state.set_workspace(root.clone());
+        assert!(!state.loading);
+        assert!(!state.status.is_repo);
+        assert!(state.error.is_none());
+        assert!(!state.poll());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn parses_unified_diff_hunks_and_lines() {
         let patch = "diff --git a/src/main.rs b/src/main.rs\nindex 1..2 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,4 @@ fn main()\n fn main() {\n-    old();\n+    new();\n+    more();\n }\n";
