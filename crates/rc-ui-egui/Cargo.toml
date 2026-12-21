@@ -41,3 +41,8 @@ egui = { version = "0.38", optional = true }
 name = "rustcode-gui"
 path = "src/main.rs"
 required-features = ["gui"]
+
+[[example]]
+name = "advanced_lsp_smoke"
+path = "examples/advanced_lsp_smoke.rs"
+required-features = ["gui"]

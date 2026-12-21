@@ -1,13 +1,15 @@
-//! GUI 侧 LSP 管理器：工作线程事件归并、诊断索引、悬停/补全/定义请求。
+//! GUI-side LSP manager: diagnostics index, debounced document versions,
+//! stale-response filtering, and hover/completion/definition/references,
+//! formatting, rename and code-action requests.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rc_lsp::{path_to_uri, rust_analyzer_command, uri_to_path, LspService, ServiceEvent};
 use serde_json::{json, Value};
 
-/// 一条 LSP 诊断（0-based 行列，UTF-16 列）。
+/// One LSP diagnostic (0-based line/character, UTF-16 columns).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub start_line: u32,
@@ -18,7 +20,7 @@ pub struct Diagnostic {
     pub message: String,
 }
 
-/// 补全列表中的一项。
+/// One completion item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionItem {
     pub label: String,
@@ -27,26 +29,89 @@ pub struct CompletionItem {
     pub kind: i64,
 }
 
-/// 当前补全弹窗状态。
+/// Current completion popup state.
 #[derive(Debug, Clone)]
 pub struct CompletionState {
     pub items: Vec<CompletionItem>,
     pub selected: usize,
-    /// 光标前已被替换的单词前缀长度（字符数）。
+    /// Number of characters in the word prefix replaced on acceptance.
     pub prefix_chars: usize,
 }
 
-/// LSP 事件处理后需要编辑器执行的动作。
+/// A text edit using LSP's UTF-16 positions.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspTextEdit {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+    pub new_text: String,
+}
+
+/// A workspace edit keyed by canonical local path.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceEdit {
+    pub changes: BTreeMap<PathBuf, Vec<LspTextEdit>>,
+}
+
+/// A resolved reference location.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LspLocation {
+    pub path: PathBuf,
+    pub line: u32,
+    pub utf16_column: u32,
+}
+
+/// A workspace command returned with a code action.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspCommand {
+    pub title: String,
+    pub command: String,
+    pub arguments: Vec<Value>,
+}
+
+/// A code action ready for the quick-fix picker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeActionItem {
+    pub title: String,
+    pub kind: Option<String>,
+    pub is_preferred: bool,
+    pub edit: Option<WorkspaceEdit>,
+    pub command: Option<LspCommand>,
+}
+
+/// Actions the UI must execute after processing an LSP event.
+#[derive(Debug, Clone, PartialEq)]
 pub enum LspAction {
-    /// 初始化完成，需要重新同步当前文档。
+    /// Initialization completed; synchronize the active document.
     SyncActive,
-    /// 跳转到定义位置（UTF-16 列）。
+    /// Jump to a definition (UTF-16 column).
     GotoDefinition {
         path: PathBuf,
         line: u32,
         utf16_column: u32,
     },
+    /// Open the references picker.
+    ShowReferences { locations: Vec<LspLocation> },
+    /// Apply formatting/rename edits to one or more files.
+    ApplyWorkspaceEdit {
+        changes: BTreeMap<PathBuf, Vec<LspTextEdit>>,
+        label: String,
+    },
+    /// Open the quick-fix picker.
+    ShowCodeActions { actions: Vec<CodeActionItem> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestFamily {
+    Hover,
+    Completion,
+    Definition,
+    References,
+    Formatting,
+    Rename,
+    CodeAction,
+    ExecuteCommand,
 }
 
 #[derive(Debug, Clone)]
@@ -54,13 +119,40 @@ enum PendingKind {
     Hover,
     Completion { prefix_chars: usize },
     Definition,
+    References,
+    Formatting,
+    Rename,
+    CodeActions,
+    ExecuteCommand { title: String },
 }
 
-/// 编辑器持有的 LSP 状态。
+impl PendingKind {
+    fn family(&self) -> RequestFamily {
+        match self {
+            PendingKind::Hover => RequestFamily::Hover,
+            PendingKind::Completion { .. } => RequestFamily::Completion,
+            PendingKind::Definition => RequestFamily::Definition,
+            PendingKind::References => RequestFamily::References,
+            PendingKind::Formatting => RequestFamily::Formatting,
+            PendingKind::Rename => RequestFamily::Rename,
+            PendingKind::CodeActions => RequestFamily::CodeAction,
+            PendingKind::ExecuteCommand { .. } => RequestFamily::ExecuteCommand,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingRequest {
+    kind: PendingKind,
+    path: PathBuf,
+    version: i32,
+}
+
+/// Editor-owned LSP state.
 pub struct LspManager {
     service: Option<LspService>,
     next_id: u64,
-    pending: HashMap<u64, PendingKind>,
+    pending: HashMap<u64, PendingRequest>,
     versions: HashMap<PathBuf, i32>,
     opened: HashSet<PathBuf>,
     pub ready: bool,
@@ -68,6 +160,7 @@ pub struct LspManager {
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub hover: Option<String>,
     pub completions: Option<CompletionState>,
+    stale_dropped: usize,
 }
 
 impl std::fmt::Debug for LspManager {
@@ -76,6 +169,7 @@ impl std::fmt::Debug for LspManager {
             .field("ready", &self.ready)
             .field("pending", &self.pending.len())
             .field("diagnostics_files", &self.diagnostics.len())
+            .field("stale_dropped", &self.stale_dropped)
             .finish_non_exhaustive()
     }
 }
@@ -93,15 +187,15 @@ impl LspManager {
             diagnostics: HashMap::new(),
             hover: None,
             completions: None,
+            stale_dropped: 0,
         }
     }
 
-    /// 为 Rust 工作区启动 rust-analyzer（后台线程，不阻塞 UI）。
+    /// Start rust-analyzer for a Cargo workspace (background thread).
     pub fn start(root: &Path, _active_path: &Path) -> Self {
         if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
             return Self::disabled("LSP 已禁用");
         }
-        // 目前只为 Cargo 工作区自动启动 rust-analyzer；独立文件与其它语言后续走配置映射。
         if !root.join("Cargo.toml").is_file() {
             return Self::disabled("当前工作区没有已配置的语言服务器");
         }
@@ -118,8 +212,11 @@ impl LspManager {
     }
 
     pub fn busy(&self) -> bool {
-        // 没有服务时绝不请求重绘；有服务时等待初始化或待响应请求。
         self.service.is_some() && (!self.ready || !self.pending.is_empty())
+    }
+
+    pub fn stale_responses_dropped(&self) -> usize {
+        self.stale_dropped
     }
 
     pub fn service_name(&self) -> Option<String> {
@@ -128,7 +225,7 @@ impl LspManager {
             .map(|service| service.server_name.clone())
     }
 
-    /// 通知服务器打开文档（已打开则忽略）。
+    /// Notify the server that a document was opened (ignored if already open).
     pub fn did_open(&mut self, path: &Path, language_id: &str, text: &str) {
         if !self.ready || self.service.is_none() {
             return;
@@ -153,7 +250,7 @@ impl LspManager {
         }
     }
 
-    /// 同步文档全文变化；尚未打开时自动 didOpen。
+    /// Synchronize the full document text; opens the document on first use.
     pub fn did_change(&mut self, path: &Path, language_id: &str, text: &str) {
         if !self.ready || self.service.is_none() {
             return;
@@ -162,32 +259,98 @@ impl LspManager {
             self.did_open(path, language_id, text);
             return;
         }
+        self.cancel_pending_for(path);
+        self.hover = None;
+        self.completions = None;
         let version = self.versions.entry(path.to_path_buf()).or_insert(0);
         *version += 1;
+        let version = *version;
         if let Some(service) = &self.service {
             service.notify(
                 "textDocument/didChange",
                 json!({
-                    "textDocument": { "uri": path_to_uri(path), "version": *version },
+                    "textDocument": { "uri": path_to_uri(path), "version": version },
                     "contentChanges": [{ "text": text }],
                 }),
             );
         }
     }
 
-    fn send_request(&mut self, method: &str, params: Value, kind: PendingKind) -> bool {
-        let Some(service) = &self.service else {
-            return false;
-        };
-        if !self.ready {
-            return false;
+    /// Record a local edit immediately: bump the expected version and cancel
+    /// in-flight requests so a late answer from the edited revision is ignored.
+    /// The `didChange` notification is sent later by the debounced sync.
+    pub fn invalidate_document(&mut self, path: &Path) {
+        if !self.ready || self.service.is_none() || !self.opened.contains(path) {
+            return;
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        self.pending.insert(id, kind);
-        service.request(id, method, params)
+        self.cancel_pending_for(path);
+        self.hover = None;
+        self.completions = None;
+        let version = self.versions.entry(path.to_path_buf()).or_insert(0);
+        *version += 1;
     }
 
+    fn cancel_pending_for(&mut self, path: &Path) {
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, request)| request.path == path)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.pending.remove(&id);
+            if let Some(service) = &self.service {
+                service.cancel_request(id);
+            }
+        }
+    }
+
+    fn cancel_family(&mut self, family: RequestFamily) {
+        let ids: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, request)| request.kind.family() == family)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.pending.remove(&id);
+            if let Some(service) = &self.service {
+                service.cancel_request(id);
+            }
+        }
+    }
+
+    fn send_request(
+        &mut self,
+        method: &str,
+        params: Value,
+        path: &Path,
+        kind: PendingKind,
+    ) -> bool {
+        if !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.cancel_family(kind.family());
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let version = self.versions.get(path).copied().unwrap_or(0);
+        self.pending.insert(
+            id,
+            PendingRequest {
+                kind,
+                path: path.to_path_buf(),
+                version,
+            },
+        );
+        let sent = self
+            .service
+            .as_ref()
+            .is_some_and(|service| service.request(id, method, params));
+        if !sent {
+            self.pending.remove(&id);
+        }
+        sent
+    }
     pub fn request_hover(&mut self, path: &Path, line: u32, utf16_character: u32) -> bool {
         self.hover = None;
         self.send_request(
@@ -196,6 +359,7 @@ impl LspManager {
                 "textDocument": { "uri": path_to_uri(path) },
                 "position": { "line": line, "character": utf16_character },
             }),
+            path,
             PendingKind::Hover,
         )
     }
@@ -207,6 +371,7 @@ impl LspManager {
                 "textDocument": { "uri": path_to_uri(path) },
                 "position": { "line": line, "character": utf16_character },
             }),
+            path,
             PendingKind::Definition,
         )
     }
@@ -225,11 +390,130 @@ impl LspManager {
                 "position": { "line": line, "character": utf16_character },
                 "context": { "triggerKind": 1 },
             }),
+            path,
             PendingKind::Completion { prefix_chars },
         )
     }
 
-    /// 处理服务器事件，返回 UI 需要执行的动作。
+    pub fn request_references(&mut self, path: &Path, line: u32, utf16_character: u32) -> bool {
+        self.send_request(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+                "context": { "includeDeclaration": true },
+            }),
+            path,
+            PendingKind::References,
+        )
+    }
+
+    pub fn request_formatting(&mut self, path: &Path, tab_size: u32, insert_spaces: bool) -> bool {
+        self.send_request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "options": {
+                    "tabSize": tab_size,
+                    "insertSpaces": insert_spaces,
+                },
+            }),
+            path,
+            PendingKind::Formatting,
+        )
+    }
+
+    pub fn request_rename(
+        &mut self,
+        path: &Path,
+        line: u32,
+        utf16_character: u32,
+        new_name: &str,
+    ) -> bool {
+        self.send_request(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+                "newName": new_name,
+            }),
+            path,
+            PendingKind::Rename,
+        )
+    }
+
+    pub fn request_code_actions(
+        &mut self,
+        path: &Path,
+        start: (u32, u32),
+        end: (u32, u32),
+    ) -> bool {
+        let diagnostics: Vec<Value> = self
+            .diagnostics
+            .get(path)
+            .into_iter()
+            .flatten()
+            .filter(|diagnostic| diagnostic.start_line <= end.0 && diagnostic.end_line >= start.0)
+            .map(|diagnostic| {
+                json!({
+                    "range": {
+                        "start": {"line": diagnostic.start_line, "character": diagnostic.start_character},
+                        "end": {"line": diagnostic.end_line, "character": diagnostic.end_character},
+                    },
+                    "severity": diagnostic.severity,
+                    "message": diagnostic.message,
+                })
+            })
+            .collect();
+        self.send_request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "range": {
+                    "start": {"line": start.0, "character": start.1},
+                    "end": {"line": end.0, "character": end.1},
+                },
+                "context": { "diagnostics": diagnostics, "triggerKind": 1 },
+            }),
+            path,
+            PendingKind::CodeActions,
+        )
+    }
+
+    /// Apply a direct edit or dispatch its server command.
+    pub fn execute_code_action(
+        &mut self,
+        action: &CodeActionItem,
+        path: &Path,
+    ) -> Option<LspAction> {
+        if let Some(edit) = &action.edit {
+            if !edit.changes.is_empty() {
+                return Some(LspAction::ApplyWorkspaceEdit {
+                    changes: edit.changes.clone(),
+                    label: format!("已应用: {}", action.title),
+                });
+            }
+        }
+        if let Some(command) = &action.command {
+            let sent = self.send_request(
+                "workspace/executeCommand",
+                json!({
+                    "command": command.command,
+                    "arguments": command.arguments,
+                }),
+                path,
+                PendingKind::ExecuteCommand {
+                    title: action.title.clone(),
+                },
+            );
+            if !sent {
+                self.status = "无法向语言服务器发送代码动作".into();
+            }
+        }
+        None
+    }
+
+    /// Process one server event and return the UI action it requires.
     pub fn handle_event(&mut self, event: ServiceEvent) -> Option<LspAction> {
         match event {
             ServiceEvent::Initialized(Ok(_)) => {
@@ -249,50 +533,30 @@ impl LspManager {
                 }
                 None
             }
-            ServiceEvent::Response { id, result } => match self.pending.remove(&id) {
-                Some(PendingKind::Hover) => {
-                    match result.ok().and_then(|value| parse_hover(&value)) {
-                        Some(text) => {
-                            self.hover = Some(text);
-                            self.status = "悬停信息已返回".into();
-                        }
-                        None => self.status = "该位置没有悬停信息".into(),
-                    }
-                    None
+            ServiceEvent::Response { id, result } => {
+                let Some(request) = self.pending.remove(&id) else {
+                    self.stale_dropped += 1;
+                    return None;
+                };
+                let current_version = self.versions.get(&request.path).copied().unwrap_or(0);
+                if current_version != request.version {
+                    self.stale_dropped += 1;
+                    return None;
                 }
-                Some(PendingKind::Completion { prefix_chars }) => {
-                    match result.ok().map(|value| parse_completions(&value)) {
-                        Some(items) if !items.is_empty() => {
-                            self.status = format!("{} 个补全项", items.len());
-                            self.completions = Some(CompletionState {
-                                items,
-                                selected: 0,
-                                prefix_chars,
-                            });
-                        }
-                        _ => self.status = "没有补全建议".into(),
-                    }
-                    None
-                }
-                Some(PendingKind::Definition) => {
-                    let location = result.ok().and_then(|value| parse_definition(&value));
-                    match location {
-                        Some((path, line, utf16_column)) => Some(LspAction::GotoDefinition {
-                            path,
-                            line,
-                            utf16_column,
-                        }),
-                        None => {
-                            self.status = "没有找到定义".into();
-                            None
-                        }
-                    }
-                }
-                None => None,
-            },
-            ServiceEvent::Notification { method, .. } => {
+                self.handle_response(request, result)
+            }
+            ServiceEvent::Notification { method, params } => {
                 if method == "window/showMessage" {
-                    self.status = "语言服务器发送了消息".into();
+                    let message = params
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("语言服务器发送了消息");
+                    self.status = format!("LSP: {message}");
+                } else if method == "window/logMessage" {
+                    let message = params.get("message").and_then(Value::as_str).unwrap_or("");
+                    if !message.is_empty() {
+                        self.status = format!("LSP: {message}");
+                    }
                 }
                 None
             }
@@ -303,7 +567,144 @@ impl LspManager {
         }
     }
 
-    /// 非阻塞轮询所有事件；返回需要编辑器处理的动作。
+    fn handle_response(
+        &mut self,
+        request: PendingRequest,
+        result: Result<Value, String>,
+    ) -> Option<LspAction> {
+        match request.kind {
+            PendingKind::Hover => {
+                match result.ok().and_then(|value| parse_hover(&value)) {
+                    Some(text) => {
+                        self.hover = Some(text);
+                        self.status = "悬停信息已返回".into();
+                    }
+                    None => self.status = "该位置没有悬停信息".into(),
+                }
+                None
+            }
+            PendingKind::Completion { prefix_chars } => {
+                match result.ok().map(|value| parse_completions(&value)) {
+                    Some(items) if !items.is_empty() => {
+                        self.status = format!("{} 个补全项", items.len());
+                        self.completions = Some(CompletionState {
+                            items,
+                            selected: 0,
+                            prefix_chars,
+                        });
+                    }
+                    _ => self.status = "没有补全建议".into(),
+                }
+                None
+            }
+            PendingKind::Definition => {
+                let location = result.ok().and_then(|value| parse_definition(&value));
+                match location {
+                    Some(location) => Some(LspAction::GotoDefinition {
+                        path: location.path,
+                        line: location.line,
+                        utf16_column: location.utf16_column,
+                    }),
+                    None => {
+                        self.status = "没有找到定义".into();
+                        None
+                    }
+                }
+            }
+            PendingKind::References => match result {
+                Err(error) => {
+                    self.status = format!("查找引用失败: {error}");
+                    None
+                }
+                Ok(value) => {
+                    let locations = parse_locations(&value);
+                    if locations.is_empty() {
+                        self.status = "没有找到引用".into();
+                        None
+                    } else {
+                        self.status = format!("找到 {} 处引用", locations.len());
+                        Some(LspAction::ShowReferences { locations })
+                    }
+                }
+            },
+            PendingKind::Formatting => match result {
+                Err(error) => {
+                    self.status = format!("格式化失败: {error}");
+                    None
+                }
+                Ok(value) => {
+                    let edits = parse_text_edit_array(&value);
+                    if edits.is_empty() {
+                        self.status = "文档已格式化（无变化）".into();
+                        None
+                    } else {
+                        let mut changes = BTreeMap::new();
+                        changes.insert(request.path, edits);
+                        self.status = "格式化完成".into();
+                        Some(LspAction::ApplyWorkspaceEdit {
+                            changes,
+                            label: "格式化文档".into(),
+                        })
+                    }
+                }
+            },
+            PendingKind::Rename => match result {
+                Err(error) => {
+                    self.status = format!("重命名失败: {error}");
+                    None
+                }
+                Ok(value) => match parse_workspace_edit(&value) {
+                    Some(edit) if !edit.changes.is_empty() => {
+                        self.status = "重命名完成".into();
+                        Some(LspAction::ApplyWorkspaceEdit {
+                            changes: edit.changes,
+                            label: "重命名符号".into(),
+                        })
+                    }
+                    _ => {
+                        self.status = "没有可应用的名称修改".into();
+                        None
+                    }
+                },
+            },
+            PendingKind::CodeActions => match result {
+                Err(error) => {
+                    self.status = format!("获取代码动作失败: {error}");
+                    None
+                }
+                Ok(value) => {
+                    let actions = parse_code_actions(&value);
+                    if actions.is_empty() {
+                        self.status = "该位置没有代码动作".into();
+                        None
+                    } else {
+                        self.status = format!("{} 个代码动作", actions.len());
+                        Some(LspAction::ShowCodeActions { actions })
+                    }
+                }
+            },
+            PendingKind::ExecuteCommand { title } => match result {
+                Err(error) => {
+                    self.status = format!("执行代码动作失败: {error}");
+                    None
+                }
+                Ok(value) => {
+                    if let Some(edit) = parse_workspace_edit(&value) {
+                        if !edit.changes.is_empty() {
+                            self.status = "代码动作已返回编辑".into();
+                            return Some(LspAction::ApplyWorkspaceEdit {
+                                changes: edit.changes,
+                                label: format!("已应用: {title}"),
+                            });
+                        }
+                    }
+                    self.status = format!("已执行代码动作: {title}");
+                    None
+                }
+            },
+        }
+    }
+    /// Non-blocking poll for all queued events.
     pub fn poll(&mut self) -> (Vec<LspAction>, bool) {
         let mut actions = Vec::new();
         let mut had_events = false;
@@ -316,7 +717,7 @@ impl LspManager {
         (actions, had_events)
     }
 
-    /// 阻塞等待一个事件（集成测试用）。
+    /// Blocking wait for one event (integration tests).
     pub fn recv_timeout(&mut self, timeout: Duration) -> Option<LspAction> {
         let event = self.service.as_ref()?.recv_timeout(timeout)?;
         self.handle_event(event)
@@ -401,26 +802,153 @@ fn parse_completions(value: &Value) -> Vec<CompletionItem> {
         .collect()
 }
 
-fn parse_definition(value: &Value) -> Option<(PathBuf, u32, u32)> {
+fn parse_location(value: &Value) -> Option<LspLocation> {
+    let uri = value
+        .get("uri")
+        .or_else(|| value.get("targetUri"))?
+        .as_str()?;
+    let path = uri_to_path(uri)?;
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let start = value
+        .pointer("/range/start")
+        .or_else(|| value.pointer("/targetSelectionRange/start"))
+        .or_else(|| value.pointer("/targetRange/start"))?;
+    let (line, utf16_column) = position(start)?;
+    Some(LspLocation {
+        path,
+        line,
+        utf16_column,
+    })
+}
+
+fn parse_definition(value: &Value) -> Option<LspLocation> {
     let first = value
         .as_array()
         .and_then(|items| items.first())
         .unwrap_or(value);
-    let uri = first
-        .get("uri")
-        .or_else(|| first.get("targetUri"))?
-        .as_str()?;
-    let path = uri_to_path(uri)?;
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
-    let start = first
-        .pointer("/range/start")
-        .or_else(|| first.pointer("/targetSelectionRange/start"))
-        .or_else(|| first.pointer("/targetRange/start"))?;
-    let (line, character) = position(start)?;
-    Some((path, line, character))
+    parse_location(first)
 }
 
-/// 字符列转换为 LSP 的 UTF-16 列。
+fn parse_locations(value: &Value) -> Vec<LspLocation> {
+    let items: Vec<&Value> = match value {
+        Value::Array(items) => items.iter().collect(),
+        Value::Null => Vec::new(),
+        other => vec![other],
+    };
+    let mut locations: Vec<LspLocation> = items.into_iter().filter_map(parse_location).collect();
+    locations.sort();
+    locations.dedup();
+    locations
+}
+
+fn parse_text_edit(value: &Value) -> Option<LspTextEdit> {
+    let (start_line, start_character) = position(value.pointer("/range/start")?)?;
+    let (end_line, end_character) = position(value.pointer("/range/end")?)?;
+    let new_text = value.get("newText")?.as_str()?.to_string();
+    Some(LspTextEdit {
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+        new_text,
+    })
+}
+
+fn parse_text_edit_array(value: &Value) -> Vec<LspTextEdit> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(parse_text_edit)
+        .collect()
+}
+
+fn parse_workspace_edit(value: &Value) -> Option<WorkspaceEdit> {
+    let mut changes: BTreeMap<PathBuf, Vec<LspTextEdit>> = BTreeMap::new();
+    if let Some(entries) = value.get("changes").and_then(Value::as_object) {
+        for (uri, edits) in entries {
+            let Some(path) = uri_to_path(uri) else {
+                continue;
+            };
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let parsed = parse_text_edit_array(edits);
+            if !parsed.is_empty() {
+                changes.entry(path).or_default().extend(parsed);
+            }
+        }
+    }
+    if let Some(document_changes) = value.get("documentChanges").and_then(Value::as_array) {
+        for change in document_changes {
+            let Some(uri) = change.pointer("/textDocument/uri").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(path) = uri_to_path(uri) else {
+                continue;
+            };
+            let path = std::fs::canonicalize(&path).unwrap_or(path);
+            let Some(edits) = change.get("edits") else {
+                continue;
+            };
+            let parsed = parse_text_edit_array(edits);
+            if !parsed.is_empty() {
+                changes.entry(path).or_default().extend(parsed);
+            }
+        }
+    }
+    Some(WorkspaceEdit { changes })
+}
+
+fn parse_command(value: &Value) -> Option<LspCommand> {
+    let command = value.get("command")?.as_str()?.to_string();
+    Some(LspCommand {
+        title: value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or(&command)
+            .to_string(),
+        command,
+        arguments: value
+            .get("arguments")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    })
+}
+
+fn parse_code_actions(value: &Value) -> Vec<CodeActionItem> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let title = item.get("title")?.as_str()?.to_string();
+            let edit = item.get("edit").and_then(parse_workspace_edit);
+            let command = item.get("command").and_then(|command| {
+                if command.is_string() {
+                    parse_command(item)
+                } else {
+                    parse_command(command)
+                }
+            });
+            if edit.is_none() && command.is_none() {
+                return None;
+            }
+            Some(CodeActionItem {
+                title,
+                kind: item.get("kind").and_then(Value::as_str).map(str::to_string),
+                is_preferred: item
+                    .get("isPreferred")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                edit,
+                command,
+            })
+        })
+        .collect()
+}
+
+/// Convert a character column to an LSP UTF-16 column.
 pub fn utf16_column(line: &str, char_column: usize) -> u32 {
     line.chars()
         .take(char_column)
@@ -428,7 +956,7 @@ pub fn utf16_column(line: &str, char_column: usize) -> u32 {
         .sum()
 }
 
-/// LSP 的 UTF-16 列转换为编辑器字符列。
+/// Convert an LSP UTF-16 column to an editor character column.
 pub fn char_column_from_utf16(line: &str, utf16: u32) -> u32 {
     let mut units = 0u32;
     for (index, ch) in line.chars().enumerate() {
@@ -439,7 +967,6 @@ pub fn char_column_from_utf16(line: &str, utf16: u32) -> u32 {
     }
     line.chars().count() as u32
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,7 +974,6 @@ mod tests {
     #[test]
     fn utf16_columns_round_trip_with_cjk_and_emoji() {
         let line = "a中😀b";
-        // a=1, 中=1, 😀=2 UTF-16 units, b=1
         assert_eq!(utf16_column(line, 0), 0);
         assert_eq!(utf16_column(line, 2), 2);
         assert_eq!(utf16_column(line, 3), 4);
@@ -489,8 +1015,99 @@ mod tests {
             "uri": "file:///D:/work/demo/src/main.rs",
             "range": {"start": {"line": 10, "character": 2}, "end": {"line": 10, "character": 6}}
         });
-        let (path, line, column) = parse_definition(&location).unwrap();
-        assert_eq!(path, PathBuf::from("D:/work/demo/src/main.rs"));
-        assert_eq!((line, column), (10, 2));
+        let parsed = parse_definition(&location).unwrap();
+        assert_eq!(parsed.path, PathBuf::from("D:/work/demo/src/main.rs"));
+        assert_eq!((parsed.line, parsed.utf16_column), (10, 2));
+    }
+
+    #[test]
+    fn parses_references_location_links_and_deduplicates() {
+        let value = json!([
+            {"uri": "file:///D:/work/b.rs", "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}},
+            {"targetUri": "file:///D:/work/a.rs", "targetSelectionRange": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}, "targetRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}},
+            {"uri": "file:///D:/work/b.rs", "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}}
+        ]);
+        let locations = parse_locations(&value);
+        assert_eq!(locations.len(), 2);
+        assert_eq!(locations[0].path, PathBuf::from("D:/work/a.rs"));
+        assert_eq!(locations[0].line, 1);
+        assert_eq!(locations[1].path, PathBuf::from("D:/work/b.rs"));
+    }
+
+    #[test]
+    fn parses_formatting_and_document_change_workspace_edits() {
+        let formatting = json!([
+            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}}, "newText": "fn"}
+        ]);
+        let edits = parse_text_edit_array(&formatting);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].new_text, "fn");
+
+        let workspace = json!({
+            "documentChanges": [{
+                "textDocument": {"uri": "file:///D:/work/src/main.rs", "version": 3},
+                "edits": [{"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}, "newText": "new_name"}]
+            }]
+        });
+        let edit = parse_workspace_edit(&workspace).unwrap();
+        let edits = edit.changes.values().next().unwrap();
+        assert_eq!(edits[0].new_text, "new_name");
+    }
+
+    #[test]
+    fn parses_code_actions_with_edits_and_commands() {
+        let value = json!([
+            {
+                "title": "Import foo",
+                "kind": "quickfix",
+                "isPreferred": true,
+                "edit": {
+                    "changes": {
+                        "file:///D:/work/src/main.rs": [
+                            {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "use foo::Bar;\n"}
+                        ]
+                    }
+                }
+            },
+            {
+                "title": "Run assist",
+                "command": {"title": "Run assist", "command": "rust-analyzer.runAssist", "arguments": [{"id": 1}]}
+            },
+            {"title": "Unavailable"}
+        ]);
+        let actions = parse_code_actions(&value);
+        assert_eq!(actions.len(), 2);
+        assert!(actions[0].is_preferred);
+        assert_eq!(actions[0].edit.as_ref().unwrap().changes.len(), 1);
+        assert_eq!(
+            actions[1].command.as_ref().unwrap().command,
+            "rust-analyzer.runAssist"
+        );
+    }
+
+    #[test]
+    fn stale_response_is_dropped_after_document_version_changes() {
+        let document = std::env::temp_dir().join("rc-lsp-stale-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.versions.insert(document.clone(), 2);
+        manager.pending.insert(
+            9,
+            PendingRequest {
+                kind: PendingKind::Definition,
+                path: document,
+                version: 1,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 9,
+            result: Ok(json!({
+                "uri": "file:///D:/work/main.rs",
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}}
+            })),
+        });
+        assert!(action.is_none());
+        assert_eq!(manager.stale_responses_dropped(), 1);
+        assert!(manager.pending.is_empty());
     }
 }

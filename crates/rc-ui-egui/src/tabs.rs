@@ -121,6 +121,14 @@ impl TabManager {
         true
     }
 
+    /// 返回所有存在未保存修改的标签路径（包括活动页）。
+    pub fn dirty_paths(&self, current: &DocumentState) -> Vec<PathBuf> {
+        (0..self.slots.len())
+            .filter(|index| self.is_dirty(*index, current))
+            .filter_map(|index| self.path(index).map(Path::to_path_buf))
+            .collect()
+    }
+
     /// 任一标签（包括当前活动页）存在未保存修改。
     pub fn any_dirty(&self, current: &DocumentState) -> bool {
         (0..self.slots.len()).any(|index| self.is_dirty(index, current))

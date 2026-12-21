@@ -163,13 +163,17 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.git.loading
         || app.bottom_panel == Some(BottomPanelTab::Terminal)
         || !app.running_tasks.is_empty()
+        || app.lsp_sync_due.is_some()
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
     }
 
     let query_id = egui::Id::new("vscode-search-query");
     let replace_id = egui::Id::new("vscode-search-replace");
-    let overlay_open = app.palette_open || app.find.visible || app.file_prompt.is_some();
+    let overlay_open = app.palette_open
+        || app.find.visible
+        || app.file_prompt.is_some()
+        || app.rename_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -182,7 +186,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         app.overlay_was_open = false;
     }
 
-    if app.file_prompt.is_none() {
+    if app.file_prompt.is_none() && app.rename_prompt.is_none() {
         app.handle_input(&ctx);
     }
 
@@ -230,6 +234,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_lsp_popups(app, &ctx);
     render_git_diff_window(app, &ctx);
     render_file_prompt(app, &ctx);
+    render_rename_prompt(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2121,6 +2126,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut file_action: Option<PathBuf> = None;
     let mut symbol_action: Option<usize> = None;
     let mut task_action: Option<usize> = None;
+    let mut reference_action: Option<usize> = None;
+    let mut code_action: Option<usize> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -2144,6 +2151,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::Files => "按名称搜索文件",
                                 PaletteMode::Symbols => "按名称搜索符号（@）",
                                 PaletteMode::Tasks => "选择要运行的任务",
+                                PaletteMode::References => "搜索引用位置",
+                                PaletteMode::CodeActions => "选择代码动作",
                             }),
                     );
                     response.request_focus();
@@ -2400,6 +2409,162 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     });
                             }
                         }
+                        PaletteMode::References => {
+                            let indices = app.reference_indices();
+                            let current = app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("没有匹配的引用")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-references-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &location_index) in
+                                            indices.iter().enumerate()
+                                        {
+                                            let location = &app.palette_locations[location_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 28.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            let name = location
+                                                .path
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().into_owned())
+                                                .unwrap_or_default();
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("references"),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                name,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                format!(
+                                                    "{}:{}:{}",
+                                                    relative_display(
+                                                        &location.path,
+                                                        &app.workspace_root
+                                                    ),
+                                                    location.line + 1,
+                                                    location.utf16_column + 1
+                                                ),
+                                                FontId::proportional(10.5),
+                                                fg_muted(),
+                                            );
+                                            if response.clicked() {
+                                                reference_action = Some(location_index);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                        PaletteMode::CodeActions => {
+                            let indices = app.code_action_indices();
+                            let current = app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("没有匹配的代码动作")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-code-actions-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &action_index) in indices.iter().enumerate()
+                                        {
+                                            let action = &app.palette_code_actions[action_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 28.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("lightbulb"),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            let title = if action.is_preferred {
+                                                format!("{}  · 首选", action.title)
+                                            } else {
+                                                action.title.clone()
+                                            };
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                title,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            if let Some(kind) = &action.kind {
+                                                ui.painter().text(
+                                                    egui::pos2(
+                                                        rect.right() - 10.0,
+                                                        rect.center().y,
+                                                    ),
+                                                    Align2::RIGHT_CENTER,
+                                                    kind,
+                                                    FontId::proportional(10.5),
+                                                    fg_muted(),
+                                                );
+                                            }
+                                            if response.clicked() {
+                                                code_action = Some(action_index);
+                                            }
+                                        }
+                                    });
+                            }
+                        }
                     }
                 });
         });
@@ -2416,6 +2581,19 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         let task = app.workspace_tasks[index].clone();
         app.palette_open = false;
         app.run_task(task);
+    } else if let Some(index) = reference_action {
+        let location = app.palette_locations[index].clone();
+        app.palette_open = false;
+        app.goto_location(
+            location.path,
+            location.line,
+            location.utf16_column,
+            "已转到引用",
+        );
+    } else if let Some(index) = code_action {
+        let action = app.palette_code_actions[index].clone();
+        app.palette_open = false;
+        app.trigger_code_action(action);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.open_path(path);
@@ -2665,6 +2843,70 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    }
+}
+
+fn render_rename_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.rename_prompt.as_mut() else {
+        return;
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Area::new(egui::Id::new("vscode-rename-prompt"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_TOP, [0.0, 86.0])
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(bg_popup())
+                .stroke(Stroke::new(1.0, accent()))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.label(
+                        RichText::new(format!("重命名符号：{}", prompt.old_name))
+                            .size(12.0)
+                            .color(fg_bright()),
+                    );
+                    ui.add_space(6.0);
+                    let response = ui.add(
+                        TextEdit::singleline(&mut prompt.new_name)
+                            .id(egui::Id::new("vscode-rename-input"))
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(8, 5))
+                            .background_color(bg_input())
+                            .text_color(fg_bright())
+                            .hint_text("输入新名称并按 Enter"),
+                    );
+                    if prompt.focus {
+                        response.request_focus();
+                    }
+                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Esc 取消  ·  Enter 应用  ·  支持跨文件 WorkspaceEdit")
+                            .size(10.5)
+                            .color(fg_muted()),
+                    );
+                });
+        });
+    prompt.focus = false;
+    if cancel {
+        app.rename_prompt = None;
+        app.overlay_was_open = true;
+        app.status = "已取消重命名".into();
+        ctx.memory_mut(|m| m.request_focus(editor_id()));
+    } else if submit {
+        app.submit_rename();
+        if app.rename_prompt.is_none() {
+            app.overlay_was_open = true;
+            ctx.memory_mut(|m| m.request_focus(editor_id()));
+        }
     }
 }
 

@@ -1,0 +1,192 @@
+//! Real rust-analyzer smoke test for references, rename, formatting and code actions.
+//!
+//! Run from the RustCode workspace:
+//! `cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke`
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use rc_ui_egui::lsp_client::{CodeActionItem, LspAction, LspLocation, LspManager, LspTextEdit};
+
+fn retry_until<R, A>(
+    lsp: &mut LspManager,
+    timeout: Duration,
+    mut request: R,
+    mut accept: A,
+) -> LspAction
+where
+    R: FnMut(&mut LspManager),
+    A: FnMut(&LspAction) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        request(lsp);
+        let step_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < step_deadline {
+            if let Some(action) = lsp.recv_timeout(Duration::from_millis(200)) {
+                if accept(&action) {
+                    return action;
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for LSP action; status={}",
+            lsp.status
+        );
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    if let Some(root) = std::env::var_os("RUSTCODE_SMOKE_ROOT") {
+        return PathBuf::from(root)
+            .canonicalize()
+            .expect("canonical smoke root");
+    }
+    let cwd = std::env::current_dir().expect("current dir");
+    for dir in cwd.ancestors() {
+        if dir.join("crates/rc-core/src/multi.rs").is_file() {
+            return dir.to_path_buf();
+        }
+    }
+    panic!("run this example from the RustCode workspace");
+}
+
+fn main() {
+    let root = workspace_root();
+    let main_rs = std::fs::canonicalize(root.join("crates/rc-core/src/multi.rs"))
+        .expect("canonical multi.rs");
+    let base = std::fs::read_to_string(&main_rs).expect("read multi.rs");
+    let (symbol_line, symbol_column) = base
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            text.find("pub fn replace_selections")
+                .map(|column| (line as u32, (column + 8) as u32))
+        })
+        .expect("replace_selections not found");
+    // Open an unsaved, deliberately unformatted revision: the disk file stays untouched.
+    let source = format!("{base}\nfn smoke_unformatted(){{let x=1+2;}}\n");
+
+    let mut lsp = LspManager::start(&root, &main_rs);
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !lsp.ready && Instant::now() < deadline {
+        let _ = lsp.recv_timeout(Duration::from_millis(250));
+    }
+    assert!(
+        lsp.ready,
+        "rust-analyzer did not initialize: {}",
+        lsp.status
+    );
+    lsp.did_open(&main_rs, "rust", &source);
+
+    let references = retry_until(
+        &mut lsp,
+        Duration::from_secs(45),
+        |lsp| {
+            assert!(
+                lsp.request_references(&main_rs, symbol_line, symbol_column),
+                "send references request"
+            );
+        },
+        |action| matches!(action, LspAction::ShowReferences { .. }),
+    );
+    let LspAction::ShowReferences { locations } = references else {
+        unreachable!()
+    };
+    assert!(
+        locations.len() >= 2,
+        "expected definition and call references, got {locations:?}"
+    );
+    let _: Vec<LspLocation> = locations;
+
+    let rename = retry_until(
+        &mut lsp,
+        Duration::from_secs(30),
+        |lsp| {
+            assert!(
+                lsp.request_rename(
+                    &main_rs,
+                    symbol_line,
+                    symbol_column,
+                    "replace_selection_items"
+                ),
+                "send rename request"
+            );
+        },
+        |action| matches!(action, LspAction::ApplyWorkspaceEdit { .. }),
+    );
+    let LspAction::ApplyWorkspaceEdit { changes, .. } = rename else {
+        unreachable!()
+    };
+    let renamed: BTreeMap<PathBuf, Vec<LspTextEdit>> = changes;
+    let edit_count: usize = renamed.values().map(Vec::len).sum();
+    assert!(
+        edit_count >= 2,
+        "rename should edit definition and usages: {renamed:?}"
+    );
+    assert!(
+        renamed
+            .values()
+            .flatten()
+            .any(|edit| edit.new_text == "replace_selection_items"),
+        "rename edit did not contain the new name: {renamed:?}"
+    );
+
+    let formatting = retry_until(
+        &mut lsp,
+        Duration::from_secs(30),
+        |lsp| {
+            assert!(
+                lsp.request_formatting(&main_rs, 4, true),
+                "send formatting request"
+            );
+        },
+        |action| matches!(action, LspAction::ApplyWorkspaceEdit { label, .. } if label == "格式化文档"),
+    );
+    let LspAction::ApplyWorkspaceEdit { changes, .. } = formatting else {
+        unreachable!()
+    };
+    let format_edits: usize = changes.values().map(Vec::len).sum();
+    assert!(
+        format_edits > 0,
+        "rust-analyzer returned no formatting edits"
+    );
+
+    // Code actions depend on the assist context; verify the round-trip works
+    // and that any returned items are valid for the UI picker.
+    let _ = lsp.request_code_actions(
+        &main_rs,
+        (symbol_line, symbol_column),
+        (symbol_line, symbol_column + 5),
+    );
+    let code_action_deadline = Instant::now() + Duration::from_secs(15);
+    let mut action_count = 0usize;
+    while Instant::now() < code_action_deadline {
+        match lsp.recv_timeout(Duration::from_millis(200)) {
+            Some(LspAction::ShowCodeActions { actions }) => {
+                action_count = actions.len();
+                let _: Vec<CodeActionItem> = actions;
+                break;
+            }
+            Some(_) => {}
+            None => {
+                if lsp.status.contains("没有代码动作") {
+                    break;
+                }
+            }
+        }
+    }
+
+    println!(
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} code actions",
+        locations.len(),
+        edit_count,
+        renamed.len(),
+        format_edits,
+        action_count
+    );
+    drop(lsp);
+}

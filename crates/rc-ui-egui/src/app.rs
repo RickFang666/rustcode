@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::text::LayoutJob;
@@ -9,7 +10,7 @@ use egui::{Color32, FontId, Stroke, TextFormat};
 
 use rc_core::{
     delete_backward, delete_forward, normalize_selections, replace_selections, word_range,
-    BufferSearchOptions, Merge, Point, SelectionRange, TextBuffer, Transaction,
+    BufferSearchOptions, Edit, Merge, Point, SelectionRange, TextBuffer, Transaction,
 };
 use rc_git::GitState;
 use rc_tasks::{default_build_task, resolve_task, OutputStream, TaskContext, TaskEvent, TaskRun};
@@ -34,7 +35,10 @@ use crate::document::DocumentState;
 
 use crate::explorer::FileTree;
 use crate::find::FindReplaceState;
-use crate::lsp_client::{char_column_from_utf16, utf16_column, LspAction, LspManager};
+use crate::lsp_client::{
+    char_column_from_utf16, utf16_column, CodeActionItem, LspAction, LspLocation, LspManager,
+    LspTextEdit,
+};
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::tabs::TabManager;
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
@@ -55,6 +59,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.showExplorer", "显示资源管理器"),
     ("workbench.action.showSourceControl", "显示源代码管理"),
     ("workbench.action.gotoSymbol", "转到文件中的符号"),
+    ("editor.action.formatDocument", "格式化文档"),
+    ("editor.action.goToReferences", "查找所有引用"),
+    ("editor.action.rename", "重命名符号"),
+    ("editor.action.quickFix", "快速修复 / 代码动作"),
     (
         "workbench.action.importTheme",
         "导入 TextMate 主题（拖入 .tmTheme）",
@@ -85,6 +93,8 @@ enum PaletteMode {
     Files,
     Symbols,
     Tasks,
+    References,
+    CodeActions,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -100,6 +110,17 @@ pub(super) enum FilePromptKind {
 pub(super) struct FilePrompt {
     pub kind: FilePromptKind,
     pub input: String,
+    pub focus: bool,
+}
+
+/// F2 rename input anchored to a symbol position.
+#[derive(Debug, Clone)]
+pub(super) struct RenamePrompt {
+    pub path: PathBuf,
+    pub line: u32,
+    pub utf16_column: u32,
+    pub old_name: String,
+    pub new_name: String,
     pub focus: bool,
 }
 
@@ -131,6 +152,7 @@ pub struct EditorApp {
     pub(super) git_diff: Option<GitDiffView>,
     pub(super) explorer_selected: Option<PathBuf>,
     pub(super) file_prompt: Option<FilePrompt>,
+    pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) terminal: Option<PtySession>,
     pub(super) bottom_panel: Option<BottomPanelTab>,
     pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
@@ -145,6 +167,8 @@ pub struct EditorApp {
     pub(super) terminal_error: Option<String>,
     pub(super) commit_message: String,
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
+    pub(super) palette_locations: Vec<LspLocation>,
+    pub(super) palette_code_actions: Vec<CodeActionItem>,
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
@@ -164,6 +188,8 @@ pub struct EditorApp {
     settings: Settings,
     keymap: Keymap,
     lsp: LspManager,
+    /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
+    pub(super) lsp_sync_due: Option<Instant>,
     /// 查找/替换面板状态。
     find: FindReplaceState,
     /// 打开查找面板后只请求一次输入框焦点。
@@ -204,6 +230,7 @@ impl EditorApp {
             git_diff: None,
             explorer_selected: None,
             file_prompt: None,
+            rename_prompt: None,
             terminal: None,
             bottom_panel: None,
             task_outputs: BTreeMap::new(),
@@ -218,10 +245,13 @@ impl EditorApp {
             terminal_error: None,
             commit_message: String::new(),
             palette_symbols: Vec::new(),
+            palette_locations: Vec::new(),
+            palette_code_actions: Vec::new(),
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
             lsp,
+            lsp_sync_due: None,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -391,7 +421,7 @@ impl EditorApp {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
             self.find.refresh(&self.document.buffer, cursor);
         }
-        self.sync_lsp_document();
+        self.schedule_lsp_sync();
     }
 
     /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
@@ -1351,6 +1381,12 @@ impl EditorApp {
         )
     }
 
+    fn lsp_point_for_offset(&self, offset: usize) -> (u32, u32) {
+        let point = self.document.buffer.char_to_point(offset);
+        let text = self.document.buffer.line_text(point.line as usize);
+        (point.line, utf16_column(&text, point.column as usize))
+    }
+
     /// 把当前文档内容同步给语言服务器。
     fn sync_lsp_document(&mut self) {
         let Some(language) = Self::lsp_language(&self.document.path) else {
@@ -1361,6 +1397,26 @@ impl EditorApp {
         }
         let text = self.document.buffer.to_string();
         self.lsp.did_change(&self.document.path, language, &text);
+    }
+
+    fn schedule_lsp_sync(&mut self) {
+        if Self::lsp_language(&self.document.path).is_none() || !self.lsp.ready {
+            return;
+        }
+        // Bump the expected version and cancel in-flight requests now; the
+        // full-text didChange itself is coalesced for 120 ms.
+        self.lsp.invalidate_document(&self.document.path);
+        self.lsp_sync_due = Some(Instant::now() + Duration::from_millis(120));
+    }
+
+    fn flush_lsp_sync_if_due(&mut self) {
+        if self
+            .lsp_sync_due
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.lsp_sync_due = None;
+            self.sync_lsp_document();
+        }
     }
 
     fn goto_location(&mut self, path: PathBuf, line: u32, utf16_col: u32, label: &str) {
@@ -1426,6 +1482,284 @@ impl EditorApp {
         }
     }
 
+    fn request_references(&mut self) {
+        let (line, character) = self.lsp_character();
+        let path = self.document.path.clone();
+        if self.lsp.request_references(&path, line, character) {
+            self.status = "正在查找引用…".into();
+        } else {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn request_formatting(&mut self) {
+        let path = self.document.path.clone();
+        let tab_size = self.settings.editor.tab_size.unwrap_or(4);
+        let insert_spaces = self.settings.editor.insert_spaces.unwrap_or(true);
+        if self.lsp.request_formatting(&path, tab_size, insert_spaces) {
+            self.status = "正在格式化文档…".into();
+        } else {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn request_code_actions(&mut self) {
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        let (start, end) = self.selection_offsets().unwrap_or((cursor, cursor));
+        let start = self.lsp_point_for_offset(start);
+        let end = self.lsp_point_for_offset(end);
+        let path = self.document.path.clone();
+        if self.lsp.request_code_actions(&path, start, end) {
+            self.status = "正在请求代码动作…".into();
+        } else {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn begin_rename(&mut self) {
+        if !self.lsp.ready {
+            self.status = "LSP 尚未就绪".into();
+            return;
+        }
+        let offset = self.document.buffer.point_to_char(self.document.cursor);
+        let range = word_range(self.document.buffer.rope(), offset);
+        if range.is_empty() {
+            self.status = "请把光标放在要重命名的符号上".into();
+            return;
+        }
+        let start_point = self.document.buffer.char_to_point(range.start);
+        let old_name = self.document.buffer.text_range(range);
+        let line_text = self.document.buffer.line_text(start_point.line as usize);
+        let utf16_column = utf16_column(&line_text, start_point.column as usize);
+        self.rename_prompt = Some(RenamePrompt {
+            path: self.document.path.clone(),
+            line: start_point.line,
+            utf16_column,
+            new_name: old_name.clone(),
+            old_name,
+            focus: true,
+        });
+    }
+
+    pub(super) fn submit_rename(&mut self) {
+        let Some(prompt) = self.rename_prompt.as_ref() else {
+            return;
+        };
+        let new_name = prompt.new_name.trim().to_string();
+        if new_name.is_empty() {
+            self.status = "新名称不能为空".into();
+            return;
+        }
+        if new_name == prompt.old_name {
+            self.status = "名称没有变化".into();
+            return;
+        }
+        let prompt = self.rename_prompt.take().expect("rename prompt checked");
+        if self
+            .lsp
+            .request_rename(&prompt.path, prompt.line, prompt.utf16_column, &new_name)
+        {
+            self.status = format!("正在重命名为 {new_name}…");
+        } else {
+            self.status = "LSP 尚未就绪".into();
+        }
+    }
+
+    fn open_references_palette(&mut self, locations: Vec<LspLocation>) {
+        if locations.is_empty() {
+            self.status = "没有找到引用".into();
+            return;
+        }
+        self.find.close();
+        self.palette_locations = locations;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_task_scope = None;
+        self.palette_mode = PaletteMode::References;
+        self.palette_open = true;
+        self.status = format!("{} 处引用", self.palette_locations.len());
+    }
+
+    fn open_code_action_palette(&mut self, actions: Vec<CodeActionItem>) {
+        if actions.is_empty() {
+            self.status = "该位置没有代码动作".into();
+            return;
+        }
+        self.find.close();
+        self.palette_code_actions = actions;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.palette_task_scope = None;
+        self.palette_mode = PaletteMode::CodeActions;
+        self.palette_open = true;
+        self.status = format!("{} 个代码动作", self.palette_code_actions.len());
+    }
+
+    pub(super) fn reference_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.palette_locations
+            .iter()
+            .enumerate()
+            .filter(|(_, location)| {
+                query.is_empty()
+                    || location
+                        .path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query)
+                    || format!(":{}:{}", location.line + 1, location.utf16_column + 1)
+                        .contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn code_action_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.palette_code_actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| {
+                query.is_empty()
+                    || action.title.to_lowercase().contains(&query)
+                    || action
+                        .kind
+                        .as_deref()
+                        .is_some_and(|kind| kind.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn trigger_code_action(&mut self, action: CodeActionItem) {
+        let path = self.document.path.clone();
+        if let Some(next) = self.lsp.execute_code_action(&action, &path) {
+            self.handle_lsp_action(next);
+        } else {
+            self.status = self.lsp.status.clone();
+        }
+    }
+
+    fn handle_lsp_action(&mut self, action: LspAction) {
+        match action {
+            LspAction::SyncActive => self.sync_lsp_document(),
+            LspAction::GotoDefinition {
+                path,
+                line,
+                utf16_column,
+            } => self.goto_definition(path, line, utf16_column),
+            LspAction::ShowReferences { locations } => self.open_references_palette(locations),
+            LspAction::ApplyWorkspaceEdit { changes, label } => {
+                self.apply_workspace_edit(changes, &label)
+            }
+            LspAction::ShowCodeActions { actions } => self.open_code_action_palette(actions),
+        }
+    }
+
+    fn apply_workspace_edit(&mut self, changes: BTreeMap<PathBuf, Vec<LspTextEdit>>, label: &str) {
+        if changes.is_empty() {
+            self.status = "没有可应用的修改".into();
+            return;
+        }
+        let active_path = canonical_or_self(&self.document.path);
+        let mut normalized: BTreeMap<PathBuf, Vec<LspTextEdit>> = BTreeMap::new();
+        for (path, edits) in changes {
+            normalized
+                .entry(canonical_or_self(&path))
+                .or_default()
+                .extend(edits);
+        }
+
+        let dirty_other = self
+            .tabs
+            .dirty_paths(&self.document)
+            .into_iter()
+            .map(|path| canonical_or_self(&path))
+            .any(|path| path != active_path);
+        let touches_other = normalized.keys().any(|path| path != &active_path);
+        if touches_other && dirty_other {
+            self.status = "已取消工作区编辑：其他标签页存在未保存修改".into();
+            return;
+        }
+
+        // Prepare every disk edit before touching the active buffer, so a
+        // parse/validation error cannot leave a half-applied rename.
+        let mut disk_updates: Vec<(PathBuf, TextBuffer)> = Vec::new();
+        for (path, edits) in &normalized {
+            if path == &active_path {
+                continue;
+            }
+            let mut buffer = match TextBuffer::load(path) {
+                Ok(buffer) => buffer,
+                Err(error) => {
+                    self.status = format!("无法读取 {}: {error}", path.display());
+                    return;
+                }
+            };
+            let transaction = match build_lsp_transaction(&buffer, edits) {
+                Ok(transaction) => transaction,
+                Err(error) => {
+                    self.status = format!("无效工作区编辑: {error}");
+                    return;
+                }
+            };
+            if transaction.is_empty() {
+                continue;
+            }
+            buffer.apply(&transaction);
+            disk_updates.push((path.clone(), buffer));
+        }
+
+        let active_transaction = match normalized.get(&active_path) {
+            Some(edits) => match build_lsp_transaction(&self.document.buffer, edits) {
+                Ok(transaction) => Some(transaction),
+                Err(error) => {
+                    self.status = format!("无效工作区编辑: {error}");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let changes_active = active_transaction
+            .as_ref()
+            .is_some_and(|transaction| !transaction.is_empty());
+        if !changes_active && disk_updates.is_empty() {
+            self.status = "文档已是最新状态".into();
+            return;
+        }
+
+        let mut changed_paths = Vec::new();
+        for (path, buffer) in &disk_updates {
+            if let Err(error) = buffer.save(path) {
+                self.status = format!("写入 {} 失败: {error}", path.display());
+                return;
+            }
+            changed_paths.push(path.clone());
+        }
+
+        if changes_active {
+            let transaction = active_transaction.expect("checked active transaction");
+            self.document.buffer.apply(&transaction);
+            self.document.history.push(transaction, Merge::None);
+            self.document.dirty = true;
+            let offset = self
+                .document
+                .buffer
+                .point_to_char(self.document.cursor)
+                .min(self.document.buffer.len_chars());
+            let cursor = self.document.buffer.char_to_point(offset);
+            self.document.cursor = cursor;
+            self.document.anchor = cursor;
+            self.document.extra_selections.clear();
+        }
+        if !changed_paths.is_empty() {
+            self.tabs.reload_paths(&changed_paths, &mut self.document);
+        }
+        self.refresh_view();
+        let file_count = changed_paths.len() + usize::from(changes_active);
+        self.status = format!("{label}（{file_count} 个文件）");
+    }
+
     fn accept_completion(&mut self) {
         let Some(state) = self.lsp.completions.take() else {
             return;
@@ -1446,19 +1780,13 @@ impl EditorApp {
     }
 
     fn poll_lsp(&mut self) {
+        self.flush_lsp_sync_if_due();
         let (actions, had_events) = self.lsp.poll();
-        for action in actions {
-            match action {
-                LspAction::SyncActive => self.sync_lsp_document(),
-                LspAction::GotoDefinition {
-                    path,
-                    line,
-                    utf16_column,
-                } => self.goto_definition(path, line, utf16_column),
-            }
-        }
         if had_events {
             self.status = self.lsp.status.clone();
+        }
+        for action in actions {
+            self.handle_lsp_action(action);
         }
     }
 
@@ -1497,6 +1825,7 @@ impl EditorApp {
         self.preedit.clear();
         self.last_cursor_rect = None;
         self.find.close();
+        self.lsp_sync_due = None;
         self.ensure_cursor_visible = false;
     }
 
@@ -1556,6 +1885,10 @@ impl EditorApp {
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),
             "rustcode.lsp.completion" => self.request_completion(),
+            "editor.action.formatDocument" => self.request_formatting(),
+            "editor.action.goToReferences" => self.request_references(),
+            "editor.action.rename" => self.begin_rename(),
+            "editor.action.quickFix" => self.request_code_actions(),
             "workbench.action.tasks.runTask" => self.open_task_palette(None),
             "workbench.action.tasks.build" => self.run_build_task(),
             "workbench.action.tasks.terminate" => self.terminate_active_task(),
@@ -1701,6 +2034,27 @@ impl EditorApp {
                                     let task = self.workspace_tasks[index].clone();
                                     self.palette_open = false;
                                     self.run_task(task);
+                                }
+                            }
+                            PaletteMode::References => {
+                                let indices = self.reference_indices();
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    let location = self.palette_locations[index].clone();
+                                    self.palette_open = false;
+                                    self.goto_location(
+                                        location.path,
+                                        location.line,
+                                        location.utf16_column,
+                                        "已转到引用",
+                                    );
+                                }
+                            }
+                            PaletteMode::CodeActions => {
+                                let indices = self.code_action_indices();
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    let action = self.palette_code_actions[index].clone();
+                                    self.palette_open = false;
+                                    self.trigger_code_action(action);
                                 }
                             }
                         },
@@ -2330,6 +2684,57 @@ fn strip_terminal_sequences(input: &str) -> String {
     output
 }
 
+fn canonical_or_self(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Convert LSP UTF-16 text edits into one non-overlapping core transaction.
+fn build_lsp_transaction(
+    buffer: &TextBuffer,
+    edits: &[LspTextEdit],
+) -> Result<Transaction, String> {
+    if edits.is_empty() {
+        return Ok(Transaction::from_edits(Vec::new()));
+    }
+    let last_line = buffer.len_lines().saturating_sub(1) as u32;
+    let mut ranges = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let start_line = edit.start_line.min(last_line);
+        let end_line = edit.end_line.min(last_line);
+        let start_column =
+            char_column_from_utf16(&buffer.line_text(start_line as usize), edit.start_character);
+        let end_column =
+            char_column_from_utf16(&buffer.line_text(end_line as usize), edit.end_character);
+        let start = buffer.point_to_char(Point::new(start_line, start_column));
+        let end = buffer.point_to_char(Point::new(end_line, end_column));
+        if end < start {
+            return Err(format!(
+                "range end precedes start at line {}",
+                edit.start_line + 1
+            ));
+        }
+        ranges.push((start, end, edit));
+    }
+    ranges.sort_by_key(|(start, end, _)| (*start, *end));
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err("overlapping text edits are not supported".into());
+        }
+    }
+    let core_edits = ranges
+        .into_iter()
+        .map(|(start, end, edit)| {
+            Edit::replace(
+                start,
+                end,
+                buffer.text_range(start..end),
+                edit.new_text.clone(),
+            )
+        })
+        .collect();
+    Ok(Transaction::from_edits(core_edits))
+}
+
 /// 把路径规范化为绝对路径，便于标签页去重。
 fn absolutize(path: PathBuf) -> PathBuf {
     let absolute = if path.is_absolute() {
@@ -2706,6 +3111,132 @@ mod tests {
         app.bottom_panel = Some(BottomPanelTab::Problems);
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lsp_transaction_applies_multiple_edits_and_rejects_overlaps() {
+        let buffer = TextBuffer::from_str("let old = old;\n");
+        let edits = vec![
+            LspTextEdit {
+                start_line: 0,
+                start_character: 4,
+                end_line: 0,
+                end_character: 7,
+                new_text: "new".into(),
+            },
+            LspTextEdit {
+                start_line: 0,
+                start_character: 10,
+                end_line: 0,
+                end_character: 13,
+                new_text: "new".into(),
+            },
+        ];
+        let transaction = build_lsp_transaction(&buffer, &edits).unwrap();
+        let mut changed = buffer.clone();
+        changed.apply(&transaction);
+        assert_eq!(changed.to_string(), "let new = new;\n");
+
+        let overlap = vec![
+            LspTextEdit {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: 5,
+                new_text: "x".into(),
+            },
+            LspTextEdit {
+                start_line: 0,
+                start_character: 4,
+                end_line: 0,
+                end_character: 7,
+                new_text: "y".into(),
+            },
+        ];
+        assert!(build_lsp_transaction(&buffer, &overlap).is_err());
+    }
+
+    #[test]
+    fn workspace_edit_updates_active_and_other_files() {
+        let root =
+            std::env::temp_dir().join(format!("rc-gui-workspace-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let active = root.join("src/a.rs");
+        let other = root.join("src/b.rs");
+        std::fs::write(&active, "let old = 1;\n").unwrap();
+        std::fs::write(&other, "fn f() { let old = 2; }\n").unwrap();
+
+        let mut app = EditorApp::new(active.clone());
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            active.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_character: 4,
+                end_line: 0,
+                end_character: 7,
+                new_text: "new".into(),
+            }],
+        );
+        changes.insert(
+            other.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_character: 13,
+                end_line: 0,
+                end_character: 16,
+                new_text: "new".into(),
+            }],
+        );
+        app.apply_workspace_edit(changes, "重命名符号");
+        assert_eq!(app.document.buffer.to_string(), "let new = 1;\n");
+        assert!(app.document.dirty);
+        assert_eq!(
+            std::fs::read_to_string(&other).unwrap(),
+            "fn f() { let new = 2; }\n"
+        );
+        assert!(app.status.contains("2"), "status={}", app.status);
+
+        let undo = app.document.history.undo(&mut app.document.buffer).unwrap();
+        assert!(!undo.is_empty());
+        assert_eq!(app.document.buffer.to_string(), "let old = 1;\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_edit_aborts_when_another_tab_is_dirty() {
+        let root =
+            std::env::temp_dir().join(format!("rc-gui-workspace-dirty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.rs");
+        let second = root.join("second.rs");
+        std::fs::write(&first, "let old = 1;\n").unwrap();
+        std::fs::write(&second, "fn dirty() {}\n").unwrap();
+
+        let mut app = EditorApp::new(first.clone());
+        app.open_path(second.clone());
+        app.insert_text("// dirty\n");
+        assert!(app.document.dirty);
+        app.activate_tab(0);
+        assert!(!app.document.dirty);
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            second.clone(),
+            vec![LspTextEdit {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: 0,
+                new_text: "// server edit\n".into(),
+            }],
+        );
+        app.apply_workspace_edit(changes, "重命名符号");
+        assert!(app.status.contains("取消"), "status={}", app.status);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "fn dirty() {}\n");
+        assert_eq!(app.document.buffer.to_string(), "let old = 1;\n");
         let _ = std::fs::remove_dir_all(root);
     }
 

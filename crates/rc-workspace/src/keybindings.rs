@@ -81,6 +81,18 @@ impl Keymap {
             ("ctrl+shift+h", "workbench.action.globalReplace", None),
             ("ctrl+shift+e", "workbench.action.showExplorer", None),
             ("ctrl+shift+o", "workbench.action.gotoSymbol", None),
+            (
+                "shift+alt+f",
+                "editor.action.formatDocument",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+f12",
+                "editor.action.goToReferences",
+                Some("editorTextFocus"),
+            ),
+            ("f2", "editor.action.rename", Some("editorTextFocus")),
+            ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             ("ctrl+shift+b", "workbench.action.tasks.build", None),
             ("ctrl+shift+u", "workbench.action.output.toggleOutput", None),
             ("ctrl+shift+m", "workbench.action.problems.focus", None),
@@ -400,6 +412,34 @@ mod tests {
             "custom.palette"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_keymap_includes_vscode_language_and_task_shortcuts() {
+        let map = Keymap::default_keymap();
+        let editor = ConditionContext::new().with("editorTextFocus", true);
+        assert_eq!(
+            map.resolve_best("shift+alt+f", &editor).unwrap().command,
+            "editor.action.formatDocument"
+        );
+        assert_eq!(
+            map.resolve_best("shift+f12", &editor).unwrap().command,
+            "editor.action.goToReferences"
+        );
+        assert_eq!(
+            map.resolve_best("f2", &editor).unwrap().command,
+            "editor.action.rename"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+.", &editor).unwrap().command,
+            "editor.action.quickFix"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+shift+b", &ConditionContext::new())
+                .unwrap()
+                .command,
+            "workbench.action.tasks.build"
+        );
     }
 
     #[test]
