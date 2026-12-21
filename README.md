@@ -8,7 +8,7 @@
 
 **简体中文** | [English](./README.en.md)
 
-> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（固定 RustCode `8000cc1`、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%（该轮使用较早的纯文本构建，当前启用 tree-sitter 的 GUI 仍需重新做固定版本启动/内存采样）。另完成当前 release 的同机无窗口 CPU 侧交互 A/B 基准（3 轮 × 120 样本，GUI + tree-sitter）：2,000 行 `.txt` 键入到整帧 P50/P99 为 1.948/2.233 ms，10k 行滚轮滚动帧为 0.305/0.381 ms；2,000 函数 Rust 场景采用单编辑增量解析和变更区高亮拼接，均值/P50/P99 为 4.814/4.734/5.639 ms，对比同一二进制强制每键全量重解析的 26.322/24.297/44.039 ms（P50 -80.5%、P99 -87.2%、吞吐 5.47 倍），Outline 仍由 120 ms 去抖后台线程刷新。以上不含 OS 事件唤醒与 GPU 呈现。历史内存数据明显占优但启动尚未领先，当前版本真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
+> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（固定 RustCode `8000cc1`、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%（该轮使用较早的纯文本构建，当前启用 tree-sitter 的 GUI 仍需重新做固定版本启动/内存采样）。另完成 3 轮真实 `rust-analyzer` UI 侧往返延迟基准（每操作 90 个正式样本）：悬停 P50/P99 15.55/16.40 ms、补全 15.14/18.09 ms、定义 15.69/16.51 ms、引用 15.54/16.54 ms、签名帮助 15.58/16.73 ms、格式化 47.59/64.78 ms；该口径包含 IPC 与响应解析，不含 OS 输入或 GPU 呈现。另完成当前 release 的同机无窗口 CPU 侧交互 A/B 基准（3 轮 × 120 样本，GUI + tree-sitter）：2,000 行 `.txt` 键入到整帧 P50/P99 为 1.948/2.233 ms，10k 行滚轮滚动帧为 0.305/0.381 ms；2,000 函数 Rust 场景采用单编辑增量解析和变更区高亮拼接，均值/P50/P99 为 4.814/4.734/5.639 ms，对比同一二进制强制每键全量重解析的 26.322/24.297/44.039 ms（P50 -80.5%、P99 -87.2%、吞吐 5.47 倍），Outline 仍由 120 ms 去抖后台线程刷新。以上不含 OS 事件唤醒与 GPU 呈现。历史内存数据明显占优但启动尚未领先，当前版本真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
 
 ## 目前能做什么
 
@@ -144,12 +144,13 @@ cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo test -p rc-ext --features wasm --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
 cargo run -p rc-ui-egui --features gui --example configured_lsp_smoke --offline
+cargo run --release -p rc-ui-egui --features gui --offline --example lsp_latency_bench -- benchmarks/results/rustcode-lsp-latency-20261222-r1.json
 # 安装 debugpy 后（路径按本机调整）：
 cargo run -p rc-dap --example debugpy_smoke --offline -- python <debugpy-site-packages>
 cargo run -p rc-ui-egui --features gui --example debugpy_workbench_smoke --offline -- python <debugpy-site-packages>
 ```
 
-`advanced_lsp_smoke` 会启动真实 `rust-analyzer`，验证引用、跨文件重命名、格式化、签名帮助（含 `triggerKind=3`/`isRetrigger=true` 内容变更重触发）、`semanticTokens/full` 自动请求与 `didChange` 后重建、服务器返回的 `InsertReplaceEdit` 精确范围，经惰性 `completionItem/resolve` 返回补全项文档，以及 `Instant` 自动导入 `additionalTextEdits` 的完整往返；`configured_lsp_smoke` 验证受信任 `lsp.json` 路由、外部 stdio 进程初始化与诊断发布；`lsp_restart_smoke` 会强制终止服务并验证退避重启与 hover 恢复。`debugpy_smoke`、`debugpy_workbench_smoke` 与 `debugpy_exception_smoke` 使用真实 `debugpy` 适配器验证断点、局部变量、Watch、REPL、单步、异常过滤器/异常停驻与退出流程。基准口径和当前数字见 [基准报告](./docs/基准报告.md)。
+`advanced_lsp_smoke` 会启动真实 `rust-analyzer`，验证引用、跨文件重命名、格式化、签名帮助（含 `triggerKind=3`/`isRetrigger=true` 内容变更重触发）、`semanticTokens/full` 自动请求与 `didChange` 后重建、服务器返回的 `InsertReplaceEdit` 精确范围，经惰性 `completionItem/resolve` 返回补全项文档，以及 `Instant` 自动导入 `additionalTextEdits` 的完整往返；`configured_lsp_smoke` 验证受信任 `lsp.json` 路由、外部 stdio 进程初始化与诊断发布；`lsp_latency_bench` 通过 release 构建对真实 `rust-analyzer` 执行 3 轮 × 每操作 5 次预热 + 30 个样本的 UI 侧往返延迟采样；`lsp_restart_smoke` 会强制终止服务并验证退避重启与 hover 恢复。`debugpy_smoke`、`debugpy_workbench_smoke` 与 `debugpy_exception_smoke` 使用真实 `debugpy` 适配器验证断点、局部变量、Watch、REPL、单步、异常过滤器/异常停驻与退出流程。基准口径和当前数字见 [基准报告](./docs/基准报告.md)。
 
 ## 开源资产与 VSCode 参考
 

@@ -59,6 +59,11 @@ path = "examples/configured_lsp_smoke.rs"
 required-features = ["gui"]
 
 [[example]]
+name = "lsp_latency_bench"
+path = "examples/lsp_latency_bench.rs"
+required-features = ["gui"]
+
+[[example]]
 name = "lsp_restart_smoke"
 path = "examples/lsp_restart_smoke.rs"
 required-features = ["gui"]

@@ -49,6 +49,7 @@
 - `rust_analyzer_smoke`：真实 rust-analyzer 初始化与 hover 通过。
 - `advanced_lsp_smoke`：真实 rust-analyzer 返回引用、跨文件重命名编辑、格式化编辑、参数提示（含触发字符与 `triggerKind=3`/`isRetrigger=true` 内容变更重触发）、`semanticTokens/full` 在 `didOpen`/`didChange` 后自动刷新、真实 `InsertReplaceEdit` 范围解析、经惰性 `completionItem/resolve` 返回文档的补全项与 `Instant` 自动导入附加编辑。
 - `configured_lsp_smoke`：在临时工作区启用用户级信任开关并写入 `lsp.json`，以外部 stdio 进程完成 `initialize`、文档打开和 `publishDiagnostics` 往返。
+- `lsp_latency_bench`：release 构建对真实 rust-analyzer 执行 3 轮 × 每操作 5 预热 + 30 样本的 UI 侧往返统计；原始 JSON 与口径边界见 `docs/基准报告.md`。
 - `lsp_restart_smoke`：强制终止真实 rust-analyzer 进程后，服务按退避策略重启、重新同步文档并恢复 hover。
 - `rc-dap` 内存双工测试覆盖 DAP 分帧、Unicode、后台多路复用、超时、反向请求、异常过滤器/`filterOptions[].condition` 条件发送与清除/`exceptionInfo`、`inlineValues` 和完整调试会话状态机；`debugpy_smoke`、`debugpy_workbench_smoke` 与 `debugpy_exception_smoke` 使用真实 `debugpy` 验证条件断点、变量、Watch、REPL、单步、重启后再次命中断点、`uncaught` 异常停驻与退出。
 - `rc-git` 含 16 项测试（新增真实仓库逐块 stage/reverse、索引与工作区分别验证及陈旧 hunk 拒绝），覆盖真实 `git blame --porcelain`、`show_commit` 的真实仓库元数据/父提交/正文/统计与 patch、安全 revision 校验、超大 Unicode 补丁的有界流式截断、`quick diff`/单文件 `diff_path` 以及非 Git 仓库跳过后台探测。
