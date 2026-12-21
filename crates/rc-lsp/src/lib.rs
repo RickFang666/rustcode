@@ -309,6 +309,36 @@ impl LspClient {
         }
     }
 
+    /// 用调用方指定的 JSON-RPC id 发送请求，不等待响应。
+    ///
+    /// 与阻塞式 [`LspClient::request`] 共用同一传输，供 `LspService`
+    /// 在单线程事件循环中并发跟踪多个请求。
+    pub fn send_request_with_id(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+    ) -> Result<(), LspError> {
+        let msg = Message::Request(Request::new(id, method, params));
+        rc_proto::write_message(&mut self.writer, &msg)
+            .map_err(|e| LspError::Protocol(e.to_string()))
+    }
+
+    /// 非阻塞或限时读取下一条原始消息；超时返回 `Ok(None)`。
+    pub fn next_message(&mut self, timeout: Duration) -> Result<Option<Message>, LspError> {
+        match self.inbox.recv_timeout(timeout) {
+            Ok(message) => Ok(Some(message)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(error) = self.reader_error() {
+                    Err(LspError::Protocol(format!("reader stopped: {error}")))
+                } else {
+                    Err(LspError::Disconnected)
+                }
+            }
+        }
+    }
+
     /// 取走等待期间积累的通知。
     pub fn take_notifications(&mut self) -> Vec<Notification> {
         std::mem::take(&mut self.notifications)
@@ -329,7 +359,10 @@ impl LspClient {
     }
 
     /// 回复服务器发起的请求（例如 workspace/configuration）。
-    fn respond_to_server_request(&mut self, request: Request) -> Result<(), rc_proto::EncodeError> {
+    pub(crate) fn respond_to_server_request(
+        &mut self,
+        request: Request,
+    ) -> Result<(), rc_proto::EncodeError> {
         let response = match request.method.as_str() {
             "workspace/configuration" => {
                 let count = request

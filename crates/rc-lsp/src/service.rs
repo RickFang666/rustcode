@@ -2,13 +2,15 @@
 //!
 //! GUI 线程只发送命令、轮询事件；initialize、文档同步、请求等待都在本线程完成。
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use rc_proto::Message;
+use serde_json::{json, Value};
 
 use crate::LspClient;
 
@@ -23,6 +25,9 @@ pub enum ServiceCommand {
         id: u64,
         method: String,
         params: Value,
+    },
+    Cancel {
+        id: u64,
     },
     Stop,
 }
@@ -117,6 +122,11 @@ impl LspService {
             .is_ok()
     }
 
+    /// 取消仍在等待响应的请求；服务器随后返回的陈旧响应会被丢弃。
+    pub fn cancel_request(&self, id: u64) -> bool {
+        self.commands.send(ServiceCommand::Cancel { id }).is_ok()
+    }
+
     /// 非阻塞取一条事件。
     pub fn try_recv(&self) -> Option<ServiceEvent> {
         self.events.try_recv().ok()
@@ -140,6 +150,14 @@ impl Drop for LspService {
     fn drop(&mut self) {
         let _ = self.commands.send(ServiceCommand::Stop);
     }
+}
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Debug)]
+struct PendingRequest {
+    method: String,
+    deadline: Instant,
 }
 
 fn run_worker(
@@ -171,38 +189,159 @@ fn run_worker(
         }
     }
 
+    let mut pending: HashMap<u64, PendingRequest> = HashMap::new();
     loop {
-        match commands.recv_timeout(Duration::from_millis(20)) {
-            Ok(ServiceCommand::Notify { method, params }) => {
-                if let Err(error) = client.notify(&method, params) {
-                    let _ = events.send(ServiceEvent::Error(error.to_string()));
+        let mut stop = false;
+        // Drain a bounded batch so a continuously busy client cannot starve
+        // incoming server notifications and responses.
+        for _ in 0..64 {
+            match commands.try_recv() {
+                Ok(command) => {
+                    if handle_command(client, events, &mut pending, command) {
+                        stop = true;
+                        break;
+                    }
                 }
-            }
-            Ok(ServiceCommand::Request { id, method, params }) => {
-                let result = client.request(&method, params).map_err(|e| e.to_string());
-                drain_notifications(client, events);
-                if events.send(ServiceEvent::Response { id, result }).is_err() {
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    stop = true;
                     break;
                 }
-                continue;
             }
-            Ok(ServiceCommand::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if stop {
+            break;
         }
 
-        drain_notifications(client, events);
+        match client.next_message(Duration::from_millis(4)) {
+            Ok(Some(message)) => {
+                handle_server_message(client, events, &mut pending, message);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                fail_all_pending(
+                    events,
+                    &mut pending,
+                    &format!("language server disconnected: {error}"),
+                );
+                let _ = events.send(ServiceEvent::Error(error.to_string()));
+                break;
+            }
+        }
+        expire_pending(client, events, &mut pending);
     }
 
     let _ = client.shutdown();
 }
 
-fn drain_notifications(client: &mut LspClient, events: &Sender<ServiceEvent>) {
-    let mut pending = client.take_notifications();
-    while let Some(notification) = client.poll_notification(Duration::ZERO) {
-        pending.push(notification);
+fn handle_command(
+    client: &mut LspClient,
+    events: &Sender<ServiceEvent>,
+    pending: &mut HashMap<u64, PendingRequest>,
+    command: ServiceCommand,
+) -> bool {
+    match command {
+        ServiceCommand::Notify { method, params } => {
+            if let Err(error) = client.notify(&method, params) {
+                let _ = events.send(ServiceEvent::Error(error.to_string()));
+            }
+        }
+        ServiceCommand::Request { id, method, params } => {
+            pending.insert(
+                id,
+                PendingRequest {
+                    method: method.clone(),
+                    deadline: Instant::now() + REQUEST_TIMEOUT,
+                },
+            );
+            if let Err(error) = client.send_request_with_id(id, &method, params) {
+                pending.remove(&id);
+                let _ = events.send(ServiceEvent::Response {
+                    id,
+                    result: Err(error.to_string()),
+                });
+            }
+        }
+        ServiceCommand::Cancel { id } => {
+            if pending.remove(&id).is_some() {
+                let _ = client.notify("$/cancelRequest", json!({ "id": id }));
+            }
+        }
+        ServiceCommand::Stop => return true,
     }
-    for notification in pending {
-        let _ = events.send(notification_to_event(notification));
+    false
+}
+
+fn handle_server_message(
+    client: &mut LspClient,
+    events: &Sender<ServiceEvent>,
+    pending: &mut HashMap<u64, PendingRequest>,
+    message: Message,
+) {
+    match message {
+        Message::Response(response) => {
+            // Cancelled or timed-out responses are stale and intentionally dropped.
+            if pending.remove(&response.id).is_none() {
+                return;
+            }
+            let result = match response.error {
+                Some(error) => Err(format!(
+                    "server returned error {}: {}",
+                    error.code, error.message
+                )),
+                None => Ok(response.result.unwrap_or(Value::Null)),
+            };
+            let _ = events.send(ServiceEvent::Response {
+                id: response.id,
+                result,
+            });
+        }
+        Message::Notification(notification) => {
+            let _ = events.send(notification_to_event(notification));
+        }
+        Message::Request(request) => {
+            if let Err(error) = client.respond_to_server_request(request) {
+                let _ = events.send(ServiceEvent::Error(error.to_string()));
+            }
+        }
+    }
+}
+
+fn expire_pending(
+    client: &mut LspClient,
+    events: &Sender<ServiceEvent>,
+    pending: &mut HashMap<u64, PendingRequest>,
+) {
+    let now = Instant::now();
+    let mut expired: Vec<(u64, String)> = pending
+        .iter()
+        .filter(|(_, request)| request.deadline <= now)
+        .map(|(id, request)| (*id, request.method.clone()))
+        .collect();
+    expired.sort_by_key(|(id, _)| *id);
+    for (id, method) in expired {
+        pending.remove(&id);
+        let _ = client.notify("$/cancelRequest", json!({ "id": id }));
+        let _ = events.send(ServiceEvent::Response {
+            id,
+            result: Err(format!("timed out waiting for response to `{method}`")),
+        });
+    }
+}
+
+fn fail_all_pending(
+    events: &Sender<ServiceEvent>,
+    pending: &mut HashMap<u64, PendingRequest>,
+    message: &str,
+) {
+    let mut ids: Vec<u64> = pending.keys().copied().collect();
+    ids.sort_unstable();
+    pending.clear();
+    for id in ids {
+        let _ = events.send(ServiceEvent::Response {
+            id,
+            result: Err(message.to_string()),
+        });
     }
 }
 
