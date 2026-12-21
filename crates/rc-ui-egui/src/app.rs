@@ -18,7 +18,7 @@ use rc_ext::ExtensionHost;
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
-    TaskContext, TaskDiagnostic, TaskEvent, TaskRun,
+    TaskContext, TaskDiagnostic, TaskEvent, TaskProblemCleanup, TaskRun,
 };
 
 /// Git diff 查看器状态。
@@ -233,6 +233,12 @@ pub(super) enum CloseTabDecision {
     Save,
     Discard,
     Cancel,
+}
+
+#[derive(Debug)]
+enum TaskProblemUpdate {
+    Diagnostic(TaskDiagnostic),
+    Cleanup(TaskProblemCleanup),
 }
 
 #[derive(Debug)]
@@ -1991,7 +1997,7 @@ impl EditorApp {
                 )
             })
             .collect();
-        let mut problem_events = Vec::new();
+        let mut problem_events: Vec<(String, TaskProblemUpdate)> = Vec::new();
         for (channel, events, elapsed_ms, finished) in snapshots {
             let Some(output) = self.task_outputs.get_mut(&channel) else {
                 continue;
@@ -2005,7 +2011,11 @@ impl EditorApp {
                         append_output_bounded(&mut output.text, &text, OUTPUT_LIMIT_BYTES);
                     }
                     TaskEvent::Problem(diagnostic) => {
-                        problem_events.push((channel.clone(), diagnostic));
+                        problem_events
+                            .push((channel.clone(), TaskProblemUpdate::Diagnostic(diagnostic)));
+                    }
+                    TaskEvent::ProblemCleanup(cleanup) => {
+                        problem_events.push((channel.clone(), TaskProblemUpdate::Cleanup(cleanup)));
                     }
                     TaskEvent::BackgroundReady => {
                         output.status = "后台任务就绪".into();
@@ -2042,11 +2052,8 @@ impl EditorApp {
                 }
             }
         }
-        for (channel, diagnostic) in problem_events {
-            let entries = self.task_problems.entry(channel).or_default();
-            if entries.len() < 4_000 {
-                entries.push(diagnostic);
-            }
+        for (channel, update) in problem_events {
+            self.apply_task_problem_update(&channel, update);
         }
         let finished_labels: Vec<String> = self
             .running_tasks
@@ -2062,6 +2069,35 @@ impl EditorApp {
             .collect();
         self.running_tasks.retain(|run| !run.is_finished());
         self.advance_task_plan(&finished_labels, &ready_labels);
+    }
+
+    fn apply_task_problem_update(&mut self, channel: &str, update: TaskProblemUpdate) {
+        match update {
+            TaskProblemUpdate::Diagnostic(diagnostic) => {
+                let entries = self.task_problems.entry(channel.to_string()).or_default();
+                if entries.len() < 4_000 {
+                    entries.push(diagnostic);
+                }
+            }
+            TaskProblemUpdate::Cleanup(cleanup) => {
+                let mut empty = false;
+                if let Some(entries) = self.task_problems.get_mut(channel) {
+                    entries.retain(|diagnostic| {
+                        if diagnostic.owner != cleanup.owner {
+                            return true;
+                        }
+                        cleanup
+                            .path
+                            .as_deref()
+                            .is_some_and(|path| !same_file_path(&diagnostic.path, path))
+                    });
+                    empty = entries.is_empty();
+                }
+                if empty {
+                    self.task_problems.remove(channel);
+                }
+            }
+        }
     }
 
     fn advance_task_plan(&mut self, finished_labels: &[String], ready_labels: &[String]) {
@@ -9024,6 +9060,85 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(app.running_tasks.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn background_problem_cleanup_removes_only_matching_owner_and_path() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-task-cleanup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let main = root.join("main.txt");
+        std::fs::write(&main, "demo\n").unwrap();
+        let mut app = EditorApp::new(main);
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        let diagnostic = |path: &Path, owner: &str, message: &str| TaskDiagnostic {
+            path: path.to_path_buf(),
+            line: 0,
+            column: 0,
+            severity: rc_tasks::TaskDiagnosticSeverity::Error,
+            message: message.into(),
+            code: None,
+            source: Some(owner.into()),
+            owner: owner.into(),
+        };
+        for item in [
+            diagnostic(&a, "watch", "old a"),
+            diagnostic(&a, "watch", "old a 2"),
+            diagnostic(&b, "watch", "keep b"),
+            diagnostic(&a, "lint", "keep lint"),
+        ] {
+            app.apply_task_problem_update("watch-task", TaskProblemUpdate::Diagnostic(item));
+        }
+        assert_eq!(app.task_problems["watch-task"].len(), 4);
+
+        app.apply_task_problem_update(
+            "watch-task",
+            TaskProblemUpdate::Cleanup(TaskProblemCleanup {
+                owner: "watch".into(),
+                path: Some(a.clone()),
+            }),
+        );
+        let entries = &app.task_problems["watch-task"];
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.owner == "watch" && same_file_path(&entry.path, &b)));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.owner == "lint" && same_file_path(&entry.path, &a)));
+        assert!(!entries
+            .iter()
+            .any(|entry| entry.owner == "watch" && same_file_path(&entry.path, &a)));
+
+        app.apply_task_problem_update(
+            "watch-task",
+            TaskProblemUpdate::Cleanup(TaskProblemCleanup {
+                owner: "watch".into(),
+                path: None,
+            }),
+        );
+        let entries = &app.task_problems["watch-task"];
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].owner, "lint");
+
+        app.apply_task_problem_update(
+            "watch-task",
+            TaskProblemUpdate::Cleanup(TaskProblemCleanup {
+                owner: "lint".into(),
+                path: None,
+            }),
+        );
+        assert!(!app.task_problems.contains_key("watch-task"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

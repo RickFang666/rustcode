@@ -172,6 +172,7 @@ enum CompiledMatcherKind {
 struct CompiledBackgroundMatcher {
     begins: Option<Regex>,
     ends: Option<Regex>,
+    begins_file: Option<usize>,
     active: bool,
 }
 
@@ -223,6 +224,14 @@ pub enum OutputStream {
     Stderr,
 }
 
+/// Problems matching `owner` (and optionally `path`) should be cleared for the
+/// next background-processing cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskProblemCleanup {
+    pub owner: String,
+    pub path: Option<PathBuf>,
+}
+
 /// Events emitted by a running task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskEvent {
@@ -231,6 +240,7 @@ pub enum TaskEvent {
         text: String,
     },
     Problem(TaskDiagnostic),
+    ProblemCleanup(TaskProblemCleanup),
     BackgroundReady,
     Exited {
         code: Option<i32>,
@@ -546,6 +556,7 @@ fn compile_custom_matcher(
         Some(CompiledBackgroundMatcher {
             begins,
             ends,
+            begins_file: background.begins_file,
             active: background.active_on_start,
         })
     });
@@ -608,17 +619,36 @@ enum LineMatch {
     Diagnostic(TaskDiagnostic),
 }
 
+#[derive(Default)]
+struct BackgroundObservation {
+    ready: bool,
+    cleanups: Vec<TaskProblemCleanup>,
+}
+
 impl CompiledProblemMatcher {
-    fn observe_background(&mut self, line: &str) -> bool {
+    fn observe_background(&mut self, line: &str) -> BackgroundObservation {
+        let owner = self.owner.clone();
+        let base_dir = self.base_dir.clone();
+        let absolute = self.absolute;
         let Some(background) = &mut self.background else {
-            return false;
+            return BackgroundObservation::default();
         };
-        if background
-            .begins
-            .as_ref()
-            .is_some_and(|pattern| pattern.is_match(line))
-        {
-            background.active = true;
+        let mut cleanups = Vec::new();
+        if !background.active {
+            if let Some(captures) = background
+                .begins
+                .as_ref()
+                .and_then(|pattern| pattern.captures(line))
+            {
+                background.active = true;
+                let file = background
+                    .begins_file
+                    .and_then(|index| captures.get(index))
+                    .map(|capture| capture.as_str().trim().trim_matches('"'))
+                    .filter(|file| !file.is_empty());
+                let path = file.map(|file| diagnostic_path(file, &base_dir, absolute));
+                cleanups.push(TaskProblemCleanup { owner, path });
+            }
         }
         if background.active
             && background
@@ -627,9 +657,15 @@ impl CompiledProblemMatcher {
                 .is_some_and(|pattern| pattern.is_match(line))
         {
             background.active = false;
-            return true;
+            return BackgroundObservation {
+                ready: true,
+                cleanups,
+            };
         }
-        false
+        BackgroundObservation {
+            ready: false,
+            cleanups,
+        }
     }
 
     fn parse_line(&mut self, line: &str) -> LineMatch {
@@ -813,14 +849,17 @@ fn diagnostic_path(file: &str, base_dir: &Path, absolute: bool) -> PathBuf {
     }
 }
 
-fn observe_background_line(line: &str, matchers: &mut [CompiledProblemMatcher]) -> bool {
-    let mut ready = false;
+fn observe_background_line(
+    line: &str,
+    matchers: &mut [CompiledProblemMatcher],
+) -> BackgroundObservation {
+    let mut result = BackgroundObservation::default();
     for matcher in matchers {
-        if matcher.observe_background(line) {
-            ready = true;
-        }
+        let observation = matcher.observe_background(line);
+        result.ready |= observation.ready;
+        result.cleanups.extend(observation.cleanups);
     }
-    ready
+    result
 }
 
 fn parse_task_output_line(
@@ -1282,15 +1321,29 @@ fn read_stream<R: Read>(
             Ok(_) => {
                 let text = String::from_utf8_lossy(&buffer).replace("\r\n", "\n");
                 let line = text.trim_end_matches(['\r', '\n']);
-                let ready = observe_background_line(line, &mut matchers);
-                let diagnostic = parse_task_output_line(line, &mut matchers);
+                let background = observe_background_line(line, &mut matchers);
+                let diagnostic = if background.ready || !background.cleanups.is_empty() {
+                    None
+                } else {
+                    parse_task_output_line(line, &mut matchers)
+                };
                 if tx.send(TaskEvent::Output { stream, text }).is_err() {
                     break;
                 }
-                if ready
+                if background.ready
                     && !background_ready.swap(true, Ordering::AcqRel)
                     && tx.send(TaskEvent::BackgroundReady).is_err()
                 {
+                    break;
+                }
+                let mut send_failed = false;
+                for cleanup in background.cleanups {
+                    if tx.send(TaskEvent::ProblemCleanup(cleanup)).is_err() {
+                        send_failed = true;
+                        break;
+                    }
+                }
+                if send_failed {
                     break;
                 }
                 if let Some(diagnostic) = diagnostic {
@@ -1490,14 +1543,17 @@ mod tests {
                     "-NoLogo",
                     "-NoProfile",
                     "-Command",
-                    "Write-Output watching; Start-Sleep -Milliseconds 150; Write-Output ready; Start-Sleep -Seconds 30",
+                    "Write-Output 'watching src/watched.rs'; Start-Sleep -Milliseconds 60; Write-Output 'src/watched.rs:2:3: first'; Start-Sleep -Milliseconds 60; Write-Output ready; Start-Sleep -Seconds 30",
                 ],
             )
         } else {
             task(
                 "watch",
                 "/bin/sh",
-                &["-c", "echo watching; sleep 0.15; echo ready; sleep 30"],
+                &[
+                    "-c",
+                    "echo 'watching src/watched.rs'; sleep 0.06; echo 'src/watched.rs:2:3: first'; sleep 0.06; echo ready; sleep 30",
+                ],
             )
         };
         def.is_background = true;
@@ -1507,7 +1563,7 @@ mod tests {
             severity: None,
             file_location: ProblemFileLocation::Auto,
             patterns: vec![ProblemPattern {
-                regexp: r"^(\\S+):(\\d+):(\\d+): (.+)$".into(),
+                regexp: r"^(\S+):(\d+):(\d+): (.+)$".into(),
                 file: Some(1),
                 line: Some(2),
                 column: Some(3),
@@ -1518,9 +1574,9 @@ mod tests {
             }],
             background: Some(rc_workspace::ProblemBackgroundMatcher {
                 active_on_start: false,
-                begins_pattern: Some("watching".into()),
-                ends_pattern: Some("ready".into()),
-                begins_file: None,
+                begins_pattern: Some(r"^watching (.+)$".into()),
+                ends_pattern: Some("^ready$".into()),
+                begins_file: Some(1),
                 ends_file: None,
             }),
         }))];
@@ -1530,19 +1586,42 @@ mod tests {
         assert!(resolved.wait_for_background_ready);
         let run = TaskRun::spawn(resolved, 9).expect("spawn gated background task");
         let deadline = Instant::now() + Duration::from_secs(8);
+        let expected_path = context.workspace_root.join("src/watched.rs");
+        let mut saw_cleanup = false;
+        let mut saw_problem = false;
         let mut saw_ready_event = false;
         loop {
             for event in run.drain_events() {
-                if matches!(event, TaskEvent::BackgroundReady) {
-                    saw_ready_event = true;
+                match event {
+                    TaskEvent::BackgroundReady => saw_ready_event = true,
+                    TaskEvent::ProblemCleanup(cleanup) => {
+                        assert_eq!(cleanup.owner, "watch");
+                        assert_eq!(cleanup.path.as_deref(), Some(expected_path.as_path()));
+                        assert!(!saw_problem, "cleanup must precede the new diagnostics");
+                        saw_cleanup = true;
+                    }
+                    TaskEvent::Problem(diagnostic) => {
+                        assert!(
+                            saw_cleanup,
+                            "background begin must clear the previous cycle first"
+                        );
+                        assert_eq!(diagnostic.path, expected_path);
+                        assert_eq!(diagnostic.line, 1);
+                        assert_eq!(diagnostic.column, 2);
+                        assert_eq!(diagnostic.message, "first");
+                        assert_eq!(diagnostic.owner, "watch");
+                        saw_problem = true;
+                    }
+                    _ => {}
                 }
             }
-            if saw_ready_event && run.background_ready() {
+            if saw_cleanup && saw_problem && saw_ready_event && run.background_ready() {
                 break;
             }
             assert!(Instant::now() < deadline, "background ready timed out");
             std::thread::sleep(Duration::from_millis(15));
         }
+        assert!(saw_cleanup && saw_problem);
         assert!(run.is_background());
         assert!(
             !run.is_finished(),
