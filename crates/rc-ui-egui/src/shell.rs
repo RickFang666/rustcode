@@ -2162,7 +2162,7 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
 }
 
 fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
-    let mut open_file: Option<PathBuf> = None;
+    let mut open_file: Option<(PathBuf, bool)> = None;
     let mut toggle_dir: Option<PathBuf> = None;
     let mut select_after: Option<PathBuf> = None;
     let mut prompt_action: Option<FilePromptKind> = None;
@@ -2316,13 +2316,17 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                         );
                         let response = response
                             .on_hover_text(relative_display(&entry.path, &app.workspace_root));
-                        if response.clicked() {
-                            select_after = Some(entry.path.clone());
-                            if entry.is_dir {
+                        if entry.is_dir {
+                            if response.clicked() {
+                                select_after = Some(entry.path.clone());
                                 toggle_dir = Some(entry.path.clone());
-                            } else {
-                                open_file = Some(entry.path.clone());
                             }
+                        } else if response.double_clicked() {
+                            select_after = Some(entry.path.clone());
+                            open_file = Some((entry.path.clone(), false));
+                        } else if response.clicked() {
+                            select_after = Some(entry.path.clone());
+                            open_file = Some((entry.path.clone(), true));
                         }
                     }
                 });
@@ -2404,8 +2408,12 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
     if let Some(path) = toggle_dir {
         app.explorer.toggle(&path);
     }
-    if let Some(path) = open_file {
-        app.open_path(path);
+    if let Some((path, preview)) = open_file {
+        if preview {
+            app.preview_path(path);
+        } else {
+            app.open_path(path);
+        }
     }
     if outline_open_toggle {
         app.outline_open = !app.outline_open;
@@ -4126,21 +4134,27 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
 
 fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut activate: Option<usize> = None;
+    let mut pin: Option<usize> = None;
     let mut close: Option<usize> = None;
+    let mut drag_start: Option<usize> = None;
+    let mut reorder: Option<(usize, usize)> = None;
+    let mut pointer_released = false;
     egui::Panel::top("vscode-tabs")
         .exact_size(H_TAB)
         .frame(frame_fill(bg_tab_inactive()))
         .show_separator_line(false)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            pointer_released = ui.input(|input| input.pointer.any_released());
             ui.horizontal_centered(|ui| {
                 for index in 0..app.tabs.len() {
                     let title = app.tabs.title(index).unwrap_or_else(|| "untitled".into());
                     let active = index == app.tabs.active_index();
                     let dirty = app.tabs.is_dirty(index, &app.document);
+                    let preview = app.tabs.is_preview(index);
                     let width = (title.chars().count() as f32 * 7.5 + 78.0).clamp(120.0, 250.0);
                     let (rect, response) =
-                        ui.allocate_exact_size(vec2(width, H_TAB), Sense::click());
+                        ui.allocate_exact_size(vec2(width, H_TAB), Sense::click_and_drag());
                     if active {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::ZERO, bg_editor());
@@ -4153,6 +4167,26 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::ZERO, rgb(0x1f1f1f));
                     }
+                    if let Some(from) = app.tab_drag {
+                        if from != index && response.contains_pointer() {
+                            let indicator_x = if from < index {
+                                rect.right()
+                            } else {
+                                rect.left()
+                            };
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(indicator_x - 1.5, rect.top()),
+                                    egui::pos2(indicator_x + 1.5, rect.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                accent(),
+                            );
+                        }
+                        if pointer_released && response.contains_pointer() {
+                            reorder = Some((from, index));
+                        }
+                    }
                     ui.painter()
                         .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
                     let icon_color = file_icon_color(&title);
@@ -4164,12 +4198,12 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         icon_color,
                     );
                     let text_color = if active { fg_bright() } else { fg_muted() };
-                    ui.painter().text(
+                    paint_tab_title(
+                        ui.painter(),
                         egui::pos2(rect.left() + 28.0, rect.center().y),
-                        Align2::LEFT_CENTER,
                         &title,
-                        FontId::proportional(13.0),
                         text_color,
+                        preview,
                     );
                     let close_rect = egui::Rect::from_min_size(
                         egui::pos2(rect.right() - 28.0, rect.top() + 7.0),
@@ -4197,10 +4231,19 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         symbol_font,
                         symbol_color,
                     );
+                    if response.drag_started() {
+                        drag_start = Some(index);
+                    }
                     if close_response.clicked() {
                         close = Some(index);
+                    } else if response.double_clicked() {
+                        activate = Some(index);
+                        pin = Some(index);
                     } else if response.clicked() {
                         activate = Some(index);
+                    }
+                    if preview {
+                        response.on_hover_text("预览标签页：编辑或双击固定");
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4219,6 +4262,18 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 Stroke::new(1.0, bg_border()),
             );
         });
+    if let Some(from) = drag_start {
+        app.tab_drag = (!pointer_released).then_some(from);
+    }
+    if let Some((from, to)) = reorder {
+        app.tabs.reorder(from, to);
+        app.tab_drag = None;
+    } else if pointer_released {
+        app.tab_drag = None;
+    }
+    if let Some(index) = pin {
+        app.tabs.pin(index);
+    }
     if let Some(index) = activate {
         app.activate_tab(index);
     }
@@ -4226,6 +4281,27 @@ fn render_tabs(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.close_tab(index);
     }
     let _ = ctx;
+}
+
+fn paint_tab_title(
+    painter: &egui::Painter,
+    center_left: egui::Pos2,
+    title: &str,
+    color: Color32,
+    preview: bool,
+) {
+    let job = LayoutJob::single_section(
+        title.to_owned(),
+        egui::TextFormat {
+            font_id: FontId::proportional(13.0),
+            color,
+            italics: preview,
+            ..Default::default()
+        },
+    );
+    let galley = painter.layout_job(job);
+    let pos = egui::pos2(center_left.x, center_left.y - galley.size().y * 0.5);
+    painter.galley(pos, galley, color);
 }
 
 fn file_icon_color(name: &str) -> Color32 {
@@ -5275,7 +5351,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         app.drop_stash_at(index);
     } else if let Some(path) = file_action {
         app.palette_open = false;
-        app.open_path(path);
+        app.preview_path(path);
     }
 }
 

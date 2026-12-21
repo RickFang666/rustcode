@@ -432,6 +432,8 @@ pub struct EditorApp {
     extensions: ExtensionHost,
     /// 启动/重载时加载失败的扩展说明。
     extension_load_failures: Vec<String>,
+    /// 当前正在拖拽重排的标签索引。
+    pub(super) tab_drag: Option<usize>,
 }
 
 impl EditorApp {
@@ -538,6 +540,7 @@ impl EditorApp {
             overlay_was_open: false,
             extensions,
             extension_load_failures,
+            tab_drag: None,
         }
     }
 
@@ -688,6 +691,8 @@ impl EditorApp {
     /// 重新解析并刷新视图（每次编辑后调用；后续改为增量解析）。
     fn refresh_view(&mut self) {
         if self.document.dirty {
+            // VSCode 语义：预览标签一旦被编辑就自动固定，避免后续预览替换。
+            self.tabs.pin_active();
             self.git_blame.invalidate_uncommitted();
             self.quick_diff.invalidate_dirty();
         }
@@ -3471,13 +3476,27 @@ impl EditorApp {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        self.open_path_mode(path, false);
+    }
+
+    /// 以预览标签打开；若当前活动页是干净的预览标签，则原地替换。
+    fn preview_path(&mut self, path: PathBuf) {
+        self.open_path_mode(path, true);
+    }
+
+    fn open_path_mode(&mut self, path: PathBuf, preview: bool) {
         let absolute = if path.is_absolute() {
             path
         } else {
             std::env::current_dir().unwrap_or_default().join(path)
         };
         let absolute = std::fs::canonicalize(&absolute).unwrap_or(absolute);
-        if let Some(status) = self.tabs.open(absolute, &mut self.document) {
+        let status = if preview {
+            self.tabs.open_preview(absolute, &mut self.document)
+        } else {
+            self.tabs.open(absolute, &mut self.document)
+        };
+        if let Some(status) = status {
             self.status = status;
         }
         self.reset_document_ui();
@@ -5901,6 +5920,71 @@ mod tests {
             "// dirty\nfirst\n"
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn preview_tab_replaces_clean_preview_and_editing_pins_it() {
+        let root = std::env::temp_dir().join(format!("rc-gui-preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.txt");
+        let second = root.join("second.txt");
+        let third = root.join("third.txt");
+        std::fs::write(&first, "first\n").unwrap();
+        std::fs::write(&second, "second\n").unwrap();
+        std::fs::write(&third, "third\n").unwrap();
+
+        let mut app = EditorApp::new(first.clone());
+        app.preview_path(second.clone());
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs.is_preview(app.tabs.active_index()));
+        assert_eq!(app.document.path, std::fs::canonicalize(&second).unwrap());
+
+        app.preview_path(third.clone());
+        assert_eq!(app.tabs.len(), 2, "clean preview tab should be replaced");
+        assert!(app.tabs.is_preview(app.tabs.active_index()));
+        assert_eq!(app.document.path, std::fs::canonicalize(&third).unwrap());
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| {
+            super::shell::render_workbench(&mut app, ui);
+        });
+        rendered.textures_delta.clear();
+        app.tab_drag = Some(0);
+        let mut rendered = ctx.run_ui(frame(), |ui| {
+            super::shell::render_workbench(&mut app, ui);
+        });
+        rendered.textures_delta.clear();
+        assert_eq!(app.tab_drag, Some(0), "drag state must survive idle frames");
+        app.tab_drag = None;
+
+        app.insert_text("edited ");
+        assert!(app.document.dirty);
+        assert!(
+            !app.tabs.is_preview(app.tabs.active_index()),
+            "editing a preview tab must pin it"
+        );
+
+        app.preview_path(second.clone());
+        assert_eq!(app.tabs.len(), 3, "pinned tab must not be replaced");
+        assert!(app.tabs.is_preview(app.tabs.active_index()));
+        assert_eq!(app.document.path, std::fs::canonicalize(&second).unwrap());
+
+        app.open_path(third.clone());
+        assert_eq!(app.tabs.len(), 3);
+        assert!(!app.tabs.is_preview(app.tabs.active_index()));
+        assert_eq!(app.document.path, std::fs::canonicalize(&third).unwrap());
+
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -32,7 +32,7 @@
 - Advanced debugging: exception-filter conditions, multi-target/compound sessions, multi-session workflows and inline-value validation across more real adapters; real-adapter smoke currently covers debugpy, while LLDB/GDB/CodeLLDB still need verification in real environments
 - Advanced tasks: `command` inputs, the background `watch` option and custom multi-pattern `problemMatcher`
 - Git side-by-side three-way merge editor, inline diff peek/overview ruler/minimap and click-to-open-commit from blame
-- Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
+- Split editors and multi-root workspaces
 - Unified cross-row terminal link highlighting and more OSC 8 URI schemes
 - Full syntax/language-server discovery for non-Rust languages
 - Remote SSH/WSL/Containers, Settings UI, AccessKit accessibility, auto-update and installers

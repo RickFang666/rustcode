@@ -6,13 +6,13 @@
 
 **Usable now:** Rust-native editor core, workspace explorer/search, multi-tab workbench, official Codicons, real rust-analyzer diagnostics/hover/completion/definition/references/formatting/rename/code actions, task runner, Problems/Output/Terminal/Debug Console panels, ConPTY + stateful VT terminal with multi-tab selection/copy and in-terminal search, Git status/diff/stage/commit/branch/remote sync/stash workflows, in-editor merge-conflict resolution, Git Blame, Quick Diff, DAP debugging with exception filters (`launch.json`, breakpoints, call stack, variables, Watch, REPL, stepping, with a real debugpy smoke), Outline, Go to Line and workspace symbols.
 
-**Still missing:** full VS Code extension ecosystem; advanced debugging (exception-filter conditions, compounds, multi-session, inline values across more adapters and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors/tab drag-reorder; side-by-side Git merge editor, inline diff peek and blame commit navigation; non-Rust language-server discovery; crash recovery/auto-update/installers.
+**Still missing:** full VS Code extension ecosystem; advanced debugging (exception-filter conditions, compounds, multi-session, inline values across more adapters and real LLDB/GDB/CodeLLDB validation); Remote; multi-root workspaces; split editors; side-by-side Git merge editor, inline diff peek and blame commit navigation; non-Rust language-server discovery; crash recovery/auto-update/installers.
 
 **Performance:** a pinned same-machine Windows startup/5-second idle process-tree memory comparison is complete: RustCode 75.93 MB Working Set (RSCode 311.98 MB, VS Code 1737.62 MB) and 362.57 ms to first window (RSCode 330.68 ms, VS Code 296.37 ms). Memory is clearly lower, but startup is not yet ahead; cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified.
 
 ## Phase A — Editor core and workbench (mostly complete)
 
-Next: split editors, draggable tabs, preview tabs, large-file guards, incremental parsing/viewport highlighting, side-by-side external-change comparison and crash recovery.
+Preview tabs (single-click preview, in-place replacement, pin on edit/double-click/Enter, italic label) and drag tab reordering are implemented. Next: split editors, large-file guards, incremental parsing/viewport highlighting, side-by-side external-change comparison and crash recovery.
 
 Exit: open a medium/large Rust repository and edit, navigate, search and save without data loss; model tests and headless render tests pass.
 

@@ -13,6 +13,8 @@ struct TabSlot {
     path: PathBuf,
     /// 活动标签页为 None，其状态当前由 EditorApp 持有。
     state: Option<DocumentState>,
+    /// 预览标签页：再次打开预览会替换它，编辑或双击后固定。
+    preview: bool,
 }
 
 /// 标签页管理器。
@@ -28,6 +30,7 @@ impl TabManager {
             slots: vec![TabSlot {
                 path: initial_path,
                 state: None,
+                preview: false,
             }],
             active: 0,
         }
@@ -66,6 +69,26 @@ impl TabManager {
                 .as_ref()
                 .is_some_and(|state| state.dirty)
         }
+    }
+
+    /// 指定标签是否为斜体预览标签。
+    pub fn is_preview(&self, index: usize) -> bool {
+        self.slots.get(index).is_some_and(|slot| slot.preview)
+    }
+
+    /// 固定指定标签，使其不再被后续预览替换。
+    pub fn pin(&mut self, index: usize) -> bool {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        let changed = slot.preview;
+        slot.preview = false;
+        changed
+    }
+
+    /// 固定当前活动标签（编辑预览内容时调用）。
+    pub fn pin_active(&mut self) -> bool {
+        self.pin(self.active)
     }
 
     /// 返回所有已打开标签的路径（活动页与后台页）。
@@ -125,21 +148,73 @@ impl TabManager {
         self.active = index;
     }
 
-    /// 打开路径；已打开则切换。返回新文档的初始状态栏文本。
+    /// 打开并固定路径；已打开则切换并取消其预览状态。
     pub fn open(&mut self, path: PathBuf, current: &mut DocumentState) -> Option<String> {
+        self.open_impl(path, current, false)
+    }
+
+    /// 打开预览标签；若当前活动标签也是干净的预览，则原地替换它。
+    pub fn open_preview(&mut self, path: PathBuf, current: &mut DocumentState) -> Option<String> {
+        self.open_impl(path, current, true)
+    }
+
+    fn open_impl(
+        &mut self,
+        path: PathBuf,
+        current: &mut DocumentState,
+        preview: bool,
+    ) -> Option<String> {
         if let Some(index) = self.slots.iter().position(|slot| slot.path == path) {
             self.activate(index, current);
+            if !preview {
+                self.slots[index].preview = false;
+            }
             return None;
         }
 
         let (document, status) = DocumentState::open(path.clone());
+        if preview && self.slots[self.active].preview && !current.dirty {
+            let index = self.active;
+            self.slots[index].path = path;
+            self.slots[index].state = None;
+            self.slots[index].preview = true;
+            *current = document;
+            return Some(status);
+        }
+
         self.slots.push(TabSlot {
             path,
             state: Some(document),
+            preview,
         });
         let index = self.slots.len() - 1;
         self.activate(index, current);
         Some(status)
+    }
+
+    /// 拖动重排标签；活动标签跟随被移动的槽位。
+    pub fn reorder(&mut self, from: usize, to: usize) -> bool {
+        let len = self.slots.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let moved = self.slots.remove(from);
+        self.slots.insert(to, moved);
+        if self.active == from {
+            self.active = to;
+        } else {
+            let active_after_remove = if from < self.active {
+                self.active - 1
+            } else {
+                self.active
+            };
+            self.active = if to <= active_after_remove {
+                active_after_remove + 1
+            } else {
+                active_after_remove
+            };
+        }
+        true
     }
 
     /// 关闭标签页。脏标签或最后一个标签页不关闭，返回 false。
@@ -287,6 +362,93 @@ mod tests {
         assert!(tabs.force_close(1, &mut current));
         assert_eq!(tabs.len(), 1);
         assert_eq!(current.path, dir.join("a.txt"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn preview_replaces_clean_preview_but_not_pinned_tab() {
+        let (dir, a, b) = fixture("preview");
+        let c = dir.join("c.txt");
+        let d = dir.join("d.txt");
+        let e = dir.join("e.txt");
+        std::fs::write(&c, "ccc").unwrap();
+        std::fs::write(&d, "ddd").unwrap();
+        std::fs::write(&e, "eee").unwrap();
+        let (mut current, _) = DocumentState::open(a.clone());
+        let mut tabs = TabManager::new(a.clone());
+
+        tabs.open_preview(b.clone(), &mut current);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active_index(), 1);
+        assert!(tabs.is_preview(1));
+        assert_eq!(current.path, b);
+
+        tabs.open_preview(c.clone(), &mut current);
+        assert_eq!(tabs.len(), 2, "clean preview should be replaced in place");
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(tabs.path(1), Some(c.as_path()));
+        assert!(tabs.is_preview(1));
+        assert_eq!(current.path, c);
+
+        tabs.open(d.clone(), &mut current);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs.path(2), Some(d.as_path()));
+        assert!(!tabs.is_preview(2));
+        tabs.open_preview(e.clone(), &mut current);
+        assert_eq!(tabs.len(), 4);
+        assert_eq!(tabs.path(3), Some(e.as_path()));
+        assert!(tabs.is_preview(3));
+
+        tabs.pin(3);
+        assert!(!tabs.is_preview(3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reorder_tabs_keeps_active_document_and_preview_state() {
+        let (dir, a, b) = fixture("reorder");
+        let c = dir.join("c.txt");
+        let d = dir.join("d.txt");
+        std::fs::write(&c, "ccc").unwrap();
+        std::fs::write(&d, "ddd").unwrap();
+        let (mut current, _) = DocumentState::open(a.clone());
+        let mut tabs = TabManager::new(a.clone());
+        tabs.open(b.clone(), &mut current);
+        tabs.open(c.clone(), &mut current);
+        tabs.open_preview(d.clone(), &mut current);
+
+        assert!(tabs.reorder(3, 0));
+        assert_eq!(
+            tabs.paths(),
+            vec![d.clone(), a.clone(), b.clone(), c.clone()]
+        );
+        assert_eq!(tabs.active_index(), 0);
+        assert_eq!(tabs.path(tabs.active_index()), Some(d.as_path()));
+        assert!(tabs.is_preview(0));
+
+        assert!(tabs.reorder(0, 2));
+        assert_eq!(
+            tabs.paths(),
+            vec![a.clone(), b.clone(), d.clone(), c.clone()]
+        );
+        assert_eq!(tabs.active_index(), 2);
+        assert_eq!(current.path, d);
+
+        assert!(tabs.reorder(0, 1));
+        assert_eq!(
+            tabs.paths(),
+            vec![b.clone(), a.clone(), d.clone(), c.clone()]
+        );
+        assert_eq!(tabs.active_index(), 2);
+
+        tabs.activate(0, &mut current);
+        assert_eq!(current.path, b);
+        assert!(tabs.reorder(3, 0));
+        assert_eq!(tabs.paths(), vec![c, b.clone(), a, d]);
+        assert_eq!(tabs.active_index(), 1);
+        assert_eq!(tabs.path(tabs.active_index()), Some(b.as_path()));
+        assert!(!tabs.reorder(0, 0));
+        assert!(!tabs.reorder(0, 99));
         let _ = std::fs::remove_dir_all(dir);
     }
 
