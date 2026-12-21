@@ -16,31 +16,41 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-micro.ps1 -Ru
 
 The script runs `rustcode bench --json` repeatedly and saves raw runs plus median summaries under `benchmarks/results/`. Microbenchmarks cover Rope edit/undo, 50k-line buffer construction, syntax parsing, workspace search and the VT terminal parser.
 
-## 3. GUI startup and memory baseline
+## 3. GUI startup and process-tree memory
 
-RustCode:
+The v2 runner measures time from `Start-Process` to the first non-zero `MainWindowHandle`, process-tree working set/private bytes at window creation and after an `ObservationSeconds` window, and the process-tree size. The launched process and all descendants are terminated after each sample; warmup launches can populate caches/profile state without being recorded.
+
+RustCode baseline:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-gui-startup.ps1 `
   -Name rustcode `
   -Executable .\target\release\rustcode.exe `
-  -Arguments "gui,crates\rc-ui-egui\src\app.rs" `
-  -Samples 10
+  -Arguments "gui,D:\ep-work\rustcode-benchmark-workspace\main.txt" `
+  -WorkingDirectory D:\ep-work\rustcode `
+  -WarmupSamples 1 -Samples 10 -ObservationSeconds 10
 ```
 
-Pass comma-separated arguments through `-Arguments "a,b,c"` so Windows PowerShell 5.1 preserves them as separate argv entries. The script measures time from `Start-Process` until `MainWindowHandle` becomes non-zero and records the launched process working set. It terminates only the process it launched.
+Pass comma-separated arguments through `-Arguments "a,b,c"` so Windows PowerShell 5.1 preserves them as separate argv entries. `-ObservationSeconds 0` keeps a quick first-window measurement.
 
-VS Code comparison must use a pinned `Code.exe`, an isolated `--user-data-dir` and `--extensions-dir`, identical workspace and machine conditions. For example:
+### Multi-editor comparison
+
+`run-editor-startup-compare.ps1` runs RustCode, RSCode and VS Code in rotating order with isolated profiles and writes per-run JSON/CSV plus a `comparison.json` / `comparison-summary.csv` aggregate:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-gui-startup.ps1 `
-  -Name vscode `
-  -Executable "C:\Path\To\Microsoft VS Code\Code.exe" `
-  -Arguments "--user-data-dir=D:\bench\vscode-user,--extensions-dir=D:\bench\vscode-ext,--disable-extensions,D:\ep-work\rustcode" `
-  -Samples 10
+powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-editor-startup-compare.ps1 `
+  -RustCodeExecutable .\target\release\rustcode.exe `
+  -RscodeExecutable D:\rust\benchmark-tools\rscode\RSCode.exe `
+  -VsCodeExecutable D:\rust\benchmark-tools\vscode-1.151.1\Code.exe `
+  -WorkspaceFile D:\ep-work\rustcode-benchmark-workspace\main.txt `
+  -OutputDirectory D:\rust\benchmark-data `
+  -ProfileRoot D:\rust\benchmark-profiles `
+  -WarmupSamples 1 -Samples 5 -ObservationSeconds 5 -Rounds 3
 ```
 
-For rscode, pass its executable and workspace arguments in the same way. Also record process-tree RSS separately (the current script records the main process only) and use identical warm/cold filesystem cache conditions.
+VS Code and RSCode are launched with isolated `--user-data-dir` / `--extensions-dir`, `--disable-extensions`, `--skip-welcome`, `--skip-release-notes` and `--disable-workspace-trust`. RustCode gets an isolated `RUSTCODE_CONFIG_DIR`. Use a neutral workspace outside any Git/Cargo repository so no editor starts a language server or repository indexer.
+
+These are warm-cache startup and idle-memory snapshots. They are not typing latency, editing throughput, search/LSP/Git latency or long-session peak-memory measurements; keep those as separate metrics in the report.
 
 ## Rules
 
