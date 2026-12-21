@@ -1627,7 +1627,9 @@ fn build_terminal_jobs(app: &EditorApp) -> Vec<LayoutJob> {
     let emulator = &app.terminal_emulator;
     let history_skip = emulator.scrollback().len().saturating_sub(2_000);
     let cursor = emulator.cursor();
-    let cursor_visible = emulator.cursor_visible();
+    let cursor_visible = emulator.cursor_visible()
+        && app.terminal_keyboard_active
+        && app.bottom_panel == Some(BottomPanelTab::Terminal);
     let mut jobs = Vec::with_capacity(
         emulator.scrollback().len().saturating_sub(history_skip) + emulator.screen().len(),
     );
@@ -1819,7 +1821,6 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     let mut terminate_task = false;
     let mut clear_terminal = false;
     let mut new_terminal = false;
-    let mut submit_terminal = false;
 
     egui::Panel::bottom("vscode-bottom-panel")
         .resizable(true)
@@ -1900,6 +1901,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         });
                     } else {
                         egui::ScrollArea::vertical()
+                            .id_salt("vscode-problems-scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -2013,7 +2015,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                             let color = if output.running {
                                 fg_primary()
-                            } else if output.status.contains('0') && output.status.contains("退出代码") {
+                            } else if output.status.contains("退出代码 0") {
                                 Color32::from_rgb(137, 209, 133)
                             } else if output.exit_code.is_some_and(|code| code != 0) {
                                 error_red()
@@ -2072,7 +2074,14 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     }
                 }
                 BottomPanelTab::Terminal => {
-                    let output_height = (ui.available_height() - 34.0).max(40.0);
+                    let surface_id = terminal_id();
+                    if app.terminal_focus {
+                        app.terminal_keyboard_active = true;
+                        app.terminal_focus = false;
+                        ctx.memory_mut(|m| m.request_focus(surface_id));
+                    }
+                    let surface_rect = ui.max_rect();
+                    let output_height = ui.available_height().max(40.0);
                     let terminal_jobs = build_terminal_jobs(app);
                     egui::ScrollArea::vertical()
                         .id_salt("vscode-terminal-scroll")
@@ -2097,31 +2106,12 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                 });
                             }
                         });
-                    ui.horizontal(|ui| {
-                        ui.add_space(10.0);
-                        ui.label(
-                            RichText::new("›")
-                                .monospace()
-                                .size(15.0)
-                                .color(accent_light()),
-                        );
-                        let response = ui.add(
-                            TextEdit::singleline(&mut app.terminal_input)
-                                .id(egui::Id::new("vscode-terminal-input"))
-                                .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(6, 3))
-                                .background_color(rgb(0x1f1f1f))
-                                .text_color(fg_primary())
-                                .hint_text("输入命令并按 Enter（ConPTY / PowerShell）"),
-                        );
-                        if app.terminal_focus {
-                            response.request_focus();
-                            app.terminal_focus = false;
-                        }
-                        if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit_terminal = true;
-                        }
-                    });
+                    let response = ui.interact(surface_rect, surface_id, Sense::click());
+                    if response.clicked() {
+                        app.terminal_keyboard_active = true;
+                        ctx.memory_mut(|m| m.request_focus(surface_id));
+                        app.status = "终端已聚焦：直接输入命令，Ctrl+C 中断，Ctrl+` 切换面板".into();
+                    }
                 }
             }
         });
@@ -2144,14 +2134,12 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     if new_terminal {
         app.new_terminal();
     }
-    if submit_terminal {
-        app.submit_terminal_input();
-    }
     if let Some((path, line, column)) = jump_problem {
         app.goto_problem(path, line, column);
     }
     if close {
         app.bottom_panel = None;
+        app.terminal_keyboard_active = false;
         app.overlay_was_open = true;
         ctx.memory_mut(|m| m.request_focus(editor_id()));
     }

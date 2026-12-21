@@ -20,7 +20,7 @@
 | 界面 | egui/eframe 工作台、VSCode Dark Modern 布局、无边框标题栏、活动栏/侧边栏/标签/面包屑/状态栏/底部面板、官方 Codicons 图标 |
 | 语言智能 | 后台 `rust-analyzer`、诊断、悬停、补全、定义、引用、格式化、重命名、代码动作、120ms 同步防抖、请求取消、过期响应丢弃与崩溃退避重启 |
 | 任务与面板 | 兼容 `tasks.json`、变量替换、Process/Shell 任务、默认生成任务 `Ctrl+Shift+B`、终止进程树、输出通道、问题列表 |
-| 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8 |
+| 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8、聚焦后直接键盘输入/粘贴/Ctrl+C |
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支入口 |
 | 主题 | 内置 Dark Modern，拖入 `.tmTheme` 导入 TextMate 颜色主题 |
 
@@ -30,7 +30,7 @@
 - DAP 调试、断点、调用栈、变量与调试控制台
 - Git push/pull、stash、三方合并与冲突解决、blame、行内 diff
 - 分屏编辑、标签拖拽排序、预览标签、多根工作区
-- 多终端实例、终端选区/复制/链接/搜索与直接按键模式
+- 多终端实例、终端选区/复制/链接/搜索
 - 非 Rust 语言的完整语法和语言服务器自动发现
 - Remote SSH/WSL/Container、设置 UI、自动更新与安装包
 - 与 VSCode/rscode 的正式同机横向基准

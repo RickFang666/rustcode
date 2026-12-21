@@ -17,7 +17,7 @@
 - Large-file editing still performs full parse/Outline refresh on edits; incremental work is a Phase D priority.
 - WorkspaceEdit file creation/deletion/rename operations are not yet parsed; only text edits are applied.
 - Multi-file disk writes are prepared up front but are not a transactional filesystem rename; a mid-write I/O failure can leave earlier files updated.
-- Terminal rendering currently focuses on the screen grid and scrollback; selection/copy/links and direct keystroke mode are pending.
+- Direct terminal keyboard input is wired; selection/copy, links and multiple terminal instances are still pending.
 - Extension sandbox, DAP and Remote execution still need threat modeling before implementation.
 - No formal performance comparison or security audit has been performed.
 

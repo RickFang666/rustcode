@@ -155,6 +155,11 @@ fn editor_id() -> egui::Id {
     egui::Id::new("rustcode-editor")
 }
 
+#[allow(deprecated)]
+fn terminal_id() -> egui::Id {
+    egui::Id::new("rustcode-terminal-surface")
+}
+
 /// 编辑器应用状态。
 pub struct EditorApp {
     document: DocumentState,
@@ -180,9 +185,10 @@ pub struct EditorApp {
     next_task_id: u64,
     palette_task_scope: Option<TaskGroup>,
     pub(super) terminal_emulator: TerminalEmulator,
-    pub(super) terminal_input: String,
+    pub(super) terminal_keyboard_active: bool,
     pub(super) terminal_focus: bool,
     pub(super) terminal_error: Option<String>,
+    terminal_probe_tail: Vec<u8>,
     pub(super) commit_message: String,
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) palette_locations: Vec<LspLocation>,
@@ -267,9 +273,10 @@ impl EditorApp {
             next_task_id: 1,
             palette_task_scope: None,
             terminal_emulator: TerminalEmulator::new(14, 120),
-            terminal_input: String::new(),
+            terminal_keyboard_active: false,
             terminal_focus: false,
             terminal_error: None,
+            terminal_probe_tail: Vec::new(),
             commit_message: String::new(),
             palette_symbols: Vec::new(),
             palette_locations: Vec::new(),
@@ -964,6 +971,7 @@ impl EditorApp {
                 self.terminal = Some(session);
                 self.terminal_error = None;
                 self.terminal_emulator = TerminalEmulator::new(14, 120);
+                self.terminal_probe_tail.clear();
                 self.terminal_emulator
                     .process_text("RustCode 集成终端（ConPTY / portable-pty）\r\n");
                 self.terminal_focus = true;
@@ -978,6 +986,8 @@ impl EditorApp {
         }
         self.terminal_emulator = TerminalEmulator::new(14, 120);
         self.terminal_error = None;
+        self.terminal_keyboard_active = true;
+        self.terminal_probe_tail.clear();
         self.bottom_panel = Some(BottomPanelTab::Terminal);
         self.ensure_terminal();
         self.status = "已新建终端".into();
@@ -987,12 +997,17 @@ impl EditorApp {
         self.bottom_panel = Some(tab);
         if tab == BottomPanelTab::Terminal {
             self.ensure_terminal();
+        } else {
+            self.terminal_keyboard_active = false;
         }
     }
 
     fn toggle_bottom_panel(&mut self, tab: BottomPanelTab) {
         if self.bottom_panel == Some(tab) {
             self.bottom_panel = None;
+            if tab == BottomPanelTab::Terminal {
+                self.terminal_keyboard_active = false;
+            }
         } else {
             self.show_bottom_panel(tab);
         }
@@ -1220,8 +1235,19 @@ impl EditorApp {
         if bytes.is_empty() {
             return;
         }
-        if bytes.windows(3).any(|window| window == b"\x1b[6n") {
+        // ConPTY asks for cursor position during startup; the query may be
+        // split across reads, so keep a small tail across chunks.
+        self.terminal_probe_tail.extend_from_slice(&bytes);
+        if self
+            .terminal_probe_tail
+            .windows(4)
+            .any(|window| window == b"\x1b[6n")
+        {
             let _ = session.write(b"\x1b[1;1R");
+            self.terminal_probe_tail.clear();
+        } else if self.terminal_probe_tail.len() > 32 {
+            let cut = self.terminal_probe_tail.len() - 2;
+            self.terminal_probe_tail.drain(..cut);
         }
         self.terminal_emulator.process(&bytes);
     }
@@ -1230,16 +1256,115 @@ impl EditorApp {
         self.terminal_emulator.clear();
     }
 
-    pub(super) fn submit_terminal_input(&mut self) {
-        let line = std::mem::take(&mut self.terminal_input);
-        if let Some(session) = self.terminal.as_mut() {
-            let mut input = line.into_bytes();
-            input.extend_from_slice(b"\r\n");
-            if let Err(error) = session.write(&input) {
-                self.terminal_error = Some(error.to_string());
+    fn write_terminal(&mut self, bytes: &[u8]) -> bool {
+        let Some(session) = self.terminal.as_mut() else {
+            self.terminal_error = Some("终端尚未启动".into());
+            return false;
+        };
+        if let Err(error) = session.write(bytes) {
+            self.terminal_error = Some(error.to_string());
+            return false;
+        }
+        true
+    }
+
+    fn handle_terminal_shortcut(
+        &mut self,
+        key: egui::Key,
+        modifiers: &egui::Modifiers,
+        ctx: &egui::Context,
+    ) -> bool {
+        let ctrl = modifiers.ctrl || modifiers.command;
+        if ctrl && modifiers.shift {
+            match key {
+                egui::Key::P => {
+                    self.terminal_keyboard_active = false;
+                    self.open_palette(PaletteMode::Commands);
+                    true
+                }
+                egui::Key::Backtick => {
+                    self.new_terminal();
+                    true
+                }
+                egui::Key::B => {
+                    self.run_build_task();
+                    true
+                }
+                egui::Key::M => {
+                    self.toggle_problems_panel();
+                    self.terminal_keyboard_active = false;
+                    ctx.memory_mut(|m| m.request_focus(editor_id()));
+                    true
+                }
+                egui::Key::U => {
+                    self.toggle_output_panel();
+                    self.terminal_keyboard_active = false;
+                    ctx.memory_mut(|m| m.request_focus(editor_id()));
+                    true
+                }
+                _ => false,
+            }
+        } else if ctrl {
+            match key {
+                egui::Key::Backtick => {
+                    let was_visible = self.bottom_panel == Some(BottomPanelTab::Terminal);
+                    self.toggle_terminal();
+                    if was_visible {
+                        self.terminal_keyboard_active = false;
+                        ctx.memory_mut(|m| m.request_focus(editor_id()));
+                    }
+                    true
+                }
+                egui::Key::P => {
+                    self.terminal_keyboard_active = false;
+                    self.open_palette(PaletteMode::Files);
+                    true
+                }
+                egui::Key::Q => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    fn handle_terminal_input(&mut self, events: &[egui::Event], ctx: &egui::Context) {
+        for event in events {
+            match event {
+                egui::Event::Text(text) => {
+                    if !text.is_empty() {
+                        self.write_terminal(text.as_bytes());
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    if !text.is_empty() {
+                        self.write_terminal(text.as_bytes());
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if self.handle_terminal_shortcut(*key, modifiers, ctx) {
+                        continue;
+                    }
+                    let ctrl = modifiers.ctrl || modifiers.command;
+                    if ctrl {
+                        if let Some(byte) = terminal_ctrl_byte(*key) {
+                            self.write_terminal(&[byte]);
+                        }
+                    } else if let Some(sequence) = terminal_key_sequence(*key) {
+                        self.write_terminal(sequence);
+                    }
+                }
+                _ => {}
             }
         }
-        self.terminal_focus = true;
     }
 
     fn open_git_diff(&mut self, path: PathBuf, staged: bool) {
@@ -2347,6 +2472,15 @@ impl EditorApp {
             return;
         }
 
+        // 终端聚焦时把文本、粘贴和按键序列直接写入 PTY，保留全局面板/快速打开快捷键。
+        if self.bottom_panel == Some(BottomPanelTab::Terminal)
+            && self.terminal_keyboard_active
+            && ctx.memory(|m| m.has_focus(terminal_id()))
+        {
+            self.handle_terminal_input(&events, ctx);
+            return;
+        }
+
         // 侧边栏输入框等非编辑器控件持有焦点时，不把按键写进文本缓冲。
         if !ctx.memory(|m| m.has_focus(editor_id())) {
             return;
@@ -2625,6 +2759,8 @@ impl EditorApp {
                 let col = column_at_x(ui, &line.text(), text_x, font_size);
                 self.pending_cursor = Some(Point::new(index as u32, col));
             }
+            self.terminal_keyboard_active = false;
+            ui.ctx().memory_mut(|m| m.request_focus(editor_id()));
         }
 
         ui.horizontal(|ui| {
@@ -2905,6 +3041,41 @@ fn key_chord(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
     }
     chord.push_str(name);
     Some(chord)
+}
+
+fn terminal_key_sequence(key: egui::Key) -> Option<&'static [u8]> {
+    use egui::Key;
+    match key {
+        Key::Enter => Some(b"\r"),
+        Key::Backspace => Some(b"\x7f"),
+        Key::Tab => Some(b"\t"),
+        Key::Escape => Some(b"\x1b"),
+        Key::ArrowUp => Some(b"\x1b[A"),
+        Key::ArrowDown => Some(b"\x1b[B"),
+        Key::ArrowRight => Some(b"\x1b[C"),
+        Key::ArrowLeft => Some(b"\x1b[D"),
+        Key::Home => Some(b"\x1b[H"),
+        Key::End => Some(b"\x1b[F"),
+        Key::Delete => Some(b"\x1b[3~"),
+        Key::PageUp => Some(b"\x1b[5~"),
+        Key::PageDown => Some(b"\x1b[6~"),
+        _ => None,
+    }
+}
+
+fn terminal_ctrl_byte(key: egui::Key) -> Option<u8> {
+    use egui::Key;
+    match key {
+        Key::A => Some(0x01),
+        Key::C => Some(0x03),
+        Key::D => Some(0x04),
+        Key::E => Some(0x05),
+        Key::L => Some(0x0c),
+        Key::U => Some(0x15),
+        Key::W => Some(0x17),
+        Key::Z => Some(0x1a),
+        _ => None,
+    }
 }
 
 fn parse_goto_line(input: &str, line_count: usize) -> Option<(usize, usize)> {
@@ -3528,6 +3699,27 @@ mod tests {
     }
 
     #[test]
+    fn terminal_key_mapping_emits_xterm_sequences_and_control_bytes() {
+        assert_eq!(terminal_key_sequence(egui::Key::Enter), Some(&b"\r"[..]));
+        assert_eq!(
+            terminal_key_sequence(egui::Key::Backspace),
+            Some(&b"\x7f"[..])
+        );
+        assert_eq!(
+            terminal_key_sequence(egui::Key::ArrowUp),
+            Some(&b"\x1b[A"[..])
+        );
+        assert_eq!(
+            terminal_key_sequence(egui::Key::Delete),
+            Some(&b"\x1b[3~"[..])
+        );
+        assert_eq!(terminal_ctrl_byte(egui::Key::C), Some(0x03));
+        assert_eq!(terminal_ctrl_byte(egui::Key::D), Some(0x04));
+        assert_eq!(terminal_ctrl_byte(egui::Key::L), Some(0x0c));
+        assert_eq!(terminal_ctrl_byte(egui::Key::Z), Some(0x1a));
+    }
+
+    #[test]
     fn goto_line_parser_accepts_line_and_column() {
         assert_eq!(parse_goto_line("42", 100), Some((42, 1)));
         assert_eq!(parse_goto_line(" 42:8 ", 100), Some((42, 8)));
@@ -3591,6 +3783,54 @@ mod tests {
         app.submit_goto_line();
         assert_eq!(app.document.cursor, Point::new(1, 2));
         assert!(!app.palette_open);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn terminal_raw_text_and_enter_reach_real_pty() {
+        let root = std::env::temp_dir().join(format!("rc-gui-terminal-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        app.bottom_panel = Some(BottomPanelTab::Terminal);
+        app.ensure_terminal();
+        assert!(
+            app.terminal.is_some(),
+            "terminal error: {:?}",
+            app.terminal_error
+        );
+        let events = vec![
+            egui::Event::Text("echo raw-terminal-ok".into()),
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        app.handle_terminal_input(&events, &egui::Context::default());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        let mut output = String::new();
+        while std::time::Instant::now() < deadline {
+            app.poll_terminal();
+            output = app.terminal_emulator.screen_lines_text().join("\n");
+            if output.contains("raw-terminal-ok") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            output.contains("raw-terminal-ok"),
+            "terminal output did not contain command result: {output:?}, error={:?}",
+            app.terminal_error
+        );
+        drop(app);
+        std::thread::sleep(std::time::Duration::from_millis(120));
         let _ = std::fs::remove_dir_all(root);
     }
 

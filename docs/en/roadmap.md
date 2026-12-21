@@ -29,7 +29,7 @@ Exit: language-server crash never affects editing/saving; tests cover timeout/ca
 Done: tasks runner + Output/Problems, ConPTY VT terminal, Git status/diff/stage/commit/branch checkout.
 
 Next, in order:
-1. Multiple terminal tabs, direct keystrokes, selection/copy, links and search.
+1. Multiple terminal tabs, selection/copy, links and search.
 2. Git push/pull, stash, conflict/three-way merge, blame and inline diff.
 3. DAP client, breakpoints, call stack, variables, watch and REPL.
 4. wasmtime extension host, capability grants and a VS Code API subset.

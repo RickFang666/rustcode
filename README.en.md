@@ -20,7 +20,7 @@
 | Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
-| Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs and streaming UTF-8 |
+| Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8 and direct keyboard/paste/Ctrl+C input when focused |
 | Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch in status bar |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
 
@@ -30,7 +30,7 @@
 - DAP debugging, breakpoints, call stacks, variables and debug console
 - Git push/pull, stash, three-way merge/conflict resolution, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
-- Multiple terminal instances, terminal selection/copy/links/search and direct key input
+- Multiple terminal instances, terminal selection/copy/links/search
 - Full syntax/language-server discovery for non-Rust languages
 - Remote SSH/WSL/Containers, Settings UI, auto-update and installers
 - Formal same-machine benchmarks against VS Code and rscode
