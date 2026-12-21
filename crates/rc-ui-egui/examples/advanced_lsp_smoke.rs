@@ -1,4 +1,5 @@
-//! Real rust-analyzer smoke test for references, rename, formatting, signature help and code actions.
+//! Real rust-analyzer smoke test for references, rename, formatting, signature help,
+//! inline completion documentation and code actions.
 //!
 //! Run from the RustCode workspace:
 //! `cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke`
@@ -68,7 +69,9 @@ fn main() {
         })
         .expect("replace_selections not found");
     // Open an unsaved, deliberately unformatted revision: the disk file stays untouched.
-    let source = format!("{base}\nfn smoke_unformatted(){{let x=1+2;}}\n");
+    let source = format!(
+        "{base}\n/// Smoke docs marker for completion.\nfn smoke_documented_helper() {{}}\nfn smoke_completion_probe() {{\n    let marker = smoke_documented_;\n}}\nfn smoke_unformatted(){{let x=1+2;}}\n"
+    );
 
     let mut lsp = LspManager::start(&root, &main_rs);
     let deadline = Instant::now() + Duration::from_secs(45);
@@ -193,6 +196,58 @@ fn main() {
         std::thread::sleep(Duration::from_millis(300));
     };
 
+    let marker_prefix = "smoke_documented_";
+    let (completion_line, completion_column) = source
+        .lines()
+        .enumerate()
+        .find_map(|(line, text)| {
+            text.find("smoke_documented_;")
+                .map(|start| (line as u32, (start + marker_prefix.len()) as u32))
+        })
+        .expect("completion smoke call");
+    let completion_deadline = Instant::now() + Duration::from_secs(30);
+    let completion_docs = loop {
+        assert!(
+            lsp.request_completion(
+                &main_rs,
+                completion_line,
+                completion_column,
+                marker_prefix.len(),
+            ),
+            "send completion request"
+        );
+        let step_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < step_deadline {
+            let _ = lsp.recv_timeout(Duration::from_millis(200));
+            if lsp.completions.is_some() {
+                break;
+            }
+        }
+        if let Some(documentation) = lsp
+            .completions
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .items
+                    .iter()
+                    .find(|item| item.label == "smoke_documented_helper")
+            })
+            .and_then(|item| item.documentation.clone())
+        {
+            break documentation;
+        }
+        assert!(
+            Instant::now() < completion_deadline,
+            "inline completion documentation timed out; status={}",
+            lsp.status
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    };
+    assert!(
+        completion_docs.contains("Smoke docs marker for completion."),
+        "unexpected inline completion documentation: {completion_docs:?}"
+    );
+
     // Code actions depend on the assist context; verify the round-trip works
     // and that any returned items are valid for the UI picker.
     let _ = lsp.request_code_actions(
@@ -219,7 +274,7 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), {} code actions",
+        "advanced LSP smoke OK: {} references, {} rename edits across {} files, {} format edits, {} signature(s), documented completion `smoke_documented_helper`, {} code actions",
         locations.len(),
         edit_count,
         renamed.len(),

@@ -27,6 +27,9 @@ pub struct CompletionItem {
     pub detail: String,
     pub insert_text: String,
     pub kind: i64,
+    /// Documentation included directly on the completion item (string or
+    /// MarkupContent). Lazy `completionItem/resolve` remains separate.
+    pub documentation: Option<String>,
 }
 
 /// Current completion popup state.
@@ -1091,6 +1094,7 @@ fn parse_completions(value: &Value) -> Vec<CompletionItem> {
                     .to_string(),
                 insert_text,
                 kind: item.get("kind").and_then(Value::as_i64).unwrap_or(1),
+                documentation: documentation_text(item.get("documentation")),
             })
         })
         .collect()
@@ -1352,13 +1356,15 @@ mod tests {
     #[test]
     fn parses_completion_items_and_definition() {
         let completion = json!({"items": [
-            {"label": "println!", "kind": 15, "insertText": "println!($0)"},
-            {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push"}}
+            {"label": "println!", "kind": 15, "insertText": "println!($0)", "documentation": "Print to stdout"},
+            {"label": "push", "detail": "Vec::push", "textEdit": {"newText": "push"}, "documentation": {"kind": "markdown", "value": "Appends **value**"}}
         ]});
         let items = parse_completions(&completion);
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].insert_text, "println!($0)");
+        assert_eq!(items[0].documentation.as_deref(), Some("Print to stdout"));
         assert_eq!(items[1].detail, "Vec::push");
+        assert_eq!(items[1].documentation.as_deref(), Some("Appends **value**"));
 
         let location = json!({
             "uri": "file:///D:/work/demo/src/main.rs",

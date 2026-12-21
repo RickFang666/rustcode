@@ -53,7 +53,7 @@ cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
 cargo run -p rc-app --release --offline -- bench
 ```
 
-`advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits and formatting edits returned by the real Rust language server.
+`advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits, formatting edits, signature help and a completion item with inline documentation returned by the real Rust language server.
 
 ## Optional real debug adapter
 

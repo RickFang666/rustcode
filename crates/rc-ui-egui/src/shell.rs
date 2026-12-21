@@ -5543,6 +5543,16 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(state) = app.lsp.completions.clone() else {
         return;
     };
+    let documentation = state
+        .items
+        .get(state.selected)
+        .and_then(|item| item.documentation.clone())
+        .filter(|text| !text.trim().is_empty());
+    let panel_width = if documentation.is_some() {
+        680.0
+    } else {
+        440.0
+    };
     let mut accept: Option<usize> = None;
     let proposed = cursor_rect
         .map(|rect| egui::pos2(rect.left(), rect.bottom() + 2.0))
@@ -5550,11 +5560,11 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
     let pos = egui::pos2(
         proposed
             .x
-            .min(screen.right() - 480.0)
+            .min(screen.right() - panel_width - 40.0)
             .max(screen.left() + 60.0),
         proposed
             .y
-            .min(screen.bottom() - 240.0)
+            .min(screen.bottom() - 260.0)
             .max(screen.top() + 80.0),
     );
     egui::Area::new(egui::Id::new("vscode-completion"))
@@ -5567,45 +5577,80 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                 .corner_radius(CornerRadius::same(4))
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
-                    ui.set_width(440.0);
-                    let page_start = (state.selected / 12) * 12;
-                    let page_end = (page_start + 12).min(state.items.len());
-                    for index in page_start..page_end {
-                        let item = &state.items[index];
-                        let (rect, response) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
-                        if index == state.selected {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(3), rgb(0x04395e));
-                        } else if response.hovered() {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(3), bg_hover());
+                    ui.set_width(panel_width);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.vertical(|ui| {
+                            ui.set_width(420.0);
+                            let page_start = (state.selected / 12) * 12;
+                            let page_end = (page_start + 12).min(state.items.len());
+                            for index in page_start..page_end {
+                                let item = &state.items[index];
+                                let (rect, response) =
+                                    ui.allocate_exact_size(vec2(420.0, 24.0), Sense::click());
+                                if index == state.selected {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(3),
+                                        rgb(0x04395e),
+                                    );
+                                } else if response.hovered() {
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(3),
+                                        bg_hover(),
+                                    );
+                                }
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 8.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    icon_glyph(completion_codicon(item.kind)),
+                                    icon_font(13.0),
+                                    accent_light(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 26.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    &item.label,
+                                    FontId::proportional(13.0),
+                                    fg_bright(),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 8.0, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    &item.detail,
+                                    FontId::proportional(11.0),
+                                    fg_muted(),
+                                );
+                                if response.clicked() {
+                                    accept = Some(index);
+                                }
+                            }
+                        });
+                        if let Some(documentation) = &documentation {
+                            ui.separator();
+                            ui.vertical(|ui| {
+                                ui.set_width(220.0);
+                                ui.label(
+                                    RichText::new("文档").size(11.0).strong().color(fg_muted()),
+                                );
+                                ui.add_space(2.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-completion-docs")
+                                    .max_height(250.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(documentation)
+                                                    .size(11.5)
+                                                    .color(fg_primary()),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
                         }
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 8.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            icon_glyph(completion_codicon(item.kind)),
-                            icon_font(13.0),
-                            accent_light(),
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 26.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &item.label,
-                            FontId::proportional(13.0),
-                            fg_bright(),
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.right() - 8.0, rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            &item.detail,
-                            FontId::proportional(11.0),
-                            fg_muted(),
-                        );
-                        if response.clicked() {
-                            accept = Some(index);
-                        }
-                    }
+                    });
                 });
         });
     if let Some(index) = accept {

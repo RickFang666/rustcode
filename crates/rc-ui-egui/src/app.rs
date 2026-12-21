@@ -4831,38 +4831,50 @@ impl EditorApp {
         // 补全弹窗：方向键选择，Enter/Tab 接受，其他按键关闭后继续输入。
         if self.lsp.completions.is_some() {
             let mut handled = false;
+            let mut received_edit_event = false;
             for event in &events {
-                if let egui::Event::Key {
-                    key, pressed: true, ..
-                } = event
-                {
-                    match key {
-                        egui::Key::ArrowDown => {
-                            if let Some(state) = self.lsp.completions.as_mut() {
-                                state.selected =
-                                    (state.selected + 1).min(state.items.len().saturating_sub(1));
+                match event {
+                    egui::Event::Key {
+                        key, pressed: true, ..
+                    } => {
+                        received_edit_event = true;
+                        match key {
+                            egui::Key::ArrowDown => {
+                                if let Some(state) = self.lsp.completions.as_mut() {
+                                    state.selected = (state.selected + 1)
+                                        .min(state.items.len().saturating_sub(1));
+                                }
+                                handled = true;
                             }
-                            handled = true;
-                        }
-                        egui::Key::ArrowUp => {
-                            if let Some(state) = self.lsp.completions.as_mut() {
-                                state.selected = state.selected.saturating_sub(1);
+                            egui::Key::ArrowUp => {
+                                if let Some(state) = self.lsp.completions.as_mut() {
+                                    state.selected = state.selected.saturating_sub(1);
+                                }
+                                handled = true;
                             }
-                            handled = true;
+                            egui::Key::Enter | egui::Key::Tab => {
+                                self.accept_completion();
+                                handled = true;
+                            }
+                            egui::Key::Escape => {
+                                self.lsp.completions = None;
+                                handled = true;
+                            }
+                            _ => {}
                         }
-                        egui::Key::Enter | egui::Key::Tab => {
-                            self.accept_completion();
-                            handled = true;
-                        }
-                        egui::Key::Escape => {
-                            self.lsp.completions = None;
-                            handled = true;
-                        }
-                        _ => {}
                     }
+                    egui::Event::Text(_) | egui::Event::Ime(_) => {
+                        received_edit_event = true;
+                    }
+                    _ => {}
                 }
             }
             if handled {
+                return;
+            }
+            // Empty frames and pointer-only events (including clicks on the popup,
+            // which render after input handling) must not dismiss completions.
+            if !received_edit_event {
                 return;
             }
             self.lsp.completions = None;
@@ -7166,6 +7178,80 @@ mod tests {
         output.textures_delta.clear();
         assert!(app.lsp.signature_help.is_none());
 
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn completion_popup_renders_selected_item_documentation_side_panel() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-completion-docs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() { demo }\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![
+                crate::lsp_client::CompletionItem {
+                    label: "demo".into(),
+                    detail: "fn demo()".into(),
+                    insert_text: "demo".into(),
+                    kind: 3,
+                    documentation: Some("Detailed completion docs body".into()),
+                },
+                crate::lsp_client::CompletionItem {
+                    label: "other".into(),
+                    detail: String::new(),
+                    insert_text: "other".into(),
+                    kind: 6,
+                    documentation: None,
+                },
+            ],
+            selected: 0,
+            prefix_chars: 4,
+        });
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        // egui lays out a newly created Area on its first pass. An idle frame
+        // must keep completion state so the popup is painted on the next pass.
+        let mut warmup = ctx.run_ui(frame(), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        assert!(
+            app.lsp.completions.is_some(),
+            "idle frame dismissed the completion popup"
+        );
+        let mut output = ctx.run_ui(frame(), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(
+            shapes.contains("fn demo()"),
+            "completion detail missing: {shapes}"
+        );
+        assert!(
+            shapes.contains("Detailed completion docs body"),
+            "completion docs missing: {shapes}"
+        );
+        assert!(
+            shapes.contains("文档"),
+            "completion docs heading missing: {shapes}"
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
