@@ -176,6 +176,29 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     app.handle_input(&ctx);
 
+    let dropped_files: Vec<PathBuf> = ctx.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|file| file.path().to_path_buf())
+            .collect()
+    });
+    for path in dropped_files.into_iter().take(16) {
+        if path.is_file() {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("tmTheme"))
+            {
+                if let Err(error) = app.load_theme_file(&path) {
+                    app.status = format!("主题导入失败: {error}");
+                }
+            } else {
+                app.open_path(path);
+            }
+        }
+    }
+
     ui.painter()
         .rect_filled(ui.max_rect(), CornerRadius::ZERO, rgb(0x181818));
 

@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 rc-core = { workspace = true }
 rc-syntax = { workspace = true }
+quick-xml = "0.41"

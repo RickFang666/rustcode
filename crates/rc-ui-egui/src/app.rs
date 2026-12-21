@@ -39,6 +39,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.globalReplace", "在工作区中替换"),
     ("workbench.action.showExplorer", "显示资源管理器"),
     ("workbench.action.showSourceControl", "显示源代码管理"),
+    (
+        "workbench.action.importTheme",
+        "导入 TextMate 主题（拖入 .tmTheme）",
+    ),
     ("git.refresh", "刷新 Git 状态"),
     ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
     ("workbench.action.closeTab", "关闭标签页"),
@@ -681,6 +685,15 @@ impl EditorApp {
         self.find.close();
     }
 
+    fn load_theme_file(&mut self, path: &Path) -> Result<(), String> {
+        let xml = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let theme = Theme::from_tmtheme(&xml).map_err(|error| error.to_string())?;
+        let name = theme.name.clone();
+        self.document.view.set_theme(theme);
+        self.status = format!("已加载主题 {name}");
+        Ok(())
+    }
+
     fn open_source_control(&mut self) {
         self.explorer_open = true;
         self.sidebar_view = SidebarView::SourceControl;
@@ -946,6 +959,9 @@ impl EditorApp {
             }
             "workbench.action.globalReplace" => self.open_workspace_search(true),
             "workbench.action.showExplorer" => self.show_explorer(),
+            "workbench.action.importTheme" => {
+                self.status = "将 .tmTheme 文件拖入窗口即可应用主题".into();
+            }
             "workbench.action.showSourceControl" => {
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::SourceControl;
