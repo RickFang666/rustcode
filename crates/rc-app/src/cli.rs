@@ -295,7 +295,7 @@ fn cmd_gui(path: Option<&Path>) -> i32 {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "gui"))]
 fn detach_gui_console() {
     #[link(name = "kernel32")]
     extern "system" {
@@ -308,7 +308,7 @@ fn detach_gui_console() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), feature = "gui"))]
 fn detach_gui_console() {}
 
 fn cmd_demo() -> i32 {
