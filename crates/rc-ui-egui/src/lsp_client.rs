@@ -178,6 +178,15 @@ pub struct LspWorkspaceSymbol {
     pub path: PathBuf,
     pub line: u32,
     pub utf16_column: u32,
+    /// False when the server returned only a URI and a lazy
+    /// `workspaceSymbol/resolve` request is required for the range.
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspaceSymbolCandidate {
+    symbol: LspWorkspaceSymbol,
+    raw: Value,
 }
 
 /// A text edit using LSP's UTF-16 positions.
@@ -262,6 +271,12 @@ pub enum LspAction {
         symbols: Vec<LspWorkspaceSymbol>,
         error: Option<String>,
     },
+    /// A lazy `workspaceSymbol/resolve` response for one indexed entry.
+    WorkspaceSymbolResolved {
+        query: String,
+        index: usize,
+        result: Result<LspWorkspaceSymbol, String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,13 +301,29 @@ enum RequestFamily {
 #[derive(Debug, Clone)]
 enum PendingKind {
     Hover,
-    Completion { prefix_chars: usize },
-    CompletionResolve { item_index: usize, generation: u64 },
+    Completion {
+        prefix_chars: usize,
+    },
+    CompletionResolve {
+        item_index: usize,
+        generation: u64,
+    },
     DocumentSymbols,
-    WorkspaceSymbols { generation: u64, query: String },
+    WorkspaceSymbols {
+        generation: u64,
+        query: String,
+    },
+    WorkspaceSymbolResolve {
+        generation: u64,
+        query: String,
+        index: usize,
+    },
     SemanticTokensFull,
     SemanticTokensDelta,
-    SemanticTokensRange { start_line: u32, end_line: u32 },
+    SemanticTokensRange {
+        start_line: u32,
+        end_line: u32,
+    },
     SignatureHelp,
     Definition,
     References,
@@ -302,7 +333,9 @@ enum PendingKind {
     Rename,
     PrepareRename,
     CodeActions,
-    ExecuteCommand { title: String },
+    ExecuteCommand {
+        title: String,
+    },
 }
 
 impl PendingKind {
@@ -312,7 +345,9 @@ impl PendingKind {
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
             PendingKind::DocumentSymbols => RequestFamily::DocumentSymbols,
-            PendingKind::WorkspaceSymbols { .. } => RequestFamily::WorkspaceSymbols,
+            PendingKind::WorkspaceSymbols { .. } | PendingKind::WorkspaceSymbolResolve { .. } => {
+                RequestFamily::WorkspaceSymbols
+            }
             PendingKind::SemanticTokensFull | PendingKind::SemanticTokensDelta => {
                 RequestFamily::SemanticTokens
             }
@@ -373,7 +408,10 @@ pub struct LspManager {
     document_symbols: HashMap<PathBuf, Vec<LspDocumentSymbol>>,
     document_symbols_generation: u64,
     workspace_symbol_provider: bool,
+    workspace_symbol_resolve_provider: bool,
     workspace_symbol_generation: u64,
+    workspace_symbol_query: String,
+    workspace_symbol_candidates: Vec<WorkspaceSymbolCandidate>,
     semantic_tokens_legend: Option<SemanticTokensLegend>,
     semantic_tokens: HashMap<PathBuf, SemanticTokensDocument>,
     semantic_tokens_stale: HashSet<PathBuf>,
@@ -435,7 +473,10 @@ impl LspManager {
             document_symbols: HashMap::new(),
             document_symbols_generation: 0,
             workspace_symbol_provider: false,
+            workspace_symbol_resolve_provider: false,
             workspace_symbol_generation: 0,
+            workspace_symbol_query: String::new(),
+            workspace_symbol_candidates: Vec::new(),
             semantic_tokens_legend: None,
             semantic_tokens: HashMap::new(),
             semantic_tokens_stale: HashSet::new(),
@@ -565,7 +606,10 @@ impl LspManager {
         self.document_symbols.clear();
         self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
         self.workspace_symbol_provider = false;
+        self.workspace_symbol_resolve_provider = false;
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+        self.workspace_symbol_query.clear();
+        self.workspace_symbol_candidates.clear();
     }
 
     pub fn document_symbols_for(&self, path: &Path) -> Option<&[LspDocumentSymbol]> {
@@ -578,6 +622,10 @@ impl LspManager {
 
     pub fn supports_workspace_symbols(&self) -> bool {
         self.workspace_symbol_provider
+    }
+
+    pub fn supports_workspace_symbol_resolve(&self) -> bool {
+        self.workspace_symbol_resolve_provider && self.workspace_symbol_provider
     }
 
     /// Whether the initialized server advertised incremental text sync.
@@ -1199,6 +1247,8 @@ impl LspManager {
         }
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
         let generation = self.workspace_symbol_generation;
+        self.workspace_symbol_query = query.to_string();
+        self.workspace_symbol_candidates.clear();
         self.send_request(
             "workspace/symbol",
             json!({ "query": query }),
@@ -1210,8 +1260,32 @@ impl LspManager {
         )
     }
 
+    /// Lazily resolve one workspace symbol returned with a URI-only location.
+    pub fn request_workspace_symbol_resolve(&mut self, index: usize) -> bool {
+        if !self.supports_workspace_symbol_resolve() || !self.ready || self.service.is_none() {
+            return false;
+        }
+        let Some(candidate) = self.workspace_symbol_candidates.get(index).cloned() else {
+            return false;
+        };
+        let generation = self.workspace_symbol_generation;
+        let query = self.workspace_symbol_query.clone();
+        self.send_request(
+            "workspaceSymbol/resolve",
+            candidate.raw,
+            Path::new(""),
+            PendingKind::WorkspaceSymbolResolve {
+                generation,
+                query,
+                index,
+            },
+        )
+    }
+
     pub fn cancel_workspace_symbols(&mut self) {
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
+        self.workspace_symbol_query.clear();
+        self.workspace_symbol_candidates.clear();
         self.cancel_family(RequestFamily::WorkspaceSymbols);
     }
 
@@ -1466,6 +1540,12 @@ impl LspManager {
                 self.workspace_symbol_provider = capabilities
                     .get("workspaceSymbolProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.workspace_symbol_resolve_provider = capabilities
+                    .pointer("/workspaceSymbolProvider/resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.workspace_symbol_candidates.clear();
+                self.workspace_symbol_query.clear();
                 self.completion_resolve_provider = capabilities
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
@@ -1650,17 +1730,62 @@ impl LspManager {
                     return None;
                 }
                 match result {
-                    Ok(value) => Some(LspAction::ShowWorkspaceSymbols {
-                        query,
-                        symbols: parse_workspace_symbols(&value),
-                        error: None,
-                    }),
-                    Err(error) => Some(LspAction::ShowWorkspaceSymbols {
-                        query,
-                        symbols: Vec::new(),
-                        error: Some(error),
-                    }),
+                    Ok(value) => {
+                        self.workspace_symbol_candidates = parse_workspace_symbol_candidates(
+                            &value,
+                            self.workspace_symbol_resolve_provider,
+                        );
+                        let symbols = self
+                            .workspace_symbol_candidates
+                            .iter()
+                            .map(|candidate| candidate.symbol.clone())
+                            .collect();
+                        Some(LspAction::ShowWorkspaceSymbols {
+                            query,
+                            symbols,
+                            error: None,
+                        })
+                    }
+                    Err(error) => {
+                        self.workspace_symbol_candidates.clear();
+                        Some(LspAction::ShowWorkspaceSymbols {
+                            query,
+                            symbols: Vec::new(),
+                            error: Some(error),
+                        })
+                    }
                 }
+            }
+            PendingKind::WorkspaceSymbolResolve {
+                generation,
+                query,
+                index,
+            } => {
+                if generation != self.workspace_symbol_generation {
+                    self.stale_dropped = self.stale_dropped.saturating_add(1);
+                    return None;
+                }
+                let outcome = match result {
+                    Ok(value) => match parse_resolved_workspace_symbol(&value) {
+                        Some(symbol) => {
+                            if let Some(candidate) = self.workspace_symbol_candidates.get_mut(index)
+                            {
+                                candidate.symbol = symbol.clone();
+                                candidate.raw = value;
+                                Ok(symbol)
+                            } else {
+                                Err("工作区符号索引已失效".into())
+                            }
+                        }
+                        None => Err("workspaceSymbol/resolve 缺少有效文件范围".into()),
+                    },
+                    Err(error) => Err(error),
+                };
+                Some(LspAction::WorkspaceSymbolResolved {
+                    query,
+                    index,
+                    result: outcome,
+                })
             }
             PendingKind::SemanticTokensFull => {
                 let parsed = result.ok().and_then(|value| {
@@ -2177,25 +2302,71 @@ fn parse_document_symbols(value: &Value) -> Option<Vec<LspDocumentSymbol>> {
     )
 }
 
+fn parse_workspace_symbol_item(item: &Value) -> Option<LspWorkspaceSymbol> {
+    let name = item.get("name")?.as_str()?.to_string();
+    let location = item.get("location")?;
+    let uri = location.get("uri")?.as_str()?;
+    let path = uri_to_path(uri)?;
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let (line, utf16_column) = position(location.pointer("/range/start")?)?;
+    Some(LspWorkspaceSymbol {
+        name,
+        kind: parse_lsp_symbol_kind(item),
+        path,
+        line,
+        utf16_column,
+        resolved: true,
+    })
+}
+
+fn parse_resolved_workspace_symbol(value: &Value) -> Option<LspWorkspaceSymbol> {
+    parse_workspace_symbol_item(value)
+}
+
+#[cfg(test)]
 fn parse_workspace_symbols(value: &Value) -> Vec<LspWorkspaceSymbol> {
     let Some(items) = value.as_array() else {
         return Vec::new();
     };
     items
         .iter()
+        .filter_map(parse_workspace_symbol_item)
+        .collect()
+}
+
+fn parse_workspace_symbol_candidates(
+    value: &Value,
+    resolve_provider: bool,
+) -> Vec<WorkspaceSymbolCandidate> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
         .filter_map(|item| {
+            if let Some(symbol) = parse_workspace_symbol_item(item) {
+                return Some(WorkspaceSymbolCandidate {
+                    symbol,
+                    raw: item.clone(),
+                });
+            }
+            if !resolve_provider {
+                return None;
+            }
             let name = item.get("name")?.as_str()?.to_string();
-            let location = item.get("location")?;
-            let uri = location.get("uri")?.as_str()?;
+            let uri = item.pointer("/location/uri")?.as_str()?;
             let path = uri_to_path(uri)?;
             let path = std::fs::canonicalize(&path).unwrap_or(path);
-            let (line, utf16_column) = position(location.pointer("/range/start")?)?;
-            Some(LspWorkspaceSymbol {
-                name,
-                kind: parse_lsp_symbol_kind(item),
-                path,
-                line,
-                utf16_column,
+            Some(WorkspaceSymbolCandidate {
+                symbol: LspWorkspaceSymbol {
+                    name,
+                    kind: parse_lsp_symbol_kind(item),
+                    path,
+                    line: 0,
+                    utf16_column: 0,
+                    resolved: false,
+                },
+                raw: item.clone(),
             })
         })
         .collect()
@@ -3139,6 +3310,174 @@ mod tests {
         assert_eq!(symbols[0].line, 7);
         assert_eq!(symbols[0].utf16_column, 6);
         assert_eq!(symbols[0].path, uri_to_path(&uri).unwrap());
+    }
+
+    #[test]
+    fn parses_uri_only_workspace_symbols_when_lazy_resolve_is_supported() {
+        let temp = std::env::temp_dir().join("rc-lsp-unresolved-workspace-symbol.py");
+        let uri = path_to_uri(&temp);
+        let value = json!([
+            {
+                "name": "resolved_symbol",
+                "kind": 12,
+                "location": {
+                    "uri": uri,
+                    "range": {"start": {"line": 2, "character": 1}, "end": {"line": 2, "character": 5}}
+                }
+            },
+            {
+                "name": "deferred_symbol",
+                "kind": 23,
+                "location": { "uri": uri },
+                "data": { "resolveId": 7 }
+            }
+        ]);
+        let skipped = parse_workspace_symbol_candidates(&value, false);
+        assert_eq!(skipped.len(), 1);
+        assert!(skipped[0].symbol.resolved);
+        let candidates = parse_workspace_symbol_candidates(&value, true);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates[0].symbol.resolved);
+        assert!(!candidates[1].symbol.resolved);
+        assert_eq!(candidates[1].symbol.name, "deferred_symbol");
+        assert_eq!(
+            candidates[1].symbol.path,
+            std::fs::canonicalize(&temp).unwrap_or(temp)
+        );
+        assert_eq!(
+            candidates[1].raw.pointer("/data/resolveId"),
+            Some(&json!(7))
+        );
+    }
+
+    #[test]
+    fn manager_resolves_uri_only_workspace_symbol_and_drops_stale_resolve() {
+        let temp = std::env::temp_dir().join("rc-lsp-resolve-workspace-symbol.py");
+        let uri = path_to_uri(&temp);
+        let mut manager = LspManager::disabled("test");
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "workspaceSymbolProvider": { "resolveProvider": true }
+        }))));
+        assert!(manager.supports_workspace_symbol_resolve());
+        manager.workspace_symbol_generation = 12;
+        manager.workspace_symbol_query = "deferred".into();
+        manager.pending.insert(
+            501,
+            PendingRequest {
+                kind: PendingKind::WorkspaceSymbols {
+                    generation: 12,
+                    query: "deferred".into(),
+                },
+                path: PathBuf::new(),
+                version: 0,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 501,
+            result: Ok(json!([{
+                "name": "deferred_symbol",
+                "kind": 12,
+                "location": { "uri": uri },
+                "data": { "resolveId": 7 }
+            }])),
+        });
+        let Some(LspAction::ShowWorkspaceSymbols { symbols, .. }) = action else {
+            panic!("expected unresolved workspace symbols");
+        };
+        assert_eq!(symbols.len(), 1);
+        assert!(!symbols[0].resolved);
+        assert_eq!(manager.workspace_symbol_candidates.len(), 1);
+
+        manager.pending.insert(
+            502,
+            PendingRequest {
+                kind: PendingKind::WorkspaceSymbolResolve {
+                    generation: 12,
+                    query: "deferred".into(),
+                    index: 0,
+                },
+                path: PathBuf::new(),
+                version: 0,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 502,
+            result: Ok(json!([{
+                "name": "deferred_symbol",
+                "kind": 12,
+                "location": {
+                    "uri": uri,
+                    "range": {"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 12}}
+                },
+                "data": { "resolveId": 7 }
+            }])),
+        });
+        // Some servers wrap the resolved symbol in an object rather than an array.
+        assert!(
+            action.is_none()
+                || matches!(
+                    action,
+                    Some(LspAction::WorkspaceSymbolResolved { result: Err(_), .. })
+                )
+        );
+
+        manager.pending.insert(
+            503,
+            PendingRequest {
+                kind: PendingKind::WorkspaceSymbolResolve {
+                    generation: 12,
+                    query: "deferred".into(),
+                    index: 0,
+                },
+                path: PathBuf::new(),
+                version: 0,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 503,
+            result: Ok(json!({
+                "name": "deferred_symbol",
+                "kind": 12,
+                "location": {
+                    "uri": uri,
+                    "range": {"start": {"line": 7, "character": 4}, "end": {"line": 7, "character": 12}}
+                },
+                "data": { "resolveId": 7 }
+            })),
+        });
+        let Some(LspAction::WorkspaceSymbolResolved {
+            query,
+            index,
+            result: Ok(symbol),
+        }) = action
+        else {
+            panic!("expected resolved workspace symbol");
+        };
+        assert_eq!(query, "deferred");
+        assert_eq!(index, 0);
+        assert!(symbol.resolved);
+        assert_eq!((symbol.line, symbol.utf16_column), (7, 4));
+        assert!(manager.workspace_symbol_candidates[0].symbol.resolved);
+
+        let stale_before = manager.stale_responses_dropped();
+        manager.pending.insert(
+            504,
+            PendingRequest {
+                kind: PendingKind::WorkspaceSymbolResolve {
+                    generation: 11,
+                    query: "deferred".into(),
+                    index: 0,
+                },
+                path: PathBuf::new(),
+                version: 0,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 504,
+            result: Ok(json!({"name": "stale"})),
+        });
+        assert!(action.is_none());
+        assert!(manager.stale_responses_dropped() > stale_before);
     }
 
     #[test]

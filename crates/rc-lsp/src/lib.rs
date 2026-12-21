@@ -483,7 +483,9 @@ fn client_capabilities() -> Value {
             "applyEdit": true,
             "workspaceFolders": true,
             "configuration": true,
-            "symbol": {},
+            "symbol": {
+                "resolveSupport": { "properties": ["location"] }
+            },
         },
         "window": { "showMessage": {}, "showDocument": { "support": true } },
     })
@@ -614,7 +616,10 @@ mod tests {
         assert!(capabilities
             .pointer("/textDocument/documentSymbol")
             .is_some());
-        assert!(capabilities.pointer("/workspace/symbol").is_some());
+        assert!(capabilities
+            .pointer("/workspace/symbol/resolveSupport/properties")
+            .and_then(Value::as_array)
+            .is_some_and(|properties| properties.contains(&json!("location"))));
         assert_eq!(
             capabilities.pointer("/textDocument/rename/prepareSupport"),
             Some(&json!(true))

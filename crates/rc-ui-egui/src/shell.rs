@@ -5738,9 +5738,15 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                 FontId::proportional(13.0),
                                                 fg_bright(),
                                             );
-                                            ui.painter().text(
-                                                egui::pos2(rect.right() - 10.0, rect.center().y),
-                                                Align2::RIGHT_CENTER,
+                                            let location_label = if symbol.needs_resolve {
+                                                format!(
+                                                    "{} · 待解析",
+                                                    relative_display(
+                                                        &symbol.path,
+                                                        &app.workspace_root
+                                                    )
+                                                )
+                                            } else {
                                                 format!(
                                                     "{}:{}",
                                                     relative_display(
@@ -5748,7 +5754,12 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                         &app.workspace_root
                                                     ),
                                                     symbol.line + 1
-                                                ),
+                                                )
+                                            };
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                location_label,
                                                 FontId::proportional(10.5),
                                                 fg_muted(),
                                             );

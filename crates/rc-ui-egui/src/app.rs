@@ -1,4 +1,4 @@
-//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -4376,9 +4376,30 @@ impl EditorApp {
         let Some(entry) = self.workspace_symbols.entries.get(index).cloned() else {
             return;
         };
+        if entry.needs_resolve {
+            let Some(lsp_index) = entry.lsp_index else {
+                self.status = "该工作区符号缺少可解析索引".into();
+                return;
+            };
+            if !self.workspace_symbols.begin_resolve(index) {
+                self.status = "正在解析工作区符号位置…".into();
+                return;
+            }
+            if self.lsp.request_workspace_symbol_resolve(lsp_index) {
+                self.status = "正在解析工作区符号位置…".into();
+            } else {
+                self.workspace_symbols.resolving = None;
+                self.status = "LSP 尚未就绪或未声明 workspaceSymbol/resolve".into();
+            }
+            return;
+        }
         self.palette_open = false;
+        self.navigate_resolved_workspace_symbol(entry);
+    }
+
+    fn navigate_resolved_workspace_symbol(&mut self, entry: WorkspaceSymbolEntry) {
         self.lsp.cancel_workspace_symbols();
-        self.open_path(entry.path);
+        self.open_path(entry.path.clone());
         let offset = if let Some(utf16_column) = entry.utf16_column {
             let last_line = self.document.buffer.len_lines().saturating_sub(1);
             let line = (entry.line as usize).min(last_line);
@@ -5001,13 +5022,16 @@ impl EditorApp {
             } => {
                 let entries = symbols
                     .into_iter()
-                    .map(|symbol| WorkspaceSymbolEntry {
+                    .enumerate()
+                    .map(|(index, symbol)| WorkspaceSymbolEntry {
                         name: symbol.name,
                         kind: symbol.kind,
                         path: symbol.path,
                         offset: 0,
                         line: symbol.line,
                         utf16_column: Some(symbol.utf16_column),
+                        needs_resolve: !symbol.resolved,
+                        lsp_index: Some(index),
                     })
                     .collect();
                 if self
@@ -5026,6 +5050,44 @@ impl EditorApp {
                     }
                 }
             }
+            LspAction::WorkspaceSymbolResolved {
+                query,
+                index,
+                result,
+            } => match result {
+                Ok(symbol) => {
+                    let entry = WorkspaceSymbolEntry {
+                        name: symbol.name,
+                        kind: symbol.kind,
+                        path: symbol.path,
+                        offset: 0,
+                        line: symbol.line,
+                        utf16_column: Some(symbol.utf16_column),
+                        needs_resolve: false,
+                        lsp_index: Some(index),
+                    };
+                    let navigation_entry = entry.clone();
+                    if self
+                        .workspace_symbols
+                        .apply_resolved_entry(&query, index, entry)
+                        && self.palette_open
+                        && self.palette_mode == PaletteMode::WorkspaceSymbols
+                    {
+                        self.palette_open = false;
+                        self.navigate_resolved_workspace_symbol(navigation_entry);
+                    }
+                }
+                Err(error) => {
+                    if self
+                        .workspace_symbols
+                        .fail_resolve(&query, index, error.clone())
+                        && self.palette_open
+                        && self.palette_mode == PaletteMode::WorkspaceSymbols
+                    {
+                        self.status = format!("解析工作区符号失败: {error}");
+                    }
+                }
+            },
         }
     }
 
@@ -11151,6 +11213,8 @@ fn main() {
             offset: 0,
             line: 0,
             utf16_column: Some(6),
+            needs_resolve: false,
+            lsp_index: None,
         }];
         app.activate_workspace_symbol(0);
         let offset = app.document.buffer.point_to_char(app.document.cursor);
@@ -14732,6 +14796,89 @@ fn main() {
         let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         assert_eq!(app.palette_code_actions.len(), 1);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_symbol_resolve_action_updates_state_and_navigates() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-workspace-resolve-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("symbols.rs");
+        std::fs::write(&file, "// header\nfn other() {}\nfn target() {}\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let mut app = EditorApp::new(file.clone());
+        app.workspace_symbols.schedule_lsp_query("deferred");
+        let unresolved = WorkspaceSymbolEntry {
+            name: "target".into(),
+            kind: rc_syntax::SymbolKind::Function,
+            path: file.clone(),
+            offset: 0,
+            line: 0,
+            utf16_column: Some(0),
+            needs_resolve: true,
+            lsp_index: Some(0),
+        };
+        assert!(app
+            .workspace_symbols
+            .apply_lsp_results("deferred", vec![unresolved], None));
+        assert!(app.workspace_symbols.entries[0].needs_resolve);
+        app.palette_open = true;
+        app.palette_mode = PaletteMode::WorkspaceSymbols;
+        app.palette_query = "target".into();
+        app.palette_selected = 0;
+
+        app.handle_lsp_action(LspAction::WorkspaceSymbolResolved {
+            query: "deferred".into(),
+            index: 0,
+            result: Ok(crate::lsp_client::LspWorkspaceSymbol {
+                name: "target".into(),
+                kind: rc_syntax::SymbolKind::Function,
+                path: file.clone(),
+                line: 2,
+                utf16_column: 3,
+                resolved: true,
+            }),
+        });
+        assert!(!app.palette_open);
+        assert_eq!(app.document.path, file);
+        assert_eq!(app.document.cursor, Point::new(2, 3));
+        assert!(!app.workspace_symbols.lsp_entries[0].needs_resolve);
+        assert_eq!(app.workspace_symbols.lsp_entries[0].line, 2);
+        assert!(app.status.contains("已转到 target"));
+
+        app.workspace_symbols.schedule_lsp_query("deferred");
+        let unresolved = WorkspaceSymbolEntry {
+            name: "target".into(),
+            kind: rc_syntax::SymbolKind::Function,
+            path: app.document.path.clone(),
+            offset: 0,
+            line: 0,
+            utf16_column: Some(0),
+            needs_resolve: true,
+            lsp_index: Some(0),
+        };
+        assert!(app
+            .workspace_symbols
+            .apply_lsp_results("deferred", vec![unresolved], None));
+        app.palette_open = true;
+        app.palette_mode = PaletteMode::WorkspaceSymbols;
+        app.palette_query = "target".into();
+        app.handle_lsp_action(LspAction::WorkspaceSymbolResolved {
+            query: "deferred".into(),
+            index: 0,
+            result: Err("no location".into()),
+        });
+        assert!(app.status.contains("解析工作区符号失败: no location"));
+        assert!(app.workspace_symbols.resolving.is_none());
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

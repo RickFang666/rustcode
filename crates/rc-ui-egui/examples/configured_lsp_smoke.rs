@@ -1,4 +1,4 @@
-﻿//! End-to-end smoke for user/workspace `lsp.json` discovery and a configured
+//! End-to-end smoke for user/workspace `lsp.json` discovery and a configured
 //! external stdio language server. The same executable doubles as a minimal
 //! fake LSP server when spawned with `--fake-lsp`.
 
@@ -129,6 +129,7 @@ fn run_fake_server() {
                                 "completionProvider": { "resolveProvider": true },
                                 "documentRangeFormattingProvider": true,
                                 "codeActionProvider": true,
+                                "workspaceSymbolProvider": { "resolveProvider": true },
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -187,6 +188,60 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write diagnostics");
+            }
+            "workspace/symbol" => {
+                let uri = documents
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "file:///workspace/deferred.py".into());
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [{
+                            "name": "deferred_symbol",
+                            "kind": 12,
+                            "location": { "uri": uri },
+                            "data": { "resolveId": 7 }
+                        }]
+                    }),
+                )
+                .expect("write unresolved workspace symbol");
+            }
+            "workspaceSymbol/resolve" => {
+                assert_eq!(
+                    message
+                        .pointer("/params/data/resolveId")
+                        .and_then(Value::as_u64),
+                    Some(7),
+                    "workspaceSymbol/resolve must echo original data"
+                );
+                let uri = message
+                    .pointer("/params/location/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("file:///workspace/deferred.py");
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "name": "deferred_symbol",
+                            "kind": 12,
+                            "location": {
+                                "uri": uri,
+                                "range": {
+                                    "start": {"line": 3, "character": 4},
+                                    "end": {"line": 3, "character": 12}
+                                }
+                            },
+                            "data": { "resolveId": 7 }
+                        }
+                    }),
+                )
+                .expect("write resolved workspace symbol");
             }
             "textDocument/codeAction" => {
                 write_message(
@@ -442,6 +497,51 @@ fn main() {
         ranked_actions,
         "configured server codeAction ranking timed out"
     );
+    assert!(manager.supports_workspace_symbol_resolve());
+    assert!(manager.request_workspace_symbol("deferred_symbol"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut unresolved = false;
+    while Instant::now() < deadline {
+        if let Some(LspAction::ShowWorkspaceSymbols { query, symbols, .. }) =
+            manager.recv_timeout(Duration::from_millis(200))
+        {
+            if query == "deferred_symbol" {
+                assert_eq!(symbols.len(), 1);
+                assert_eq!(symbols[0].name, "deferred_symbol");
+                assert_eq!(symbols[0].path, sample);
+                assert!(!symbols[0].resolved);
+                unresolved = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        unresolved,
+        "configured server unresolved workspace symbol timed out"
+    );
+    assert!(manager.request_workspace_symbol_resolve(0));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut resolved = false;
+    while Instant::now() < deadline {
+        if let Some(LspAction::WorkspaceSymbolResolved {
+            query,
+            index,
+            result: Ok(symbol),
+        }) = manager.recv_timeout(Duration::from_millis(200))
+        {
+            assert_eq!(query, "deferred_symbol");
+            assert_eq!(index, 0);
+            assert!(symbol.resolved);
+            assert_eq!(symbol.path, sample);
+            assert_eq!((symbol.line, symbol.utf16_column), (3, 4));
+            resolved = true;
+            break;
+        }
+    }
+    assert!(
+        resolved,
+        "configured server workspaceSymbol/resolve timed out"
+    );
     assert!(manager.supports_range_formatting());
     let end_character = source.trim_end().chars().count() as u32;
     assert!(manager.request_range_formatting(&sample, 0, 0, 0, end_character, 4, true));
@@ -467,7 +567,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

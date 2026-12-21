@@ -19,6 +19,10 @@ pub struct WorkspaceSymbolEntry {
     pub line: u32,
     /// LSP results arrive as UTF-16 columns and are converted after opening the file.
     pub utf16_column: Option<u32>,
+    /// URI-only workspace symbol that still needs `workspaceSymbol/resolve`.
+    pub needs_resolve: bool,
+    /// Index into `LspManager` workspace candidates (not the merged palette).
+    pub lsp_index: Option<usize>,
 }
 
 struct WorkspaceSymbolsMessage {
@@ -36,6 +40,8 @@ pub struct WorkspaceSymbolsState {
     pub lsp_error: Option<String>,
     local_entries: Vec<WorkspaceSymbolEntry>,
     pub lsp_entries: Vec<WorkspaceSymbolEntry>,
+    /// Entry currently waiting for `workspaceSymbol/resolve`.
+    pub resolving: Option<usize>,
     lsp_query: Option<String>,
     lsp_query_due: Option<Instant>,
     receiver: Option<Receiver<WorkspaceSymbolsMessage>>,
@@ -71,6 +77,7 @@ impl WorkspaceSymbolsState {
         self.elapsed_ms = None;
         self.loading = true;
         self.lsp_loading = false;
+        self.resolving = None;
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         let spawn = std::thread::Builder::new()
@@ -96,6 +103,7 @@ impl WorkspaceSymbolsState {
         self.loading = false;
         self.lsp_loading = false;
         self.lsp_query_due = None;
+        self.resolving = None;
     }
 
     /// Schedule a debounced `workspace/symbol` query when the palette text changes.
@@ -107,6 +115,7 @@ impl WorkspaceSymbolsState {
         self.lsp_query_due = Some(Instant::now() + Duration::from_millis(150));
         self.lsp_loading = true;
         self.lsp_error = None;
+        self.resolving = None;
         self.lsp_entries.clear();
         self.rebuild_entries();
     }
@@ -139,8 +148,43 @@ impl WorkspaceSymbolsState {
         self.lsp_entries = entries;
         self.lsp_loading = false;
         self.lsp_query_due = None;
+        self.resolving = None;
         self.lsp_error = error;
         self.rebuild_entries();
+        true
+    }
+
+    pub fn begin_resolve(&mut self, entry_index: usize) -> bool {
+        if self.resolving == Some(entry_index) {
+            return false;
+        }
+        self.resolving = Some(entry_index);
+        true
+    }
+
+    /// Apply a resolved workspace symbol to the one-to-one LSP entry table.
+    pub fn apply_resolved_entry(
+        &mut self,
+        query: &str,
+        lsp_index: usize,
+        entry: WorkspaceSymbolEntry,
+    ) -> bool {
+        if self.lsp_query.as_deref() != Some(query) || lsp_index >= self.lsp_entries.len() {
+            return false;
+        }
+        self.lsp_entries[lsp_index] = entry;
+        self.resolving = None;
+        self.lsp_error = None;
+        self.rebuild_entries();
+        true
+    }
+
+    pub fn fail_resolve(&mut self, query: &str, lsp_index: usize, error: String) -> bool {
+        if self.lsp_query.as_deref() != Some(query) || lsp_index >= self.lsp_entries.len() {
+            return false;
+        }
+        self.resolving = None;
+        self.lsp_error = Some(error);
         true
     }
 
@@ -161,6 +205,7 @@ impl WorkspaceSymbolsState {
                 entry.path.clone(),
                 entry.line,
                 entry.kind,
+                entry.needs_resolve,
             );
             if seen.insert(key) {
                 merged.push(entry.clone());
@@ -261,6 +306,8 @@ fn collect_symbol(
         offset,
         line,
         utf16_column: None,
+        needs_resolve: false,
+        lsp_index: None,
     });
     for child in &symbol.children {
         collect_symbol(child, path, line_starts, out);
@@ -341,6 +388,8 @@ mod tests {
                 offset: 0,
                 line: 0,
                 utf16_column: None,
+                needs_resolve: false,
+                lsp_index: None,
             },
             WorkspaceSymbolEntry {
                 name: "build".into(),
@@ -349,6 +398,8 @@ mod tests {
                 offset: 0,
                 line: 0,
                 utf16_column: None,
+                needs_resolve: false,
+                lsp_index: None,
             },
         ];
         let indices = filtered_indices("build", &entries, &root);
@@ -390,6 +441,8 @@ mod tests {
                 offset: 4,
                 line: 0,
                 utf16_column: None,
+                needs_resolve: false,
+                lsp_index: None,
             }],
             ..Default::default()
         };
@@ -413,6 +466,8 @@ mod tests {
                     offset: 0,
                     line: 0,
                     utf16_column: Some(4),
+                    needs_resolve: false,
+                    lsp_index: None,
                 },
                 WorkspaceSymbolEntry {
                     name: "Beta".into(),
@@ -421,6 +476,8 @@ mod tests {
                     offset: 0,
                     line: 2,
                     utf16_column: Some(7),
+                    needs_resolve: false,
+                    lsp_index: None,
                 },
             ],
             None,
@@ -458,6 +515,8 @@ mod tests {
                 offset: 0,
                 line: 0,
                 utf16_column: Some(0),
+                needs_resolve: false,
+                lsp_index: None,
             }],
             None,
         ));
@@ -468,5 +527,48 @@ mod tests {
         assert!(state.lsp_loading);
         assert!(state.entries.iter().all(|entry| entry.name != "Beta"));
         assert!(state.entries.iter().any(|entry| entry.name == "Alpha"));
+    }
+
+    #[test]
+    fn resolved_lsp_entry_updates_table_and_rebuilds_merged_entries() {
+        let path = PathBuf::from("deferred.rs");
+        let unresolved = WorkspaceSymbolEntry {
+            name: "deferred".into(),
+            kind: SymbolKind::Function,
+            path: path.clone(),
+            offset: 0,
+            line: 0,
+            utf16_column: Some(0),
+            needs_resolve: true,
+            lsp_index: Some(0),
+        };
+        let mut state = WorkspaceSymbolsState {
+            lsp_query: Some("deferred".into()),
+            lsp_entries: vec![unresolved],
+            ..Default::default()
+        };
+        state.rebuild_entries();
+        assert!(state.entries[0].needs_resolve);
+        assert!(state.begin_resolve(0));
+        assert!(
+            !state.begin_resolve(0),
+            "duplicate resolve request is suppressed"
+        );
+        let resolved = WorkspaceSymbolEntry {
+            name: "deferred".into(),
+            kind: SymbolKind::Function,
+            path,
+            offset: 0,
+            line: 9,
+            utf16_column: Some(4),
+            needs_resolve: false,
+            lsp_index: Some(0),
+        };
+        assert!(state.apply_resolved_entry("deferred", 0, resolved.clone()));
+        assert_eq!(state.lsp_entries[0], resolved);
+        assert!(!state.entries[0].needs_resolve);
+        assert_eq!(state.entries[0].line, 9);
+        assert!(state.resolving.is_none());
+        assert!(!state.apply_resolved_entry("other-query", 0, resolved));
     }
 }
