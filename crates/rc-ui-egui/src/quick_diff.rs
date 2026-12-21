@@ -123,6 +123,45 @@ impl QuickDiffState {
         })
     }
 
+    pub fn hunk_line_range(&self, index: usize) -> Option<(u32, u32)> {
+        let hunk = self.hunks.get(index)?;
+        let start = hunk.new_start.max(1);
+        let end = if hunk.new_lines == 0 {
+            start
+        } else {
+            start.saturating_add(hunk.new_lines.saturating_sub(1))
+        };
+        Some((start, end))
+    }
+
+    /// Mirrors VS Code QuickDiffModel navigation: inclusive finds the current
+    /// change, exclusive advances past it, and both wrap around the file.
+    pub fn find_next_change(&self, line: u32, inclusive: bool) -> Option<usize> {
+        if self.hunks.is_empty() {
+            return None;
+        }
+        for index in 0..self.hunks.len() {
+            let (start, end) = self.hunk_line_range(index)?;
+            if (inclusive && end >= line) || (!inclusive && start > line) {
+                return Some(index);
+            }
+        }
+        Some(0)
+    }
+
+    pub fn find_previous_change(&self, line: u32, inclusive: bool) -> Option<usize> {
+        if self.hunks.is_empty() {
+            return None;
+        }
+        for index in (0..self.hunks.len()).rev() {
+            let (start, end) = self.hunk_line_range(index)?;
+            if (inclusive && start <= line) || (!inclusive && end < line) {
+                return Some(index);
+            }
+        }
+        Some(self.hunks.len() - 1)
+    }
+
     pub fn gutter_visible(&self, row_hovered: bool) -> bool {
         self.config.show_gutter
             && !self.entries.is_empty()
@@ -340,5 +379,33 @@ mod tests {
         assert_eq!(state.hunk_for_line(3), Some(0));
         assert_eq!(state.hunk_for_line(4), None);
         assert_eq!(state.hunk_for_line(1), Some(1));
+
+        state.hunks = vec![
+            rc_git::DiffHunk {
+                old_start: 2,
+                old_lines: 1,
+                new_start: 2,
+                new_lines: 2,
+                lines: Vec::new(),
+            },
+            rc_git::DiffHunk {
+                old_start: 6,
+                old_lines: 1,
+                new_start: 6,
+                new_lines: 1,
+                lines: Vec::new(),
+            },
+        ];
+        assert_eq!(state.find_next_change(1, true), Some(0));
+        assert_eq!(state.find_next_change(3, true), Some(0));
+        assert_eq!(state.find_next_change(4, true), Some(1));
+        assert_eq!(state.find_next_change(7, true), Some(0));
+        assert_eq!(state.find_next_change(2, false), Some(1));
+        assert_eq!(state.find_next_change(6, false), Some(0));
+        assert_eq!(state.find_previous_change(1, true), Some(1));
+        assert_eq!(state.find_previous_change(2, true), Some(0));
+        assert_eq!(state.find_previous_change(7, true), Some(1));
+        assert_eq!(state.find_previous_change(6, false), Some(0));
+        assert_eq!(state.find_previous_change(3, false), Some(1));
     }
 }

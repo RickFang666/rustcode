@@ -119,6 +119,26 @@ impl Keymap {
                 "edit.addSelectionToNextFindMatch",
                 Some("editorTextFocus"),
             ),
+            (
+                "alt+f3",
+                "editor.action.dirtydiff.next",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+alt+f3",
+                "editor.action.dirtydiff.previous",
+                Some("editorTextFocus"),
+            ),
+            (
+                "alt+f5",
+                "workbench.action.editor.nextChange",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+alt+f5",
+                "workbench.action.editor.previousChange",
+                Some("editorTextFocus"),
+            ),
             ("f5", "workbench.action.debug.start", None),
             ("shift+f5", "workbench.action.debug.stop", None),
             ("f6", "workbench.action.debug.pause", None),
@@ -475,6 +495,22 @@ mod tests {
                 .unwrap()
                 .command,
             "editor.action.triggerParameterHints"
+        );
+        assert_eq!(
+            map.resolve_best("alt+f3", &editor).unwrap().command,
+            "editor.action.dirtydiff.next"
+        );
+        assert_eq!(
+            map.resolve_best("shift+alt+f3", &editor).unwrap().command,
+            "editor.action.dirtydiff.previous"
+        );
+        assert_eq!(
+            map.resolve_best("alt+f5", &editor).unwrap().command,
+            "workbench.action.editor.nextChange"
+        );
+        assert_eq!(
+            map.resolve_best("shift+alt+f5", &editor).unwrap().command,
+            "workbench.action.editor.previousChange"
         );
         assert_eq!(
             map.resolve_best("ctrl+shift+b", &ConditionContext::new())

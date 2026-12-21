@@ -150,6 +150,19 @@ const COMMANDS: &[(&str, &str)] = &[
         "Git: 切换 Git Blame 状态栏项",
     ),
     ("git.viewCommit", "Git: 查看当前行提交"),
+    ("editor.action.dirtydiff.next", "显示下一个更改 (Alt+F3)"),
+    (
+        "editor.action.dirtydiff.previous",
+        "显示上一个更改 (Shift+Alt+F3)",
+    ),
+    (
+        "workbench.action.editor.nextChange",
+        "转到下一个更改 (Alt+F5)",
+    ),
+    (
+        "workbench.action.editor.previousChange",
+        "转到上一个更改 (Shift+Alt+F5)",
+    ),
     ("merge-conflict.accept.current", "合并冲突: 采用当前更改"),
     ("merge-conflict.accept.incoming", "合并冲突: 采用传入更改"),
     (
@@ -2715,6 +2728,102 @@ impl EditorApp {
         }
     }
 
+    fn show_quick_diff_inline_at(&mut self, index: usize) -> bool {
+        let Some(hunk) = self.quick_diff.hunks().get(index).cloned() else {
+            self.status = "当前文件没有可导航的 Git 更改".into();
+            return false;
+        };
+        let (anchor_x, anchor_y) = self
+            .last_cursor_rect
+            .map(|rect| (rect.left(), rect.bottom() + 4.0))
+            .unwrap_or((380.0, 140.0));
+        let total = self.quick_diff.hunks().len();
+        self.git_inline_peek = Some(GitInlinePeekState {
+            path: self.document.path.clone(),
+            hunk_index: index,
+            hunk,
+            anchor_x,
+            anchor_y,
+            error: None,
+        });
+        self.status = format!("Git 更改 {} / {}", index + 1, total);
+        true
+    }
+
+    fn show_quick_diff_change(&mut self, forward: bool) {
+        let total = self.quick_diff.hunks().len();
+        if total == 0 {
+            self.git_inline_peek = None;
+            self.status = "当前文件没有可导航的 Git 更改".into();
+            return;
+        }
+        if let Some(peek) = self.git_inline_peek.as_ref() {
+            let next = if forward {
+                (peek.hunk_index + 1) % total
+            } else {
+                (peek.hunk_index + total - 1) % total
+            };
+            let path = peek.path.clone();
+            let anchor_x = peek.anchor_x;
+            let anchor_y = peek.anchor_y;
+            let Some(hunk) = self.quick_diff.hunks().get(next).cloned() else {
+                return;
+            };
+            self.git_inline_peek = Some(GitInlinePeekState {
+                path,
+                hunk_index: next,
+                hunk,
+                anchor_x,
+                anchor_y,
+                error: None,
+            });
+            self.status = format!("Git 更改 {} / {}", next + 1, total);
+            return;
+        }
+        let line = self.document.cursor.line + 1;
+        let next = if forward {
+            self.quick_diff.find_next_change(line, true)
+        } else {
+            self.quick_diff.find_previous_change(line, true)
+        };
+        if let Some(index) = next {
+            self.show_quick_diff_inline_at(index);
+        } else {
+            self.status = "当前文件没有可导航的 Git 更改".into();
+        }
+    }
+
+    fn goto_quick_diff_change(&mut self, forward: bool) {
+        let line = self.document.cursor.line + 1;
+        let next = if forward {
+            self.quick_diff.find_next_change(line, false)
+        } else {
+            self.quick_diff.find_previous_change(line, false)
+        };
+        let Some(index) = next else {
+            self.status = "当前文件没有可导航的 Git 更改".into();
+            return;
+        };
+        let Some((start, end)) = self.quick_diff.hunk_line_range(index) else {
+            return;
+        };
+        let total = self.quick_diff.hunks().len();
+        self.git_inline_peek = None;
+        let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
+        let target = start.saturating_sub(1).min(last_line);
+        let point = Point::new(target, 0);
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.extra_selections.clear();
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.status = if start == end {
+            format!("Git 更改 {} / {}（第 {start} 行）", index + 1, total)
+        } else {
+            format!("Git 更改 {} / {}（第 {start}–{end} 行）", index + 1, total)
+        };
+    }
+
     fn open_git_inline_peek(
         &mut self,
         path: PathBuf,
@@ -4805,6 +4914,10 @@ impl EditorApp {
             "git.refresh" => self.git.refresh(),
             "git.viewCommit" | "git.openCommit" => self.open_blame_commit(),
             "git.closeCommit" => self.close_git_commit_view(),
+            "editor.action.dirtydiff.next" => self.show_quick_diff_change(true),
+            "editor.action.dirtydiff.previous" => self.show_quick_diff_change(false),
+            "workbench.action.editor.nextChange" => self.goto_quick_diff_change(true),
+            "workbench.action.editor.previousChange" => self.goto_quick_diff_change(false),
             "git.blame.toggleEditorDecoration" => {
                 let enabled = self.git_blame.toggle_editor_decoration();
                 self.status = if enabled {
@@ -10313,6 +10426,67 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(canonical_root);
+    }
+
+    #[test]
+    fn quick_diff_navigation_cycles_inline_peeks_and_moves_cursor() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-quick-diff-nav-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "RustCode Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        let file = root.join("nav.txt");
+        std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n").unwrap();
+        git_ok(&root, &["add", "nav.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(&file, "one\nTWO\nthree\nfour\nfive\nsix\nSEVEN\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let mut app = EditorApp::new(file);
+        wait_for_quick_diff_idle(&mut app);
+        assert_eq!(app.quick_diff.hunks().len(), 2);
+        let ctx = egui::Context::default();
+
+        app.execute_command("editor.action.dirtydiff.next", &ctx);
+        assert_eq!(
+            app.git_inline_peek.as_ref().map(|peek| peek.hunk_index),
+            Some(0)
+        );
+        app.execute_command("editor.action.dirtydiff.next", &ctx);
+        assert_eq!(
+            app.git_inline_peek.as_ref().map(|peek| peek.hunk_index),
+            Some(1)
+        );
+        app.execute_command("editor.action.dirtydiff.previous", &ctx);
+        assert_eq!(
+            app.git_inline_peek.as_ref().map(|peek| peek.hunk_index),
+            Some(0)
+        );
+        app.git_inline_peek = None;
+
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("workbench.action.editor.nextChange", &ctx);
+        assert_eq!(app.document.cursor, Point::new(1, 0));
+        assert!(app.git_inline_peek.is_none());
+        app.execute_command("workbench.action.editor.nextChange", &ctx);
+        assert_eq!(app.document.cursor, Point::new(6, 0));
+        app.execute_command("workbench.action.editor.nextChange", &ctx);
+        assert_eq!(app.document.cursor, Point::new(1, 0));
+        app.execute_command("workbench.action.editor.previousChange", &ctx);
+        assert_eq!(app.document.cursor, Point::new(6, 0));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
