@@ -31,7 +31,7 @@ Done: tasks runner + Output/Problems, multi-tab ConPTY VT terminal, Git status/d
 Next, in order:
 1. Advanced debugging: compounds, multi-session, exception-filter conditions and inline values across more real adapters, and real LLDB/GDB/CodeLLDB validation.
 2. Additional terminal URI schemes and remote-link policy.
-3. Git side-by-side three-way merge editor and inline diff peek.
+3. Git side-by-side three-way merge editor and true virtual-line in-editor diff editor.
 4. Extension-host hardening: dedicated worker/host process, activation-event gating, persistent state and cancellation, `fs.write`/`process.spawn`/`net` imports, Rust guest SDK, VS Code `window`/`workspace`/`commands` API subset and menu/keybinding contributions.
 5. Advanced tasks: extension TaskProvider/custom execution, live contribution reload, and named-matcher picker labels (named matchers and named patterns are implemented).
 

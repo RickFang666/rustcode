@@ -29,6 +29,109 @@ pub(super) struct GitDiffView {
     pub path: PathBuf,
     pub staged: bool,
     pub files: Vec<rc_git::FileDiff>,
+    pub side_by_side: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SideBySideDiffKind {
+    Context,
+    Modified,
+    Removed,
+    Added,
+}
+
+/// One aligned side-by-side diff row borrowed from a unified-diff hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SideBySideDiffRow<'a> {
+    pub old_line: Option<u32>,
+    pub old_text: Option<&'a str>,
+    pub new_line: Option<u32>,
+    pub new_text: Option<&'a str>,
+    pub kind: SideBySideDiffKind,
+}
+
+/// Align removed/added blocks into left/right rows while keeping context
+/// lines synchronized, mirroring VS Code's split diff layout.
+pub(super) fn side_by_side_diff_rows(hunk: &rc_git::DiffHunk) -> Vec<SideBySideDiffRow<'_>> {
+    let mut rows = Vec::with_capacity(hunk.lines.len());
+    let mut old_line = if hunk.old_lines == 0 {
+        hunk.old_start.saturating_add(1)
+    } else {
+        hunk.old_start
+    };
+    let mut new_line = if hunk.new_lines == 0 {
+        hunk.new_start.saturating_add(1)
+    } else {
+        hunk.new_start
+    };
+    let lines = &hunk.lines;
+    let mut index = 0usize;
+    while index < lines.len() {
+        match lines[index].kind {
+            rc_git::DiffLineKind::Context => {
+                let line = &lines[index];
+                rows.push(SideBySideDiffRow {
+                    old_line: Some(old_line),
+                    old_text: Some(line.text.as_str()),
+                    new_line: Some(new_line),
+                    new_text: Some(line.text.as_str()),
+                    kind: SideBySideDiffKind::Context,
+                });
+                old_line = old_line.saturating_add(1);
+                new_line = new_line.saturating_add(1);
+                index += 1;
+            }
+            rc_git::DiffLineKind::Removed => {
+                let removed_start = index;
+                while index < lines.len() && lines[index].kind == rc_git::DiffLineKind::Removed {
+                    index += 1;
+                }
+                let removed = &lines[removed_start..index];
+                let added_start = index;
+                while index < lines.len() && lines[index].kind == rc_git::DiffLineKind::Added {
+                    index += 1;
+                }
+                let added = &lines[added_start..index];
+                for offset in 0..removed.len().max(added.len()) {
+                    let old = removed.get(offset).map(|line| {
+                        let number = old_line;
+                        old_line = old_line.saturating_add(1);
+                        (number, line.text.as_str())
+                    });
+                    let new = added.get(offset).map(|line| {
+                        let number = new_line;
+                        new_line = new_line.saturating_add(1);
+                        (number, line.text.as_str())
+                    });
+                    let kind = match (&old, &new) {
+                        (Some(_), Some(_)) => SideBySideDiffKind::Modified,
+                        (Some(_), None) => SideBySideDiffKind::Removed,
+                        _ => SideBySideDiffKind::Added,
+                    };
+                    rows.push(SideBySideDiffRow {
+                        old_line: old.map(|item| item.0),
+                        old_text: old.map(|item| item.1),
+                        new_line: new.map(|item| item.0),
+                        new_text: new.map(|item| item.1),
+                        kind,
+                    });
+                }
+            }
+            rc_git::DiffLineKind::Added => {
+                let line = &lines[index];
+                rows.push(SideBySideDiffRow {
+                    old_line: None,
+                    old_text: None,
+                    new_line: Some(new_line),
+                    new_text: Some(line.text.as_str()),
+                    kind: SideBySideDiffKind::Added,
+                });
+                new_line = new_line.saturating_add(1);
+                index += 1;
+            }
+        }
+    }
+    rows
 }
 
 /// Anchored inline quick-diff peek for one changed hunk.
@@ -2985,10 +3088,17 @@ impl EditorApp {
         match rc_git::diff_path(&repo, &relative, staged) {
             Ok(file) => {
                 let files = file.into_iter().collect();
+                let side_by_side = self
+                    .settings
+                    .extra
+                    .get("diffEditor.renderSideBySide")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
                 self.git_diff = Some(GitDiffView {
                     path,
                     staged,
                     files,
+                    side_by_side,
                 });
             }
             Err(error) => self.status = format!("读取 Git diff 失败: {error}"),
@@ -11580,6 +11690,158 @@ fn main() {
     }
 
     #[test]
+    fn side_by_side_diff_rows_align_context_modifications_and_removals() {
+        let hunk = rc_git::DiffHunk {
+            old_start: 10,
+            old_lines: 4,
+            new_start: 20,
+            new_lines: 3,
+            lines: vec![
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Context,
+                    text: "keep".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Removed,
+                    text: "old-one".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Removed,
+                    text: "old-two".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Added,
+                    text: "new-one".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Context,
+                    text: "tail".into(),
+                },
+            ],
+        };
+        let rows = side_by_side_diff_rows(&hunk);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].kind, SideBySideDiffKind::Context);
+        assert_eq!((rows[0].old_line, rows[0].new_line), (Some(10), Some(20)));
+        assert_eq!(rows[1].kind, SideBySideDiffKind::Modified);
+        assert_eq!(rows[1].old_text, Some("old-one"));
+        assert_eq!(rows[1].new_text, Some("new-one"));
+        assert_eq!((rows[1].old_line, rows[1].new_line), (Some(11), Some(21)));
+        assert_eq!(rows[2].kind, SideBySideDiffKind::Removed);
+        assert_eq!(rows[2].old_text, Some("old-two"));
+        assert_eq!(rows[2].new_text, None);
+        assert_eq!((rows[2].old_line, rows[2].new_line), (Some(12), None));
+        assert_eq!(rows[3].kind, SideBySideDiffKind::Context);
+        assert_eq!((rows[3].old_line, rows[3].new_line), (Some(13), Some(22)));
+
+        let insertion = rc_git::DiffHunk {
+            old_start: 5,
+            old_lines: 0,
+            new_start: 6,
+            new_lines: 1,
+            lines: vec![rc_git::DiffLine {
+                kind: rc_git::DiffLineKind::Added,
+                text: "inserted".into(),
+            }],
+        };
+        let rows = side_by_side_diff_rows(&insertion);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, SideBySideDiffKind::Added);
+        assert_eq!((rows[0].old_line, rows[0].new_line), (None, Some(6)));
+        assert_eq!(rows[0].old_text, None);
+        assert_eq!(rows[0].new_text, Some("inserted"));
+    }
+
+    #[test]
+    fn git_diff_window_renders_side_by_side_and_unified_modes() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-git-diff-modes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.txt");
+        std::fs::write(&path, "keep\nnew-one\ntail\n").unwrap();
+        let mut app = EditorApp::new(path);
+        let path = app.document.path.clone();
+        let hunk = rc_git::DiffHunk {
+            old_start: 1,
+            old_lines: 3,
+            new_start: 1,
+            new_lines: 3,
+            lines: vec![
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Context,
+                    text: "keep".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Removed,
+                    text: "old-one".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Added,
+                    text: "new-one".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Context,
+                    text: "tail".into(),
+                },
+            ],
+        };
+        app.git_diff = Some(GitDiffView {
+            path: path.clone(),
+            staged: false,
+            side_by_side: true,
+            files: vec![rc_git::FileDiff {
+                path,
+                old_path: None,
+                hunks: vec![hunk],
+                binary: false,
+            }],
+        });
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let side_by_side = format!("{:?}", rendered.shapes);
+        assert!(
+            side_by_side.contains("并排"),
+            "side-by-side control missing"
+        );
+        assert!(side_by_side.contains("统一"), "unified control missing");
+        assert!(side_by_side.contains("old-one"));
+        assert!(side_by_side.contains("new-one"));
+        assert!(side_by_side.contains("keep"));
+
+        app.git_diff.as_mut().unwrap().side_by_side = false;
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let unified = format!("{:?}", rendered.shapes);
+        assert!(unified.contains("-old-one"), "unified removed line missing");
+        assert!(unified.contains("+new-one"), "unified added line missing");
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn git_quick_diff_renders_gutter_marks_refreshes_and_stages() {
         let root = std::env::temp_dir().join(format!(
             "rc-gui-quick-diff-{}-{}",
@@ -11703,6 +11965,12 @@ fn main() {
             .as_ref()
             .expect("quick diff gutter opens Git diff");
         assert!(!diff_view.files.is_empty());
+        assert!(diff_view.side_by_side);
+        app.git_diff = None;
+
+        app.settings.extra = serde_json::json!({"diffEditor.renderSideBySide": false});
+        app.open_git_diff(canonical_file.clone(), false);
+        assert!(!app.git_diff.as_ref().unwrap().side_by_side);
         app.git_diff = None;
 
         app.insert_text("// edited\n");

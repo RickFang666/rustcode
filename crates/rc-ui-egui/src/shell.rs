@@ -5967,7 +5967,7 @@ fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
 }
 
 fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
-    let Some(view) = app.git_diff.clone() else {
+    let Some(mut view) = app.git_diff.clone() else {
         return;
     };
     let mut close = false;
@@ -6007,6 +6007,13 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                     .clicked()
                 {
                     toggle_stage = true;
+                }
+                ui.separator();
+                if ui.selectable_label(view.side_by_side, "并排").clicked() {
+                    view.side_by_side = true;
+                }
+                if ui.selectable_label(!view.side_by_side, "统一").clicked() {
+                    view.side_by_side = false;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.button("关闭").clicked() {
@@ -6059,32 +6066,118 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                                 FontId::monospace(12.0),
                                 fg_bright(),
                             );
-                            for line in &hunk.lines {
-                                let (prefix, bg, color) = match line.kind {
-                                    rc_git::DiffLineKind::Added => {
-                                        ('+', rgb(0x1e3a24), rgb(0xb5cea8))
+                            if view.side_by_side {
+                                let total_width = ui.available_width().max(900.0);
+                                let half = ((total_width - 1.0) / 2.0).max(200.0);
+                                for row in side_by_side_diff_rows(hunk) {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        vec2(total_width, 20.0),
+                                        Sense::hover(),
+                                    );
+                                    let left_rect = egui::Rect::from_min_max(
+                                        rect.min,
+                                        egui::pos2(rect.left() + half, rect.bottom()),
+                                    );
+                                    let right_rect = egui::Rect::from_min_max(
+                                        egui::pos2(left_rect.right() + 1.0, rect.top()),
+                                        rect.max,
+                                    );
+                                    let removed = matches!(
+                                        row.kind,
+                                        SideBySideDiffKind::Modified | SideBySideDiffKind::Removed
+                                    );
+                                    let added = matches!(
+                                        row.kind,
+                                        SideBySideDiffKind::Modified | SideBySideDiffKind::Added
+                                    );
+                                    if removed && row.old_text.is_some() {
+                                        ui.painter().rect_filled(
+                                            left_rect,
+                                            CornerRadius::ZERO,
+                                            rgb(0x442222),
+                                        );
                                     }
-                                    rc_git::DiffLineKind::Removed => {
-                                        ('-', rgb(0x442222), rgb(0xf48771))
+                                    if added && row.new_text.is_some() {
+                                        ui.painter().rect_filled(
+                                            right_rect,
+                                            CornerRadius::ZERO,
+                                            rgb(0x1e3a24),
+                                        );
                                     }
-                                    rc_git::DiffLineKind::Context => {
-                                        (' ', Color32::TRANSPARENT, fg_primary())
+                                    ui.painter().line_segment(
+                                        [
+                                            egui::pos2(left_rect.right(), rect.top()),
+                                            egui::pos2(left_rect.right(), rect.bottom()),
+                                        ],
+                                        Stroke::new(1.0, rgb(0x3c3c3c)),
+                                    );
+                                    let left_painter = ui.painter().with_clip_rect(left_rect);
+                                    if let Some(number) = row.old_line {
+                                        left_painter.text(
+                                            egui::pos2(left_rect.left() + 6.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            number.to_string(),
+                                            FontId::monospace(11.0),
+                                            fg_muted(),
+                                        );
                                     }
-                                };
-                                let (rect, _) = ui.allocate_exact_size(
-                                    vec2(ui.available_width().max(900.0), 20.0),
-                                    Sense::hover(),
-                                );
-                                if bg != Color32::TRANSPARENT {
-                                    ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+                                    if let Some(text) = row.old_text {
+                                        left_painter.text(
+                                            egui::pos2(left_rect.left() + 42.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            text,
+                                            FontId::monospace(13.0),
+                                            if removed { rgb(0xf48771) } else { fg_primary() },
+                                        );
+                                    }
+                                    let right_painter = ui.painter().with_clip_rect(right_rect);
+                                    if let Some(number) = row.new_line {
+                                        right_painter.text(
+                                            egui::pos2(right_rect.left() + 6.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            number.to_string(),
+                                            FontId::monospace(11.0),
+                                            fg_muted(),
+                                        );
+                                    }
+                                    if let Some(text) = row.new_text {
+                                        right_painter.text(
+                                            egui::pos2(right_rect.left() + 42.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            text,
+                                            FontId::monospace(13.0),
+                                            if added { rgb(0xb5cea8) } else { fg_primary() },
+                                        );
+                                    }
                                 }
-                                ui.painter().text(
-                                    egui::pos2(rect.left() + 8.0, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    format!("{prefix}{}", line.text),
-                                    FontId::monospace(13.0),
-                                    color,
-                                );
+                            } else {
+                                for line in &hunk.lines {
+                                    let (prefix, bg, color) = match line.kind {
+                                        rc_git::DiffLineKind::Added => {
+                                            ('+', rgb(0x1e3a24), rgb(0xb5cea8))
+                                        }
+                                        rc_git::DiffLineKind::Removed => {
+                                            ('-', rgb(0x442222), rgb(0xf48771))
+                                        }
+                                        rc_git::DiffLineKind::Context => {
+                                            (' ', Color32::TRANSPARENT, fg_primary())
+                                        }
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width().max(900.0), 20.0),
+                                        Sense::hover(),
+                                    );
+                                    if bg != Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
+                                    }
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!("{prefix}{}", line.text),
+                                        FontId::monospace(13.0),
+                                        color,
+                                    );
+                                }
                             }
                         }
                     }
@@ -6095,6 +6188,8 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    } else if let Some(stored) = app.git_diff.as_mut() {
+        stored.side_by_side = view.side_by_side;
     }
 }
 
