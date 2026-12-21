@@ -98,9 +98,9 @@ pub struct CustomProblemMatcher {
     pub source: Option<String>,
     pub severity: Option<String>,
     pub file_location: ProblemFileLocation,
-    /// Single-line pattern. Arrays with one entry are accepted; multi-pattern
-    /// matchers can use the built-in Rust/GCC/TypeScript/MSVC matchers.
-    pub pattern: ProblemPattern,
+    /// One pattern for a single line, or an ordered sequence for multi-line
+    /// diagnostics (for example file header followed by line/message details).
+    pub patterns: Vec<ProblemPattern>,
     /// Optional begins/ends patterns used to signal background-task readiness.
     pub background: Option<ProblemBackgroundMatcher>,
 }
@@ -335,6 +335,7 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
         let is_background = item
             .get("isBackground")
             .and_then(Value::as_bool)
+            .or_else(|| item.get("isWatching").and_then(Value::as_bool))
             .unwrap_or(false);
         let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
         result.push(TaskDefinition {
@@ -467,81 +468,106 @@ fn parse_custom_problem_matcher(
     })?;
     let pattern_value = map.get("pattern").ok_or_else(|| {
         TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}] requires a pattern object"
+            "task `{task_label}` problemMatcher[{index}] requires a pattern"
         ))
     })?;
-    let pattern_map = match pattern_value {
-        Value::Object(pattern) => pattern,
-        Value::Array(items) if items.len() == 1 => items[0].as_object().ok_or_else(|| {
-            TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].pattern[0] must be an object"
-            ))
-        })?,
+    let pattern_maps: Vec<&serde_json::Map<String, Value>> = match pattern_value {
+        Value::Object(pattern) => vec![pattern],
+        Value::Array(items) if !items.is_empty() => items
+            .iter()
+            .enumerate()
+            .map(|(pattern_index, item)| {
+                item.as_object().ok_or_else(|| {
+                    TaskError::Invalid(format!(
+                        "task `{task_label}` problemMatcher[{index}].pattern[{pattern_index}] must be an object"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
         Value::Array(_) => {
             return Err(TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].pattern: multiple patterns are not supported; use a built-in matcher or one custom pattern"
+                "task `{task_label}` problemMatcher[{index}].pattern must be a non-empty object or array"
             )))
         }
         _ => {
             return Err(TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].pattern must be an object"
+                "task `{task_label}` problemMatcher[{index}].pattern must be an object or array"
             )))
         }
     };
-    let regexp = pattern_map
-        .get("regexp")
-        .and_then(Value::as_str)
-        .filter(|regexp| !regexp.is_empty())
-        .ok_or_else(|| {
-            TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].pattern.regexp is required"
-            ))
-        })?;
-    regex::Regex::new(regexp).map_err(|error| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}].pattern.regexp is invalid: {error}"
-        ))
-    })?;
-    let capture = |key: &str| parse_capture_index(pattern_map, key, task_label, index);
-    let file = capture("file")?;
-    let line = capture("line")?;
-    let column = capture("column")?;
-    let severity_group = capture("severity")?;
-    let message = capture("message")?.ok_or_else(|| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}].pattern.message is required"
-        ))
-    })?;
-    let code = capture("code")?;
-    if file.is_none() {
+    let indexed = matches!(pattern_value, Value::Array(_));
+    let mut patterns = Vec::with_capacity(pattern_maps.len());
+    for (pattern_index, pattern_map) in pattern_maps.into_iter().enumerate() {
+        let position = if indexed { Some(pattern_index) } else { None };
+        patterns.push(parse_problem_pattern(
+            pattern_map,
+            task_label,
+            index,
+            position,
+        )?);
+    }
+    if !patterns.iter().any(|pattern| pattern.file.is_some()) {
         return Err(TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}].pattern.file is required"
+            "task `{task_label}` problemMatcher[{index}].pattern requires at least one file capture"
         )));
     }
-    let background = parse_background_matcher(map.get("background"), task_label, index)?;
+    if !patterns.iter().any(|pattern| pattern.message.is_some()) {
+        return Err(TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}].pattern requires at least one message capture"
+        )));
+    }
+    let background = parse_background_matcher(
+        map.get("background")
+            .filter(|value| !value.is_null())
+            .or_else(|| map.get("watching").filter(|value| !value.is_null())),
+        task_label,
+        index,
+    )?;
     Ok(CustomProblemMatcher {
         owner,
         source,
         severity,
         file_location,
-        pattern: ProblemPattern {
-            regexp: regexp.to_string(),
-            file,
-            line,
-            column,
-            severity: severity_group,
-            message: Some(message),
-            code,
-        },
+        patterns,
         background,
+    })
+}
+
+fn parse_problem_pattern(
+    pattern_map: &serde_json::Map<String, Value>,
+    task_label: &str,
+    matcher_index: usize,
+    pattern_index: Option<usize>,
+) -> Result<ProblemPattern, TaskError> {
+    let location = match pattern_index {
+        Some(pattern_index) => {
+            format!("task `{task_label}` problemMatcher[{matcher_index}].pattern[{pattern_index}]")
+        }
+        None => format!("task `{task_label}` problemMatcher[{matcher_index}].pattern"),
+    };
+    let regexp = pattern_map
+        .get("regexp")
+        .and_then(Value::as_str)
+        .filter(|regexp| !regexp.is_empty())
+        .ok_or_else(|| TaskError::Invalid(format!("{location}.regexp is required")))?;
+    regex::Regex::new(regexp)
+        .map_err(|error| TaskError::Invalid(format!("{location}.regexp is invalid: {error}")))?;
+    let capture = |key: &str| parse_capture_index(pattern_map, key, &location);
+    Ok(ProblemPattern {
+        regexp: regexp.to_string(),
+        file: capture("file")?,
+        line: capture("line")?,
+        column: capture("column")?,
+        severity: capture("severity")?,
+        message: capture("message")?,
+        code: capture("code")?,
     })
 }
 
 fn parse_capture_index(
     map: &serde_json::Map<String, Value>,
     key: &str,
-    task_label: &str,
-    index: usize,
+    location: &str,
 ) -> Result<Option<usize>, TaskError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -550,9 +576,7 @@ fn parse_capture_index(
             .filter(|value| *value > 0)
             .map(|value| Some(value as usize))
             .ok_or_else(|| {
-                TaskError::Invalid(format!(
-                    "task `{task_label}` problemMatcher[{index}].pattern.{key} must be a positive capture index"
-                ))
+                TaskError::Invalid(format!("{location}.{key} must be a positive capture index"))
             }),
     }
 }
@@ -843,13 +867,88 @@ mod tests {
                     custom.file_location,
                     ProblemFileLocation::Relative(Some("${workspaceFolder}".into()))
                 );
-                assert_eq!(custom.pattern.file, Some(1));
-                assert_eq!(custom.pattern.line, Some(2));
-                assert_eq!(custom.pattern.column, Some(3));
-                assert_eq!(custom.pattern.message, Some(4));
+                assert_eq!(custom.patterns.len(), 1);
+                assert_eq!(custom.patterns[0].file, Some(1));
+                assert_eq!(custom.patterns[0].line, Some(2));
+                assert_eq!(custom.patterns[0].column, Some(3));
+                assert_eq!(custom.patterns[0].message, Some(4));
             }
             other => panic!("expected custom matcher, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_multi_pattern_matcher_and_legacy_watching_aliases() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [{
+                    "label": "lint watch",
+                    "command": "mylint",
+                    "args": ["--watch"],
+                    "isWatching": true,
+                    "problemMatcher": {
+                        "owner": "mylint",
+                        "pattern": [
+                            {
+                                "regexp": "^CHECK (.+)$",
+                                "file": 1
+                            },
+                            {
+                                "regexp": "^\\s+(\\d+):(\\d+) (error|warning): (.+)$",
+                                "line": 1,
+                                "column": 2,
+                                "severity": 3,
+                                "message": 4
+                            }
+                        ],
+                        "watching": {
+                            "activeOnStart": true,
+                            "beginsPattern": "checking",
+                            "endsPattern": "ready"
+                        }
+                    }
+                }]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        let task = &tasks[0];
+        assert!(task.is_background);
+        assert!(task.waits_for_background_ready());
+        match &task.problem_matcher[0] {
+            TaskProblemMatcher::Custom(custom) => {
+                assert_eq!(custom.patterns.len(), 2);
+                assert_eq!(custom.patterns[0].file, Some(1));
+                assert_eq!(custom.patterns[0].message, None);
+                assert_eq!(custom.patterns[1].file, None);
+                assert_eq!(custom.patterns[1].line, Some(1));
+                assert_eq!(custom.patterns[1].column, Some(2));
+                assert_eq!(custom.patterns[1].severity, Some(3));
+                assert_eq!(custom.patterns[1].message, Some(4));
+                let background = custom.background.as_ref().unwrap();
+                assert!(background.active_on_start);
+                assert_eq!(background.begins_pattern.as_deref(), Some("checking"));
+                assert_eq!(background.ends_pattern.as_deref(), Some("ready"));
+            }
+            other => panic!("expected custom matcher, got {other:?}"),
+        }
+
+        let empty = parse_tasks(
+            r#"{"tasks":[{"label":"bad","command":"x","problemMatcher":{"pattern":[]}}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(empty, TaskError::Invalid(message) if message.contains("non-empty object or array"))
+        );
+        let no_message = parse_tasks(
+            r#"{"tasks":[{"label":"bad","command":"x","problemMatcher":{"pattern":[{"regexp":"^(.+)$","file":1}]}}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(no_message, TaskError::Invalid(message) if message.contains("message capture"))
+        );
     }
 
     #[test]
