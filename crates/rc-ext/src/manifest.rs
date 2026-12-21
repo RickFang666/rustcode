@@ -132,6 +132,24 @@ impl ExtensionManifest {
         out
     }
 
+    /// `contributes.problemPatterns` 的原始声明，由工作区任务层解析命名 pattern。
+    pub fn problem_pattern_contributions(&self) -> &[Value] {
+        self.contributes
+            .get("problemPatterns")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// `contributes.problemMatchers` 的原始声明，由工作区任务层解析命名 matcher。
+    pub fn problem_matcher_contributions(&self) -> &[Value] {
+        self.contributes
+            .get("problemMatchers")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
     /// 检查清单是否贡献了指定命令。
     pub fn has_command(&self, id: &str) -> bool {
         self.contributes
@@ -287,6 +305,27 @@ mod tests {
         let commands = m.command_contributions();
         assert_eq!(commands[0].display_title(), "Demo: Run");
         assert_eq!(commands[1].display_title(), "demo.bare");
+    }
+
+    #[test]
+    fn exposes_problem_pattern_and_matcher_contributions() {
+        let manifest = ExtensionManifest::from_json(
+            r#"{
+              "name": "lint", "version": "0.1.0",
+              "contributes": {
+                "problemPatterns": [{"name":"lint-line","regexp":"^(.+)$","file":1,"message":1}],
+                "problemMatchers": [{"name":"lint","owner":"lint","pattern":"$lint-line"}]
+              }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.problem_pattern_contributions().len(), 1);
+        assert_eq!(
+            manifest.problem_pattern_contributions()[0]["name"],
+            "lint-line"
+        );
+        assert_eq!(manifest.problem_matcher_contributions().len(), 1);
+        assert_eq!(manifest.problem_matcher_contributions()[0]["name"], "lint");
     }
 
     #[test]

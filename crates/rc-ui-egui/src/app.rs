@@ -78,8 +78,9 @@ use rc_search::{list_files, SearchOptions};
 use rc_syntax::language_for_path;
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
-    load_task_inputs, load_tasks, ConditionContext, FileOperations, Keymap, LanguageServerRegistry,
-    Settings, TaskDefinition, TaskGroup, TaskInput, TaskInputKind,
+    load_task_inputs, load_tasks_with_registry, ConditionContext, FileOperations, Keymap,
+    LanguageServerRegistry, ProblemMatcherRegistry, Settings, TaskDefinition, TaskGroup, TaskInput,
+    TaskInputKind,
 };
 
 use crate::blame::GitBlameState;
@@ -450,6 +451,7 @@ pub struct EditorApp {
     task_input_values: BTreeMap<String, String>,
     task_secret_values: Vec<String>,
     pub(super) workspace_tasks: Vec<TaskDefinition>,
+    problem_matcher_registry: ProblemMatcherRegistry,
     next_task_id: u64,
     palette_task_scope: Option<TaskGroup>,
     pub(super) terminal_keyboard_active: bool,
@@ -574,7 +576,10 @@ impl EditorApp {
             GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
         let quick_diff =
             QuickDiffState::new(workspace_root.clone(), document.path.clone(), &settings);
-        let (extensions, extension_load_failures) = load_workspace_extensions(&workspace_root);
+        let (extensions, mut extension_load_failures) = load_workspace_extensions(&workspace_root);
+        let (problem_matcher_registry, matcher_failures) =
+            load_workspace_problem_matchers(&extensions);
+        extension_load_failures.extend(matcher_failures);
         let status = if extension_load_failures.is_empty() && lsp_config_error.is_none() {
             status
         } else {
@@ -583,13 +588,17 @@ impl EditorApp {
                 warnings.push(format!("语言服务器配置错误: {error}"));
             }
             if !extension_load_failures.is_empty() {
-                warnings.push(format!("{} 个扩展加载失败", extension_load_failures.len()));
+                warnings.push(format!(
+                    "{} 个扩展或问题匹配器贡献加载失败",
+                    extension_load_failures.len()
+                ));
             }
             format!("{status} · {}", warnings.join(" · "))
         };
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
-        let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
+        let workspace_tasks = load_tasks_with_registry(&workspace_root, &problem_matcher_registry)
+            .unwrap_or_default();
         let debug = DebugManager::new(workspace_root.clone());
         let file_monitor = FileMonitor::new();
         file_monitor.watch(&document.path, document.disk_stamp);
@@ -639,6 +648,7 @@ impl EditorApp {
             task_input_values: BTreeMap::new(),
             task_secret_values: Vec::new(),
             workspace_tasks,
+            problem_matcher_registry,
             next_task_id: 1,
             palette_task_scope: None,
             terminal_keyboard_active: false,
@@ -1770,7 +1780,7 @@ impl EditorApp {
     }
 
     fn reload_workspace_tasks(&mut self) -> Result<(), String> {
-        match load_tasks(&self.workspace_root) {
+        match load_tasks_with_registry(&self.workspace_root, &self.problem_matcher_registry) {
             Ok(tasks) => {
                 self.workspace_tasks = tasks;
                 Ok(())
@@ -4985,18 +4995,22 @@ impl EditorApp {
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.debug.reload(Some(&self.document.path.clone()));
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
+                let (extensions, mut failures) = load_workspace_extensions(&self.workspace_root);
+                self.extensions = extensions;
+                let (registry, matcher_failures) =
+                    load_workspace_problem_matchers(&self.extensions);
+                self.problem_matcher_registry = registry;
+                failures.extend(matcher_failures);
+                self.extension_load_failures = failures;
                 let _ = self.reload_workspace_tasks();
                 self.explorer.refresh();
                 self.workspace_files =
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
-                let (extensions, failures) = load_workspace_extensions(&self.workspace_root);
-                self.extensions = extensions;
-                self.extension_load_failures = failures;
                 self.status = if self.extension_load_failures.is_empty() {
                     "已重新加载设置、快捷键与扩展".into()
                 } else {
                     format!(
-                        "已重新加载设置、快捷键与扩展（{} 个扩展加载失败）",
+                        "已重新加载设置、快捷键与扩展（{} 个扩展或贡献项加载失败）",
                         self.extension_load_failures.len()
                     )
                 };
@@ -6312,6 +6326,15 @@ fn load_workspace_extensions(workspace_root: &Path) -> (ExtensionHost, Vec<Strin
         }
     }
     (host, failures)
+}
+
+fn load_workspace_problem_matchers(
+    extensions: &ExtensionHost,
+) -> (ProblemMatcherRegistry, Vec<String>) {
+    let patterns = extensions.problem_pattern_contributions();
+    let matchers = extensions.problem_matcher_contributions();
+    let report = ProblemMatcherRegistry::from_contributions(&patterns, &matchers);
+    (report.registry, report.failures)
 }
 
 fn user_extensions_dir() -> Option<PathBuf> {
@@ -8074,6 +8097,171 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn extension_problem_matcher_chain_drives_real_task_diagnostics() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-extension-matcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let extension = root.join(".rustcode/extensions/demo-lint");
+        std::fs::create_dir_all(&extension).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            extension.join("package.json"),
+            r#"{
+              "name": "demo-lint",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "contributes": {
+                "problemPatterns": [
+                  {
+                    "name": "demo-line",
+                    "regexp": "^(?P<file>.+?):(?P<line>\\d+):(?P<column>\\d+):\\s*(?P<severity>error|warning):\\s*(?P<message>.+)$",
+                    "file": 1,
+                    "line": 2,
+                    "column": 3,
+                    "severity": 4,
+                    "message": 5
+                  }
+                ],
+                "problemMatchers": [
+                  {
+                    "name": "demo-base",
+                    "base": "$gcc",
+                    "owner": "demo-base"
+                  },
+                  {
+                    "name": "demo-lint",
+                    "label": "Demo lint",
+                    "base": "$demo-base",
+                    "owner": "demo",
+                    "source": "demo",
+                    "severity": "warning",
+                    "fileLocation": ["relative", "${workspaceFolder}"],
+                    "pattern": "$demo-line",
+                    "background": {
+                      "activeOnStart": true,
+                      "beginsPattern": "WATCH START",
+                      "endsPattern": "WATCH READY"
+                    }
+                  },
+                  {
+                    "name": "broken",
+                    "owner": "broken",
+                    "pattern": "$not-contributed"
+                  }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let message = "src/reported.rs:8:4: warning: contributed matcher warning";
+        let (command, args) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                serde_json::json!([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    format!("Write-Output '{message}'")
+                ]),
+            )
+        } else {
+            (
+                "/bin/sh",
+                serde_json::json!(["-c", format!("printf '%s\\n' '{message}'")]),
+            )
+        };
+        let tasks = serde_json::json!({
+            "version": "2.0.0",
+            "tasks": [{
+                "label": "extension-matcher-diagnostic",
+                "type": "process",
+                "command": command,
+                "args": args,
+                "problemMatcher": "$demo-lint",
+                "presentation": { "echo": true, "clear": true }
+            }]
+        });
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_string_pretty(&tasks).unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        assert_eq!(app.extension_load_failures.len(), 1);
+        assert!(
+            app.extension_load_failures[0].contains("$not-contributed"),
+            "{:?}",
+            app.extension_load_failures
+        );
+        assert_eq!(app.workspace_tasks.len(), 1);
+        let task = app.workspace_tasks[0].clone();
+        let rc_workspace::TaskProblemMatcher::Base(matcher) = &task.problem_matcher[0] else {
+            panic!(
+                "expected flattened extension matcher, got {:?}",
+                task.problem_matcher
+            );
+        };
+        assert_eq!(matcher.base, "$gcc");
+        assert_eq!(matcher.owner.as_deref(), Some("demo"));
+        assert_eq!(matcher.source.as_deref(), Some("demo"));
+        assert_eq!(matcher.severity.as_deref(), Some("warning"));
+        assert_eq!(matcher.patterns.as_ref().unwrap()[0].message, Some(5));
+        assert!(matcher.background.is_some());
+
+        app.run_task(task);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            app.poll_tasks();
+            let finished = app.running_tasks.is_empty()
+                && app
+                    .task_outputs
+                    .get("extension-matcher-diagnostic")
+                    .is_some_and(|output| !output.running);
+            if finished {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "extension matcher task timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let diagnostics = app
+            .task_problems
+            .get("extension-matcher-diagnostic")
+            .unwrap_or_else(|| panic!("missing task diagnostics: {:?}", app.task_outputs));
+        assert_eq!(diagnostics.len(), 1);
+        let diagnostic = &diagnostics[0];
+        assert_eq!(
+            diagnostic.path,
+            app.workspace_root.join("src").join("reported.rs")
+        );
+        assert_eq!(diagnostic.line, 7);
+        assert_eq!(diagnostic.column, 3);
+        assert_eq!(
+            diagnostic.severity,
+            rc_tasks::TaskDiagnosticSeverity::Warning
+        );
+        assert_eq!(diagnostic.message, "contributed matcher warning");
+        assert_eq!(diagnostic.owner, "demo");
+        assert_eq!(diagnostic.source.as_deref(), Some("demo"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn signature_help_triggers_renders_active_parameter_and_closes_on_escape() {
         let root = std::env::temp_dir().join(format!(

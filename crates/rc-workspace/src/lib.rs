@@ -5,6 +5,7 @@
 pub mod file_ops;
 pub mod keybindings;
 pub mod lsp;
+pub mod problem_matchers;
 pub mod settings;
 pub mod tasks;
 pub mod watcher;
@@ -12,13 +13,15 @@ pub mod watcher;
 pub use file_ops::{FileOpError, FileOperations};
 pub use keybindings::{ConditionContext, Keybinding, Keymap};
 pub use lsp::{LanguageServerConfig, LanguageServerRegistry, LspConfigError};
+pub use problem_matchers::{ProblemMatcherRegistration, ProblemMatcherRegistry};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
 pub use tasks::{
-    load_task_inputs, load_tasks, load_tasks_for_platform, parse_task_inputs,
-    parse_tasks_for_platform, BaseProblemMatcher, CustomProblemMatcher, ProblemBackgroundMatcher,
-    ProblemFileLocation, ProblemPattern, TaskDefinition, TaskDependsOrder, TaskExecution,
-    TaskGroup, TaskInput, TaskInputKind, TaskInputOption, TaskOptions, TaskPresentation,
-    TaskProblemMatcher,
+    load_task_inputs, load_tasks, load_tasks_for_platform, load_tasks_for_platform_with_registry,
+    load_tasks_with_registry, parse_task_inputs, parse_tasks_for_platform,
+    parse_tasks_for_platform_with_registry, parse_tasks_with_registry, BaseProblemMatcher,
+    CustomProblemMatcher, ProblemBackgroundMatcher, ProblemFileLocation, ProblemPattern,
+    TaskDefinition, TaskDependsOrder, TaskExecution, TaskGroup, TaskInput, TaskInputKind,
+    TaskInputOption, TaskOptions, TaskPresentation, TaskProblemMatcher,
 };
 pub use watcher::{FileEvent, Watcher};
 

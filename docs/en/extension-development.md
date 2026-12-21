@@ -62,11 +62,53 @@ Parsed fields:
 | `displayName` | Output channel label after execution; legacy alias `display_name` is also accepted |
 | `activationEvents` | Read and stored in VS Code naming format; activation gating is not implemented yet; legacy alias `activation_events` is accepted |
 | `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
+| `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
 | `permissions` | Capability declarations; `fs.read` is currently exposed. `fs.write`, `process.spawn` and `net` are parsed but have no host APIs yet |
 | `engines.rustcode` | Lightweight `^x.y` / `^x` compatibility check; incompatible extensions are rejected |
 
 Load failures are counted in the startup/reload status bar message. A broken manifest, missing entry or oversized entry in one folder does not prevent other extensions from loading.
+
+
+### Contributing named problem patterns and matchers
+
+An extension can contribute task diagnostics even without a WASM `main` entry:
+
+```json
+{
+  "contributes": {
+    "problemPatterns": [
+      {
+        "name": "demo-line",
+        "regexp": "^(?P<file>.+?):(?P<line>\\d+):(?P<column>\\d+):\\s*(?P<severity>error|warning):\\s*(?P<message>.+)$",
+        "file": 1,
+        "line": 2,
+        "column": 3,
+        "severity": 4,
+        "message": 5
+      }
+    ],
+    "problemMatchers": [
+      {
+        "name": "demo-lint",
+        "base": "$gcc",
+        "owner": "demo",
+        "source": "demo",
+        "severity": "warning",
+        "fileLocation": ["relative", "${workspaceFolder}"],
+        "pattern": "$demo-line"
+      }
+    ]
+  }
+}
+```
+
+Reference it from a task as `"problemMatcher": "$demo-lint"`. Semantics and current boundaries:
+
+- `name` omits the leading `$`; tasks add it when referencing the definition. `problemPatterns` accepts a single-line object or `{ "name": "...", "patterns": [...] }`; `loop` on the final multi-line pattern retains preceding captures.
+- `problemMatchers.pattern` accepts an inline object/array, an extension `$namedPattern`, or the built-in `$tsc` / `$msCompile` / `$gcc` named patterns. `base` chains may inherit a built-in `$rustc` / `$gcc` / `$tsc` / `$msCompile` or another contributed matcher; chains are flattened and overrides applied before task execution.
+- All `problemPatterns` register before `problemMatchers`, so cross-extension references do not depend on directory load order. Later definitions override duplicate names; invalid regexes, unknown pattern/base references and base cycles are reported in the startup/reload status and isolated while unrelated valid definitions remain usable.
+- Supported fields are `name`, `label` (retained; picker display is pending), `owner`, `source`, `severity`, `fileLocation`, `pattern`, `base`, `background`/`watching` and legacy `watchedTaskBeginsRegExp`/`watchedTaskEndsRegExp`. `applyTo`, `filePrefix`, `fileLocation: ["search", ...]`, `endLine`/`endColumn` are not implemented yet; regular expressions use Rust `regex` syntax and do not support JavaScript backreferences or look-around.
 
 ## 3. Execution model
 
@@ -224,6 +266,7 @@ cargo test -p rc-ui-egui --features gui --offline workspace_wasm_extension_is_li
 Coverage includes:
 
 - camelCase manifest fields, command title/category, directory scanning and isolation of broken manifests;
+- named problem pattern/matcher contributions, multi-line patterns, flattened cross-extension `base` chains, later-definition override, isolated invalid/cyclic references and real-process task diagnostics;
 - real `.wasm` file loading, lazy compilation and module caching;
 - JSON command/argument transport, log collection and error envelopes;
 - `fs.read` permission denial, traversal/absolute paths, undersized buffers and oversized files;
@@ -233,6 +276,8 @@ Coverage includes:
 Troubleshooting:
 
 - **Palette does not show the command**: verify `<workspace>/.rustcode/extensions/<name>/package.json`, valid JSON and an `engines.rustcode` compatible with `0.1.x`.
+- **Task reports `unknown problem matcher` / `unknown named problem pattern`**: verify contribution `name` omits `$`, task references include `$`, pattern names match, inspect the startup/reload status for contribution errors and run `rustcode.reloadConfig`.
+- **Task reports `problem matcher base cycle`**: break the cycle in `base`; cyclic definitions are isolated and other matchers remain available.
 - **`failed to compile WASM extension`**: the entry is not valid WASM/WAT or imports APIs the host does not provide.
 - **`rustcode_dispatch` / `rustcode_alloc` missing or invalid**: check exported names and exact signatures.
 - **Fuel exhausted**: look for infinite loops or oversized work; split commands and bound inputs.

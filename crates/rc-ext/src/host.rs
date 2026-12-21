@@ -217,6 +217,28 @@ impl ExtensionHost {
         commands.into_iter().collect()
     }
 
+    /// 扩展贡献的命名 problem pattern `(extension name, raw contribution)`。
+    pub fn problem_pattern_contributions(&self) -> Vec<(String, Value)> {
+        let mut contributions = Vec::new();
+        for extension in &self.extensions {
+            for value in extension.manifest.problem_pattern_contributions() {
+                contributions.push((extension.manifest.name.clone(), value.clone()));
+            }
+        }
+        contributions
+    }
+
+    /// 扩展贡献的命名 problem matcher `(extension name, raw contribution)`。
+    pub fn problem_matcher_contributions(&self) -> Vec<(String, Value)> {
+        let mut contributions = Vec::new();
+        for extension in &self.extensions {
+            for value in extension.manifest.problem_matcher_contributions() {
+                contributions.push((extension.manifest.name.clone(), value.clone()));
+            }
+        }
+        contributions
+    }
+
     /// 查找贡献指定命令的扩展。
     pub fn extension_for_command(&self, id: &str) -> Option<&LoadedExtension> {
         self.extensions
@@ -277,6 +299,33 @@ mod tests {
         );
         assert!(host.extension_for_command("demo.hello").is_some());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collects_problem_pattern_and_matcher_contributions() {
+        let dir = temp_extension("problem-matchers");
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+              "name": "demo", "version": "0.1.0",
+              "contributes": {
+                "problemPatterns": [{"name":"demo-line","regexp":"^(.+)$","file":1,"message":1}],
+                "problemMatchers": [{"name":"demo-lint","owner":"demo","pattern":"$demo-line"}]
+              }
+            }"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&dir, "0.1.0").unwrap();
+        let patterns = host.problem_pattern_contributions();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].0, "demo");
+        assert_eq!(patterns[0].1["name"], "demo-line");
+        let matchers = host.problem_matcher_contributions();
+        assert_eq!(matchers.len(), 1);
+        assert_eq!(matchers[0].0, "demo");
+        assert_eq!(matchers[0].1["name"], "demo-lint");
         let _ = fs::remove_dir_all(&dir);
     }
 

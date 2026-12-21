@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use super::problem_matchers::ProblemMatcherRegistry;
 use crate::settings::user_config_dir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -136,8 +137,9 @@ pub struct BaseProblemMatcher {
 pub enum TaskProblemMatcher {
     /// `$rustc`, `$gcc`, `$tsc` or `$msCompile`.
     Builtin(String),
-    /// A custom matcher that inherits a built-in matcher through `base` and
-    /// overrides selected fields.
+    /// A resolved matcher that inherits a built-in matcher through `base` and
+    /// overrides selected fields. Contributed named base chains are flattened
+    /// to concrete `Base` or `Custom` values while tasks are loaded.
     Base(Box<BaseProblemMatcher>),
     Custom(Box<CustomProblemMatcher>),
 }
@@ -190,6 +192,15 @@ pub fn load_tasks(root: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
     load_tasks_for_platform(root, std::env::consts::OS)
 }
 
+/// Load tasks while resolving extension-contributed `$name` problem matchers
+/// and named problem patterns through `registry`.
+pub fn load_tasks_with_registry(
+    root: &Path,
+    registry: &ProblemMatcherRegistry,
+) -> Result<Vec<TaskDefinition>, TaskError> {
+    load_tasks_for_platform_with_registry(root, std::env::consts::OS, registry)
+}
+
 /// Load user-level `tasks.json`, then workspace `.vscode/tasks.json` and
 /// `.rustcode/tasks.json`, applying VSCode `windows` / `linux` / `osx`
 /// overrides for a specific platform name.
@@ -197,15 +208,29 @@ pub fn load_tasks_for_platform(
     root: &Path,
     platform: &str,
 ) -> Result<Vec<TaskDefinition>, TaskError> {
+    let registry = ProblemMatcherRegistry::new();
+    load_tasks_for_platform_with_registry(root, platform, &registry)
+}
+
+/// Platform-specific variant of [`load_tasks_with_registry`].
+pub fn load_tasks_for_platform_with_registry(
+    root: &Path,
+    platform: &str,
+    registry: &ProblemMatcherRegistry,
+) -> Result<Vec<TaskDefinition>, TaskError> {
     let paths = [
         user_config_dir().join("tasks.json"),
         root.join(".vscode/tasks.json"),
         root.join(".rustcode/tasks.json"),
     ];
-    load_tasks_layers(&paths, platform)
+    load_tasks_layers(&paths, platform, registry)
 }
 
-fn load_tasks_layers(paths: &[PathBuf], platform: &str) -> Result<Vec<TaskDefinition>, TaskError> {
+fn load_tasks_layers(
+    paths: &[PathBuf],
+    platform: &str,
+    registry: &ProblemMatcherRegistry,
+) -> Result<Vec<TaskDefinition>, TaskError> {
     let mut tasks = Vec::new();
     let mut task_indices: BTreeMap<String, usize> = BTreeMap::new();
     for path in paths {
@@ -213,7 +238,7 @@ fn load_tasks_layers(paths: &[PathBuf], platform: &str) -> Result<Vec<TaskDefini
             continue;
         }
         let text = std::fs::read_to_string(path)?;
-        for task in parse_tasks_for_platform(&text, path, platform)? {
+        for task in parse_tasks_for_platform_with_registry(&text, path, platform, registry)? {
             if let Some(&index) = task_indices.get(&task.label) {
                 // Workspace tasks override user tasks, and `.rustcode` overrides
                 // `.vscode`, when labels collide.
@@ -391,6 +416,15 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
     parse_tasks_for_platform(text, source, std::env::consts::OS)
 }
 
+/// Parse `tasks.json` using contributed `problemMatchers` and named patterns.
+pub fn parse_tasks_with_registry(
+    text: &str,
+    source: &Path,
+    registry: &ProblemMatcherRegistry,
+) -> Result<Vec<TaskDefinition>, TaskError> {
+    parse_tasks_for_platform_with_registry(text, source, std::env::consts::OS, registry)
+}
+
 /// Parse `tasks.json` after overlaying the current platform's top-level
 /// `windows`, `linux` or `osx` object onto each task, matching VSCode's
 /// OS-specific task override behavior.
@@ -398,6 +432,17 @@ pub fn parse_tasks_for_platform(
     text: &str,
     source: &Path,
     platform: &str,
+) -> Result<Vec<TaskDefinition>, TaskError> {
+    let registry = ProblemMatcherRegistry::new();
+    parse_tasks_for_platform_with_registry(text, source, platform, &registry)
+}
+
+/// Platform-specific variant of [`parse_tasks_with_registry`].
+pub fn parse_tasks_for_platform_with_registry(
+    text: &str,
+    source: &Path,
+    platform: &str,
+    registry: &ProblemMatcherRegistry,
 ) -> Result<Vec<TaskDefinition>, TaskError> {
     let value = crate::jsonc::parse(text)?;
     let items = value
@@ -407,7 +452,13 @@ pub fn parse_tasks_for_platform(
     let platform_key = platform_override_key(platform);
     let mut result = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        result.push(parse_task_item(item, source, platform_key, index)?);
+        result.push(parse_task_item(
+            item,
+            source,
+            platform_key,
+            index,
+            registry,
+        )?);
     }
     Ok(result)
 }
@@ -426,6 +477,7 @@ fn parse_task_item(
     source: &Path,
     platform_key: Option<&'static str>,
     index: usize,
+    registry: &ProblemMatcherRegistry,
 ) -> Result<TaskDefinition, TaskError> {
     let base = item
         .as_object()
@@ -500,7 +552,7 @@ fn parse_task_item(
                 true
             }
         });
-    let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
+    let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label, registry)?;
     Ok(TaskDefinition {
         label,
         command,
@@ -559,9 +611,18 @@ fn parse_depends_order(value: Option<&Value>) -> TaskDependsOrder {
     }
 }
 
+fn with_matcher_context(error: TaskError, location: &str) -> TaskError {
+    match error {
+        TaskError::Invalid(message) if message.starts_with(location) => TaskError::Invalid(message),
+        TaskError::Invalid(message) => TaskError::Invalid(format!("{location}: {message}")),
+        other => other,
+    }
+}
+
 fn parse_problem_matcher(
     value: Option<&Value>,
     task_label: &str,
+    registry: &ProblemMatcherRegistry,
 ) -> Result<Vec<TaskProblemMatcher>, TaskError> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -572,57 +633,61 @@ fn parse_problem_matcher(
     };
     let mut matchers = Vec::with_capacity(entries.len());
     for (index, entry) in entries.into_iter().enumerate() {
-        match entry {
-            Value::String(name) => {
-                let lower = name.to_ascii_lowercase();
-                if matches!(lower.as_str(), "$rustc" | "$gcc" | "$tsc" | "$mscompile") {
-                    matchers.push(TaskProblemMatcher::Builtin(lower));
-                } else {
-                    return Err(TaskError::Invalid(format!(
-                        "task `{task_label}` problemMatcher: unsupported built-in matcher `{name}`"
-                    )));
-                }
-            }
+        let location = format!("task `{task_label}` problemMatcher[{index}]");
+        let matcher = match entry {
+            Value::String(name) => registry
+                .resolve_task_reference(name)
+                .map_err(|error| with_matcher_context(error, &location))?,
             Value::Object(map) => {
-                if map.contains_key("base") {
-                    matchers.push(parse_base_problem_matcher(map, task_label, index)?);
+                let parsed = if map.contains_key("base") {
+                    parse_base_problem_matcher(map, &location, registry)?
                 } else {
-                    matchers.push(TaskProblemMatcher::Custom(Box::new(
-                        parse_custom_problem_matcher(map, task_label, index)?,
-                    )));
-                }
+                    TaskProblemMatcher::Custom(Box::new(parse_custom_problem_matcher(
+                        map, &location, registry,
+                    )?))
+                };
+                registry
+                    .resolve_matcher_definition(parsed)
+                    .map_err(|error| with_matcher_context(error, &location))?
             }
             _ => {
                 return Err(TaskError::Invalid(format!(
-                    "task `{task_label}` problemMatcher[{index}] must be a string or object"
+                    "{location} must be a string or object"
                 )))
             }
-        }
+        };
+        matchers.push(matcher);
     }
     Ok(matchers)
 }
 
-fn parse_matcher_severity(
+pub(crate) fn parse_matcher_severity(
     map: &serde_json::Map<String, Value>,
-    task_label: &str,
-    index: usize,
+    location: &str,
 ) -> Result<Option<String>, TaskError> {
     map.get("severity")
         .and_then(Value::as_str)
         .map(normalize_matcher_severity)
         .transpose()
-        .map_err(|error| {
-            TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}]: {error}"
-            ))
-        })
+        .map_err(|error| TaskError::Invalid(format!("{location}: {error}")))
 }
 
-fn parse_matcher_patterns(
+pub(crate) fn parse_matcher_patterns_value(
     pattern_value: &Value,
-    task_label: &str,
-    index: usize,
+    location: &str,
+    registry: Option<&ProblemMatcherRegistry>,
 ) -> Result<Vec<ProblemPattern>, TaskError> {
+    if let Value::String(reference) = pattern_value {
+        let Some(registry) = registry else {
+            return Err(TaskError::Invalid(format!(
+                "{location} must be an object or array"
+            )));
+        };
+        return registry
+            .resolve_pattern_reference(reference)
+            .map_err(|error| with_matcher_context(error, location));
+    }
+
     let pattern_maps: Vec<&serde_json::Map<String, Value>> = match pattern_value {
         Value::Object(pattern) => vec![pattern],
         Value::Array(items) if !items.is_empty() => items
@@ -630,20 +695,18 @@ fn parse_matcher_patterns(
             .enumerate()
             .map(|(pattern_index, item)| {
                 item.as_object().ok_or_else(|| {
-                    TaskError::Invalid(format!(
-                        "task `{task_label}` problemMatcher[{index}].pattern[{pattern_index}] must be an object"
-                    ))
+                    TaskError::Invalid(format!("{location}[{pattern_index}] must be an object"))
                 })
             })
             .collect::<Result<Vec<_>, _>>()?,
         Value::Array(_) => {
             return Err(TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].pattern must be a non-empty object or array"
+                "{location} must be a non-empty object or array"
             )))
         }
         _ => {
             return Err(TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].pattern must be an object or array"
+                "{location} must be an object or array"
             )))
         }
     };
@@ -651,49 +714,50 @@ fn parse_matcher_patterns(
     let pattern_count = pattern_maps.len();
     let mut patterns = Vec::with_capacity(pattern_count);
     for (pattern_index, pattern_map) in pattern_maps.into_iter().enumerate() {
-        let position = if indexed { Some(pattern_index) } else { None };
-        patterns.push(parse_problem_pattern(
+        let pattern_location = if indexed {
+            format!("{location}[{pattern_index}]")
+        } else {
+            location.to_string()
+        };
+        let loop_pattern = pattern_index + 1 == pattern_count;
+        patterns.push(parse_problem_pattern_map(
             pattern_map,
-            task_label,
-            index,
-            position,
-            pattern_index + 1 == pattern_count,
+            &pattern_location,
+            loop_pattern,
         )?);
     }
     if !patterns.iter().any(|pattern| pattern.file.is_some()) {
         return Err(TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}].pattern requires at least one file capture"
+            "{location} requires at least one file capture"
         )));
     }
     if !patterns.iter().any(|pattern| pattern.message.is_some()) {
         return Err(TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}].pattern requires at least one message capture"
+            "{location} requires at least one message capture"
         )));
     }
     Ok(patterns)
 }
 
-fn parse_matcher_background(
+pub(crate) fn parse_matcher_background(
     map: &serde_json::Map<String, Value>,
-    task_label: &str,
-    index: usize,
+    location: &str,
 ) -> Result<Option<ProblemBackgroundMatcher>, TaskError> {
     let monitor = map
         .get("background")
         .filter(|value| !value.is_null())
         .or_else(|| map.get("watching").filter(|value| !value.is_null()));
     if let Some(monitor) = monitor {
-        return parse_background_matcher(Some(monitor), task_label, index);
+        return parse_background_matcher(Some(monitor), location);
     }
     if let (Some(begins), Some(ends)) = (
         map.get("watchedTaskBeginsRegExp"),
         map.get("watchedTaskEndsRegExp"),
     ) {
-        let base = format!("task `{task_label}` problemMatcher[{index}]");
         let (begins_pattern, begins_file) =
-            parse_watching_pattern(Some(begins), &format!("{base}.watchedTaskBeginsRegExp"))?;
+            parse_watching_pattern(Some(begins), &format!("{location}.watchedTaskBeginsRegExp"))?;
         let (ends_pattern, ends_file) =
-            parse_watching_pattern(Some(ends), &format!("{base}.watchedTaskEndsRegExp"))?;
+            parse_watching_pattern(Some(ends), &format!("{location}.watchedTaskEndsRegExp"))?;
         if begins_pattern.is_some() && ends_pattern.is_some() {
             return Ok(Some(ProblemBackgroundMatcher {
                 active_on_start: false,
@@ -709,25 +773,18 @@ fn parse_matcher_background(
 
 fn parse_base_problem_matcher(
     map: &serde_json::Map<String, Value>,
-    task_label: &str,
-    index: usize,
+    location: &str,
+    registry: &ProblemMatcherRegistry,
 ) -> Result<TaskProblemMatcher, TaskError> {
     let base_raw = map
         .get("base")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|base| !base.is_empty())
-        .ok_or_else(|| {
-            TaskError::Invalid(format!(
-                "task `{task_label}` problemMatcher[{index}].base must be a non-empty string"
-            ))
-        })?;
-    let base = base_raw.to_ascii_lowercase();
-    if !matches!(base.as_str(), "$rustc" | "$gcc" | "$tsc" | "$mscompile") {
-        return Err(TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}]: unsupported base `{base_raw}`; only built-in $rustc/$gcc/$tsc/$msCompile bases are supported"
-        )));
-    }
+        .ok_or_else(|| TaskError::Invalid(format!("{location}.base must be a non-empty string")))?;
+    let base = registry
+        .validate_base_reference(base_raw)
+        .map_err(|error| with_matcher_context(error, location))?;
     let source = map
         .get("source")
         .and_then(Value::as_str)
@@ -738,24 +795,22 @@ fn parse_base_problem_matcher(
         .map(str::trim)
         .filter(|owner| !owner.is_empty())
         .map(str::to_string);
-    let severity = parse_matcher_severity(map, task_label, index)?;
+    let severity = parse_matcher_severity(map, location)?;
     let file_location = map
         .get("fileLocation")
         .filter(|value| !value.is_null())
         .map(|value| {
-            parse_file_location(Some(value)).map_err(|error| {
-                TaskError::Invalid(format!(
-                    "task `{task_label}` problemMatcher[{index}]: {error}"
-                ))
-            })
+            parse_file_location(Some(value))
+                .map_err(|error| TaskError::Invalid(format!("{location}: {error}")))
         })
         .transpose()?;
+    let pattern_location = format!("{location}.pattern");
     let patterns = map
         .get("pattern")
         .filter(|value| !value.is_null())
-        .map(|value| parse_matcher_patterns(value, task_label, index))
+        .map(|value| parse_matcher_patterns_value(value, &pattern_location, Some(registry)))
         .transpose()?;
-    let background = parse_matcher_background(map, task_label, index)?;
+    let background = parse_matcher_background(map, location)?;
     Ok(TaskProblemMatcher::Base(Box::new(BaseProblemMatcher {
         base,
         owner,
@@ -769,8 +824,8 @@ fn parse_base_problem_matcher(
 
 fn parse_custom_problem_matcher(
     map: &serde_json::Map<String, Value>,
-    task_label: &str,
-    index: usize,
+    location: &str,
+    registry: &ProblemMatcherRegistry,
 ) -> Result<CustomProblemMatcher, TaskError> {
     let source = map
         .get("source")
@@ -784,19 +839,18 @@ fn parse_custom_problem_matcher(
         .map(str::to_string)
         .or_else(|| source.clone())
         .unwrap_or_else(|| "tasks".into());
-    let severity = parse_matcher_severity(map, task_label, index)?;
-    let file_location = parse_file_location(map.get("fileLocation")).map_err(|error| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}]: {error}"
-        ))
-    })?;
-    let pattern_value = map.get("pattern").ok_or_else(|| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}] requires a pattern"
-        ))
-    })?;
-    let patterns = parse_matcher_patterns(pattern_value, task_label, index)?;
-    let background = parse_matcher_background(map, task_label, index)?;
+    let severity = parse_matcher_severity(map, location)?;
+    let file_location = parse_file_location(map.get("fileLocation"))
+        .map_err(|error| TaskError::Invalid(format!("{location}: {error}")))?;
+    let pattern_value = map
+        .get("pattern")
+        .ok_or_else(|| TaskError::Invalid(format!("{location} requires a pattern")))?;
+    let patterns = parse_matcher_patterns_value(
+        pattern_value,
+        &format!("{location}.pattern"),
+        Some(registry),
+    )?;
+    let background = parse_matcher_background(map, location)?;
     Ok(CustomProblemMatcher {
         owner,
         source,
@@ -807,19 +861,11 @@ fn parse_custom_problem_matcher(
     })
 }
 
-fn parse_problem_pattern(
+pub(crate) fn parse_problem_pattern_map(
     pattern_map: &serde_json::Map<String, Value>,
-    task_label: &str,
-    matcher_index: usize,
-    pattern_index: Option<usize>,
+    location: &str,
     is_last: bool,
 ) -> Result<ProblemPattern, TaskError> {
-    let location = match pattern_index {
-        Some(pattern_index) => {
-            format!("task `{task_label}` problemMatcher[{matcher_index}].pattern[{pattern_index}]")
-        }
-        None => format!("task `{task_label}` problemMatcher[{matcher_index}].pattern"),
-    };
     let regexp = pattern_map
         .get("regexp")
         .and_then(Value::as_str)
@@ -827,7 +873,7 @@ fn parse_problem_pattern(
         .ok_or_else(|| TaskError::Invalid(format!("{location}.regexp is required")))?;
     regex::Regex::new(regexp)
         .map_err(|error| TaskError::Invalid(format!("{location}.regexp is invalid: {error}")))?;
-    let capture = |key: &str| parse_capture_index(pattern_map, key, &location);
+    let capture = |key: &str| parse_capture_index(pattern_map, key, location);
     Ok(ProblemPattern {
         regexp: regexp.to_string(),
         file: capture("file")?,
@@ -864,18 +910,15 @@ fn parse_capture_index(
 
 fn parse_background_matcher(
     value: Option<&Value>,
-    task_label: &str,
-    index: usize,
+    matcher_location: &str,
 ) -> Result<Option<ProblemBackgroundMatcher>, TaskError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
         return Ok(None);
     };
-    let map = value.as_object().ok_or_else(|| {
-        TaskError::Invalid(format!(
-            "task `{task_label}` problemMatcher[{index}].background must be an object"
-        ))
-    })?;
-    let base = format!("task `{task_label}` problemMatcher[{index}].background");
+    let base = format!("{matcher_location}.background");
+    let map = value
+        .as_object()
+        .ok_or_else(|| TaskError::Invalid(format!("{base} must be an object")))?;
     let (begins_pattern, begins_file) =
         parse_watching_pattern(map.get("beginsPattern"), &format!("{base}.beginsPattern"))?;
     let (ends_pattern, ends_file) =
@@ -945,7 +988,7 @@ fn parse_watching_pattern(
     Ok((Some(text.to_string()), file))
 }
 
-fn parse_file_location(value: Option<&Value>) -> Result<ProblemFileLocation, String> {
+pub(crate) fn parse_file_location(value: Option<&Value>) -> Result<ProblemFileLocation, String> {
     match value {
         None | Some(Value::Null) => Ok(ProblemFileLocation::Auto),
         Some(Value::String(kind)) if kind.eq_ignore_ascii_case("absolute") => {
@@ -1326,14 +1369,15 @@ mod tests {
         .unwrap();
 
         let paths = [user_path, vscode_path, rustcode_path];
-        let windows = load_tasks_layers(&paths, "windows").unwrap();
+        let registry = ProblemMatcherRegistry::new();
+        let windows = load_tasks_layers(&paths, "windows", &registry).unwrap();
         assert_eq!(windows.len(), 2);
         assert_eq!(windows[0].label, "build");
         assert_eq!(windows[0].command, "rustcode-build");
         assert_eq!(windows[1].label, "global-only");
         assert_eq!(windows[1].command, "global-windows");
 
-        let linux = load_tasks_layers(&paths, "linux").unwrap();
+        let linux = load_tasks_layers(&paths, "linux", &registry).unwrap();
         assert_eq!(linux[0].command, "rustcode-build");
         assert_eq!(linux[1].command, "global");
 
@@ -1720,7 +1764,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            matches!(unsupported, TaskError::Invalid(message) if message.contains("unsupported built-in"))
+            matches!(unsupported, TaskError::Invalid(message) if message.contains("unknown problem matcher"))
         );
     }
 
