@@ -165,6 +165,15 @@ pub enum TaskError {
 }
 
 pub fn load_tasks(root: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
+    load_tasks_for_platform(root, std::env::consts::OS)
+}
+
+/// Load tasks with VSCode `windows` / `linux` / `osx` overrides for a specific
+/// platform name. Primarily used by deterministic cross-platform tests.
+pub fn load_tasks_for_platform(
+    root: &Path,
+    platform: &str,
+) -> Result<Vec<TaskDefinition>, TaskError> {
     let mut tasks = Vec::new();
     for relative in [".vscode/tasks.json", ".rustcode/tasks.json"] {
         let path = root.join(relative);
@@ -172,7 +181,7 @@ pub fn load_tasks(root: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
             continue;
         }
         let text = std::fs::read_to_string(&path)?;
-        tasks.extend(parse_tasks(&text, &path)?);
+        tasks.extend(parse_tasks_for_platform(&text, &path, platform)?);
     }
     Ok(tasks)
 }
@@ -329,70 +338,124 @@ pub fn parse_task_inputs(text: &str, _source: &Path) -> Result<Vec<TaskInput>, T
 }
 
 pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, TaskError> {
+    parse_tasks_for_platform(text, source, std::env::consts::OS)
+}
+
+/// Parse `tasks.json` after overlaying the current platform's top-level
+/// `windows`, `linux` or `osx` object onto each task, matching VSCode's
+/// OS-specific task override behavior.
+pub fn parse_tasks_for_platform(
+    text: &str,
+    source: &Path,
+    platform: &str,
+) -> Result<Vec<TaskDefinition>, TaskError> {
     let value = crate::jsonc::parse(text)?;
     let items = value
         .get("tasks")
         .and_then(Value::as_array)
         .ok_or_else(|| TaskError::Invalid("missing tasks array".into()))?;
-    let mut result = Vec::new();
-    for item in items {
-        let label = item
-            .get("label")
-            .and_then(Value::as_str)
-            .filter(|label| !label.trim().is_empty())
-            .ok_or_else(|| TaskError::Invalid("task label is required".into()))?
-            .to_string();
-        let depends_on = parse_depends_on(item.get("dependsOn"));
-        let command = item
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if command.is_empty() && depends_on.is_empty() {
-            return Err(TaskError::Invalid(format!(
-                "task {label} has no command or dependsOn"
-            )));
-        }
-        let args = item
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|args| args.iter().map(value_to_string).collect())
-            .unwrap_or_default();
-        let execution = match item.get("type").and_then(Value::as_str) {
-            Some(kind) if kind.eq_ignore_ascii_case("shell") => TaskExecution::Shell,
-            _ => TaskExecution::Process,
-        };
-        let (group, is_default) = parse_group_value(item.get("group"));
-        let presentation = item
-            .get("presentation")
-            .map(parse_presentation)
-            .unwrap_or_default();
-        let options = item.get("options").map(parse_options).unwrap_or_default();
-        let depends_order = parse_depends_order(item.get("dependsOrder"));
-        let is_background = item
-            .get("isBackground")
-            .and_then(Value::as_bool)
-            .or_else(|| item.get("isWatching").and_then(Value::as_bool))
-            .unwrap_or(false);
-        let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
-        result.push(TaskDefinition {
-            label,
-            command,
-            args,
-            execution,
-            group,
-            is_default,
-            presentation,
-            options,
-            depends_on,
-            depends_order,
-            is_background,
-            problem_matcher,
-            source: source.to_path_buf(),
-        });
+    let platform_key = platform_override_key(platform);
+    let mut result = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        result.push(parse_task_item(item, source, platform_key, index)?);
     }
     Ok(result)
+}
+
+fn platform_override_key(platform: &str) -> Option<&'static str> {
+    match platform.to_ascii_lowercase().as_str() {
+        "windows" | "win32" => Some("windows"),
+        "linux" => Some("linux"),
+        "macos" | "osx" | "darwin" | "mac" => Some("osx"),
+        _ => None,
+    }
+}
+
+fn parse_task_item(
+    item: &Value,
+    source: &Path,
+    platform_key: Option<&'static str>,
+    index: usize,
+) -> Result<TaskDefinition, TaskError> {
+    let base = item
+        .as_object()
+        .ok_or_else(|| TaskError::Invalid(format!("task[{index}] definition must be an object")))?;
+    let base_label = base
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.trim().is_empty())
+        .ok_or_else(|| TaskError::Invalid(format!("task[{index}] label is required")))?
+        .to_string();
+    let mut merged = base.clone();
+    if let Some(platform_key) = platform_key {
+        if let Some(overrides) = base.get(platform_key) {
+            let overrides = overrides.as_object().ok_or_else(|| {
+                TaskError::Invalid(format!(
+                    "task `{base_label}` `{platform_key}` override must be an object"
+                ))
+            })?;
+            for (key, value) in overrides {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let item = Value::Object(merged);
+
+    let label = item
+        .get("label")
+        .and_then(Value::as_str)
+        .filter(|label| !label.trim().is_empty())
+        .ok_or_else(|| TaskError::Invalid("task label is required".into()))?
+        .to_string();
+    let depends_on = parse_depends_on(item.get("dependsOn"));
+    let command = item
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if command.is_empty() && depends_on.is_empty() {
+        return Err(TaskError::Invalid(format!(
+            "task {label} has no command or dependsOn"
+        )));
+    }
+    let args = item
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|args| args.iter().map(value_to_string).collect())
+        .unwrap_or_default();
+    let execution = match item.get("type").and_then(Value::as_str) {
+        Some(kind) if kind.eq_ignore_ascii_case("shell") => TaskExecution::Shell,
+        _ => TaskExecution::Process,
+    };
+    let (group, is_default) = parse_group_value(item.get("group"));
+    let presentation = item
+        .get("presentation")
+        .map(parse_presentation)
+        .unwrap_or_default();
+    let options = item.get("options").map(parse_options).unwrap_or_default();
+    let depends_order = parse_depends_order(item.get("dependsOrder"));
+    let is_background = item
+        .get("isBackground")
+        .and_then(Value::as_bool)
+        .or_else(|| item.get("isWatching").and_then(Value::as_bool))
+        .unwrap_or(false);
+    let problem_matcher = parse_problem_matcher(item.get("problemMatcher"), &label)?;
+    Ok(TaskDefinition {
+        label,
+        command,
+        args,
+        execution,
+        group,
+        is_default,
+        presentation,
+        options,
+        depends_on,
+        depends_order,
+        is_background,
+        problem_matcher,
+        source: source.to_path_buf(),
+    })
 }
 
 fn value_to_string(value: &Value) -> String {
@@ -868,6 +931,103 @@ mod tests {
         );
         assert_eq!(tasks[1].group, TaskGroup::Test);
         assert_eq!(tasks[2].execution, TaskExecution::Shell);
+    }
+
+    #[test]
+    fn applies_platform_specific_task_overrides() {
+        let text = r#"{
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "build",
+                    "command": "cc",
+                    "args": ["main.c"],
+                    "group": "build",
+                    "options": { "cwd": "base", "env": { "BASE": "1" } },
+                    "windows": {
+                        "command": "cl.exe",
+                        "args": ["/nologo", "main.c"],
+                        "type": "shell",
+                        "group": { "kind": "build", "isDefault": true },
+                        "isBackground": true,
+                        "options": { "cwd": "win", "env": { "WINDOWS": "1" } }
+                    },
+                    "linux": {
+                        "command": "gcc",
+                        "args": ["-O2", "main.c"],
+                        "group": "test"
+                    },
+                    "osx": { "command": "clang", "args": ["main.c"] }
+                },
+                {
+                    "label": "composite",
+                    "dependsOn": ["build"],
+                    "windows": { "dependsOn": ["windows-prep"] }
+                }
+            ]
+        }"#;
+        let source = Path::new("tasks.json");
+
+        let windows = parse_tasks_for_platform(text, source, "windows").unwrap();
+        assert_eq!(windows[0].command, "cl.exe");
+        assert_eq!(windows[0].args, vec!["/nologo", "main.c"]);
+        assert_eq!(windows[0].execution, TaskExecution::Shell);
+        assert_eq!(windows[0].group, TaskGroup::Build);
+        assert!(windows[0].is_default);
+        assert!(windows[0].is_background);
+        assert_eq!(windows[0].options.cwd.as_deref(), Some("win"));
+        assert_eq!(
+            windows[0].options.env.get("WINDOWS").map(String::as_str),
+            Some("1")
+        );
+        assert!(!windows[0].options.env.contains_key("BASE"));
+        assert_eq!(windows[1].depends_on, vec!["windows-prep"]);
+
+        let linux = parse_tasks_for_platform(text, source, "linux").unwrap();
+        assert_eq!(linux[0].command, "gcc");
+        assert_eq!(linux[0].args, vec!["-O2", "main.c"]);
+        assert_eq!(linux[0].execution, TaskExecution::Process);
+        assert_eq!(linux[0].group, TaskGroup::Test);
+        assert!(!linux[0].is_default);
+        assert!(!linux[0].is_background);
+        assert_eq!(linux[0].options.cwd.as_deref(), Some("base"));
+        assert_eq!(
+            linux[0].options.env.get("BASE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(linux[1].depends_on, vec!["build"]);
+
+        let macos = parse_tasks_for_platform(text, source, "macos").unwrap();
+        assert_eq!(macos[0].command, "clang");
+        assert_eq!(macos[0].args, vec!["main.c"]);
+
+        let unknown = parse_tasks_for_platform(text, source, "freebsd").unwrap();
+        assert_eq!(unknown[0].command, "cc");
+    }
+
+    #[test]
+    fn platform_override_validation_and_deferred_command() {
+        let source = Path::new("tasks.json");
+        let win_only = r#"{"tasks":[
+            {"label":"win-only","windows":{"command":"cmd.exe","args":["/C","echo ok"]}}
+        ]}"#;
+        let windows = parse_tasks_for_platform(win_only, source, "windows").unwrap();
+        assert_eq!(windows[0].command, "cmd.exe");
+        assert_eq!(windows[0].args, vec!["/C", "echo ok"]);
+        assert!(matches!(
+            parse_tasks_for_platform(win_only, source, "linux"),
+            Err(TaskError::Invalid(_))
+        ));
+
+        let malformed = r#"{"tasks":[
+            {"label":"bad","command":"cc","windows":"not-an-object"}
+        ]}"#;
+        assert!(matches!(
+            parse_tasks_for_platform(malformed, source, "windows"),
+            Err(TaskError::Invalid(_))
+        ));
+        let linux = parse_tasks_for_platform(malformed, source, "linux").unwrap();
+        assert_eq!(linux[0].command, "cc");
     }
 
     #[test]
