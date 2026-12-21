@@ -71,12 +71,51 @@ impl GitRemoteAction {
     }
 }
 
+/// One entry from `git stash list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStashEntry {
+    pub index: u32,
+    pub selector: String,
+    pub message: String,
+    pub branch: Option<String>,
+}
+
+/// Background stash operation requested from the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitStashAction {
+    Push {
+        message: String,
+        include_untracked: bool,
+    },
+    Apply {
+        selector: String,
+    },
+    Pop {
+        selector: String,
+    },
+    Drop {
+        selector: String,
+    },
+}
+
+impl GitStashAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Push { .. } => "储藏更改",
+            Self::Apply { .. } => "应用储藏",
+            Self::Pop { .. } => "弹出储藏",
+            Self::Drop { .. } => "删除储藏",
+        }
+    }
+}
+
 /// git status 的结构化结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitStatus {
     pub branch: Option<String>,
     pub changes: Vec<GitChange>,
     pub sync: GitSyncStatus,
+    pub stash_count: usize,
     pub is_repo: bool,
 }
 
@@ -149,6 +188,9 @@ pub fn status(repo_root: &Path) -> Result<GitStatus, GitError> {
         branch,
         changes: parse_porcelain(&porcelain, repo_root),
         sync: sync_status(repo_root).unwrap_or_default(),
+        stash_count: list_stashes(repo_root)
+            .map(|items| items.len())
+            .unwrap_or(0),
         is_repo: true,
     })
 }
@@ -274,6 +316,24 @@ impl GitState {
                 Some(repo) => run_remote_action(&repo, action)
                     .map(|()| format!("{}完成", action.label()))
                     .map_err(|error| error.to_string()),
+                None => Err("not a git repository".into()),
+            };
+            let _ = sender.send(result);
+        });
+        true
+    }
+
+    /// Run a stash operation (push/apply/pop/drop) in the background.
+    pub fn run_stash_action(&mut self, action: GitStashAction) -> bool {
+        if self.action_loading {
+            return false;
+        }
+        self.action_loading = true;
+        let workspace = self.workspace.clone();
+        let sender = self.action_sender.clone();
+        std::thread::spawn(move || {
+            let result = match discover_repo(&workspace) {
+                Some(repo) => run_stash_action(&repo, &action),
                 None => Err("not a git repository".into()),
             };
             let _ = sender.send(result);
@@ -617,6 +677,126 @@ fn run_remote_action(repo_root: &Path, action: GitRemoteAction) -> Result<(), Gi
     }
 }
 
+/// List stash entries newest first.
+pub fn list_stashes(repo_root: &Path) -> Result<Vec<GitStashEntry>, GitError> {
+    let output = run_git(repo_root, &["stash", "list", "--format=%gd%x00%gs"])?;
+    Ok(parse_stash_list(&output))
+}
+
+fn parse_stash_list(output: &str) -> Vec<GitStashEntry> {
+    let mut entries = Vec::new();
+    for (fallback, line) in output.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let (selector, raw_message) = match line.split_once('\0') {
+            Some((selector, message)) => (selector.trim(), message.trim()),
+            None => (line.trim(), ""),
+        };
+        if validate_stash_selector(selector).is_err() {
+            continue;
+        }
+        let index = selector
+            .strip_prefix("stash@{")
+            .and_then(|value| value.strip_suffix('}'))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(fallback as u32);
+        let (branch, message) = parse_stash_message(raw_message);
+        entries.push(GitStashEntry {
+            index,
+            selector: selector.to_string(),
+            message,
+            branch,
+        });
+    }
+    entries
+}
+
+fn parse_stash_message(raw: &str) -> (Option<String>, String) {
+    if let Some(rest) = raw.strip_prefix("On ") {
+        if let Some((branch, message)) = rest.split_once(": ") {
+            if !branch.trim().is_empty() {
+                return (Some(branch.trim().to_string()), message.trim().to_string());
+            }
+        }
+    }
+    (None, raw.trim().to_string())
+}
+
+fn validate_stash_selector(selector: &str) -> Result<(), GitError> {
+    let inner = selector
+        .strip_prefix("stash@{")
+        .and_then(|value| value.strip_suffix('}'));
+    if inner.is_some_and(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())) {
+        Ok(())
+    } else {
+        Err(GitError::Command(format!(
+            "invalid stash selector: {selector}"
+        )))
+    }
+}
+
+/// Create a stash entry. Returns `false` when the working tree had nothing to stash.
+pub fn stash_push(
+    repo_root: &Path,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<bool, GitError> {
+    let before = list_stashes(repo_root)?.len();
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    if let Some(message) = message.map(str::trim).filter(|value| !value.is_empty()) {
+        args.push("-m");
+        args.push(message);
+    }
+    run_git(repo_root, &args)?;
+    let after = list_stashes(repo_root)?.len();
+    Ok(after > before)
+}
+
+pub fn stash_apply(repo_root: &Path, selector: &str) -> Result<(), GitError> {
+    validate_stash_selector(selector)?;
+    run_git(repo_root, &["stash", "apply", selector]).map(|_| ())
+}
+
+pub fn stash_pop(repo_root: &Path, selector: &str) -> Result<(), GitError> {
+    validate_stash_selector(selector)?;
+    run_git(repo_root, &["stash", "pop", selector]).map(|_| ())
+}
+
+pub fn stash_drop(repo_root: &Path, selector: &str) -> Result<(), GitError> {
+    validate_stash_selector(selector)?;
+    run_git(repo_root, &["stash", "drop", selector]).map(|_| ())
+}
+
+fn run_stash_action(repo_root: &Path, action: &GitStashAction) -> Result<String, String> {
+    let result = match action {
+        GitStashAction::Push {
+            message,
+            include_untracked,
+        } => stash_push(repo_root, Some(message), *include_untracked).map(|created| {
+            if created {
+                "已储藏更改".to_string()
+            } else {
+                "没有可储藏的更改".to_string()
+            }
+        }),
+        GitStashAction::Apply { selector } => {
+            stash_apply(repo_root, selector).map(|()| "已应用储藏".to_string())
+        }
+        GitStashAction::Pop { selector } => {
+            stash_pop(repo_root, selector).map(|()| "已弹出储藏".to_string())
+        }
+        GitStashAction::Drop { selector } => {
+            stash_drop(repo_root, selector).map(|()| "已删除储藏".to_string())
+        }
+    };
+    result.map_err(|error| format!("{}失败: {error}", action.label()))
+}
+
 /// 暂存指定文件。
 pub fn stage_paths(repo_root: &Path, paths: &[PathBuf]) -> Result<(), GitError> {
     if paths.is_empty() {
@@ -930,6 +1110,76 @@ mod tests {
         assert_eq!((state.status.sync.ahead, state.status.sync.behind), (0, 0));
 
         drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_stash_list_entries_and_rejects_bad_selectors() {
+        let entries = parse_stash_list(
+            "stash@{0}\0On main: WIP parser\nstash@{1}\0On feature/x: second entry\nbad\0ignored\n",
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].selector, "stash@{0}");
+        assert_eq!(entries[0].branch.as_deref(), Some("main"));
+        assert_eq!(entries[0].message, "WIP parser");
+        assert_eq!(entries[1].branch.as_deref(), Some("feature/x"));
+        assert!(validate_stash_selector("stash@{12}").is_ok());
+        assert!(validate_stash_selector("--all").is_err());
+        assert!(validate_stash_selector("stash@{x}").is_err());
+    }
+
+    #[test]
+    fn stash_push_apply_pop_and_drop_round_trip() {
+        let root = std::env::temp_dir().join(format!("rc-git-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", root.to_str().unwrap()]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "RustCode Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        let tracked = root.join("tracked.txt");
+        let untracked = root.join("untracked.txt");
+        std::fs::write(&tracked, "base\n").unwrap();
+        git_ok(&root, &["add", "tracked.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        assert!(!stash_push(&root, None, true).unwrap());
+
+        std::fs::write(&tracked, "modified\n").unwrap();
+        std::fs::write(&untracked, "new file\n").unwrap();
+        assert!(stash_push(&root, Some("WIP stash test"), true).unwrap());
+        let entries = list_stashes(&root).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].message, "WIP stash test");
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap().trim(), "base");
+        assert!(!untracked.exists());
+        assert!(status(&root).unwrap().changes.is_empty());
+
+        stash_apply(&root, &entries[0].selector).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap().trim(),
+            "modified"
+        );
+        assert!(untracked.exists());
+        assert_eq!(list_stashes(&root).unwrap().len(), 1);
+
+        git_ok(&root, &["reset", "--hard", "HEAD"]);
+        git_ok(&root, &["clean", "-fd"]);
+        stash_pop(&root, &entries[0].selector).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap().trim(),
+            "modified"
+        );
+        assert!(untracked.exists());
+        assert!(list_stashes(&root).unwrap().is_empty());
+
+        git_ok(&root, &["reset", "--hard", "HEAD"]);
+        git_ok(&root, &["clean", "-fd"]);
+        std::fs::write(&tracked, "drop-me\n").unwrap();
+        assert!(stash_push(&root, Some("drop"), false).unwrap());
+        let selector = list_stashes(&root).unwrap()[0].selector.clone();
+        stash_drop(&root, &selector).unwrap();
+        assert!(list_stashes(&root).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

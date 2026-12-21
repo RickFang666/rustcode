@@ -30,7 +30,7 @@
 | LSP 基础 | 诊断、hover、补全、定义 | ✅ | 后台真实 `rust-analyzer`；诊断下划线、F1/F12/Ctrl+Space；真实 hover 冒烟通过 |
 | LSP 高级 | 引用、格式化、重命名、代码动作 | ✅ 首版 | Shift+F12、Shift+Alt+F、F2 跨文件 WorkspaceEdit、Ctrl+. 代码动作；真实冒烟验证 4 引用、2 文件重命名、2 格式化编辑 |
 | LSP 调度 | 防抖、取消、陈旧响应、恢复 | 🟡 | 120ms 同步防抖、请求家族取消、版本校验、非阻塞多路复用、`$/cancelRequest`、指数退避崩溃重启（真实进程 smoke 验证）；其它语言服务发现待补 |
-| Git | 状态、diff、暂存、提交、分支与远端同步 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口、ahead/behind、后台 Fetch/Pull(--ff-only)/Push/Sync、拉取前未保存保护；stash、三方冲突解决、blame、行内 diff 待补 |
+| Git | 状态、diff、暂存、提交、分支与远端同步 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口、ahead/behind、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏（可选含未跟踪文件）/应用/弹出/删除与管理面板、拉取/储藏前未保存保护；三方冲突解决、blame、行内 diff 待补 |
 | 终端 | PTY、VT、颜色、多实例 | 🟡 | ConPTY/portable-pty、VT 屏幕/回滚、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符、流式 UTF-8、多实例标签（新建/切换/关闭/退出状态）、聚焦后直接键盘输入/粘贴/方向键/Ctrl+C；选区复制、链接识别、终端内搜索待补 |
 | 任务/输出/问题 | tasks.json、构建任务、输出、问题列表 | ✅ 首版 | Process/Shell、VSCode 变量、`${env:...}`、默认生成任务 Ctrl+Shift+B、任务选择、终止进程树、输出通道与 Problems 跳转；problemMatcher 诊断解析、dependsOn/compound 待补 |
 | 调试 | DAP、断点、调用栈、变量 | ⬜ | 阶段 C 后续 |

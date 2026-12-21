@@ -185,7 +185,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.file_prompt.is_some()
         || app.rename_prompt.is_some()
         || app.close_tab_prompt.is_some()
-        || app.external_change_prompt.is_some();
+        || app.external_change_prompt.is_some()
+        || app.git_stash_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -202,6 +203,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.rename_prompt.is_none()
         && app.close_tab_prompt.is_none()
         && app.external_change_prompt.is_none()
+        && app.git_stash_prompt.is_none()
     {
         app.handle_input(&ctx);
     }
@@ -253,6 +255,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_rename_prompt(app, &ctx);
     render_close_tab_prompt(app, &ctx);
     render_external_change_prompt(app, &ctx);
+    render_git_stash_prompt(app, &ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1426,6 +1429,8 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     let mut stage_action: Option<(PathBuf, bool)> = None;
     let mut commit_now = false;
     let mut git_remote_action: Option<rc_git::GitRemoteAction> = None;
+    let mut stash_prompt_requested = false;
+    let mut stash_palette_requested = false;
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(300.0)
@@ -1482,6 +1487,13 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 }
                 if small_icon_button(ui, "sync", "同步（拉取后推送）").clicked() {
                     git_remote_action = Some(rc_git::GitRemoteAction::Sync);
+                }
+                if small_icon_button(ui, "archive", "储藏更改（Stash）…").clicked() {
+                    stash_prompt_requested = true;
+                }
+                let stash_tooltip = format!("管理储藏（{}）", app.git.status.stash_count);
+                if small_icon_button(ui, "history", &stash_tooltip).clicked() {
+                    stash_palette_requested = true;
                 }
                 if app.git.action_loading {
                     ui.spinner();
@@ -1687,6 +1699,12 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
         });
     if refresh {
         app.git.refresh();
+    }
+    if stash_prompt_requested {
+        app.open_git_stash_prompt();
+    }
+    if stash_palette_requested {
+        app.open_stash_palette();
     }
     if let Some(action) = git_remote_action {
         app.run_git_remote_action(action);
@@ -2687,6 +2705,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut code_action: Option<usize> = None;
     let mut workspace_symbol_action: Option<usize> = None;
     let mut branch_action: Option<usize> = None;
+    let mut stash_pop_action: Option<usize> = None;
+    let mut stash_apply_action: Option<usize> = None;
+    let mut stash_drop_action: Option<usize> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -2715,6 +2736,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::WorkspaceSymbols => "按名称搜索工作区符号（Ctrl+T）",
                                 PaletteMode::GoToLine => "输入行号，例如 42 或 42:8",
                                 PaletteMode::Branches => "选择要切换到的 Git 分支",
+                                PaletteMode::Stashes => "搜索储藏（Enter 弹出 · Ctrl+Enter 应用 · Delete 删除）",
                             }),
                     );
                     response.request_focus();
@@ -3311,6 +3333,156 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     });
                             }
                         }
+                        PaletteMode::Stashes => {
+                            let indices = app.stash_indices();
+                            let current =
+                                app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("没有匹配的储藏")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-stashes-scroll")
+                                    .max_height(310.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        for (row_index, &stash_index) in indices.iter().enumerate() {
+                                            let stash = &app.palette_stashes[stash_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 32.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            let actions_left = rect.right() - 82.0;
+                                            let painter = ui.painter().with_clip_rect(
+                                                egui::Rect::from_min_max(
+                                                    rect.min,
+                                                    egui::pos2(actions_left, rect.bottom()),
+                                                ),
+                                            );
+                                            painter.text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("archive"),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            let message = if stash.message.is_empty() {
+                                                "(未命名储藏)"
+                                            } else {
+                                                stash.message.as_str()
+                                            };
+                                            painter.text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                message,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            let detail = match &stash.branch {
+                                                Some(branch) => format!("{} · {branch}", stash.selector),
+                                                None => stash.selector.clone(),
+                                            };
+                                            painter.text(
+                                                egui::pos2(actions_left - 8.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                detail,
+                                                FontId::proportional(10.0),
+                                                fg_muted(),
+                                            );
+
+                                            let pop_rect = egui::Rect::from_min_max(
+                                                egui::pos2(rect.right() - 80.0, rect.top() + 4.0),
+                                                egui::pos2(rect.right() - 54.0, rect.bottom() - 4.0),
+                                            );
+                                            let apply_rect = egui::Rect::from_min_max(
+                                                egui::pos2(rect.right() - 54.0, rect.top() + 4.0),
+                                                egui::pos2(rect.right() - 28.0, rect.bottom() - 4.0),
+                                            );
+                                            let drop_rect = egui::Rect::from_min_max(
+                                                egui::pos2(rect.right() - 28.0, rect.top() + 4.0),
+                                                egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
+                                            );
+                                            for (id_suffix, button_rect, icon, tooltip) in [
+                                                ("pop", pop_rect, "check", "弹出储藏（应用并删除）"),
+                                                ("apply", apply_rect, "cloud-download", "应用储藏（保留记录）"),
+                                                ("drop", drop_rect, "trash", "删除储藏"),
+                                            ] {
+                                                let button_response = ui.interact(
+                                                    button_rect,
+                                                    ui.make_persistent_id((
+                                                        "vscode-stash-action",
+                                                        id_suffix,
+                                                        stash_index,
+                                                    )),
+                                                    Sense::click(),
+                                                );
+                                                if button_response.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        button_rect,
+                                                        CornerRadius::same(3),
+                                                        bg_selected(),
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    button_rect.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    icon_glyph(icon),
+                                                    icon_font(13.0),
+                                                    if button_response.hovered() {
+                                                        fg_bright()
+                                                    } else {
+                                                        fg_muted()
+                                                    },
+                                                );
+                                                if button_response.on_hover_text(tooltip).clicked() {
+                                                    match id_suffix {
+                                                        "pop" => stash_pop_action = Some(stash_index),
+                                                        "apply" => stash_apply_action = Some(stash_index),
+                                                        "drop" => stash_drop_action = Some(stash_index),
+                                                        _ => {}
+                                                    }
+                                                }
+                                            }
+                                            let actions_hit = response
+                                                .interact_pointer_pos()
+                                                .is_some_and(|pos| pos.x >= actions_left);
+                                            if response.clicked() && !actions_hit {
+                                                stash_pop_action = Some(stash_index);
+                                            }
+                                        }
+                                    });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Enter 弹出 · Ctrl+Enter 应用 · Delete 删除 · 右侧按钮也可操作",
+                                        )
+                                        .size(10.5)
+                                        .color(fg_muted()),
+                                    );
+                                });
+                            }
+                        }
                     }
                 });
         });
@@ -3344,6 +3516,12 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         app.activate_workspace_symbol(index);
     } else if let Some(index) = branch_action {
         app.activate_branch(index);
+    } else if let Some(index) = stash_pop_action {
+        app.apply_stash_at(index, true);
+    } else if let Some(index) = stash_apply_action {
+        app.apply_stash_at(index, false);
+    } else if let Some(index) = stash_drop_action {
+        app.drop_stash_at(index);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.open_path(path);
@@ -3593,6 +3771,72 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.toggle_git_stage(view.path.clone(), view.staged);
     } else if close {
         app.git_diff = None;
+    }
+}
+
+fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.git_stash_prompt.as_mut() else {
+        return;
+    };
+    let mut submit = false;
+    let mut cancel = false;
+    egui::Window::new("储藏更改（Stash）")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(
+                RichText::new("将当前工作区更改保存到 Git 储藏栈。")
+                    .size(13.0)
+                    .color(fg_bright()),
+            );
+            ui.label(
+                RichText::new("消息可选；未跟踪文件默认一并储藏，可通过选项关闭。")
+                    .size(11.0)
+                    .color(fg_muted()),
+            );
+            ui.add_space(8.0);
+            let response = ui.add(
+                TextEdit::singleline(&mut prompt.message)
+                    .id(egui::Id::new("git-stash-message"))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5))
+                    .background_color(bg_input())
+                    .text_color(fg_primary())
+                    .hint_text("储藏消息（可选）"),
+            );
+            if prompt.focus {
+                response.request_focus();
+            }
+            ui.add_space(6.0);
+            ui.checkbox(&mut prompt.include_untracked, "包含未跟踪文件（-u）");
+            if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new(RichText::new("储藏").color(fg_bright())).fill(accent()))
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+    prompt.focus = false;
+    if cancel {
+        app.git_stash_prompt = None;
+        app.status = "已取消储藏".into();
+    } else if submit {
+        app.submit_git_stash_prompt();
     }
 }
 

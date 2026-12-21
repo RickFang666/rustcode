@@ -133,7 +133,7 @@ The egui renderer converts cells into merged `LayoutJob` runs, applies VS Code t
 
 `rc-git` runs git as a subprocess. `GitState` refreshes status on a background thread with generation-based stale result rejection. The source-control view groups staged/unstaged changes, opens unified diffs, stages/unstages paths and commits. A branch picker lists local branches; checkout refuses when any editor tab is dirty, then reloads open documents and refreshes explorer/search state.
 
-Status also computes upstream ahead/behind counts. Fetch, Pull (`--ff-only`), Push and Sync run on background threads through `GitState`; Pull/Sync refuse to start when editor tabs are dirty, and successful pulls reload open documents, refresh explorer/search state and synchronize the file monitor. Stash, conflict resolution and inline diff are future work.
+Status also computes upstream ahead/behind counts. Fetch, Pull (`--ff-only`), Push and Sync run on background threads through `GitState`; Pull/Sync refuse to start when editor tabs are dirty, and successful pulls reload open documents, refresh explorer/search state and synchronize the file monitor. Stash entries are listed and managed from a palette; push/apply/pop/drop execute in the background, reload open files on worktree changes and reject worktree-mutating stash actions while editor tabs are dirty. Conflict resolution and inline diff are future work.
 
 ## 10. Configuration, themes and symbols
 

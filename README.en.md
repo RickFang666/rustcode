@@ -21,14 +21,14 @@
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
 | Tasks & panels | `tasks.json` parsing, variable expansion, process/shell tasks, default build task `Ctrl+Shift+B`, process-tree termination, output channels and Problems list |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) and direct keyboard/paste/Ctrl+C input when focused |
-| Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync |
+| Git | Background status, change groups, unified diff, stage/unstage, commit, local branch picker and safe checkout, clickable branch and ahead/behind sync indicator, background Fetch/Pull(--ff-only)/Push/Sync, stash push/apply/pop/drop and stash manager |
 | Themes | Built-in Dark Modern and drag-and-drop `.tmTheme` TextMate color theme import |
 
 ## Known gaps
 
 - Full VS Code extension API, marketplace and WASM extension host
 - DAP debugging, breakpoints, call stacks, variables and debug console
-- Git stash, three-way merge/conflict resolution, blame and inline diff
+- Git three-way merge/conflict resolution, blame and inline diff
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
 - Terminal selection/copy, link detection and in-terminal search
 - Full syntax/language-server discovery for non-Rust languages

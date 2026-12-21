@@ -20,6 +20,7 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Multiple terminal tabs with independent PTY/VT state, background polling, new/switch/close actions, exit status and unique shell labels.
 - Background open-file monitor with clean auto-reload and dirty/deleted conflict dialog (reload, overwrite/recreate, keep editor content).
 - Git ahead/behind tracking, background Fetch, fast-forward-only Pull, Push and Sync, SCM toolbar actions, status-bar sync indicator and dirty-tab guard.
+- Git stash prompt (optional message and untracked files), stash manager palette with apply/pop/drop actions, background stash execution and open-file reload.
 - Git branch picker, dirty-tab guard, checkout reload and clickable status-bar branch entry.
 - Bilingual README and documentation, dual MIT/Apache-2.0 license files, contribution/security policies, issue/PR templates, Dependabot and expanded CI including real rust-analyzer smokes.
 

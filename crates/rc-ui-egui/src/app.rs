@@ -74,6 +74,9 @@ const COMMANDS: &[(&str, &str)] = &[
         "导入 TextMate 主题（拖入 .tmTheme）",
     ),
     ("git.checkoutBranch", "Git: 切换分支…"),
+    ("git.stash", "Git: 储藏更改…"),
+    ("git.stashList", "Git: 管理储藏…"),
+    ("git.stashPop", "Git: 弹出最新储藏"),
     ("git.fetch", "Git: 获取远程更新（Fetch）"),
     ("git.pull", "Git: 拉取（Fast-forward）"),
     ("git.push", "Git: 推送"),
@@ -109,6 +112,7 @@ enum PaletteMode {
     WorkspaceSymbols,
     GoToLine,
     Branches,
+    Stashes,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -134,6 +138,19 @@ pub(super) enum CloseTabDecision {
     Save,
     Discard,
     Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct GitStashPrompt {
+    pub message: String,
+    pub include_untracked: bool,
+    pub focus: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PendingGitOperation {
+    Remote(rc_git::GitRemoteAction),
+    Stash(rc_git::GitStashAction),
 }
 
 #[derive(Debug, Clone)]
@@ -190,8 +207,10 @@ pub struct EditorApp {
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
-    pending_git_action: Option<rc_git::GitRemoteAction>,
+    pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
+    pub(super) git_stash_prompt: Option<GitStashPrompt>,
+    pub(super) palette_stashes: Vec<rc_git::GitStashEntry>,
     pub(super) explorer_selected: Option<PathBuf>,
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
@@ -283,6 +302,8 @@ impl EditorApp {
             git,
             pending_git_action: None,
             git_diff: None,
+            git_stash_prompt: None,
+            palette_stashes: Vec::new(),
             explorer_selected: None,
             file_prompt: None,
             rename_prompt: None,
@@ -1446,6 +1467,20 @@ impl EditorApp {
         }
     }
 
+    fn reload_open_files_after_git_change(&mut self) {
+        let open_paths = self.tabs.paths();
+        let active_reloaded = self.tabs.reload_paths(&open_paths, &mut self.document);
+        self.reset_document_ui();
+        if active_reloaded {
+            self.refresh_view();
+        }
+        self.sync_file_monitor_with_open_tabs();
+        self.sync_lsp_document();
+        self.explorer.refresh();
+        self.workspace_files =
+            list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+    }
+
     pub(super) fn run_git_remote_action(&mut self, action: rc_git::GitRemoteAction) {
         if matches!(
             action,
@@ -1456,7 +1491,7 @@ impl EditorApp {
             return;
         }
         if self.git.action_loading {
-            self.status = "Git 远程操作正在执行，请稍候".into();
+            self.status = "Git 操作正在执行，请稍候".into();
             return;
         }
         if !self.git.status.is_repo {
@@ -1464,8 +1499,29 @@ impl EditorApp {
             return;
         }
         if self.git.run_action(action) {
-            self.pending_git_action = Some(action);
+            self.pending_git_action = Some(PendingGitOperation::Remote(action));
             self.status = format!("Git: {}…", action.label());
+        }
+    }
+
+    pub(super) fn run_git_stash_action(&mut self, action: rc_git::GitStashAction) {
+        let mutates_worktree = !matches!(action, rc_git::GitStashAction::Drop { .. });
+        if mutates_worktree && self.tabs.any_dirty(&self.document) {
+            self.status = "Git 储藏操作已取消：存在未保存的标签页".into();
+            return;
+        }
+        if self.git.action_loading {
+            self.status = "Git 操作正在执行，请稍候".into();
+            return;
+        }
+        if !self.git.status.is_repo {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        }
+        let label = action.label();
+        if self.git.run_stash_action(action.clone()) {
+            self.pending_git_action = Some(PendingGitOperation::Stash(action));
+            self.status = format!("Git: {label}…");
         }
     }
 
@@ -1476,28 +1532,160 @@ impl EditorApp {
         let action = self.pending_git_action.take();
         match result {
             Ok(message) => {
-                if matches!(
-                    action,
-                    Some(rc_git::GitRemoteAction::Pull | rc_git::GitRemoteAction::Sync)
-                ) {
-                    let open_paths = self.tabs.paths();
-                    let active_reloaded = self.tabs.reload_paths(&open_paths, &mut self.document);
-                    self.reset_document_ui();
-                    if active_reloaded {
-                        self.refresh_view();
-                    }
-                    self.sync_file_monitor_with_open_tabs();
-                    self.sync_lsp_document();
-                    self.explorer.refresh();
-                    self.workspace_files =
-                        list_files(&self.workspace_root, &SearchOptions::default())
-                            .unwrap_or_default();
+                let reload_worktree = matches!(
+                    &action,
+                    Some(PendingGitOperation::Remote(
+                        rc_git::GitRemoteAction::Pull | rc_git::GitRemoteAction::Sync
+                    )) | Some(PendingGitOperation::Stash(
+                        rc_git::GitStashAction::Push { .. }
+                            | rc_git::GitStashAction::Apply { .. }
+                            | rc_git::GitStashAction::Pop { .. }
+                    ))
+                );
+                if reload_worktree {
+                    self.reload_open_files_after_git_change();
                 }
                 self.status = format!("Git: {message}");
             }
             Err(error) => self.status = format!("Git 操作失败: {error}"),
         }
         self.git.refresh();
+    }
+
+    pub(super) fn open_git_stash_prompt(&mut self) {
+        if !self.git.status.is_repo {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        }
+        if self.tabs.any_dirty(&self.document) {
+            self.status = "储藏前请先保存所有未保存的标签页".into();
+            return;
+        }
+        self.palette_open = false;
+        self.find.close();
+        self.git_stash_prompt = Some(GitStashPrompt {
+            message: String::new(),
+            include_untracked: true,
+            focus: true,
+        });
+    }
+
+    pub(super) fn submit_git_stash_prompt(&mut self) {
+        let Some(prompt) = self.git_stash_prompt.take() else {
+            return;
+        };
+        self.run_git_stash_action(rc_git::GitStashAction::Push {
+            message: prompt.message,
+            include_untracked: prompt.include_untracked,
+        });
+    }
+
+    pub(super) fn open_stash_palette(&mut self) {
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        };
+        match rc_git::list_stashes(&repo) {
+            Ok(stashes) if stashes.is_empty() => {
+                self.status = "没有已储藏的更改".into();
+            }
+            Ok(stashes) => {
+                self.palette_stashes = stashes;
+                self.find.close();
+                self.palette_open = true;
+                self.palette_mode = PaletteMode::Stashes;
+                self.palette_query.clear();
+                self.palette_selected = 0;
+                self.palette_task_scope = None;
+                self.status = format!("{} 个储藏", self.palette_stashes.len());
+            }
+            Err(error) => self.status = format!("读取储藏失败: {error}"),
+        }
+    }
+
+    pub(super) fn stash_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.palette_stashes
+            .iter()
+            .enumerate()
+            .filter(|(_, stash)| {
+                query.is_empty()
+                    || stash.message.to_lowercase().contains(&query)
+                    || stash.selector.to_lowercase().contains(&query)
+                    || stash
+                        .branch
+                        .as_deref()
+                        .is_some_and(|branch| branch.to_lowercase().contains(&query))
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn apply_stash_at(&mut self, index: usize, pop: bool) {
+        let Some(stash) = self.palette_stashes.get(index).cloned() else {
+            return;
+        };
+        self.palette_open = false;
+        let action = if pop {
+            rc_git::GitStashAction::Pop {
+                selector: stash.selector,
+            }
+        } else {
+            rc_git::GitStashAction::Apply {
+                selector: stash.selector,
+            }
+        };
+        self.run_git_stash_action(action);
+    }
+
+    pub(super) fn apply_selected_stash(&mut self, pop: bool) {
+        let indices = self.stash_indices();
+        if indices.is_empty() {
+            return;
+        }
+        let index = indices
+            .get(self.palette_selected.min(indices.len() - 1))
+            .copied()
+            .unwrap_or(0);
+        self.apply_stash_at(index, pop);
+    }
+
+    pub(super) fn drop_stash_at(&mut self, index: usize) {
+        let Some(stash) = self.palette_stashes.get(index).cloned() else {
+            return;
+        };
+        self.palette_open = false;
+        self.run_git_stash_action(rc_git::GitStashAction::Drop {
+            selector: stash.selector,
+        });
+    }
+
+    pub(super) fn drop_selected_stash(&mut self) {
+        let indices = self.stash_indices();
+        if indices.is_empty() {
+            return;
+        }
+        let index = indices
+            .get(self.palette_selected.min(indices.len() - 1))
+            .copied()
+            .unwrap_or(0);
+        self.drop_stash_at(index);
+    }
+
+    fn pop_latest_stash(&mut self) {
+        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        };
+        match rc_git::list_stashes(&repo) {
+            Ok(stashes) => match stashes.first() {
+                Some(stash) => self.run_git_stash_action(rc_git::GitStashAction::Pop {
+                    selector: stash.selector.clone(),
+                }),
+                None => self.status = "没有已储藏的更改".into(),
+            },
+            Err(error) => self.status = format!("读取储藏失败: {error}"),
+        }
     }
 
     fn open_source_control(&mut self) {
@@ -2424,6 +2612,9 @@ impl EditorApp {
                 self.git.refresh();
             }
             "git.checkoutBranch" => self.open_branch_palette(),
+            "git.stash" => self.open_git_stash_prompt(),
+            "git.stashList" => self.open_stash_palette(),
+            "git.stashPop" => self.pop_latest_stash(),
             "git.fetch" => self.run_git_remote_action(rc_git::GitRemoteAction::Fetch),
             "git.pull" => self.run_git_remote_action(rc_git::GitRemoteAction::Pull),
             "git.push" => self.run_git_remote_action(rc_git::GitRemoteAction::Push),
@@ -2525,6 +2716,16 @@ impl EditorApp {
                     ..
                 } = event
                 {
+                    if self.palette_mode == PaletteMode::Stashes {
+                        if *key == egui::Key::Delete {
+                            self.drop_selected_stash();
+                            continue;
+                        }
+                        if *key == egui::Key::Enter && (modifiers.ctrl || modifiers.command) {
+                            self.apply_selected_stash(false);
+                            continue;
+                        }
+                    }
                     if modifiers.ctrl || modifiers.command {
                         if *key == egui::Key::P {
                             let mode = if modifiers.shift {
@@ -2623,6 +2824,7 @@ impl EditorApp {
                                     self.activate_branch(index);
                                 }
                             }
+                            PaletteMode::Stashes => self.apply_selected_stash(true),
                         },
                         _ => {}
                     }
@@ -4338,6 +4540,102 @@ mod tests {
         app.run_git_remote_action(rc_git::GitRemoteAction::Pull);
         assert!(app.status.contains("取消"), "status={}", app.status);
         assert!(!app.git.action_loading);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stash_prompt_creates_stash_and_palette_pops_it_back() {
+        let root = std::env::temp_dir().join(format!("rc-gui-git-stash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&["init"]);
+        run_git(&["checkout", "-b", "main"]);
+        run_git(&["config", "user.name", "RustCode Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        let tracked = root.join("tracked.txt");
+        let untracked = root.join("untracked.txt");
+        std::fs::write(&tracked, "base\n").unwrap();
+        run_git(&["add", "tracked.txt"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let mut app = EditorApp::new(tracked.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.git.loading && std::time::Instant::now() < deadline {
+            app.git.poll();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(app.git.status.is_repo);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::fs::write(&tracked, "modified-for-stash\n").unwrap();
+        std::fs::write(&untracked, "new-untracked\n").unwrap();
+
+        app.open_git_stash_prompt();
+        let prompt = app.git_stash_prompt.as_mut().expect("stash prompt");
+        prompt.message = "WIP UI test".into();
+        prompt.include_untracked = true;
+        app.submit_git_stash_prompt();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_git_actions();
+            app.poll_external_changes();
+            if !app.git.action_loading && app.pending_git_action.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stash push timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap().trim(), "base");
+        assert!(!untracked.exists());
+        let stashes = rc_git::list_stashes(&root).unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert_eq!(stashes[0].message, "WIP UI test");
+        assert_eq!(app.document.buffer.to_string().trim(), "base");
+        assert!(!app.document.dirty);
+
+        app.open_stash_palette();
+        assert_eq!(app.palette_stashes.len(), 1);
+        assert_eq!(app.stash_indices(), vec![0]);
+        app.apply_stash_at(0, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.poll_git_actions();
+            app.poll_external_changes();
+            if !app.git.action_loading && app.pending_git_action.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stash pop timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap().trim(),
+            "modified-for-stash"
+        );
+        assert!(untracked.exists());
+        assert!(rc_git::list_stashes(&root).unwrap().is_empty());
+        assert_eq!(app.document.buffer.to_string().trim(), "modified-for-stash");
+        assert!(!app.document.dirty);
+        assert!(app.external_change_prompt.is_none());
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
