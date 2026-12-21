@@ -14,6 +14,12 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+pub mod launch;
+pub use launch::{
+    expand_variables, load_launch_configurations, parse_launch_configurations, DebugAdapterSpec,
+    LaunchConfiguration, LaunchError,
+};
+
 /// Write one DAP JSON message with a `Content-Length` header.
 pub fn write_frame(writer: &mut impl Write, message: &Value) -> io::Result<()> {
     let body = serde_json::to_vec(message).map_err(io::Error::other)?;

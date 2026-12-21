@@ -2728,6 +2728,7 @@ name = "rc-dap"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
