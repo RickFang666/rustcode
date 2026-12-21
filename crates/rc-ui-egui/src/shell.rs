@@ -157,6 +157,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let root_rect = ui.max_rect();
     app.file_monitor.attach_context(&ctx);
     app.poll_lsp();
+    app.git_blame.poll();
     app.poll_terminal();
     app.poll_tasks();
     app.poll_debug();
@@ -180,6 +181,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()
         || app.workspace_symbols.loading
+        || app.git_blame.loading
         || app.debug.needs_poll()
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -549,6 +551,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
     let mut branch_clicked = false;
     let mut sync_clicked = false;
     let mut debug_clicked = false;
+    let mut blame_clicked = false;
     egui::Panel::bottom("vscode-statusbar")
         .exact_size(H_STATUS)
         .frame(frame_fill(rgb(0x181818)))
@@ -735,6 +738,36 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                         ui,
                         &format!("{spaces}: {}", app.settings.editor.tab_size.unwrap_or(4)),
                     );
+                    let blame_line = app.document.cursor.line + 1;
+                    if let Some(label) = app
+                        .git_blame
+                        .status_label(blame_line, crate::blame::unix_now())
+                    {
+                        ui.add_space(8.0);
+                        let tooltip = app
+                            .git_blame
+                            .tooltip(blame_line)
+                            .unwrap_or_else(|| "Git Blame 信息".into());
+                        let clicked = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{} {}",
+                                        icon_glyph("git-commit"),
+                                        label
+                                    ))
+                                    .font(FontId::proportional(11.0))
+                                    .color(fg_primary()),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked();
+                        if clicked {
+                            blame_clicked = true;
+                        }
+                        ui.add_space(8.0);
+                    }
                     ui.add_space(8.0);
                     let dirty = if app.document.dirty { " ●" } else { "" };
                     status_item(
@@ -760,6 +793,12 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
         app.sidebar_view = SidebarView::Debug;
         let active = app.document.path.clone();
         app.debug.reload(Some(&active));
+    }
+    if blame_clicked {
+        let line = app.document.cursor.line + 1;
+        if let Some(tooltip) = app.git_blame.tooltip(line) {
+            app.status = tooltip.replace('\n', " · ");
+        }
     }
 }
 

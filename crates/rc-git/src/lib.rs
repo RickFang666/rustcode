@@ -1,5 +1,6 @@
 //! Git 集成：调用本机 git 获取分支与工作区变更，并提供后台刷新状态。
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -409,6 +410,29 @@ pub struct Branch {
     pub remote: bool,
 }
 
+/// One line's Git blame attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BlameLine {
+    /// One-based line number in the current working file.
+    pub line: u32,
+    /// One-based line number in the blamed revision.
+    pub original_line: u32,
+    /// Full commit object id, or all zeroes for an uncommitted line.
+    pub commit: String,
+    pub author: String,
+    pub author_email: String,
+    /// Unix timestamp in seconds.
+    pub author_time: i64,
+    pub author_tz: String,
+    pub summary: String,
+}
+
+impl BlameLine {
+    pub fn is_uncommitted(&self) -> bool {
+        !self.commit.is_empty() && self.commit.bytes().all(|byte| byte == b'0')
+    }
+}
+
 /// 读取未暂存或已暂存的统一 diff。
 pub fn diff(repo_root: &Path, staged: bool) -> Result<Vec<FileDiff>, GitError> {
     let mut args: Vec<&str> = vec![
@@ -574,6 +598,112 @@ fn parse_range(value: &str) -> Option<(u32, u32)> {
         Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
         None => Some((value.parse().ok()?, 1)),
     }
+}
+
+/// Read per-line blame attribution for a repository-relative file.
+pub fn blame(
+    repo_root: &Path,
+    relative_path: &Path,
+    ignore_whitespace: bool,
+) -> Result<Vec<BlameLine>, GitError> {
+    validate_relative_path(relative_path)?;
+    let mut args: Vec<&std::ffi::OsStr> = vec![
+        std::ffi::OsStr::new("-c"),
+        std::ffi::OsStr::new("core.quotepath=false"),
+        std::ffi::OsStr::new("blame"),
+        std::ffi::OsStr::new("--porcelain"),
+    ];
+    if ignore_whitespace {
+        args.push(std::ffi::OsStr::new("--ignore-whitespace"));
+    }
+    args.push(std::ffi::OsStr::new("--"));
+    args.push(relative_path.as_os_str());
+    let output = run_git_os(repo_root, &args)?;
+    Ok(parse_blame_porcelain(&output))
+}
+
+#[derive(Debug, Clone, Default)]
+struct BlameMeta {
+    author: String,
+    author_email: String,
+    author_time: i64,
+    author_tz: String,
+    summary: String,
+}
+
+fn parse_blame_porcelain(output: &str) -> Vec<BlameLine> {
+    let mut metadata: HashMap<String, BlameMeta> = HashMap::new();
+    let mut current: Option<(String, u32, u32)> = None;
+    let mut lines = Vec::new();
+
+    for raw in output.split_inclusive('\n') {
+        let raw = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.starts_with('\t') {
+            if let Some((commit, original_line, final_line)) = current.take() {
+                let meta = metadata.get(&commit).cloned().unwrap_or_default();
+                lines.push(BlameLine {
+                    line: final_line,
+                    original_line,
+                    commit,
+                    author: meta.author,
+                    author_email: meta.author_email,
+                    author_time: meta.author_time,
+                    author_tz: meta.author_tz,
+                    summary: meta.summary,
+                });
+            }
+            continue;
+        }
+
+        if let Some((commit, original_line, final_line)) = parse_blame_header(line) {
+            metadata.entry(commit.clone()).or_default();
+            current = Some((commit, original_line, final_line));
+            continue;
+        }
+
+        let Some((commit, _, _)) = current.as_ref() else {
+            continue;
+        };
+        let Some(meta) = metadata.get_mut(commit) else {
+            continue;
+        };
+        if let Some(value) = line.strip_prefix("author-mail ") {
+            meta.author_email = value
+                .trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string();
+        } else if let Some(value) = line.strip_prefix("author-time ") {
+            meta.author_time = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = line.strip_prefix("author-tz ") {
+            meta.author_tz = value.trim().to_string();
+        } else if let Some(value) = line.strip_prefix("author ") {
+            meta.author = value.to_string();
+        } else if let Some(value) = line.strip_prefix("summary ") {
+            meta.summary = value.to_string();
+        }
+    }
+
+    lines.sort_by_key(|line| line.line);
+    lines
+}
+
+fn parse_blame_header(line: &str) -> Option<(String, u32, u32)> {
+    let mut parts = line.split_whitespace();
+    let commit = parts.next()?;
+    if !(7..=64).contains(&commit.len()) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let original_line = parts.next()?.parse().ok()?;
+    let final_line = parts.next()?.parse().ok()?;
+    if let Some(count) = parts.next() {
+        count.parse::<u32>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((commit.to_string(), original_line, final_line))
 }
 
 fn validate_relative_path(path: &Path) -> Result<(), GitError> {
@@ -1039,6 +1169,41 @@ mod tests {
     fn parses_ahead_behind_counts() {
         assert_eq!(parse_ahead_behind("2\t5\n"), (5, 2));
         assert_eq!(parse_ahead_behind("bad"), (0, 0));
+    }
+
+    #[test]
+    fn blame_reads_commit_metadata_and_uncommitted_line() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-blame-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Blame Author"]);
+        git_ok(&root, &["config", "user.email", "blame@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        let file = root.join("sample.txt");
+        std::fs::write(&file, "first\nsecond\n").unwrap();
+        git_ok(&root, &["add", "sample.txt"]);
+        git_ok(&root, &["commit", "-m", "initial blame subject"]);
+        std::fs::write(&file, "first\nedited\n").unwrap();
+
+        let lines = blame(&root, Path::new("sample.txt"), false).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].line, 1);
+        assert_eq!(lines[0].original_line, 1);
+        assert_eq!(lines[0].author, "Blame Author");
+        assert_eq!(lines[0].author_email, "blame@example.com");
+        assert_eq!(lines[0].summary, "initial blame subject");
+        assert!(!lines[0].is_uncommitted());
+        assert!(lines[1].is_uncommitted(), "edited line: {:?}", lines[1]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

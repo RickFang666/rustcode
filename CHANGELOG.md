@@ -33,9 +33,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - Workbench reliability fixes found during live debugging: UTF-8 BOM JSONC parsing for launch/settings files, standalone editor row geometry for cursor/caret/click/breakpoint hit-testing, forced egui Dark theme before styling 0.38 widgets, and maximized HiDPI-friendly startup. / 实机调试中修复的工作台问题：launch/设置 JSONC 的 UTF-8 BOM 解析、编辑器单行几何（光标/点击/断点命中）、egui 0.38 控件样式前强制 Dark 主题，以及高分屏友好的最大化启动。
 - Bilingual README and documentation, dual MIT/Apache-2.0 license files, contribution/security policies, issue/PR templates, Dependabot and expanded CI including real rust-analyzer smokes.
 
+- Git Blame: background `git blame --porcelain`, current-line status-bar attribution, optional current-line editor decoration, VSCode-style templates, short-hash and ignore-whitespace settings, `git.blame.toggleEditorDecoration`/`git.blame.toggleStatusBarItem`, generation-based stale filtering, immediate uncommitted state on edits and refresh after save. / Git Blame：后台 `git blame --porcelain`、当前行状态栏归属、可选当前行编辑器装饰、VSCode 风格模板、短哈希与忽略空白配置、官方切换命令、基于 generation 的过期结果过滤、编辑时立即显示未提交并在保存后刷新。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests and `rc-ui-egui` has 73 unit/headless-render tests, including the real Git conflict workflow.
+- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 11 tests and `rc-ui-egui` has 77 unit/headless-render tests, including real Git conflict and Blame workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

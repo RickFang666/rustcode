@@ -30,7 +30,7 @@
 | LSP 基础 | 诊断、hover、补全、定义 | ✅ | 后台真实 `rust-analyzer`；诊断下划线、F1/F12/Ctrl+Space；真实 hover 冒烟通过 |
 | LSP 高级 | 引用、格式化、重命名、代码动作 | ✅ 首版 | Shift+F12、Shift+Alt+F、F2 跨文件 WorkspaceEdit、Ctrl+. 代码动作；真实冒烟验证 4 引用、2 文件重命名、2 格式化编辑 |
 | LSP 调度 | 防抖、取消、陈旧响应、恢复 | 🟡 | 120ms 同步防抖、请求家族取消、版本校验、非阻塞多路复用、`$/cancelRequest`、指数退避崩溃重启（真实进程 smoke 验证）；其它语言服务发现待补 |
-| Git | 状态、diff、暂存、提交、分支与远端同步 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口、ahead/behind、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏（可选含未跟踪文件）/应用/弹出/删除与管理面板、拉取/储藏前未保存保护；合并更改分组、两路/diff3 冲突标记解析、编辑器浮动冲突条、当前/传入/双方、采用光标所在侧、上一处/下一处、整文件全部接受（单事务撤销）、官方 `merge-conflict.*` 命令、`merge-conflict.autoNavigateNextConflict.enabled` 设置、脏缓冲禁止误暂存并在保存后标记已解决、真实 Git 合并双父提交集成测试；并排三方合并编辑器、冲突比较视图、blame、行内 diff 待补 |
+| Git | 状态、diff、暂存、提交、分支与远端同步 | 🟡 | 后台状态、变更分组、统一 diff、stage/unstage、commit、本地分支选择/安全切换、状态栏入口、ahead/behind、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏（可选含未跟踪文件）/应用/弹出/删除与管理面板、拉取/储藏前未保存保护；合并更改分组、两路/diff3 冲突标记解析、编辑器浮动冲突条、当前/传入/双方、采用光标所在侧、上一处/下一处、整文件全部接受（单事务撤销）、官方 `merge-conflict.*` 命令、`merge-conflict.autoNavigateNextConflict.enabled` 设置、脏缓冲禁止误暂存并在保存后标记已解决、真实 Git 合并双父提交集成测试；后台 `git blame --porcelain`、当前行状态栏项、可选当前行编辑器装饰、`${hash}`/`${hashShort}`/`${subject}`/`${authorName}`/`${authorEmail}`/`${authorDate}`/`${authorDateAgo}` 模板、短哈希与忽略空白配置、`git.blame.toggleEditorDecoration`/`git.blame.toggleStatusBarItem` 命令、优雅过期过滤、编辑中未提交状态与保存后刷新；并排三方合并编辑器、冲突比较视图、行内 diff、Blame 点击打开提交待补 |
 | 终端 | PTY、VT、颜色、多实例 | 🟡 | ConPTY/portable-pty、VT 屏幕/回滚、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符、流式 UTF-8、多实例标签（新建/切换/关闭/退出状态）、聚焦后直接键盘输入/粘贴/方向键/Ctrl+C、拖动选区与 `Ctrl+Shift+C` 复制、`Ctrl+F`/`F3` 终端内查找与匹配高亮/滚动定位、Ctrl+悬停 URL/文件链接下划线与 Ctrl+Click 打开（文件 `:行:列` 跳转编辑器、URL 调系统处理器）；OSC 8 与跨行折行链接待补 |
 | 任务/输出/问题 | tasks.json、构建任务、输出、问题列表 | ✅ 首版 | Process/Shell、VSCode 变量、`${env:...}`、`dependsOn` 并行/串行阶段与共享依赖去重、循环/缺失/失败中止、默认生成任务 Ctrl+Shift+B、任务选择、终止进程树与整条任务链、`problemMatcher`（`$rustc`/`$gcc`/`$tsc`/`$msCompile` 与自定义单行正则）实时汇入 Problems 与状态栏；compound/条件 dependsOn、inputs、background/watch、自定义多 pattern 待补 |
 | 调试 | DAP、断点、调用栈、变量 | 🟡 | `rc-dap` 后台分帧/请求多路复用/超时与陈旧响应丢弃；JSONC `launch.json`、变量展开、适配器显式映射与发现；断点/执行行、调用栈、作用域/变量、Watch、调试控制台 REPL、继续/暂停/单步、反向 `runInTerminal`、调试控制台面板与浮动工具条；真实 `debugpy` 断点→变量→Watch→REPL→单步→退出冒烟通过；条件/命中次数/日志断点编辑与重启已实现，异常过滤器、内联值、compound/多目标、LLDB/GDB/CodeLLDB 真实验收待补 |
@@ -49,8 +49,9 @@
 - `advanced_lsp_smoke`：真实 rust-analyzer 返回引用、跨文件重命名编辑与格式化编辑。
 - `lsp_restart_smoke`：强制终止真实 rust-analyzer 进程后，服务按退避策略重启、重新同步文档并恢复 hover。
 - `rc-dap` 内存双工测试覆盖 DAP 分帧、Unicode、后台多路复用、超时、反向请求和完整调试会话状态机；`debugpy_smoke` 与 `debugpy_workbench_smoke` 使用真实 `debugpy` 验证条件断点、变量、Watch、REPL、单步、重启后再次命中断点与退出。
+- `rc-git` 含 11 项测试，新增真实 `git blame --porcelain` 验证提交元数据与未提交行识别。
 - `rc-core` 含 46 项测试，其中冲突模块覆盖两路/diff3、CRLF、Unicode、嵌套/未闭合标记恢复与批量单事务撤销。
-- `rc-ui-egui` 含 73 项单元/无窗口渲染测试，覆盖运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条无窗口渲染、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
+- `rc-ui-egui` 含 77 项单元/无窗口渲染测试，覆盖运行与调试侧栏、断点边栏、条件/日志断点编辑弹窗、重启、浮动工具条、调试控制台、真实 Git 合并冲突导航/接受/撤销/解决/双父提交、冲突条无窗口渲染、Git Blame 模板与真实仓库状态栏/编辑器装饰/切换/保存刷新、终端跨行/Unicode 选区复制、滚动缓冲搜索、任务依赖计划/problemMatcher 诊断汇入 Problems、终端 URL/文件链接打开、快捷键与真实 PTY 测试。
 
 ## 性能原则与证据状态
 

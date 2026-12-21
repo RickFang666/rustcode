@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui::text::LayoutJob;
-use egui::{Color32, FontId, Stroke, TextFormat};
+use egui::{Color32, FontId, RichText, Stroke, TextFormat};
 
 use rc_core::{
     apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
@@ -35,6 +35,7 @@ use rc_workspace::{
     load_tasks, ConditionContext, FileOperations, Keymap, Settings, TaskDefinition, TaskGroup,
 };
 
+use crate::blame::GitBlameState;
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
@@ -88,6 +89,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("git.push", "Git: 推送"),
     ("git.sync", "Git: 同步（拉取后推送）"),
     ("git.refresh", "刷新 Git 状态"),
+    (
+        "git.blame.toggleEditorDecoration",
+        "Git: 切换 Git Blame 编辑器装饰",
+    ),
+    (
+        "git.blame.toggleStatusBarItem",
+        "Git: 切换 Git Blame 状态栏项",
+    ),
     ("merge-conflict.accept.current", "合并冲突: 采用当前更改"),
     ("merge-conflict.accept.incoming", "合并冲突: 采用传入更改"),
     (
@@ -262,6 +271,7 @@ pub struct EditorApp {
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
+    pub(super) git_blame: GitBlameState,
     pub(super) debug: DebugManager,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
@@ -339,6 +349,8 @@ impl EditorApp {
         git.set_workspace(workspace_root.clone());
         let lsp = LspManager::start(&workspace_root, &document.path);
         let settings = Settings::load_for_workspace(&workspace_root);
+        let git_blame =
+            GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
         let keymap = Keymap::load_for_workspace(&workspace_root);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks(&workspace_root).unwrap_or_default();
@@ -359,6 +371,7 @@ impl EditorApp {
             sidebar_view: SidebarView::Explorer,
             workspace_search: WorkspaceSearchState::default(),
             git,
+            git_blame,
             debug,
             pending_git_action: None,
             git_diff: None,
@@ -558,6 +571,9 @@ impl EditorApp {
 
     /// 重新解析并刷新视图（每次编辑后调用；后续改为增量解析）。
     fn refresh_view(&mut self) {
+        if self.document.dirty {
+            self.git_blame.invalidate_uncommitted();
+        }
         let document = parse_document(&self.document.buffer, &self.document.path);
         self.document
             .view
@@ -2193,6 +2209,7 @@ impl EditorApp {
                 self.commit_message.clear();
                 self.status = "提交成功".into();
                 self.git.refresh();
+                self.git_blame.refresh();
             }
             Err(error) => self.status = format!("提交失败: {error}"),
         }
@@ -3127,6 +3144,8 @@ impl EditorApp {
         self.outline_collapsed.clear();
         self.refresh_outline_symbols();
         self.ensure_cursor_visible = false;
+        self.git_blame
+            .set_document(&self.workspace_root, &self.document.path);
     }
 
     fn open_path(&mut self, path: PathBuf) {
@@ -3351,6 +3370,22 @@ impl EditorApp {
             "git.push" => self.run_git_remote_action(rc_git::GitRemoteAction::Push),
             "git.sync" => self.run_git_remote_action(rc_git::GitRemoteAction::Sync),
             "git.refresh" => self.git.refresh(),
+            "git.blame.toggleEditorDecoration" => {
+                let enabled = self.git_blame.toggle_editor_decoration();
+                self.status = if enabled {
+                    "已显示 Git Blame 编辑器装饰".into()
+                } else {
+                    "已隐藏 Git Blame 编辑器装饰".into()
+                };
+            }
+            "git.blame.toggleStatusBarItem" => {
+                let enabled = self.git_blame.toggle_status_bar_item();
+                self.status = if enabled {
+                    "已显示 Git Blame 状态栏项".into()
+                } else {
+                    "已隐藏 Git Blame 状态栏项".into()
+                };
+            }
             "merge-conflict.accept.current" | "git.acceptCurrentChange" => {
                 self.resolve_git_conflict(ConflictChoice::Current);
             }
@@ -3393,6 +3428,7 @@ impl EditorApp {
             "workbench.action.problems.focus" => self.toggle_problems_panel(),
             "rustcode.reloadConfig" => {
                 self.settings = Settings::load_for_workspace(&self.workspace_root);
+                self.git_blame.configure(&self.settings);
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.debug.reload(Some(&self.document.path.clone()));
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
@@ -3854,6 +3890,7 @@ impl EditorApp {
                 self.document.disk_stamp = stamp;
                 self.file_monitor.acknowledge(&path, stamp);
                 self.status = format!("已保存 {}", path.display());
+                self.git_blame.refresh();
             }
             Err(e) => self.status = format!("保存失败: {e}"),
         }
@@ -4061,6 +4098,24 @@ impl EditorApp {
                 build_line_job(&line, &theme, self.font_size())
             };
             ui.label(job);
+            if line.is_cursor_line && self.git_blame.editor_enabled() {
+                if let Some(label) = self
+                    .git_blame
+                    .editor_label(line.number as u32, crate::blame::unix_now())
+                {
+                    ui.add_space(48.0);
+                    let color = Color32::from_rgb(0x8b, 0x94, 0x9e);
+                    let decoration = ui.label(
+                        RichText::new(label)
+                            .italics()
+                            .size((font_size - 3.0).max(10.0))
+                            .color(color),
+                    );
+                    if let Some(tooltip) = self.git_blame.tooltip(line.number as u32) {
+                        decoration.on_hover_text(tooltip);
+                    }
+                }
+            }
         });
     }
 }
@@ -6006,6 +6061,22 @@ mod tests {
         }
     }
 
+    fn wait_for_blame_idle(app: &mut EditorApp) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        loop {
+            app.git_blame.poll();
+            if !app.git_blame.loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "git blame timed out: {:?}",
+                app.git_blame.error
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     #[test]
     fn merge_conflict_workflow_resolves_navigates_undoes_and_stages_real_merge() {
         let (root, file, conflicted) = create_merge_conflict_fixture("workflow");
@@ -6218,5 +6289,132 @@ mod tests {
         );
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_blame_status_editor_decoration_toggles_and_refresh_after_save() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-blame-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "RustCode Test"]);
+        git_ok(&root, &["config", "user.email", "test@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        let file = root.join("blame.txt");
+        std::fs::write(&file, "alpha\nbeta\n").unwrap();
+        git_ok(&root, &["add", "blame.txt"]);
+        git_ok(&root, &["commit", "-m", "initial blame subject"]);
+        std::fs::write(&file, "alpha\nbeta changed\n").unwrap();
+        git_ok(&root, &["commit", "-am", "second blame subject"]);
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        std::fs::write(
+            root.join(".rustcode/settings.json"),
+            r#"{
+                "git.blame.editorDecoration.enabled": true,
+                "git.blame.editorDecoration.template": "${hashShort} ${subject}, ${authorName}",
+                "git.blame.statusBarItem.enabled": true,
+                "git.blame.statusBarItem.template": "${authorName}: ${subject}",
+                "git.commitShortHashLength": 8
+            }"#,
+        )
+        .unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        let canonical_file = std::fs::canonicalize(&file).unwrap();
+
+        let mut app = EditorApp::new(canonical_file);
+        wait_for_blame_idle(&mut app);
+        assert!(app.git_blame.error.is_none(), "{:?}", app.git_blame.error);
+        let now = crate::blame::unix_now();
+        let first = app.git_blame.line_info(1).expect("line 1 blame").clone();
+        assert_eq!(first.author, "RustCode Test");
+        assert_eq!(first.summary, "initial blame subject");
+        let second = app.git_blame.line_info(2).expect("line 2 blame").clone();
+        assert_eq!(second.summary, "second blame subject");
+        let expected_status = "RustCode Test: initial blame subject";
+        let expected_editor = format!(
+            "{} initial blame subject, RustCode Test",
+            &first.commit[..8]
+        );
+        assert_eq!(
+            app.git_blame.status_label(1, now).as_deref(),
+            Some(expected_status)
+        );
+        assert_eq!(
+            app.git_blame.editor_label(1, now).as_deref(),
+            Some(expected_editor.as_str())
+        );
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let debug = format!("{:?}", output.shapes);
+        assert!(
+            debug.contains(expected_status),
+            "status bar blame missing: {debug}"
+        );
+        assert!(
+            debug.contains(&expected_editor),
+            "editor blame decoration missing: {debug}"
+        );
+
+        app.execute_command("git.blame.toggleStatusBarItem", &ctx);
+        assert!(app.git_blame.status_label(1, now).is_none());
+        assert!(app.git_blame.editor_label(1, now).is_some());
+        assert!(app.status.contains("已隐藏 Git Blame 状态栏项"));
+        app.execute_command("git.blame.toggleEditorDecoration", &ctx);
+        assert!(app.git_blame.editor_label(1, now).is_none());
+        assert!(app.status.contains("已隐藏 Git Blame 编辑器装饰"));
+        app.execute_command("git.blame.toggleStatusBarItem", &ctx);
+        wait_for_blame_idle(&mut app);
+        assert!(app.git_blame.status_label(1, now).is_some());
+
+        app.insert_text("edited ");
+        assert!(app.document.dirty);
+        assert_eq!(
+            app.git_blame.status_label(1, now).as_deref(),
+            Some("未提交更改")
+        );
+        app.save();
+        assert!(!app.document.dirty);
+        wait_for_blame_idle(&mut app);
+        assert!(app.git_blame.error.is_none(), "{:?}", app.git_blame.error);
+        assert_eq!(
+            app.git_blame.status_label(1, now).as_deref(),
+            Some("未提交更改")
+        );
+        let line_two = app
+            .document
+            .buffer
+            .char_to_point(app.document.buffer.line_to_char(1));
+        app.document.cursor = line_two;
+        app.document.anchor = line_two;
+        assert_eq!(
+            app.git_blame.status_label(2, now).as_deref(),
+            Some("RustCode Test: second blame subject")
+        );
+        assert!(app
+            .git_blame
+            .tooltip(2)
+            .unwrap()
+            .contains("second blame subject"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(canonical_root);
     }
 }
