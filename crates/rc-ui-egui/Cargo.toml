@@ -36,7 +36,7 @@ rc-git = { workspace = true, optional = true }
 rc-terminal = { workspace = true, optional = true }
 rc-tasks = { workspace = true, optional = true }
 rc-dap = { workspace = true, optional = true }
-eframe = { version = "0.38", optional = true }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "x11", "wayland"] }
 egui = { version = "0.38", optional = true }
 
 [[bin]]

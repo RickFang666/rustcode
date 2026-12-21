@@ -17,7 +17,7 @@
 | Editor core | Rope buffer, transactional undo/redo, multi-cursor `Ctrl+D`, Unicode find/replace, UTF-8 BOM and UTF-16 LE/BE preservation, atomic saves |
 | Documents & navigation | State-preserving tabs, dirty-tab close confirmation (Save / Don't Save / Cancel), external-change auto-reload/reload/overwrite prompts, Quick Open `Ctrl+P`, Command Palette `Ctrl+Shift+P`, Go to Line `Ctrl+G`, document symbols `Ctrl+Shift+O`, workspace symbols `Ctrl+T`, Outline |
 | Workspace | Lazy explorer tree, nested `.gitignore`, create/rename/safe-delete, background search and atomic replace, JSONC settings and `keybindings.json` |
-| Workbench | egui/eframe workbench, VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
+| Workbench | egui/eframe + glow OpenGL workbench (default wgpu/accesskit stack disabled), VS Code Dark Modern layout, custom title bar, activity bar, sidebar, tabs, breadcrumbs, status bar, bottom panel, official Codicons |
 | Language intelligence | Background `rust-analyzer`, diagnostics, hover, completion, definition, references, formatting, rename, code actions, 120 ms sync debounce, request cancellation, stale-response dropping and backoff crash restart |
 | Tasks & panels | `tasks.json` parsing, variable expansion, `inputs` (`promptString`/`pickString`, masked passwords with echo redaction, `${input:ID}`), process/shell tasks, `dependsOn` parallel/sequence plans with cycle/missing checks, default build task `Ctrl+Shift+B`, process-tree and task-chain termination, `problemMatcher` (`$rustc`/`$gcc`/`$tsc`/`$msCompile` plus custom single-line regex) feeding Problems/status bar, and output channels |
 | Integrated terminal | portable-pty/ConPTY, real shell sessions, stateful VT emulator, scrollback, SGR 16/256/truecolor, cursor/erase/scroll/alternate screen, wide glyphs, streaming UTF-8, multi-terminal tabs (new/switch/close/exit status) direct keyboard/paste/Ctrl+C input when focused, drag selection with `Ctrl+Shift+C` copy, and `Ctrl+F`/`F3` in-terminal search with match highlighting and scroll-to-match, and Ctrl+Click URL/file links (jumping to `:line:column` in the editor) and OSC 8 explicit hyperlinks (BEL/ST, `id`/URI reuse, wide-glyph/scrollback preservation, HTTP(S) and `file://`) |
@@ -34,7 +34,7 @@
 - Split editors, drag-reordered tabs, preview tabs and multi-root workspaces
 - Unified cross-row terminal link highlighting and more OSC 8 URI schemes
 - Full syntax/language-server discovery for non-Rust languages
-- Remote SSH/WSL/Containers, Settings UI, auto-update and installers
+- Remote SSH/WSL/Containers, Settings UI, AccessKit accessibility, auto-update and installers
 - Full same-machine benchmarks for cold start/ready time, typing latency, scrolling, LSP/Git and long-session memory
 
 See the [Roadmap](./docs/en/roadmap.md).

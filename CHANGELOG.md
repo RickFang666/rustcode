@@ -53,6 +53,8 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Same-machine startup/process-tree benchmark: pinned RustCode `a60e6fd`, RSCode `1.151.0.5` and VS Code `1.151.1`; 3 rotated rounds, 15 measured samples/editor, SHA-256-verified official editor archives, isolated profiles and neutral non-Git workspace. Median 5-second process-tree Working Set: RustCode 145.25 MB, RSCode 312.26 MB, VS Code 1746.16 MB; time to first window: 346.86 ms / 327.89 ms / 296.17 ms. / 同机启动/进程树基准：固定 RustCode `a60e6fd`、RSCode `1.151.0.5`、VS Code `1.151.1`，3 轮轮换、15 个正式样本/编辑器、校验官方包 SHA-256、隔离配置与中性非 Git 工作区；5 秒进程树 Working Set 中位数分别为 145.25 MB / 312.26 MB / 1746.16 MB，首窗口时间 346.86 ms / 327.89 ms / 296.17 ms。
 
+- UI backend optimization: switched `eframe` from its default wgpu/accesskit stack to the glow OpenGL backend with explicit `default_fonts`, `clipboard`, `links`, `x11` and `wayland` features. The release executable dropped from ~15 MB to ~9.8 MB and a 5-sample smoke measured idle process-tree Working Set dropping from ~145 MB to ~76 MB; formal cross-editor rerun is tracked in the benchmark report. / UI 后端优化：将 `eframe` 从默认 wgpu/accesskit 堆栈切换为 glow OpenGL，并显式启用默认字体、剪贴板、链接及 x11/wayland；发布可执行文件约 15 MB 降至 9.8 MB，5 样本冒烟中空闲进程树 Working Set 约 145 MB 降至 76 MB，正式跨编辑器复测记录在基准报告。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
