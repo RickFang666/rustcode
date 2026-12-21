@@ -13,6 +13,16 @@ pub enum TaskGroup {
     None,
 }
 
+/// VSCode tasks.json ??????
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskExecution {
+    /// ????????????? shell?
+    #[default]
+    Process,
+    /// ???? shell ????????
+    Shell,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TaskPresentation {
     pub reveal: Option<String>,
@@ -32,7 +42,10 @@ pub struct TaskDefinition {
     pub label: String,
     pub command: String,
     pub args: Vec<String>,
+    pub execution: TaskExecution,
     pub group: TaskGroup,
+    /// `group: { "kind": "build", "isDefault": true }` ???????
+    pub is_default: bool,
     pub presentation: TaskPresentation,
     pub options: TaskOptions,
     pub source: PathBuf,
@@ -86,15 +99,11 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             .and_then(Value::as_array)
             .map(|args| args.iter().map(value_to_string).collect())
             .unwrap_or_default();
-        let group = match item.get("group") {
-            Some(Value::String(group)) => parse_group(group),
-            Some(Value::Object(map)) => map
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(parse_group)
-                .unwrap_or_default(),
-            _ => TaskGroup::None,
+        let execution = match item.get("type").and_then(Value::as_str) {
+            Some(kind) if kind.eq_ignore_ascii_case("shell") => TaskExecution::Shell,
+            _ => TaskExecution::Process,
         };
+        let (group, is_default) = parse_group_value(item.get("group"));
         let presentation = item
             .get("presentation")
             .map(parse_presentation)
@@ -104,7 +113,9 @@ pub fn parse_tasks(text: &str, source: &Path) -> Result<Vec<TaskDefinition>, Tas
             label,
             command,
             args,
+            execution,
             group,
+            is_default,
             presentation,
             options,
             source: source.to_path_buf(),
@@ -125,6 +136,25 @@ fn parse_group(value: &str) -> TaskGroup {
         "build" => TaskGroup::Build,
         "test" => TaskGroup::Test,
         _ => TaskGroup::None,
+    }
+}
+
+fn parse_group_value(value: Option<&Value>) -> (TaskGroup, bool) {
+    match value {
+        Some(Value::String(group)) => (parse_group(group), false),
+        Some(Value::Object(map)) => {
+            let group = map
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(parse_group)
+                .unwrap_or_default();
+            let is_default = map
+                .get("isDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            (group, is_default)
+        }
+        _ => (TaskGroup::None, false),
     }
 }
 
@@ -176,16 +206,19 @@ mod tests {
                 "options": { "cwd": ".", "env": { "RUST_LOG": "info" } },
             },
             { "label": "test", "command": "cargo", "args": ["test"], "group": "test" },
+            { "label": "shell task", "type": "shell", "command": "echo hi" },
         ],
     }"#;
 
     #[test]
     fn parses_tasks_with_groups_and_options() {
         let tasks = parse_tasks(TASKS, Path::new("/repo/.vscode/tasks.json")).unwrap();
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[0].label, "cargo build");
         assert_eq!(tasks[0].args, vec!["build", "--workspace"]);
         assert_eq!(tasks[0].group, TaskGroup::Build);
+        assert!(tasks[0].is_default);
+        assert_eq!(tasks[0].execution, TaskExecution::Process);
         assert_eq!(tasks[0].presentation.reveal.as_deref(), Some("always"));
         assert!(tasks[0].presentation.clear);
         assert_eq!(
@@ -193,6 +226,7 @@ mod tests {
             Some("info")
         );
         assert_eq!(tasks[1].group, TaskGroup::Test);
+        assert_eq!(tasks[2].execution, TaskExecution::Shell);
     }
 
     #[test]

@@ -1,0 +1,10 @@
+[package]
+name = "rc-tasks"
+description = "Workspace task variable resolution and background process runner for VSCode-compatible tasks.json."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rc-workspace = { workspace = true }
+thiserror = { workspace = true }

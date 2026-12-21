@@ -2772,6 +2772,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc-tasks"
+version = "0.1.0"
+dependencies = [
+ "rc-workspace",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rc-terminal"
 version = "0.1.0"
 dependencies = [
@@ -2799,6 +2807,7 @@ dependencies = [
  "rc-lsp",
  "rc-search",
  "rc-syntax",
+ "rc-tasks",
  "rc-terminal",
  "rc-ui",
  "rc-workspace",
