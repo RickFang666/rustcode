@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rc_dap::{
     has_breakpoint, toggle_breakpoint, Breakpoint, BreakpointMap, DebugSession, DebugState,
-    LaunchConfiguration, WatchEntry,
+    ExceptionBreakpointFilter, LaunchConfiguration, WatchEntry,
 };
 
 const DEBUG_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -49,8 +49,10 @@ pub struct DebugManager {
     pub watch_open: bool,
     pub call_stack_open: bool,
     pub breakpoints_open: bool,
+    pub exception_filters_open: bool,
     pub expanded_variables: BTreeSet<u64>,
     pub breakpoint_editor: Option<BreakpointEditor>,
+    exception_filter_selection: Option<BTreeSet<String>>,
     pending_open: Option<DebugStopLocation>,
     last_opened_stop: Option<(PathBuf, u32, u64)>,
 }
@@ -73,8 +75,10 @@ impl DebugManager {
             watch_open: true,
             call_stack_open: true,
             breakpoints_open: true,
+            exception_filters_open: true,
             expanded_variables: BTreeSet::new(),
             breakpoint_editor: None,
+            exception_filter_selection: None,
             pending_open: None,
             last_opened_stop: None,
         };
@@ -158,6 +162,7 @@ impl DebugManager {
             None => "未调试",
             Some(DebugState::Starting | DebugState::Configuring) => "正在启动",
             Some(DebugState::Running) => "正在运行",
+            Some(DebugState::Stopped { reason, .. }) if reason == "exception" => "异常暂停",
             Some(DebugState::Stopped { .. }) => "已暂停",
             Some(DebugState::Terminated { .. }) => "已终止",
             Some(DebugState::Failed(_)) => "启动失败",
@@ -189,6 +194,9 @@ impl DebugManager {
             Ok(mut session) => {
                 for watch in &self.watches {
                     session.add_watch(watch);
+                }
+                if let Some(filters) = &self.exception_filter_selection {
+                    session.set_exception_filters(filters.clone());
                 }
                 self.session = Some(session);
                 self.expanded_variables.clear();
@@ -321,6 +329,56 @@ impl DebugManager {
 
     pub fn breakpoint_count(&self) -> usize {
         self.breakpoints.values().map(Vec::len).sum::<usize>()
+    }
+
+    pub fn exception_breakpoint_filters(&self) -> &[ExceptionBreakpointFilter] {
+        self.session
+            .as_ref()
+            .map(DebugSession::exception_breakpoint_filters)
+            .unwrap_or(&[])
+    }
+
+    pub fn exception_filter_enabled(&self, filter: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.exception_filters().contains(filter))
+    }
+
+    /// Toggle an adapter-provided exception filter and persist the selection for restarts.
+    pub fn toggle_exception_filter(&mut self, filter: &str) -> Option<bool> {
+        let session = self.session.as_mut()?;
+        if !session
+            .exception_breakpoint_filters()
+            .iter()
+            .any(|entry| entry.filter == filter)
+        {
+            return None;
+        }
+        let enabled = session.toggle_exception_filter(filter);
+        self.exception_filter_selection = Some(session.exception_filters().clone());
+        Some(enabled)
+    }
+
+    pub fn exception_summary(&self) -> Option<String> {
+        let session = self.session.as_ref()?;
+        let DebugState::Stopped {
+            reason,
+            description,
+            ..
+        } = session.state()
+        else {
+            return None;
+        };
+        if reason != "exception" {
+            return None;
+        }
+        Some(
+            session
+                .exception_info()
+                .map(|info| info.summary())
+                .or_else(|| description.clone())
+                .unwrap_or_else(|| "调试器在异常处暂停".into()),
+        )
     }
 
     /// Toggle a line breakpoint and keep a live DAP session synchronized.

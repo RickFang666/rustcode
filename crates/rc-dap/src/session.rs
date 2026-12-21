@@ -1,7 +1,7 @@
 //! High-level DAP debug session: handshake, breakpoints, stepping, stack/variables,
 //! debug console, watches, and adapter reverse requests.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -181,6 +181,50 @@ pub struct TerminalLaunchRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExceptionBreakpointFilter {
+    pub filter: String,
+    pub label: String,
+    pub default: bool,
+    pub supports_condition: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExceptionInfo {
+    pub exception_id: String,
+    pub description: Option<String>,
+    pub break_mode: Option<String>,
+    pub message: Option<String>,
+    pub type_name: Option<String>,
+    pub full_type_name: Option<String>,
+    pub stack_trace: Option<String>,
+}
+
+impl ExceptionInfo {
+    /// Compact label used by the sidebar exception banner.
+    pub fn summary(&self) -> String {
+        let primary = self
+            .description
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                self.message
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+            })
+            .unwrap_or(self.exception_id.as_str());
+        let type_name = self
+            .type_name
+            .as_deref()
+            .or(self.full_type_name.as_deref())
+            .filter(|value| !value.trim().is_empty());
+        match type_name {
+            Some(type_name) if !primary.contains(type_name) => format!("{type_name}: {primary}"),
+            _ => primary.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DebugCapabilities {
     pub supports_configuration_done_request: bool,
     pub supports_terminate_request: bool,
@@ -192,6 +236,7 @@ pub struct DebugCapabilities {
     pub supports_log_points: bool,
     pub supports_evaluate_for_hovers: bool,
     pub supports_pause_request: bool,
+    pub exception_breakpoint_filters: Vec<ExceptionBreakpointFilter>,
 }
 
 impl Default for DebugCapabilities {
@@ -207,6 +252,7 @@ impl Default for DebugCapabilities {
             supports_log_points: false,
             supports_evaluate_for_hovers: false,
             supports_pause_request: true,
+            exception_breakpoint_filters: Vec::new(),
         }
     }
 }
@@ -256,6 +302,36 @@ impl DebugCapabilities {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         self.supports_pause_request = pause;
+        if let Some(filters) = body
+            .get("exceptionBreakpointFilters")
+            .and_then(Value::as_array)
+        {
+            self.exception_breakpoint_filters = filters
+                .iter()
+                .filter_map(|entry| {
+                    let filter = entry.get("filter").and_then(Value::as_str)?;
+                    if filter.trim().is_empty() {
+                        return None;
+                    }
+                    Some(ExceptionBreakpointFilter {
+                        filter: filter.to_string(),
+                        label: entry
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .unwrap_or(filter)
+                            .to_string(),
+                        default: entry
+                            .get("default")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        supports_condition: entry
+                            .get("supportsCondition")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect();
+        }
     }
 }
 
@@ -265,6 +341,8 @@ enum Pending {
     Launch,
     ConfigurationDone,
     SetBreakpoints { path: PathBuf, revision: u64 },
+    SetExceptionBreakpoints,
+    ExceptionInfo { thread_id: u64 },
     Threads,
     StackTrace { thread_id: u64, generation: u64 },
     Scopes { frame_id: u64, generation: u64 },
@@ -302,6 +380,9 @@ pub struct DebugSession {
     exit_code: Option<i64>,
     breakpoints: BreakpointMap,
     breakpoint_revisions: HashMap<PathBuf, u64>,
+    exception_filters: BTreeSet<String>,
+    exception_filters_customized: bool,
+    exception_info: Option<ExceptionInfo>,
     stopped_thread: Option<u64>,
     selected_thread: Option<u64>,
     selected_frame: Option<u64>,
@@ -362,6 +443,9 @@ impl DebugSession {
             exit_code: None,
             breakpoints,
             breakpoint_revisions: HashMap::new(),
+            exception_filters: BTreeSet::new(),
+            exception_filters_customized: false,
+            exception_info: None,
             stopped_thread: None,
             selected_thread: None,
             selected_frame: None,
@@ -408,6 +492,50 @@ impl DebugSession {
 
     pub fn capabilities(&self) -> &DebugCapabilities {
         &self.capabilities
+    }
+
+    pub fn exception_breakpoint_filters(&self) -> &[ExceptionBreakpointFilter] {
+        &self.capabilities.exception_breakpoint_filters
+    }
+
+    pub fn exception_filters(&self) -> &BTreeSet<String> {
+        &self.exception_filters
+    }
+
+    pub fn exception_info(&self) -> Option<&ExceptionInfo> {
+        self.exception_info.as_ref()
+    }
+
+    /// Enable or disable one adapter-advertised exception filter.
+    pub fn toggle_exception_filter(&mut self, filter: &str) -> bool {
+        if !self
+            .capabilities
+            .exception_breakpoint_filters
+            .iter()
+            .any(|entry| entry.filter == filter)
+        {
+            return false;
+        }
+        let enabled = if self.exception_filters.remove(filter) {
+            false
+        } else {
+            self.exception_filters.insert(filter.to_string());
+            true
+        };
+        self.exception_filters_customized = true;
+        if self.live_exception_sync_ready() {
+            let _ = self.send_set_exception_breakpoints();
+        }
+        enabled
+    }
+
+    /// Replace the selected exception filter set before or during a session.
+    pub fn set_exception_filters(&mut self, filters: BTreeSet<String>) {
+        self.exception_filters = filters;
+        self.exception_filters_customized = true;
+        if self.live_exception_sync_ready() {
+            let _ = self.send_set_exception_breakpoints();
+        }
     }
 
     pub fn last_error(&self) -> Option<&str> {
@@ -703,6 +831,19 @@ impl DebugSession {
             && self.service.is_some()
     }
 
+    fn live_exception_sync_ready(&self) -> bool {
+        self.is_active() && self.initialized_event && !self.stopping && self.service.is_some()
+    }
+
+    fn send_set_exception_breakpoints(&mut self) -> bool {
+        let filters: Vec<&str> = self.exception_filters.iter().map(String::as_str).collect();
+        self.send_request(
+            "setExceptionBreakpoints",
+            json!({ "filters": filters }),
+            Pending::SetExceptionBreakpoints,
+        )
+    }
+
     fn send_set_breakpoints(&mut self, path: &Path, revision: u64) -> bool {
         let entries = self.breakpoints.get(path).cloned().unwrap_or_default();
         let request_breakpoints: Vec<Value> = entries
@@ -906,6 +1047,15 @@ impl DebugSession {
             Pending::Initialize => {
                 self.initialize_responded = true;
                 self.capabilities.update(&body);
+                if !self.exception_filters_customized {
+                    self.exception_filters = self
+                        .capabilities
+                        .exception_breakpoint_filters
+                        .iter()
+                        .filter(|filter| filter.default)
+                        .map(|filter| filter.filter.clone())
+                        .collect();
+                }
                 let arguments = self.config.arguments.clone();
                 let command = self.config.request.clone();
                 if self.send_request(&command, arguments, Pending::Launch) {
@@ -949,6 +1099,12 @@ impl DebugSession {
                             entry.verified = Some(false);
                         }
                     }
+                }
+            }
+            Pending::SetExceptionBreakpoints => {}
+            Pending::ExceptionInfo { thread_id } => {
+                if self.state.is_stopped() && self.stopped_thread == Some(thread_id) {
+                    self.exception_info = Some(parse_exception_info(&body));
                 }
             }
             Pending::Threads => {
@@ -1068,6 +1224,12 @@ impl DebugSession {
                 self.stopping = true;
                 let _ = self.send_disconnect(true);
             }
+            Pending::SetExceptionBreakpoints => {
+                self.push_console(
+                    ConsoleCategory::Stderr,
+                    &format!("setExceptionBreakpoints failed: {error}\n"),
+                );
+            }
             Pending::SetBreakpoints { path, revision } => {
                 if self.breakpoint_revisions.get(&path).copied().unwrap_or(0) == revision {
                     if let Some(entries) = self.breakpoints.get_mut(&path) {
@@ -1109,6 +1271,7 @@ impl DebugSession {
                 self.service.take();
             }
             Pending::Threads
+            | Pending::ExceptionInfo { .. }
             | Pending::StackTrace { .. }
             | Pending::Scopes { .. }
             | Pending::Variables { .. }
@@ -1153,6 +1316,11 @@ impl DebugSession {
             };
             let _ = self.send_set_breakpoints(&path, revision);
         }
+        if !self.capabilities.exception_breakpoint_filters.is_empty()
+            || !self.exception_filters.is_empty()
+        {
+            let _ = self.send_set_exception_breakpoints();
+        }
         if self.capabilities.supports_configuration_done_request {
             if self.send_request("configurationDone", Value::Null, Pending::ConfigurationDone) {
                 self.configuration_done_sent = true;
@@ -1187,6 +1355,7 @@ impl DebugSession {
     }
 
     fn clear_inspection(&mut self) {
+        self.exception_info = None;
         self.stack_generation = self.stack_generation.wrapping_add(1);
         self.scope_generation = self.scope_generation.wrapping_add(1);
         self.stack_frames.clear();
@@ -1222,6 +1391,7 @@ impl DebugSession {
                     .or_else(|| body.get("text"))
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let is_exception = reason == "exception";
                 self.state = DebugState::Stopped {
                     thread_id,
                     reason,
@@ -1229,8 +1399,16 @@ impl DebugSession {
                 };
                 self.stopped_thread = Some(thread_id);
                 self.selected_thread = Some(thread_id);
+                self.exception_info = None;
                 let _ = self.request_threads();
                 let _ = self.request_stack_trace(thread_id);
+                if is_exception {
+                    let _ = self.send_request(
+                        "exceptionInfo",
+                        json!({ "threadId": thread_id }),
+                        Pending::ExceptionInfo { thread_id },
+                    );
+                }
             }
             "continued" => self.mark_running(),
             "output" => {
@@ -1513,6 +1691,39 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
     } else {
         a == b
+    }
+}
+
+fn parse_exception_info(body: &Value) -> ExceptionInfo {
+    let details = body.get("details");
+    let detail_text = |key: &str| {
+        details
+            .and_then(|details| details.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    ExceptionInfo {
+        exception_id: body
+            .get("exceptionId")
+            .and_then(Value::as_str)
+            .unwrap_or("Exception")
+            .to_string(),
+        description: body
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        break_mode: body
+            .get("breakMode")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        message: detail_text("message").or_else(|| {
+            body.get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }),
+        type_name: detail_text("typeName"),
+        full_type_name: detail_text("fullTypeName"),
+        stack_trace: detail_text("stackTrace"),
     }
 }
 

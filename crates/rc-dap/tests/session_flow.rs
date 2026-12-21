@@ -106,6 +106,7 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
         let mut writer = output;
         let mut seq = 1u64;
         let mut reverse_answered = false;
+        let mut pause_count = 0u32;
         while let Some(message) = read_frame(&mut reader).expect("read DAP frame") {
             let kind = message
                 .get("type")
@@ -129,6 +130,10 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                                     "supportsHitConditionalBreakpoints": true,
                                     "supportsLogPoints": true,
                                     "supportsPauseRequest": true,
+                                    "exceptionBreakpointFilters": [
+                                        {"filter": "raised", "label": "Raised Exceptions", "default": true},
+                                        {"filter": "uncaught", "label": "Uncaught Exceptions", "default": false, "supportsCondition": true}
+                                    ],
                                 }),
                             );
                             write_frame(&mut writer, &msg).unwrap();
@@ -143,6 +148,52 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                             );
                             write_frame(&mut writer, &initialized).unwrap();
                             let msg = response(&mut seq, request_seq, command, Value::Null);
+                            write_frame(&mut writer, &msg).unwrap();
+                        }
+                        "setExceptionBreakpoints" => {
+                            let names = arguments["filters"]
+                                .as_array()
+                                .map(|filters| {
+                                    filters
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                })
+                                .unwrap_or_default();
+                            let msg = response(&mut seq, request_seq, command, Value::Null);
+                            write_frame(&mut writer, &msg).unwrap();
+                            let output = outgoing(
+                                &mut seq,
+                                "event",
+                                json!({
+                                    "event": "output",
+                                    "body": {
+                                        "category": "console",
+                                        "output": format!("exception filters: {names}\n")
+                                    }
+                                }),
+                            );
+                            write_frame(&mut writer, &output).unwrap();
+                        }
+                        "exceptionInfo" => {
+                            assert_eq!(arguments["threadId"], json!(7));
+                            let msg = response(
+                                &mut seq,
+                                request_seq,
+                                command,
+                                json!({
+                                    "exceptionId": "ZeroDivisionError",
+                                    "description": "division by zero",
+                                    "breakMode": "always",
+                                    "details": {
+                                        "message": "division by zero",
+                                        "typeName": "ZeroDivisionError",
+                                        "fullTypeName": "builtins.ZeroDivisionError",
+                                        "stackTrace": "Traceback (most recent call last): ..."
+                                    }
+                                }),
+                            );
                             write_frame(&mut writer, &msg).unwrap();
                         }
                         "setBreakpoints" => {
@@ -279,14 +330,27 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                             write_frame(&mut writer, &continued).unwrap();
                         }
                         "pause" => {
+                            pause_count += 1;
                             let msg = response(&mut seq, request_seq, command, Value::Null);
                             write_frame(&mut writer, &msg).unwrap();
+                            let body = if pause_count == 1 {
+                                json!({
+                                    "reason": "pause",
+                                    "threadId": 7,
+                                    "description": "Paused by user"
+                                })
+                            } else {
+                                json!({
+                                    "reason": "exception",
+                                    "threadId": 7,
+                                    "description": "ZeroDivisionError: division by zero",
+                                    "text": "Uncaught exception"
+                                })
+                            };
                             let stopped = outgoing(
                                 &mut seq,
                                 "event",
-                                json!({"event": "stopped", "body": {
-                                    "reason": "pause", "threadId": 7, "description": "Paused by user"
-                                }}),
+                                json!({"event": "stopped", "body": body}),
                             );
                             write_frame(&mut writer, &stopped).unwrap();
                         }
@@ -419,6 +483,40 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         },
     );
 
+    assert!(session.capabilities().exception_breakpoint_filters.len() == 2);
+    assert!(session.exception_filters().contains("raised"));
+    assert!(!session.exception_filters().contains("uncaught"));
+    assert_eq!(
+        session.exception_breakpoint_filters()[1].label,
+        "Uncaught Exceptions"
+    );
+    assert!(session.exception_breakpoint_filters()[1].supports_condition);
+    wait_for(
+        &mut session,
+        Duration::from_secs(2),
+        "default exception filters synced",
+        |session| {
+            session
+                .console()
+                .iter()
+                .any(|line| line.text == "exception filters: raised\n")
+        },
+    );
+    assert!(session.toggle_exception_filter("uncaught"));
+    wait_for(
+        &mut session,
+        Duration::from_secs(2),
+        "updated exception filters synced",
+        |session| {
+            session
+                .console()
+                .iter()
+                .any(|line| line.text == "exception filters: raised,uncaught\n")
+        },
+    );
+    assert!(session.exception_filters().contains("uncaught"));
+    assert!(!session.toggle_exception_filter("does-not-exist"));
+
     assert_eq!(session.threads()[0].name, "main");
     assert_eq!(session.stack_frames()[0].name, "main");
     assert_eq!(
@@ -501,6 +599,27 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         "step over running",
         |session| matches!(session.state(), DebugState::Running),
     );
+
+    assert!(session.pause());
+    wait_for(
+        &mut session,
+        Duration::from_secs(2),
+        "exception stop with exceptionInfo",
+        |session| {
+            matches!(
+                session.state(),
+                DebugState::Stopped { reason, .. } if reason == "exception"
+            ) && session.exception_info().is_some()
+        },
+    );
+    let exception = session.exception_info().unwrap();
+    assert_eq!(exception.exception_id, "ZeroDivisionError");
+    assert_eq!(exception.break_mode.as_deref(), Some("always"));
+    assert_eq!(
+        exception.full_type_name.as_deref(),
+        Some("builtins.ZeroDivisionError")
+    );
+    assert_eq!(exception.summary(), "ZeroDivisionError: division by zero");
 
     assert!(!session.toggle_breakpoint(&path, 12));
     wait_for(

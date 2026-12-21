@@ -43,9 +43,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Task inputs: `promptString` (password masking and echo-header redaction) and `pickString` (string or label/value options), `${input:ID}` expansion in command/args/cwd/env, ordered plan-reference prompts, cancellation without spawning and clear errors for missing inputs. / 任务 inputs：`promptString`（密码遮蔽与回显脱敏）和 `pickString`（字符串或 label/value 选项）、`${input:ID}` 解析到 command/args/cwd/env、按计划引用顺序提示、取消不启动任务以及缺失输入明确报错。
 
+- Debug exception filters and exception stops: adapter `exceptionBreakpointFilters` capabilities, sidebar checkboxes, live `setExceptionBreakpoints`, selection persistence across restart, `exceptionInfo` retrieval, exception banner and exception-pause status bar. Real `debugpy` verifies the `uncaught` filter and `ZeroDivisionError` stop/continue/exit. / 调试异常过滤器与异常停驻：解析适配器 `exceptionBreakpointFilters`、侧栏勾选、实时 `setExceptionBreakpoints`、重启保留选择、请求 `exceptionInfo`、异常横幅与异常暂停状态栏；真实 `debugpy` 验证 `uncaught` 过滤器及 `ZeroDivisionError` 停驻/继续/退出。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke` and `debugpy_workbench_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests, `rc-workspace` has 26 tests, `rc-tasks` has 10 tests and `rc-ui-egui` has 87 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
+- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 13 tests, `rc-terminal` has 14 tests, `rc-workspace` has 26 tests, `rc-tasks` has 10 tests and `rc-ui-egui` has 87 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.

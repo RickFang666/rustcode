@@ -592,6 +592,9 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                 status_item(ui, &format!("LSP: {}", app.lsp.status));
                 if app.debug.session().is_some() {
                     let color = match app.debug.state() {
+                        Some(DebugState::Stopped { reason, .. }) if reason == "exception" => {
+                            error_red()
+                        }
                         Some(DebugState::Stopped { .. }) => warning_orange(),
                         Some(DebugState::Running) => accent_light(),
                         Some(DebugState::Failed(_)) => error_red(),
@@ -943,6 +946,7 @@ enum DebugUiAction {
     RemoveWatch(usize),
     ToggleBreakpoint(PathBuf, u32),
     EditBreakpoint(PathBuf, u32),
+    ToggleExceptionFilter(String),
     OpenLocation(PathBuf, u32, u32),
 }
 
@@ -960,6 +964,7 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
             render_debug_controls(ui, &mut app.debug, &mut actions);
             ui.separator();
+            render_debug_exception_banner(ui, &app.debug);
             egui::ScrollArea::vertical()
                 .id_salt("vscode-run-debug-scroll")
                 .auto_shrink([false, false])
@@ -968,6 +973,7 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
                     render_debug_watch_section(ui, &mut app.debug, &mut actions);
                     render_debug_call_stack_section(ui, &mut app.debug, &mut actions);
                     render_debug_breakpoints_section(ui, &mut app.debug, &mut actions);
+                    render_debug_exception_filters_section(ui, &mut app.debug, &mut actions);
                     if !app.debug.status.is_empty() {
                         ui.add_space(4.0);
                         ui.separator();
@@ -1022,6 +1028,16 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
             }
             DebugUiAction::EditBreakpoint(path, line) => {
                 app.debug.open_breakpoint_editor(&path, line);
+            }
+            DebugUiAction::ToggleExceptionFilter(filter) => {
+                if let Some(enabled) = app.debug.toggle_exception_filter(&filter) {
+                    app.debug.status = if enabled {
+                        format!("已启用异常断点过滤器：{filter}")
+                    } else {
+                        format!("已停用异常断点过滤器：{filter}")
+                    };
+                    app.status = app.debug.status.clone();
+                }
             }
             DebugUiAction::OpenLocation(path, line, column) => {
                 app.open_debug_location(&DebugStopLocation { path, line, column });
@@ -1128,6 +1144,9 @@ fn render_debug_controls(
                     (warning_orange(), "正在启动")
                 }
                 Some(DebugState::Running) => (accent_light(), "正在运行"),
+                Some(DebugState::Stopped { reason, .. }) if reason == "exception" => {
+                    (error_red(), "异常暂停")
+                }
                 Some(DebugState::Stopped { .. }) => (warning_orange(), "已暂停"),
                 Some(DebugState::Terminated { .. }) => (fg_muted(), "已终止"),
                 Some(DebugState::Failed(_)) => (error_red(), "失败"),
@@ -1198,6 +1217,80 @@ fn render_debug_controls(
             }
         });
     }
+}
+
+fn render_debug_exception_banner(ui: &mut egui::Ui, debug: &crate::debug::DebugManager) {
+    let Some(summary) = debug.exception_summary() else {
+        return;
+    };
+    ui.add_space(4.0);
+    egui::Frame::NONE
+        .fill(rgb(0x3a1d1d))
+        .stroke(Stroke::new(1.0, rgb(0x8b2f2f)))
+        .inner_margin(Margin::symmetric(10, 7))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 20.0).max(180.0));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(icon_glyph("error"))
+                        .font(icon_font(13.0))
+                        .color(error_red()),
+                );
+                ui.label(
+                    RichText::new("异常已暂停")
+                        .size(12.0)
+                        .strong()
+                        .color(fg_bright()),
+                );
+                ui.label(RichText::new(summary).size(11.5).color(fg_primary()));
+            });
+        });
+    ui.add_space(4.0);
+}
+
+fn render_debug_exception_filters_section(
+    ui: &mut egui::Ui,
+    debug: &mut crate::debug::DebugManager,
+    actions: &mut Vec<DebugUiAction>,
+) {
+    let filters = debug.exception_breakpoint_filters().to_vec();
+    if filters.is_empty() {
+        return;
+    }
+    let enabled_count = filters
+        .iter()
+        .filter(|filter| debug.exception_filter_enabled(&filter.filter))
+        .count();
+    if debug_section_header(
+        ui,
+        "异常断点",
+        debug.exception_filters_open,
+        Some(enabled_count),
+    )
+    .clicked()
+    {
+        debug.exception_filters_open = !debug.exception_filters_open;
+    }
+    if !debug.exception_filters_open {
+        return;
+    }
+    ui.add_space(2.0);
+    for filter in filters {
+        let mut checked = debug.exception_filter_enabled(&filter.filter);
+        ui.horizontal(|ui| {
+            ui.add_space(16.0);
+            let response = ui.checkbox(&mut checked, &filter.label);
+            if response.changed() {
+                actions.push(DebugUiAction::ToggleExceptionFilter(filter.filter.clone()));
+            }
+            if filter.supports_condition {
+                ui.label(RichText::new("条件待补").size(10.0).color(fg_muted()))
+                    .on_hover_text("适配器支持异常过滤条件，条件编辑器尚未接入");
+            }
+        });
+        ui.add_space(1.0);
+    }
+    ui.add_space(2.0);
 }
 
 fn debug_section_header(
