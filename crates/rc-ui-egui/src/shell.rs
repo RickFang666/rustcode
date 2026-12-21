@@ -158,6 +158,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.file_monitor.attach_context(&ctx);
     app.poll_lsp();
     app.git_blame.poll();
+    app.poll_git_commit();
     app.quick_diff.poll();
     app.poll_terminal();
     app.poll_tasks();
@@ -187,6 +188,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.outline_worker_active()
         || app.workspace_symbols.loading
         || app.git_blame.loading
+        || app.git_commit_loading()
         || app.quick_diff.loading
         || app.debug.needs_poll()
     {
@@ -205,6 +207,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.task_input_prompt.is_some()
         || app.debug.breakpoint_editor.is_some()
         || app.debug.exception_condition_editor.is_some()
+        || app.git_commit_view.is_some()
         || app.conflict_compare.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
@@ -226,6 +229,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.task_input_prompt.is_none()
         && app.debug.breakpoint_editor.is_none()
         && app.debug.exception_condition_editor.is_none()
+        && app.git_commit_view.is_none()
         && app.conflict_compare.is_none()
     {
         app.handle_input(&ctx);
@@ -276,6 +280,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_palette(app, &ctx);
     render_lsp_popups(app, &ctx);
     render_git_diff_window(app, &ctx);
+    render_git_commit_view(app, &ctx);
     render_conflict_compare_window(app, &ctx);
     render_file_prompt(app, &ctx);
     render_rename_prompt(app, &ctx);
@@ -813,10 +818,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
         app.debug.reload(Some(&active));
     }
     if blame_clicked {
-        let line = app.document.cursor.line + 1;
-        if let Some(tooltip) = app.git_blame.tooltip(line) {
-            app.status = tooltip.replace('\n', " · ");
-        }
+        app.open_blame_commit();
     }
 }
 
@@ -5504,6 +5506,142 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
             state.selected = index;
         }
         app.accept_completion();
+    }
+}
+
+fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(view) = app.git_commit_view.clone() else {
+        return;
+    };
+    let mut close = false;
+    egui::Window::new(format!("Git 提交 — {}", view.short_hash))
+        .id(egui::Id::new("vscode-git-commit-view"))
+        .collapsible(false)
+        .resizable(true)
+        .default_width(980.0)
+        .default_height(640.0)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            if view.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("正在加载提交 {}…", view.short_hash))
+                            .size(12.5)
+                            .color(fg_primary()),
+                    );
+                });
+            } else if let Some(error) = &view.error {
+                ui.label(
+                    RichText::new(format!("加载提交失败：{error}"))
+                        .size(12.5)
+                        .color(error_red()),
+                );
+            } else if let Some(details) = &view.details {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&details.subject)
+                            .size(16.0)
+                            .strong()
+                            .color(fg_bright()),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("关闭").color(fg_bright()))
+                                    .fill(accent()),
+                            )
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} <{}> · {}",
+                        details.short_hash,
+                        details.author,
+                        details.author_email,
+                        details.author_date
+                    ))
+                    .size(11.5)
+                    .color(fg_muted()),
+                );
+                if !details.parents.is_empty() {
+                    let parents = details
+                        .parents
+                        .iter()
+                        .map(|parent| parent.chars().take(12).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        RichText::new(format!("父提交：{parents}"))
+                            .size(11.0)
+                            .color(fg_muted()),
+                    );
+                }
+                if !details.body.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&details.body).size(12.0).color(fg_primary()));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("变更统计与补丁")
+                            .size(12.0)
+                            .strong()
+                            .color(fg_primary()),
+                    );
+                    if details.diff_truncated {
+                        ui.label(
+                            RichText::new("补丁过大，已截断")
+                                .size(11.0)
+                                .color(warning_orange()),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                egui::ScrollArea::both()
+                    .id_salt("vscode-git-commit-diff")
+                    .auto_shrink([false, false])
+                    .max_height(430.0)
+                    .show(ui, |ui| {
+                        if details.diff.trim().is_empty() {
+                            ui.label(
+                                RichText::new("该提交没有可显示的文本差异（空提交或合并提交）")
+                                    .size(12.0)
+                                    .color(fg_muted()),
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&details.diff)
+                                        .font(FontId::monospace(11.5))
+                                        .color(fg_primary()),
+                                )
+                                .extend()
+                                .selectable(true),
+                            );
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("关闭（Esc）").clicked() {
+                        close = true;
+                    }
+                    ui.label(
+                        RichText::new("提交详情由后台线程加载，不阻塞编辑器输入")
+                            .size(10.5)
+                            .color(fg_muted()),
+                    );
+                });
+            }
+        });
+    if close || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        app.close_git_commit_view();
     }
 }
 

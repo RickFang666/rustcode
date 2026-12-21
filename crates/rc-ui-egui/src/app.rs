@@ -15,7 +15,7 @@ use rc_core::{
     Transaction,
 };
 use rc_ext::ExtensionHost;
-use rc_git::GitState;
+use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
     TaskContext, TaskDiagnostic, TaskEvent, TaskRun,
@@ -27,6 +27,16 @@ pub(super) struct GitDiffView {
     pub path: PathBuf,
     pub staged: bool,
     pub files: Vec<rc_git::FileDiff>,
+}
+
+/// Background-loaded commit details opened from a Blame line.
+#[derive(Debug, Clone)]
+pub(super) struct GitCommitViewState {
+    pub target_hash: String,
+    pub short_hash: String,
+    pub loading: bool,
+    pub details: Option<GitCommitDetails>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +134,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "git.blame.toggleStatusBarItem",
         "Git: 切换 Git Blame 状态栏项",
     ),
+    ("git.viewCommit", "Git: 查看当前行提交"),
     ("merge-conflict.accept.current", "合并冲突: 采用当前更改"),
     ("merge-conflict.accept.incoming", "合并冲突: 采用传入更改"),
     (
@@ -365,6 +376,9 @@ pub struct EditorApp {
     pub(super) debug: DebugManager,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
+    pub(super) git_commit_view: Option<GitCommitViewState>,
+    git_commit_request:
+        Option<std::sync::mpsc::Receiver<(String, Result<GitCommitDetails, String>)>>,
     pub(super) conflict_compare: Option<ConflictCompareView>,
     pub(super) git_stash_prompt: Option<GitStashPrompt>,
     pub(super) palette_stashes: Vec<rc_git::GitStashEntry>,
@@ -496,6 +510,8 @@ impl EditorApp {
             debug,
             pending_git_action: None,
             git_diff: None,
+            git_commit_view: None,
+            git_commit_request: None,
             conflict_compare: None,
             git_stash_prompt: None,
             palette_stashes: Vec::new(),
@@ -3952,6 +3968,107 @@ impl EditorApp {
         }
     }
 
+    /// 打开当前光标行 Blame 对应的提交详情（后台加载，不阻塞 UI）。
+    pub(super) fn open_blame_commit(&mut self) {
+        if self.git_blame.is_uncommitted() {
+            self.status = "当前行尚未提交".into();
+            return;
+        }
+        let line = self.document.cursor.line + 1;
+        let Some(info) = self.git_blame.line_info(line).cloned() else {
+            self.status = "当前行没有可用的 Blame 提交信息".into();
+            return;
+        };
+        if info.is_uncommitted() {
+            self.status = "当前行尚未提交".into();
+            return;
+        }
+        let Some(repo_root) = rc_git::discover_repo(&self.document.path)
+            .or_else(|| rc_git::discover_repo(&self.workspace_root))
+        else {
+            self.status = "当前工作区不是 Git 仓库".into();
+            return;
+        };
+        let target_hash = info.commit.clone();
+        let short_hash = target_hash.chars().take(7).collect::<String>();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker_hash = target_hash.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rc-git-commit".into())
+            .spawn(move || {
+                let result = rc_git::show_commit(&repo_root, &worker_hash)
+                    .map_err(|error| error.to_string());
+                let _ = sender.send((worker_hash, result));
+            });
+        if spawned.is_err() {
+            self.status = "无法启动提交加载线程".into();
+            return;
+        }
+        self.git_commit_request = Some(receiver);
+        self.git_commit_view = Some(GitCommitViewState {
+            target_hash,
+            short_hash: short_hash.clone(),
+            loading: true,
+            details: None,
+            error: None,
+        });
+        self.status = format!("正在加载提交 {short_hash}");
+    }
+
+    pub(super) fn close_git_commit_view(&mut self) {
+        self.git_commit_request = None;
+        if self.git_commit_view.take().is_some() {
+            self.status = "已关闭提交视图".into();
+        }
+    }
+
+    pub(super) fn git_commit_loading(&self) -> bool {
+        self.git_commit_request.is_some()
+    }
+
+    pub(super) fn poll_git_commit(&mut self) {
+        let Some(receiver) = self.git_commit_request.as_ref() else {
+            return;
+        };
+        let outcome = match receiver.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.git_commit_request = None;
+                if let Some(view) = self.git_commit_view.as_mut() {
+                    let error = "提交加载线程意外断开".to_string();
+                    view.loading = false;
+                    view.error = Some(error.clone());
+                    self.status = format!("加载提交失败: {error}");
+                }
+                return;
+            }
+        };
+        self.git_commit_request = None;
+        let (hash, result) = outcome;
+        let mut status_update = None;
+        if let Some(view) = self.git_commit_view.as_mut() {
+            if view.target_hash != hash {
+                return;
+            }
+            view.loading = false;
+            match result {
+                Ok(details) => {
+                    view.short_hash = details.short_hash.clone();
+                    status_update = Some(format!("已打开提交 {}", details.short_hash));
+                    view.details = Some(details);
+                }
+                Err(error) => {
+                    status_update = Some(format!("加载提交失败: {error}"));
+                    view.error = Some(error);
+                }
+            }
+        }
+        if let Some(status) = status_update {
+            self.status = status;
+        }
+    }
+
     /// 执行一条内置或扩展命令。
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
         match id {
@@ -3983,6 +4100,8 @@ impl EditorApp {
             "git.push" => self.run_git_remote_action(rc_git::GitRemoteAction::Push),
             "git.sync" => self.run_git_remote_action(rc_git::GitRemoteAction::Sync),
             "git.refresh" => self.git.refresh(),
+            "git.viewCommit" | "git.openCommit" => self.open_blame_commit(),
+            "git.closeCommit" => self.close_git_commit_view(),
             "git.blame.toggleEditorDecoration" => {
                 let enabled = self.git_blame.toggle_editor_decoration();
                 self.status = if enabled {
@@ -7532,6 +7651,22 @@ mod tests {
         }
     }
 
+    fn wait_for_git_commit_view(app: &mut EditorApp) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            app.poll_git_commit();
+            if app
+                .git_commit_view
+                .as_ref()
+                .is_some_and(|view| !view.loading)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "git commit view timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn wait_for_quick_diff_idle(app: &mut EditorApp) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         loop {
@@ -7841,9 +7976,38 @@ mod tests {
             )),
             ..Default::default()
         };
+
+        app.execute_command("git.viewCommit", &ctx);
+        assert!(app
+            .git_commit_view
+            .as_ref()
+            .is_some_and(|view| view.loading));
+        wait_for_git_commit_view(&mut app);
+        let view = app.git_commit_view.as_ref().expect("commit view");
+        assert!(view.error.is_none(), "{:?}", view.error);
+        let details = view.details.as_ref().expect("commit details");
+        assert_eq!(details.subject, "initial blame subject");
+        assert_eq!(details.author, "RustCode Test");
+        assert!(details.diff.contains("blame.txt"));
+        assert!(details.diff.contains("+alpha"));
+        assert_eq!(details.parents.len(), 0);
+        let mut warmup = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        warmup.textures_delta.clear();
         let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         let debug = format!("{:?}", output.shapes);
+        assert!(
+            debug.contains("initial blame subject"),
+            "commit subject missing: {debug}"
+        );
+        assert!(
+            debug.contains("RustCode Test <test@example.com>"),
+            "commit metadata missing: {debug}"
+        );
+        assert!(
+            debug.contains("变更统计与补丁") || debug.contains("+alpha"),
+            "commit patch missing: {debug}"
+        );
         assert!(
             debug.contains(expected_status),
             "status bar blame missing: {debug}"
@@ -7852,6 +8016,8 @@ mod tests {
             debug.contains(&expected_editor),
             "editor blame decoration missing: {debug}"
         );
+        app.execute_command("git.closeCommit", &ctx);
+        assert!(app.git_commit_view.is_none());
 
         app.execute_command("git.blame.toggleStatusBarItem", &ctx);
         assert!(app.git_blame.status_label(1, now).is_none());
@@ -7866,6 +8032,9 @@ mod tests {
 
         app.insert_text("edited ");
         assert!(app.document.dirty);
+        app.execute_command("git.viewCommit", &ctx);
+        assert!(app.git_commit_view.is_none());
+        assert!(app.status.contains("尚未提交"), "{}", app.status);
         assert_eq!(
             app.git_blame.status_label(1, now).as_deref(),
             Some("未提交更改")

@@ -449,6 +449,25 @@ impl BlameLine {
     }
 }
 
+/// Details displayed by the workbench commit viewer opened from Blame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCommitDetails {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub author_email: String,
+    pub author_date: String,
+    pub parents: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub diff: String,
+    pub diff_truncated: bool,
+}
+
+/// Maximum commit patch text returned to the UI. Larger commits are truncated
+/// on a UTF-8 boundary so one click cannot allocate an unbounded modal buffer.
+pub const COMMIT_DIFF_MAX_BYTES: usize = 512 * 1024;
+
 /// Gutter decoration kind for the working-tree quick diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickDiffKind {
@@ -788,6 +807,179 @@ fn parse_blame_header(line: &str) -> Option<(String, u32, u32)> {
         return None;
     }
     Some((commit.to_string(), original_line, final_line))
+}
+
+/// Load commit metadata and a bounded stat+patch view for `revision`.
+///
+/// `revision` accepts `HEAD` or a 4–64 digit hexadecimal commit id. Option-like
+/// input and all-zero uncommitted pseudo-ids are rejected before invoking Git.
+pub fn show_commit(repo_root: &Path, revision: &str) -> Result<GitCommitDetails, GitError> {
+    let revision = validate_commit_revision(revision)?;
+    let metadata = run_git(
+        repo_root,
+        &[
+            "show",
+            "-s",
+            "--no-color",
+            "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%P%x1f%s%x1f%b",
+            revision,
+        ],
+    )?;
+    let metadata = metadata.trim_end_matches(['\r', '\n']);
+    let fields: Vec<&str> = metadata.splitn(8, '\x1f').collect();
+    if fields.len() != 8 {
+        return Err(GitError::Command(
+            "unexpected git show metadata output".into(),
+        ));
+    }
+    let full_hash = fields[0].trim();
+    if full_hash.is_empty() {
+        return Err(GitError::Command(
+            "git show returned an empty commit id".into(),
+        ));
+    }
+    // Pin the patch command to the resolved object id so a concurrent checkout
+    // cannot mix metadata from one commit with a patch from another.
+    let (raw_diff, diff_truncated) = run_git_bounded_stdout(
+        repo_root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "show",
+            "--no-color",
+            "--no-ext-diff",
+            "--format=",
+            "--stat=100,100",
+            "--patch",
+            "--unified=3",
+            full_hash,
+        ],
+        COMMIT_DIFF_MAX_BYTES,
+    )?;
+    let (diff, _) = decode_bounded_utf8(&raw_diff, COMMIT_DIFF_MAX_BYTES);
+    let diff = if diff_truncated {
+        format!("{diff}\n... commit diff truncated ...\n")
+    } else {
+        diff
+    };
+    Ok(GitCommitDetails {
+        hash: full_hash.to_string(),
+        short_hash: fields[1].trim().to_string(),
+        author: fields[2].trim().to_string(),
+        author_email: fields[3].trim().to_string(),
+        author_date: fields[4].trim().to_string(),
+        parents: fields[5]
+            .split_whitespace()
+            .map(ToOwned::to_owned)
+            .collect(),
+        subject: fields[6].trim().to_string(),
+        body: fields[7].trim().to_string(),
+        diff,
+        diff_truncated,
+    })
+}
+
+fn validate_commit_revision(revision: &str) -> Result<&str, GitError> {
+    let trimmed = revision.trim();
+    let hex = (4..=64).contains(&trimmed.len())
+        && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !trimmed.bytes().all(|byte| byte == b'0');
+    if trimmed == "HEAD" || hex {
+        Ok(trimmed)
+    } else {
+        Err(GitError::Command(format!(
+            "invalid commit revision `{revision}`"
+        )))
+    }
+}
+
+/// Run a Git command while keeping at most `limit + 1` stdout bytes in memory.
+/// Reaching the cap terminates the child instead of buffering an arbitrarily
+/// large patch only to truncate it after allocation.
+fn run_git_bounded_stdout(
+    root: &Path,
+    args: &[&str],
+    limit: usize,
+) -> Result<(Vec<u8>, bool), GitError> {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let mut child = git_command()
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| GitError::Command("missing git stdout pipe".into()))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| GitError::Command("missing git stderr pipe".into()))?;
+    let stderr_reader = std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let _ = stderr.read_to_end(&mut output);
+        output
+    });
+
+    let mut bytes = Vec::with_capacity(limit.min(64 * 1024).saturating_add(1));
+    let mut chunk = [0u8; 16 * 1024];
+    let mut truncated = false;
+    loop {
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                let room = limit.saturating_add(1).saturating_sub(bytes.len());
+                if room == 0 {
+                    truncated = true;
+                    break;
+                }
+                let take = read.min(room);
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() > limit {
+                    truncated = true;
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stdout);
+                let _ = stderr_reader.join();
+                return Err(error.into());
+            }
+        }
+    }
+    drop(stdout);
+    if truncated {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !truncated && !status.success() {
+        return Err(GitError::Command(
+            String::from_utf8_lossy(&stderr).trim().to_string(),
+        ));
+    }
+    Ok((bytes, truncated))
+}
+
+fn decode_bounded_utf8(bytes: &[u8], limit: usize) -> (String, bool) {
+    let truncated = bytes.len() > limit;
+    let visible = &bytes[..bytes.len().min(limit)];
+    let text = if truncated {
+        match std::str::from_utf8(visible) {
+            Ok(text) => text.to_string(),
+            Err(error) => String::from_utf8_lossy(&visible[..error.valid_up_to()]).into_owned(),
+        }
+    } else {
+        String::from_utf8_lossy(visible).into_owned()
+    };
+    (text, truncated)
 }
 
 /// Read working-tree lines changed relative to the Git index for one file.
@@ -1687,6 +1879,72 @@ mod tests {
         let selector = list_stashes(&root).unwrap()[0].selector.clone();
         stash_drop(&root, &selector).unwrap();
         assert!(list_stashes(&root).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shows_commit_metadata_patch_and_rejects_unsafe_revisions() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-show-commit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", root.to_str().unwrap()]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Commit Reader"]);
+        git_ok(&root, &["config", "user.email", "reader@example.com"]);
+        let file = root.join("sample.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        git_ok(&root, &["add", "sample.txt"]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(&file, "after\n").unwrap();
+        git_ok(&root, &["add", "sample.txt"]);
+        git_ok(
+            &root,
+            &[
+                "commit",
+                "-m",
+                "second subject",
+                "-m",
+                "body line one\nbody line two",
+            ],
+        );
+        let hash = git_ok(&root, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let details = show_commit(&root, &hash).unwrap();
+        assert_eq!(details.hash, hash);
+        assert_eq!(details.short_hash, hash[..7]);
+        assert_eq!(details.author, "Commit Reader");
+        assert_eq!(details.author_email, "reader@example.com");
+        assert_eq!(details.subject, "second subject");
+        assert_eq!(details.body, "body line one\nbody line two");
+        assert_eq!(details.parents.len(), 1);
+        assert!(!details.diff_truncated);
+        assert!(details.diff.contains("sample.txt"));
+        assert!(details.diff.contains("-before"));
+        assert!(details.diff.contains("+after"));
+        assert!(show_commit(&root, "HEAD").is_ok());
+        assert!(show_commit(&root, "--stat").is_err());
+        assert!(show_commit(&root, "0000000000000000000000000000000000000000").is_err());
+        assert!(show_commit(&root, "not-a-hash").is_err());
+
+        std::fs::write(&file, "界".repeat(220_000)).unwrap();
+        git_ok(&root, &["add", "sample.txt"]);
+        git_ok(&root, &["commit", "-m", "oversized Unicode patch"]);
+        let large = show_commit(&root, "HEAD").unwrap();
+        assert!(large.diff_truncated);
+        assert!(large.diff.contains("... commit diff truncated ..."));
+        assert!(large.diff.len() < COMMIT_DIFF_MAX_BYTES + 128);
+        assert_eq!(large.subject, "oversized Unicode patch");
+
+        let (boundary_text, boundary_truncated) = decode_bounded_utf8("a界".as_bytes(), 2);
+        assert_eq!(boundary_text, "a");
+        assert!(boundary_truncated);
         let _ = std::fs::remove_dir_all(root);
     }
 

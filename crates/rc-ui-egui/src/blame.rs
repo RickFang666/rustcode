@@ -174,6 +174,10 @@ impl GitBlameState {
     }
 
     /// Mark local edits as uncommitted and ignore any in-flight saved-file blame.
+    pub fn is_uncommitted(&self) -> bool {
+        self.uncommitted
+    }
+
     pub fn invalidate_uncommitted(&mut self) {
         if !self.visible() {
             return;
