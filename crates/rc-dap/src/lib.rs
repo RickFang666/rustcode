@@ -22,8 +22,9 @@ pub use launch::{
 };
 pub use session::{
     has_breakpoint, toggle_breakpoint, Breakpoint, BreakpointMap, ConsoleCategory, ConsoleLine,
-    DebugCapabilities, DebugSession, DebugState, ExceptionBreakpointFilter, ExceptionInfo, Scope,
-    StackFrame, TerminalLaunchRequest, Thread, Variable, WatchEntry, DEBUG_OUTPUT_LIMIT_BYTES,
+    DebugCapabilities, DebugSession, DebugState, ExceptionBreakpointFilter, ExceptionInfo,
+    InlineValue, Scope, StackFrame, TerminalLaunchRequest, Thread, Variable, WatchEntry,
+    DEBUG_OUTPUT_LIMIT_BYTES,
 };
 
 /// Write one DAP JSON message with a `Content-Length` header.

@@ -45,6 +45,8 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Debug exception filters and exception stops: adapter `exceptionBreakpointFilters` capabilities, sidebar checkboxes, live `setExceptionBreakpoints`, selection persistence across restart, `exceptionInfo` retrieval, exception banner and exception-pause status bar. Real `debugpy` verifies the `uncaught` filter and `ZeroDivisionError` stop/continue/exit. / 调试异常过滤器与异常停驻：解析适配器 `exceptionBreakpointFilters`、侧栏勾选、实时 `setExceptionBreakpoints`、重启保留选择、请求 `exceptionInfo`、异常横幅与异常暂停状态栏；真实 `debugpy` 验证 `uncaught` 过滤器及 `ZeroDivisionError` 停驻/继续/退出。
 
+- Debug inline values: advertise `supportsInlineValues`, request `inlineValues` for the selected stack frame, parse variable/expression/type/line metadata, render inline badges on matching editor lines with type/expression tooltips, and refresh/clear on frame changes and resume. / 调试内联值：声明 `supportsInlineValues`、按选中栈帧请求 `inlineValues`、解析变量/表达式/类型/行信息、在对应编辑器行显示徽标及类型/表达式 tooltip，并在切帧/继续运行时刷新或清理。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.

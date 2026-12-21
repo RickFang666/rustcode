@@ -161,6 +161,33 @@ pub struct Variable {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineValue {
+    /// One-based source line.
+    pub line: u32,
+    pub column: Option<u32>,
+    pub value: String,
+    pub type_name: Option<String>,
+    pub variable_name: Option<String>,
+    pub expression: Option<String>,
+}
+
+impl InlineValue {
+    pub fn display_text(&self) -> String {
+        let label = self
+            .variable_name
+            .as_deref()
+            .or(self.expression.as_deref())
+            .filter(|value| !value.trim().is_empty());
+        match label {
+            Some(label) if !self.value.trim_start().starts_with(label) => {
+                format!("{label} = {}", self.value)
+            }
+            _ => self.value.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WatchEntry {
     pub id: u64,
     pub expression: String,
@@ -343,6 +370,7 @@ enum Pending {
     SetBreakpoints { path: PathBuf, revision: u64 },
     SetExceptionBreakpoints,
     ExceptionInfo { thread_id: u64 },
+    InlineValues { frame_id: u64, generation: u64 },
     Threads,
     StackTrace { thread_id: u64, generation: u64 },
     Scopes { frame_id: u64, generation: u64 },
@@ -383,6 +411,8 @@ pub struct DebugSession {
     exception_filters: BTreeSet<String>,
     exception_filters_customized: bool,
     exception_info: Option<ExceptionInfo>,
+    inline_values: Vec<InlineValue>,
+    inline_values_unavailable: bool,
     stopped_thread: Option<u64>,
     selected_thread: Option<u64>,
     selected_frame: Option<u64>,
@@ -446,6 +476,8 @@ impl DebugSession {
             exception_filters: BTreeSet::new(),
             exception_filters_customized: false,
             exception_info: None,
+            inline_values: Vec::new(),
+            inline_values_unavailable: false,
             stopped_thread: None,
             selected_thread: None,
             selected_frame: None,
@@ -475,6 +507,7 @@ impl DebugSession {
             "supportsMemoryReferences": false,
             "supportsProgressReporting": false,
             "supportsInvalidatedEvent": true,
+            "supportsInlineValues": true,
         });
         if !session.send_request("initialize", args, Pending::Initialize) {
             session.fail("failed to send DAP initialize request");
@@ -504,6 +537,10 @@ impl DebugSession {
 
     pub fn exception_info(&self) -> Option<&ExceptionInfo> {
         self.exception_info.as_ref()
+    }
+
+    pub fn inline_values(&self) -> &[InlineValue] {
+        &self.inline_values
     }
 
     /// Enable or disable one adapter-advertised exception filter.
@@ -734,6 +771,7 @@ impl DebugSession {
         }
         self.selected_frame = Some(frame_id);
         self.request_scopes(frame_id);
+        let _ = self.request_inline_values(frame_id);
         true
     }
 
@@ -960,6 +998,27 @@ impl DebugSession {
         )
     }
 
+    fn request_inline_values(&mut self, frame_id: u64) -> bool {
+        if self.inline_values_unavailable || !self.state.is_stopped() {
+            return false;
+        }
+        let generation = self.stack_generation;
+        self.send_request(
+            "inlineValues",
+            json!({
+                "frameId": frame_id,
+                "stoppedLocation": {
+                    "start": { "line": 1, "character": 0 },
+                    "end": { "line": 2147483647, "character": 2147483647 }
+                }
+            }),
+            Pending::InlineValues {
+                frame_id,
+                generation,
+            },
+        )
+    }
+
     fn request_variables_in_generation(&mut self, reference: u64, generation: u64) -> bool {
         self.send_request(
             "variables",
@@ -1107,6 +1166,17 @@ impl DebugSession {
                     self.exception_info = Some(parse_exception_info(&body));
                 }
             }
+            Pending::InlineValues {
+                frame_id,
+                generation,
+            } => {
+                if generation == self.stack_generation
+                    && self.selected_frame == Some(frame_id)
+                    && self.state.is_stopped()
+                {
+                    self.inline_values = parse_inline_values(&body);
+                }
+            }
             Pending::Threads => {
                 self.threads = parse_threads(&body);
                 if self.state.is_stopped()
@@ -1134,6 +1204,7 @@ impl DebugSession {
                     let frame_id = frame.id;
                     self.selected_frame = Some(frame_id);
                     self.request_scopes(frame_id);
+                    let _ = self.request_inline_values(frame_id);
                 } else {
                     self.selected_frame = None;
                     self.scopes.clear();
@@ -1243,6 +1314,10 @@ impl DebugSession {
                     ConsoleCategory::Stderr,
                     &format!("setBreakpoints failed: {error}\n"),
                 );
+            }
+            Pending::InlineValues { .. } => {
+                self.inline_values_unavailable = true;
+                self.inline_values.clear();
             }
             Pending::Evaluate { watch_id, repl } => {
                 if let Some(watch_id) = watch_id {
@@ -1356,6 +1431,7 @@ impl DebugSession {
 
     fn clear_inspection(&mut self) {
         self.exception_info = None;
+        self.inline_values.clear();
         self.stack_generation = self.stack_generation.wrapping_add(1);
         self.scope_generation = self.scope_generation.wrapping_add(1);
         self.stack_frames.clear();
@@ -1692,6 +1768,50 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     } else {
         a == b
     }
+}
+
+fn parse_inline_values(body: &Value) -> Vec<InlineValue> {
+    body.get("inlineValues")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(|item| {
+                    let value = item.get("value").and_then(Value::as_str)?.to_string();
+                    let line = item
+                        .get("line")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            item.get("range")
+                                .and_then(|range| range.get("start"))
+                                .and_then(|start| start.get("line"))
+                                .and_then(Value::as_u64)
+                        })
+                        .unwrap_or(0) as u32;
+                    if line == 0 {
+                        return None;
+                    }
+                    Some(InlineValue {
+                        line,
+                        column: item
+                            .get("column")
+                            .and_then(Value::as_u64)
+                            .map(|value| value as u32),
+                        value,
+                        type_name: item.get("type").and_then(Value::as_str).map(str::to_string),
+                        variable_name: item
+                            .get("variableName")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        expression: item
+                            .get("expression")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_exception_info(body: &Value) -> ExceptionInfo {

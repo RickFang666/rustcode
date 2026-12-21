@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use rc_dap::{
     has_breakpoint, toggle_breakpoint, Breakpoint, BreakpointMap, DebugSession, DebugState,
-    ExceptionBreakpointFilter, LaunchConfiguration, WatchEntry,
+    ExceptionBreakpointFilter, InlineValue, LaunchConfiguration, WatchEntry,
 };
 
 const DEBUG_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -359,6 +359,40 @@ impl DebugManager {
         Some(enabled)
     }
 
+    /// Return adapter-provided inline values for one line of the active stop source.
+    pub fn inline_values_for_line(&self, path: &Path, line: u32) -> Vec<InlineValue> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        if !session.is_stopped() || session.inline_values().is_empty() {
+            return Vec::new();
+        }
+        let frame = session
+            .selected_frame()
+            .and_then(|frame_id| {
+                session
+                    .stack_frames()
+                    .iter()
+                    .find(|frame| frame.id == frame_id)
+            })
+            .or_else(|| session.stack_frames().first());
+        let Some(frame) = frame else {
+            return Vec::new();
+        };
+        let Some(source_path) = frame.source_path.as_deref() else {
+            return Vec::new();
+        };
+        if !same_debug_path(source_path, path) {
+            return Vec::new();
+        }
+        session
+            .inline_values()
+            .iter()
+            .filter(|value| value.line == line)
+            .cloned()
+            .collect()
+    }
+
     pub fn exception_summary(&self) -> Option<String> {
         let session = self.session.as_ref()?;
         let DebugState::Stopped {
@@ -676,6 +710,16 @@ impl DebugManager {
 "#;
         std::fs::write(&path, template).map_err(|error| error.to_string())?;
         Ok(path)
+    }
+}
+
+fn same_debug_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&b.to_string_lossy().replace('/', "\\"))
+    } else {
+        a == b
     }
 }
 

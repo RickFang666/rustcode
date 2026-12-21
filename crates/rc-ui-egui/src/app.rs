@@ -4405,6 +4405,48 @@ impl EditorApp {
                 build_line_job(&line, &theme, self.font_size())
             };
             ui.label(job);
+            if self.debug.is_stopped() {
+                let values = self
+                    .debug
+                    .inline_values_for_line(&self.document.path, debug_line_number);
+                let total = values.len();
+                for value in values.into_iter().take(3) {
+                    ui.add_space(12.0);
+                    let display = value.display_text();
+                    let mut tooltip = value.value.clone();
+                    if let Some(type_name) = &value.type_name {
+                        tooltip.push_str(&format!("\n类型: {type_name}"));
+                    }
+                    if let Some(expression) = &value.expression {
+                        tooltip.push_str(&format!("\n表达式: {expression}"));
+                    }
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgb(0x26, 0x38, 0x4a))
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(4, 1))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(display)
+                                        .monospace()
+                                        .size((font_size - 2.5).max(10.5))
+                                        .color(Color32::from_rgb(0x9c, 0xdc, 0xfe)),
+                                )
+                                .extend(),
+                            )
+                            .on_hover_text(tooltip);
+                        });
+                }
+                if total > 3 {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!("+{}", total - 3))
+                            .size(10.5)
+                            .color(Color32::from_rgb(0x9c, 0xdc, 0xfe)),
+                    )
+                    .on_hover_text(format!("该行还有 {} 个内联值未显示", total - 3));
+                }
+            }
             if line.is_cursor_line && self.git_blame.editor_enabled() {
                 if let Some(label) = self
                     .git_blame

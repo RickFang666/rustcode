@@ -119,6 +119,7 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                     let arguments = message.get("arguments").cloned().unwrap_or(Value::Null);
                     match command {
                         "initialize" => {
+                            assert_eq!(arguments["supportsInlineValues"], json!(true));
                             let msg = response(
                                 &mut seq,
                                 request_seq,
@@ -175,6 +176,32 @@ fn spawn_fake_adapter(input: Pipe, output: Pipe) -> std::thread::JoinHandle<()> 
                                 }),
                             );
                             write_frame(&mut writer, &output).unwrap();
+                        }
+                        "inlineValues" => {
+                            assert_eq!(arguments["frameId"], json!(70));
+                            let msg = response(
+                                &mut seq,
+                                request_seq,
+                                command,
+                                json!({
+                                    "inlineValues": [
+                                        {
+                                            "value": "42",
+                                            "type": "i32",
+                                            "variableName": "answer",
+                                            "line": 12,
+                                            "column": 9
+                                        },
+                                        {
+                                            "value": "Obj { field: 99 }",
+                                            "expression": "obj",
+                                            "line": 12,
+                                            "column": 15
+                                        }
+                                    ]
+                                }),
+                            );
+                            write_frame(&mut writer, &msg).unwrap();
                         }
                         "exceptionInfo" => {
                             assert_eq!(arguments["threadId"], json!(7));
@@ -476,6 +503,7 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
                     .watches()
                     .first()
                     .is_some_and(|watch| watch.value.as_deref() == Some("42"))
+                && session.inline_values().len() == 2
                 && session
                     .console()
                     .iter()
@@ -516,6 +544,14 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
     );
     assert!(session.exception_filters().contains("uncaught"));
     assert!(!session.toggle_exception_filter("does-not-exist"));
+
+    assert_eq!(session.inline_values()[0].line, 12);
+    assert_eq!(session.inline_values()[0].display_text(), "answer = 42");
+    assert_eq!(
+        session.inline_values()[1].display_text(),
+        "obj = Obj { field: 99 }"
+    );
+    assert_eq!(session.inline_values()[1].type_name, None);
 
     assert_eq!(session.threads()[0].name, "main");
     assert_eq!(session.stack_frames()[0].name, "main");
@@ -576,7 +612,9 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         &mut session,
         Duration::from_secs(2),
         "continue running",
-        |session| matches!(session.state(), DebugState::Running),
+        |session| {
+            matches!(session.state(), DebugState::Running) && session.inline_values().is_empty()
+        },
     );
 
     assert!(session.pause());
