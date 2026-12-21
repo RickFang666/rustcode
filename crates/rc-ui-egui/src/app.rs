@@ -441,6 +441,8 @@ pub struct EditorApp {
     outline_applied_generation: u64,
     /// 正在后台运行的 Outline 扫描结果通道。
     outline_worker: Option<std::sync::mpsc::Receiver<(u64, Vec<rc_syntax::DocumentSymbol>)>>,
+    /// Benchmark-only switch forcing a full syntax parse for A/B latency runs.
+    pub(super) benchmark_full_syntax_reparse: bool,
     /// 查找/替换面板状态。
     find: FindReplaceState,
     /// 打开查找面板后只请求一次输入框焦点。
@@ -555,6 +557,7 @@ impl EditorApp {
             outline_generation: 0,
             outline_applied_generation: 0,
             outline_worker: None,
+            benchmark_full_syntax_reparse: false,
             status,
             pending_cursor: None,
             preedit: String::new(),
@@ -737,9 +740,13 @@ impl EditorApp {
         }
         let document = {
             let DocumentState { syntax, buffer, .. } = &mut self.document;
-            match transaction {
-                Some(transaction) => syntax.apply_edit(buffer, transaction),
-                None => syntax.parse(buffer),
+            if self.benchmark_full_syntax_reparse {
+                syntax.parse(buffer)
+            } else {
+                match transaction {
+                    Some(transaction) => syntax.apply_edit(buffer, transaction),
+                    None => syntax.parse(buffer),
+                }
             }
         };
         self.document
@@ -5740,8 +5747,10 @@ fn run_typing_benchmark(
     path: PathBuf,
     cursor_line: u32,
     iterations: usize,
+    full_syntax_reparse: bool,
 ) -> Result<TypingBenchOutcome, String> {
     let mut app = EditorApp::new(path.clone());
+    app.benchmark_full_syntax_reparse = full_syntax_reparse;
     app.document.cursor = Point::new(cursor_line, 0);
     app.document.anchor = app.document.cursor;
     app.document.view.set_cursor(app.document.cursor);
@@ -5838,6 +5847,14 @@ fn run_typing_benchmark(
 /// time and GPU synchronization, so results are not a cross-editor desktop
 /// input-latency ranking on their own.
 pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value, String> {
+    run_interactive_benchmarks_with_mode(iterations, true)
+}
+
+/// Run the interactive benchmark in incremental mode or the full-reparse A/B baseline.
+pub fn run_interactive_benchmarks_with_mode(
+    iterations: usize,
+    incremental_syntax: bool,
+) -> Result<serde_json::Value, String> {
     let iterations = iterations.clamp(1, 2_000);
     let workspace = PerfWorkspace::create()?;
     let typing_path = workspace.root.join("typing.txt");
@@ -5861,8 +5878,9 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
     std::fs::write(&scroll_path, scroll_source).map_err(|error| error.to_string())?;
 
     // Typing: RawInput Key(X) -> editor input handling -> rope/syntax/outline -> full workbench frame.
-    let typing = run_typing_benchmark(typing_path, 2_000, iterations)?;
-    let rust_typing = run_typing_benchmark(rust_typing_path, 2_000, iterations)?;
+    let typing = run_typing_benchmark(typing_path, 2_000, iterations, !incremental_syntax)?;
+    let rust_typing =
+        run_typing_benchmark(rust_typing_path, 2_000, iterations, !incremental_syntax)?;
 
     // Scrolling: pointer over editor + alternating mouse-wheel scroll frames on a 10k-line document.
     let mut scroll_app = EditorApp::new(scroll_path);
@@ -5912,6 +5930,25 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
     let final_scroll_offset = scroll_app.editor_scroll_offset;
     drop(scroll_app);
 
+    if rust_typing.syntax_engine != "tree-sitter" {
+        return Err(format!(
+            "Rust typing benchmark expected tree-sitter, got {}",
+            rust_typing.syntax_engine
+        ));
+    }
+    let expected_incremental_reparses = if incremental_syntax {
+        iterations + 4
+    } else {
+        0
+    };
+    if rust_typing.incremental_reparses != expected_incremental_reparses {
+        return Err(format!(
+            "Rust typing benchmark reused the incremental tree {} times; expected {expected_incremental_reparses} (mode: {})",
+            rust_typing.incremental_reparses,
+            if incremental_syntax { "incremental" } else { "full-reparse-baseline" }
+        ));
+    }
+
     Ok(serde_json::json!({
         "schemaVersion": 1,
         "tool": "rustcode",
@@ -5920,6 +5957,7 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
         "arch": std::env::consts::ARCH,
         "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "syntaxEngine": rust_typing.syntax_engine,
+        "syntaxMode": if incremental_syntax { "incremental-edit" } else { "full-reparse-baseline" },
         "viewport": { "width": 1280.0, "height": 800.0 },
         "scenarios": {
             "typingLines": 2_000,
@@ -5938,7 +5976,7 @@ pub fn run_interactive_benchmarks(iterations: usize) -> Result<serde_json::Value
             "scrollFinalOffsetPx": final_scroll_offset,
         },
         "measurement": {
-            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; Rust uses the persistent tree-sitter engine when enabled and single-cursor edits are applied incrementally, while Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present",
+            "typing": "RawInput Key(X) -> handle_input -> buffer/syntax update -> full headless egui workbench frame for plain .txt and 2k-function .rs; both modes use the persistent tree-sitter engine, with syntaxMode=incremental-edit splicing only the changed range and full-reparse-baseline forcing a fresh parse per key; Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present",
             "scroll": "RawInput PointerMoved + MouseWheel -> full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
         },
         "results": [
@@ -7456,8 +7494,11 @@ mod tests {
     fn interactive_benchmark_verifies_typing_and_scrolling_samples() {
         let report = run_interactive_benchmarks(4).expect("interactive benchmark");
         assert_eq!(report["schemaVersion"], 1);
+        assert_eq!(report["syntaxEngine"], "tree-sitter");
+        assert_eq!(report["syntaxMode"], "incremental-edit");
         assert_eq!(report["scenarios"]["typingInsertedChars"], 4);
         assert_eq!(report["scenarios"]["rustTypingInsertedChars"], 4);
+        assert_eq!(report["scenarios"]["rustTypingIncrementalReparses"], 8);
         assert!(
             report["scenarios"]["rustTypingOutlineFlushMs"]
                 .as_f64()
@@ -7484,6 +7525,13 @@ mod tests {
             assert!(p50 > 0.0, "{result}");
             assert!(p99 >= p50, "{result}");
         }
+
+        let baseline = run_interactive_benchmarks_with_mode(2, false)
+            .expect("full-reparse benchmark baseline");
+        assert_eq!(baseline["syntaxEngine"], "tree-sitter");
+        assert_eq!(baseline["syntaxMode"], "full-reparse-baseline");
+        assert_eq!(baseline["scenarios"]["rustTypingIncrementalReparses"], 0);
+        assert_eq!(baseline["scenarios"]["rustTypingInsertedChars"], 2);
     }
 
     #[test]

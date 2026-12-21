@@ -30,10 +30,54 @@ impl Line {
 }
 
 /// 编辑器视图。
+#[derive(Debug, Clone, Default)]
+struct HighlightIndex {
+    /// `single[line_offsets[line]..line_offsets[line + 1]]` holds indices into
+    /// `document.highlights` for single-line spans starting on that line.
+    line_offsets: Vec<usize>,
+    single: Vec<usize>,
+    /// Multi-line spans are rare (block comments, raw strings) and remain a
+    /// compact side list scanned per visible line.
+    multiline: Vec<usize>,
+}
+
+impl HighlightIndex {
+    fn build(document: &ParsedDocument, line_count: usize) -> Self {
+        let mut single = Vec::new();
+        let mut multiline = Vec::new();
+        for (index, highlight) in document.highlights.iter().enumerate() {
+            if highlight.start.line == highlight.end.line {
+                single.push(index);
+            } else {
+                multiline.push(index);
+            }
+        }
+        // ParsedDocument guarantees highlights are sorted by start. Filtering
+        // preserves that order, so counting by start line yields contiguous
+        // per-line slices in `single` without re-sorting on every edit.
+        let mut line_offsets = vec![0usize; line_count.saturating_add(1)];
+        for &index in &single {
+            let line = document.highlights[index].start.line as usize;
+            if line < line_count {
+                line_offsets[line + 1] += 1;
+            }
+        }
+        for index in 1..line_offsets.len() {
+            line_offsets[index] += line_offsets[index - 1];
+        }
+        Self {
+            line_offsets,
+            single,
+            multiline,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EditorView {
     snapshot: BufferSnapshot,
     document: ParsedDocument,
+    highlight_index: HighlightIndex,
     theme: Theme,
     first_line: usize,
     visible_lines: usize,
@@ -46,9 +90,11 @@ impl EditorView {
     /// 用缓冲快照与解析结果创建视图。
     pub fn new(snapshot: BufferSnapshot, document: ParsedDocument) -> Self {
         let line_count = snapshot.len_lines().max(1);
+        let highlight_index = HighlightIndex::build(&document, line_count);
         Self {
             snapshot,
             document,
+            highlight_index,
             theme: Theme::dark_default(),
             first_line: 0,
             visible_lines: line_count.min(100),
@@ -60,6 +106,8 @@ impl EditorView {
 
     /// 替换文档内容（编辑后调用，重新解析的高亮结果随之更新）。
     pub fn set_document(&mut self, snapshot: BufferSnapshot, document: ParsedDocument) {
+        let line_count = snapshot.len_lines().max(1);
+        self.highlight_index = HighlightIndex::build(&document, line_count);
         self.snapshot = snapshot;
         self.document = document;
         self.clamp_viewport();
@@ -145,24 +193,41 @@ impl EditorView {
         let total = text.chars().count();
         let line_no = line as u32;
 
-        // 1) 收集与该行相交的高亮区间（裁剪到行内）
+        // 1) 只取本行起始的单行 token，再补充稀有的跨行 span。
         let mut intervals: Vec<(usize, usize, HighlightKind)> = Vec::new();
-        for h in &self.document.highlights {
-            if h.end.line < line_no || h.start.line > line_no {
+        if let (Some(&start_index), Some(&end_index)) = (
+            self.highlight_index.line_offsets.get(line),
+            self.highlight_index.line_offsets.get(line + 1),
+        ) {
+            for &index in &self.highlight_index.single[start_index..end_index] {
+                let highlight = self.document.highlights[index];
+                if highlight.start.line != line_no {
+                    continue;
+                }
+                let start = (highlight.start.column as usize).min(total);
+                let end = (highlight.end.column as usize).min(total);
+                if end > start {
+                    intervals.push((start, end, highlight.kind));
+                }
+            }
+        }
+        for &index in &self.highlight_index.multiline {
+            let highlight = self.document.highlights[index];
+            if highlight.end.line < line_no || highlight.start.line > line_no {
                 continue;
             }
-            let start = if h.start.line == line_no {
-                (h.start.column as usize).min(total)
+            let start = if highlight.start.line == line_no {
+                (highlight.start.column as usize).min(total)
             } else {
                 0
             };
-            let end = if h.end.line == line_no {
-                (h.end.column as usize).min(total)
+            let end = if highlight.end.line == line_no {
+                (highlight.end.column as usize).min(total)
             } else {
                 total
             };
             if end > start {
-                intervals.push((start, end, h.kind));
+                intervals.push((start, end, highlight.kind));
             }
         }
         intervals.sort_by_key(|i| (i.0, i.1));
@@ -283,6 +348,60 @@ mod tests {
         assert_eq!(first.spans[0].text, "/* a");
         assert_eq!(second.spans[0].text, "b */");
         assert_eq!(first.spans[0].style, second.spans[0].style);
+    }
+
+    #[test]
+    fn highlight_index_partitions_single_line_spans_and_keeps_multiline_side_list() {
+        let source = "aaaa\nbbbb\ncccc";
+        let parsed = ParsedDocument {
+            highlights: vec![
+                Highlight {
+                    start: Point::new(0, 0),
+                    end: Point::new(0, 1),
+                    kind: HighlightKind::Keyword,
+                },
+                Highlight {
+                    start: Point::new(0, 2),
+                    end: Point::new(1, 2),
+                    kind: HighlightKind::Comment,
+                },
+                Highlight {
+                    start: Point::new(1, 0),
+                    end: Point::new(1, 2),
+                    kind: HighlightKind::String,
+                },
+                Highlight {
+                    start: Point::new(2, 0),
+                    end: Point::new(2, 4),
+                    kind: HighlightKind::Function,
+                },
+            ],
+            ..Default::default()
+        };
+        let snap = TextBuffer::from_str(source).snapshot();
+        let mut view = EditorView::new(snap, parsed);
+        assert_eq!(view.highlight_index.single, vec![0, 2, 3]);
+        assert_eq!(view.highlight_index.multiline, vec![1]);
+        assert_eq!(view.highlight_index.line_offsets, vec![0, 1, 2, 3]);
+        assert_eq!(view.render_line(2).spans[0].text, "cccc");
+
+        let replacement = ParsedDocument {
+            highlights: vec![Highlight {
+                start: Point::new(1, 1),
+                end: Point::new(1, 3),
+                kind: HighlightKind::Number,
+            }],
+            ..Default::default()
+        };
+        view.set_document(TextBuffer::from_str("x\n1234").snapshot(), replacement);
+        assert_eq!(view.highlight_index.single, vec![0]);
+        assert_eq!(view.highlight_index.multiline, Vec::<usize>::new());
+        assert_eq!(view.highlight_index.line_offsets, vec![0, 0, 1]);
+        assert!(view
+            .render_line(1)
+            .spans
+            .iter()
+            .any(|span| span.text == "23"));
     }
 
     #[test]

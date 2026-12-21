@@ -1,13 +1,23 @@
 //! Headless interactive-latency benchmark (`--release` recommended).
 //!
-//! Usage: `cargo run --release -p rc-ui-egui --features gui --example interactive_perf -- 120`
+//! Usage:
+//! `cargo run --release -p rc-ui-egui --features gui --example interactive_perf -- 120`
+//! Add `--full-reparse` for the same-binary full-parse A/B baseline.
 
 fn main() {
-    let iterations = std::env::args()
-        .nth(1)
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(120);
-    match rc_ui_egui::run_interactive_benchmarks(iterations) {
+    let mut iterations = 120;
+    let mut incremental = true;
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--full-reparse" => incremental = false,
+            value => {
+                if let Ok(parsed) = value.parse::<usize>() {
+                    iterations = parsed;
+                }
+            }
+        }
+    }
+    match rc_ui_egui::run_interactive_benchmarks_with_mode(iterations, incremental) {
         Ok(report) => match serde_json::to_string_pretty(&report) {
             Ok(text) => println!("{text}"),
             Err(error) => {

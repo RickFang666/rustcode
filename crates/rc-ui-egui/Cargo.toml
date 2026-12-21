@@ -13,6 +13,7 @@ gui = [
     "dep:egui",
     "dep:rc-core",
     "dep:rc-syntax",
+    "rc-syntax/tree-sitter",
     "dep:rc-ui",
     "dep:rc-search",
     "dep:rc-workspace",

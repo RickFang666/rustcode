@@ -19,7 +19,7 @@
 | 图标 | Codicons 全量映射 | ✅ | 官方字体与 746 项 glyph 映射 |
 | 主题 | Dark Modern、TextMate 颜色主题 | 🟡 | 内置 Dark Modern 与拖入 `.tmTheme` 导入；完整 TextMate 语法规则与主题市场待补 |
 | 资源管理器 | 文件树、忽略规则、文件操作 | 🟡 | 惰性展开、嵌套 `.gitignore`、刷新、新建/重命名/安全删除、底部 Outline；多选、拖拽移动、reveal 待补 |
-| 编辑器 | 选区、多光标、撤销、查找替换、IME、编码 | 🟡 | Rope、事务撤销、多光标、Unicode 查找替换、BOM/UTF-16 保留、自动括号/缩进；每文档持久 `SyntaxSession` 与输入镜像，单条编辑以 UTF-8 字节偏移/行列构造 `SourceEdit`，通过 `Tree::edit` + 旧树 `Parser::parse` 增量重解析 Rust，多编辑/缓存不一致安全回退全量解析；代码折叠、列选择、词级命令、宏待补 |
+| 编辑器 | 选区、多光标、撤销、查找替换、IME、编码 | 🟡 | Rope、事务撤销、多光标、Unicode 查找替换、BOM/UTF-16 保留、自动括号/缩进；GUI 启用真实 tree-sitter；每文档持久 `SyntaxSession` 与输入镜像，单条编辑以 UTF-8 字节偏移/行列构造 `SourceEdit`，通过 `Tree::edit` + 旧树 `Parser::parse` 增量重解析 Rust，再以 `changed_ranges` + 编辑行扩展范围、仅平移/删除重叠的字节高亮缓存并重扫受影响节点，`EditorView` 使用行索引按需取 token；多编辑/缓存不一致安全回退全量解析；代码折叠、列选择、词级命令、宏待补 |
 | 标签页 | 打开、切换、关闭、脏保护、预览与重排 | 🟡 | 状态保留多标签、保存/不保存/取消确认；预览标签（Explorer 单击/Quick Open 鼠标单击预览，干净预览原地替换，编辑、双击或 Quick Open Enter 固定，斜体标题与 tooltip）；标签栏拖拽重排并保持活动文档与预览状态；分屏编辑器待补 |
 | 导航 | Quick Open、命令面板、跳转 | ✅ 首版 | `Ctrl+P`、`Ctrl+Shift+P`、`Ctrl+G` 行/列、`Ctrl+Shift+P` 命令、`Ctrl+Shift+O` 文件符号、`Ctrl+T` 后台工作区符号；最近文件排序和 `@`/`:` 组合语法待补 |
 | 外部修改 | 磁盘修改检测、自动重载、脏缓冲冲突处理 | ✅ 首版 | 后台仅轮询已打开文件；干净标签自动重载，脏标签提供从磁盘重新加载/用编辑器内容覆盖/保留内容，删除文件可提示并重新创建；并排比较视图与同长度同时间戳强制检测待补 |
@@ -42,7 +42,7 @@
 ## 已完成的真实验证
 
 - `cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui` 全部通过。
-- `rc-syntax` 默认含 11 项测试、启用 `tree-sitter` 后 17 项，覆盖 UTF-8 字节列/多行 `SourceEdit`、单编辑增量重解析与撤销、数字高亮增删以及非法编辑回退。
+- `rc-syntax` 默认含 11 项测试、启用 `tree-sitter` 后 18 项，覆盖 UTF-8 字节列/多行 `SourceEdit`、单编辑增量重解析与撤销、多步插入/删除/替换/中文与结构编辑后的增量结果与全新解析完全一致、非法编辑回退；`rc-ui` 的 16 项单元与 7 项主题集成测试覆盖行索引单行/跨行高亮切片与文档替换重建。
 - `rc-terminal` 真实 ConPTY/portable-pty 会话输出测试通过。
 - `rc-tasks` 真实进程 stdout/stderr、退出码、shell 任务、进程树终止、并行/串行依赖计划、循环/缺失检测及真实输出 `problemMatcher` 诊断测试通过。
 - `rc-lsp` 内存双工测试覆盖并发乱序响应、`$/cancelRequest` 与取消后的陈旧响应丢弃。
@@ -62,7 +62,7 @@
 1. 无 Electron/Chromium/Node；Rust 原生 + egui/eframe + glow OpenGL 渲染（关闭默认 wgpu/accesskit 特性）。
 2. 搜索、Git、LSP、任务、工作区符号索引与 PTY 读取在后台线程/进程完成。
 3. Rope 不可变快照 + 虚拟化行渲染。
-4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 75.93 MB Working Set（RSCode 311.98 MB、VS Code 1737.62 MB），首窗口 362.57 ms（RSCode 330.68 ms、VS Code 296.37 ms）。内存明显占优，但启动尚未领先；已完成 RustCode-only 无窗口 CPU 侧基准（2k 行键入到整帧 P50/P99 2.111/2.344 ms；2k 函数 Rust 经 120 ms Outline 去抖 + generation 后台线程从 4.611/5.402 ms 降至 2.730/3.138 ms，到期 UI 帧 2.029 ms、后台完成 2.053 ms；10k 行滚轮滚动帧 1.120/1.314 ms，不含 OS 唤醒/GPU 呈现），但真实桌面输入到呈现、GPU 滚动、冷启动/就绪、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
+4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：RustCode 75.93 MB Working Set（RSCode 311.98 MB、VS Code 1737.62 MB），首窗口 362.57 ms（RSCode 330.68 ms、VS Code 296.37 ms）。历史采样内存明显占优，但启动尚未领先（该轮为较早纯文本构建，当前 GUI 已启用 tree-sitter，仍需重测）；当前 release 同二进制无窗口 CPU 侧 A/B（3 轮 × 120 样本）中，2k 行纯文本键入到整帧 P50/P99 1.948/2.233 ms，10k 行滚轮滚动帧 0.305/0.381 ms；2k 函数 Rust 单编辑增量 + 行索引为均值/P50/P99 4.814/4.734/5.639 ms，对比每键全量重解析 26.322/24.297/44.039 ms（P50 -80.5%、P99 -87.2%、吞吐 5.47 倍），不含 OS 唤醒/GPU 呈现。真实桌面输入到呈现、GPU 滚动、当前版本冷启动/就绪、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
 
 ## 持续推进顺序
 

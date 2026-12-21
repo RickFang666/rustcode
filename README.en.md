@@ -8,7 +8,7 @@
 
 [简体中文](./README.md) | **English**
 
-> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). A pinned same-machine Windows startup/idle process-tree memory comparison is complete (RustCode, RSCode 1.151.0.5, VS Code 1.151.1): RustCode's median 5-second process-tree Working Set is 75.93 MB (about 24.3% of RSCode and 4.4% of VS Code), while time to first window is 362.57 ms, still 9.6% slower than RSCode and 22.3% slower than VS Code. A separate RustCode-only headless CPU-side benchmark measured 2.111/2.344 ms P50/P99 for key-to-frame on a 2,000-line document and 1.120/1.314 ms for wheel-scroll frames on 10,000 lines; for 2,000 Rust functions, a 120 ms Outline debounce plus a generation-guarded background worker reduced key-to-frame P50/P99 from 4.611/5.402 ms to 2.730/3.138 ms (-40.8%/-41.9%), with a 2.029 ms due UI frame and 2.053 ms overlapped worker completion (excluding OS wakeup and GPU presentation). Memory is clearly lower, but startup is not yet ahead; real desktop input-to-present, GPU scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./docs/en/benchmark-report.md).
+> **Actual status: early development.** RustCode already has a usable core workflow, but it is not a complete VS Code replacement. See the [Feature Matrix](./docs/en/feature-matrix.md). A pinned same-machine Windows startup/idle process-tree memory comparison is complete (RustCode `8000cc1`, RSCode 1.151.0.5, VS Code 1.151.1): RustCode's median 5-second process-tree Working Set is 75.93 MB (about 24.3% of RSCode and 4.4% of VS Code), while time to first window is 362.57 ms, still 9.6% slower than RSCode and 22.3% slower than VS Code (that round used an earlier plain-text build; the current tree-sitter-enabled GUI needs a fresh pinned startup/memory comparison). A separate same-machine headless CPU-side interactive A/B benchmark on the current release (3 runs × 120 samples, GUI + tree-sitter) measured 1.948/2.233 ms P50/P99 for key-to-frame on 2,000 plain-text lines and 0.305/0.381 ms for wheel-scroll frames on 10,000 lines; for 2,000 Rust functions, single-edit incremental parsing plus changed-range highlight splicing achieved 4.814/4.734/5.639 ms mean/P50/P99 versus 26.322/24.297/44.039 ms when the same binary forced a full reparse per key (P50 -80.5%, P99 -87.2%, 5.47× throughput), while Outline remains debounced onto a background thread. This excludes OS wakeup and GPU presentation. Memory is clearly lower in the historical run, but startup is not yet ahead; current-build real desktop input-to-present, GPU scrolling, LSP/Git and long-session memory remain incomplete, so no overall superiority claim is justified. See the [Benchmark Report](./docs/en/benchmark-report.md).
 
 ## What works today
 
@@ -42,7 +42,7 @@ See the [Roadmap](./docs/en/roadmap.md).
 
 ## Quick start
 
-Rust stable is required. Windows GUI builds use the MSVC toolchain; tree-sitter also needs a C compiler.
+Rust stable is required. Windows GUI builds use the MSVC toolchain; the `gui` feature enables tree-sitter and therefore also requires a working C compiler (`cl.exe` from MSVC Build Tools on Windows), while the default pure-CLI build does not require a C compiler.
 
 ```bash
 cargo build --release -p rc-app --features gui
@@ -105,7 +105,7 @@ While debugging, the workbench provides a VS Code-style Run and Debug sidebar, f
 ```text
 egui/eframe workbench (no Electron, Chromium or Node)
   ├─ rc-core        Rope, transactions, undo, multi-cursor, encodings
-  ├─ rc-syntax      optional tree-sitter + lexical highlighter + Rust symbols
+  ├─ rc-syntax      tree-sitter (enabled by GUI) + incremental highlight cache/line index + lexical fallback + Rust symbols
   ├─ rc-search      gitignore-aware parallel search and atomic replacement
   ├─ rc-workspace   JSONC settings, keybindings, file ops, tasks.json
   ├─ rc-tasks       task variables, background processes, process-tree termination

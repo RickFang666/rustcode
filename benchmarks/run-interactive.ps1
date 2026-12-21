@@ -2,6 +2,8 @@
 param(
     [int]$Runs = 3,
     [int]$Iterations = 120,
+    [ValidateSet('incremental', 'full')]
+    [string]$SyntaxMode = 'incremental',
     [string]$OutputDirectory = ''
 )
 
@@ -30,23 +32,30 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $exe = Join-Path $repoRoot 'target\release\examples\interactive_perf.exe'
-if (-not (Test-Path -LiteralPath $exe)) {
-    Push-Location $repoRoot
-    try {
-        & cargo build --release -p rc-ui-egui --features gui --example interactive_perf --offline
-        if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-    } finally {
-        Pop-Location
-    }
+Push-Location $repoRoot
+try {
+    & cargo build --release -p rc-ui-egui --features gui --example interactive_perf --offline
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+} finally {
+    Pop-Location
 }
 if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
 $runReports = @()
 for ($run = 1; $run -le $Runs; $run++) {
-    $raw = & $exe $Iterations
+    $perfArgs = @($Iterations)
+    if ($SyntaxMode -eq 'full') { $perfArgs += '--full-reparse' }
+    $raw = & $exe @perfArgs
     if ($LASTEXITCODE -ne 0) { throw "interactive_perf failed with exit code $LASTEXITCODE" }
     $report = ($raw -join "`n") | ConvertFrom-Json
+    if ($report.syntaxEngine -ne 'tree-sitter') {
+        throw "interactive_perf did not use tree-sitter (got $($report.syntaxEngine))"
+    }
+    $expectedReparses = if ($SyntaxMode -eq 'full') { 0 } else { $Iterations + 4 }
+    if ([int]$report.scenarios.rustTypingIncrementalReparses -ne $expectedReparses) {
+        throw "rust typing benchmark applied $($report.scenarios.rustTypingIncrementalReparses) incremental reparses; expected $expectedReparses for $SyntaxMode mode"
+    }
     $runReports += $report
     Write-Host "Run $run/$Runs"
     foreach ($item in $report.results) {
@@ -88,6 +97,8 @@ $suite = [ordered]@{
         rustc  = $rustc
         pwsh   = $PSVersionTable.PSVersion.ToString()
     }
+    syntaxEngine  = $runReports[0].syntaxEngine
+    syntaxMode    = $runReports[0].syntaxMode
     measurement   = $runReports[0].measurement
     viewport      = $runReports[0].viewport
     scenarios     = $runReports[0].scenarios
@@ -95,8 +106,9 @@ $suite = [ordered]@{
     summary       = $summary
 }
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$jsonPath = Join-Path $OutputDirectory "rustcode-interactive-$timestamp.json"
-$csvPath = Join-Path $OutputDirectory "rustcode-interactive-$timestamp.csv"
+$prefix = if ($SyntaxMode -eq 'full') { 'rustcode-interactive-full-reparse' } else { 'rustcode-interactive' }
+$jsonPath = Join-Path $OutputDirectory "$prefix-$timestamp.json"
+$csvPath = Join-Path $OutputDirectory "$prefix-$timestamp.csv"
 $suite | ConvertTo-Json -Depth 16 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
 $summary | ForEach-Object { [pscustomobject]$_ } | Export-Csv -NoTypeInformation -LiteralPath $csvPath -Encoding UTF8
 Write-Host "Saved $jsonPath"

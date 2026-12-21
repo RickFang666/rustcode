@@ -14,8 +14,8 @@ RustCode does not depend on Node, Electron or Chromium. `rc-ui` stays renderer-a
 ## Dependencies
 
 - Rust stable and Cargo
-- Windows GUI: MSVC Build Tools and Windows SDK
-- `--features rc-syntax/tree-sitter`: a C compiler
+- Windows GUI: MSVC Build Tools + Windows SDK with a working C compiler (`cl.exe`), because the `gui` feature enables tree-sitter
+- The default pure-CLI build does not enable tree-sitter or require a C compiler; one is needed only for `rc-syntax/tree-sitter` or GUI builds
 - `advanced_lsp_smoke`: `rust-analyzer` and `rustfmt` rustup components
 - Git for source control features
 - Optional real-debug smoke: `debugpy` (install under `D:\rust\python-packages` and set `PYTHONPATH`)

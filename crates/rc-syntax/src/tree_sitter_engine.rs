@@ -4,6 +4,8 @@
 //! 这样无需在运行期编译查询，且对 tree-sitter 版本变化更稳健。
 //! 后续可平滑切换为查询文件以获得更细粒度的语义。
 
+use std::ops::Range;
+
 use rc_core::Point;
 use tree_sitter::{Node, Parser, Tree};
 
@@ -13,13 +15,89 @@ use crate::SyntaxEngine;
 /// 内置 Rust 语法。
 pub const TS_RUST: &str = "rust";
 
+/// Precomputed numeric kind/field lookup tables for the bound grammar.
+struct SyntaxTables {
+    kinds: Vec<Option<HighlightKind>>,
+    function_item_id: u16,
+    call_expression_id: u16,
+    name_field_id: Option<u16>,
+    function_field_id: Option<u16>,
+}
+
+impl SyntaxTables {
+    fn for_language(language: &tree_sitter::Language) -> Self {
+        let kind_count = language.node_kind_count();
+        let mut kinds = vec![None; kind_count];
+        for (id, slot) in kinds.iter_mut().enumerate() {
+            if let Some(name) = language.node_kind_for_id(id as u16) {
+                *slot = kind_to_highlight(name);
+            }
+        }
+        Self {
+            kinds,
+            function_item_id: language.id_for_node_kind("function_item", true),
+            call_expression_id: language.id_for_node_kind("call_expression", true),
+            name_field_id: language.field_id_for_name("name").map(|id| id.get()),
+            function_field_id: language.field_id_for_name("function").map(|id| id.get()),
+        }
+    }
+
+    fn highlight_kind(&self, kind_id: u16) -> Option<HighlightKind> {
+        self.kinds.get(kind_id as usize).copied().flatten()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct LineTable {
+    starts: Vec<usize>,
+    ascii: Vec<bool>,
+}
+
+fn line_table(source: &str) -> LineTable {
+    let mut starts = Vec::with_capacity(source.len() / 32 + 1);
+    let mut ascii = Vec::with_capacity(source.len() / 32 + 1);
+    starts.push(0);
+    ascii.push(true);
+    for (offset, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            starts.push(offset + 1);
+            ascii.push(true);
+        } else if !byte.is_ascii() {
+            if let Some(last) = ascii.last_mut() {
+                *last = false;
+            }
+        }
+    }
+    LineTable { starts, ascii }
+}
+
+/// Highlight in source byte coordinates. Byte offsets make single-edit
+/// shifting and changed-range splicing cheap; char coordinates are produced
+/// only for the `ParsedDocument` returned to the view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ByteHighlight {
+    start_byte: usize,
+    end_byte: usize,
+    kind: HighlightKind,
+}
+
+#[derive(Default)]
+struct TraversalCounts {
+    nodes: usize,
+    errors: usize,
+}
+
 /// 基于 tree-sitter 的 Rust 语法引擎。
 pub struct TreeSitterEngine {
     parser: Parser,
     language: &'static str,
+    tables: SyntaxTables,
     tree: Option<Tree>,
     source_len: usize,
     incremental_reparses: usize,
+    cached_highlights: Vec<ByteHighlight>,
+    cached_node_count: usize,
+    cached_error_count: usize,
 }
 
 impl std::fmt::Debug for TreeSitterEngine {
@@ -34,16 +112,22 @@ impl TreeSitterEngine {
     /// 创建 Rust 语法引擎。
     pub fn rust() -> Self {
         let mut parser = Parser::new();
+        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
+        let tables = SyntaxTables::for_language(&language);
         // 编译期已绑定语法，失败只可能出现在 ABI 不匹配，属不可恢复错误。
         parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .set_language(&language)
             .expect("tree-sitter-rust language must match the tree-sitter ABI");
         Self {
             parser,
             language: TS_RUST,
+            tables,
             tree: None,
             source_len: 0,
             incremental_reparses: 0,
+            cached_highlights: Vec::new(),
+            cached_node_count: 0,
+            cached_error_count: 0,
         }
     }
 
@@ -74,9 +158,29 @@ impl TreeSitterEngine {
                 }
             }
         };
+        let root_kind = tree.root_node().kind().to_string();
+        let mut highlights = Vec::new();
+        let mut counts = TraversalCounts::default();
+        walk_intersecting(
+            tree.root_node(),
+            &(0..usize::MAX),
+            &self.tables,
+            &mut highlights,
+            &mut counts,
+        );
+        self.cached_highlights = highlights;
+        self.cached_node_count = counts.nodes;
+        self.cached_error_count = counts.errors;
         self.source_len = source.len();
-        self.tree = Some(tree.clone());
-        document_from_tree(self.language, &tree, source)
+        self.tree = Some(tree);
+        render_cached_document(
+            self.language,
+            root_kind,
+            &self.cached_highlights,
+            counts.nodes,
+            counts.errors,
+            source,
+        )
     }
 }
 
@@ -106,7 +210,7 @@ impl SyntaxEngine for TreeSitterEngine {
     }
 
     fn apply_edit(&mut self, edit: &crate::SourceEdit, source: &str) -> ParsedDocument {
-        if let Some(mut tree) = self.tree.take() {
+        if let Some(old_tree) = self.tree.take() {
             let structurally_valid = edit.start_byte <= edit.old_end_byte
                 && edit.start_byte <= edit.new_end_byte
                 && edit.old_end_byte <= self.source_len
@@ -116,19 +220,53 @@ impl SyntaxEngine for TreeSitterEngine {
                 && (edit.start_row != edit.old_end_row || edit.start_column <= edit.old_end_column)
                 && (edit.start_row != edit.new_end_row || edit.start_column <= edit.new_end_column);
             if structurally_valid {
-                tree.edit(&tree_sitter::InputEdit {
+                let input_edit = tree_sitter::InputEdit {
                     start_byte: edit.start_byte,
                     old_end_byte: edit.old_end_byte,
                     new_end_byte: edit.new_end_byte,
                     start_position: syntax_point(edit.start_row, edit.start_column),
                     old_end_position: syntax_point(edit.old_end_row, edit.old_end_column),
                     new_end_position: syntax_point(edit.new_end_row, edit.new_end_column),
-                });
-                if let Some(parsed) = self.parser.parse(source, Some(&tree)) {
-                    self.tree = Some(parsed.clone());
+                };
+                let mut edited_tree = old_tree.clone();
+                edited_tree.edit(&input_edit);
+                if let Some(new_tree) = self.parser.parse(source, Some(&edited_tree)) {
+                    let changed: Vec<Range<usize>> = edited_tree
+                        .changed_ranges(&new_tree)
+                        .map(|range| range.start_byte..range.end_byte)
+                        .collect();
+                    let affected = affected_ranges(source, edit, &changed);
+                    let delta = edit.new_end_byte as isize - edit.old_end_byte as isize;
+                    let previous = std::mem::take(&mut self.cached_highlights);
+                    let survivors = shift_and_filter_highlights(previous, edit, delta, &affected);
+                    let mut additions = Vec::new();
+                    let mut ignored_counts = TraversalCounts::default();
+                    let root_node = new_tree.root_node();
+                    for range in &affected {
+                        walk_intersecting(
+                            root_node,
+                            range,
+                            &self.tables,
+                            &mut additions,
+                            &mut ignored_counts,
+                        );
+                    }
+                    additions.sort_by_key(|highlight| (highlight.start_byte, highlight.end_byte));
+                    additions.dedup();
+                    self.cached_highlights = merge_highlights(&survivors, additions);
+                    self.cached_error_count = usize::from(root_node.has_error());
+                    let root_kind = root_node.kind().to_string();
+                    self.tree = Some(new_tree);
                     self.source_len = source.len();
                     self.incremental_reparses += 1;
-                    return document_from_tree(self.language, &parsed, source);
+                    return render_cached_document(
+                        self.language,
+                        root_kind,
+                        &self.cached_highlights,
+                        self.cached_node_count,
+                        self.cached_error_count,
+                        source,
+                    );
                 }
             }
         }
@@ -137,84 +275,221 @@ impl SyntaxEngine for TreeSitterEngine {
     }
 }
 
-/// 把语法树转换成高亮文档。
-fn document_from_tree(language: &'static str, tree: &Tree, source: &str) -> ParsedDocument {
-    let line_starts = line_starts(source);
-    let mut doc = ParsedDocument {
-        language,
-        root_kind: tree.root_node().kind().to_string(),
-        ..Default::default()
-    };
-
-    walk(tree.root_node(), source, &line_starts, &mut doc);
-
-    // 排序后去除被完全包含的区间，避免同一段文本被渲染两次
-    // （例如函数名已经单独高亮，其 identifier 子节点不应再输出）。
-    doc.highlights.sort_by_key(|h| (h.start, h.end));
-    let mut cleaned: Vec<Highlight> = Vec::with_capacity(doc.highlights.len());
-    for h in doc.highlights.drain(..) {
-        if let Some(last) = cleaned.last() {
-            if h.start >= last.start && h.end <= last.end {
+fn affected_ranges(
+    source: &str,
+    edit: &crate::SourceEdit,
+    changed: &[Range<usize>],
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::with_capacity(changed.len() + 1);
+    if let Some(range) = line_range_for_span(source, edit.start_byte, edit.new_end_byte) {
+        ranges.push(range);
+    }
+    for range in changed {
+        if range.end > range.start {
+            if let Some(expanded) = line_range_for_span(source, range.start, range.end) {
+                ranges.push(expanded);
+            }
+        }
+    }
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if range.start == range.end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
                 continue;
             }
         }
-        cleaned.push(h);
+        merged.push(range);
     }
-    doc.highlights = cleaned;
-    doc
+    merged
 }
 
-/// 每一行首字节的偏移，用于把 tree-sitter 的字节列换算成字符列。
-fn line_starts(source: &str) -> Vec<usize> {
-    let mut starts = Vec::with_capacity(source.len() / 32 + 1);
-    starts.push(0);
-    for (i, b) in source.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(i + 1);
+fn line_range_for_span(source: &str, start: usize, end: usize) -> Option<Range<usize>> {
+    let len = source.len();
+    let start = start.min(len);
+    let end = end.min(len).max(start);
+    let bytes = source.as_bytes();
+    let line_start = bytes[..start]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let line_end = bytes[end..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|index| end + index + 1)
+        .unwrap_or(len);
+    (line_start < line_end).then_some(line_start..line_end)
+}
+
+fn shift_and_filter_highlights(
+    previous: Vec<ByteHighlight>,
+    edit: &crate::SourceEdit,
+    delta: isize,
+    affected: &[Range<usize>],
+) -> Vec<ByteHighlight> {
+    let mut survivors = Vec::with_capacity(previous.len());
+    for highlight in previous {
+        let shifted = if highlight.end_byte <= edit.start_byte {
+            Some(highlight)
+        } else if highlight.start_byte >= edit.old_end_byte {
+            let start = offset_after_edit(highlight.start_byte, delta);
+            let end = offset_after_edit(highlight.end_byte, delta);
+            start.zip(end).map(|(start_byte, end_byte)| ByteHighlight {
+                start_byte,
+                end_byte,
+                kind: highlight.kind,
+            })
+        } else {
+            None
+        };
+        let Some(shifted) = shifted else {
+            continue;
+        };
+        if affected
+            .iter()
+            .any(|range| shifted.start_byte < range.end && shifted.end_byte > range.start)
+        {
+            continue;
+        }
+        survivors.push(shifted);
+    }
+    survivors
+}
+
+fn offset_after_edit(offset: usize, delta: isize) -> Option<usize> {
+    if delta >= 0 {
+        offset.checked_add(delta as usize)
+    } else {
+        offset.checked_sub(delta.unsigned_abs())
+    }
+}
+
+fn merge_highlights(
+    survivors: &[ByteHighlight],
+    additions: Vec<ByteHighlight>,
+) -> Vec<ByteHighlight> {
+    let mut merged = Vec::with_capacity(survivors.len() + additions.len());
+    let mut left = 0usize;
+    let mut right = 0usize;
+    while left < survivors.len() && right < additions.len() {
+        let left_key = (survivors[left].start_byte, survivors[left].end_byte);
+        let right_key = (additions[right].start_byte, additions[right].end_byte);
+        if left_key <= right_key {
+            merged.push(survivors[left]);
+            left += 1;
+        } else {
+            merged.push(additions[right]);
+            right += 1;
         }
     }
-    starts
+    merged.extend_from_slice(&survivors[left..]);
+    merged.extend_from_slice(&additions[right..]);
+    merged.dedup();
+    merged
 }
 
-/// 把 tree-sitter 的字节列坐标转换为字符列坐标。
-fn node_point(p: tree_sitter::Point, source: &str, line_starts: &[usize]) -> Point {
-    let row = p.row;
-    let line_start = line_starts.get(row).copied().unwrap_or(source.len());
-    let byte = (line_start + p.column).min(source.len());
-    let col = byte_column_to_char_column(&source[line_start..], byte - line_start);
-    Point::new(p.row as u32, col)
+fn render_cached_document(
+    language: &'static str,
+    root_kind: String,
+    highlights: &[ByteHighlight],
+    node_count: usize,
+    error_count: usize,
+    source: &str,
+) -> ParsedDocument {
+    let lines = line_table(source);
+    let mut rendered = Vec::with_capacity(highlights.len());
+    for highlight in highlights {
+        let start = byte_to_point(highlight.start_byte, source, &lines);
+        let end = byte_to_point(highlight.end_byte, source, &lines);
+        if end > start {
+            rendered.push(Highlight {
+                start,
+                end,
+                kind: highlight.kind,
+            });
+        }
+    }
+    ParsedDocument {
+        language,
+        root_kind,
+        node_count,
+        error_count,
+        highlights: rendered,
+    }
 }
 
-fn walk(node: Node, source: &str, line_starts: &[usize], doc: &mut ParsedDocument) {
-    doc.node_count += 1;
+fn byte_to_point(byte_offset: usize, source: &str, lines: &LineTable) -> Point {
+    let row = lines
+        .starts
+        .partition_point(|start| *start <= byte_offset)
+        .saturating_sub(1);
+    let line_start = lines.starts.get(row).copied().unwrap_or(0);
+    let line_end = lines
+        .starts
+        .get(row + 1)
+        .copied()
+        .unwrap_or(source.len())
+        .max(line_start);
+    let byte_column = byte_offset.min(line_end).saturating_sub(line_start);
+    let column = if lines.ascii.get(row).copied().unwrap_or(false) {
+        byte_column
+    } else {
+        byte_column_to_char_column(&source[line_start..line_end], byte_column) as usize
+    };
+    Point::new(row as u32, column as u32)
+}
+
+fn walk_intersecting(
+    node: Node,
+    range: &Range<usize>,
+    tables: &SyntaxTables,
+    highlights: &mut Vec<ByteHighlight>,
+    counts: &mut TraversalCounts,
+) {
+    let node_start = node.start_byte();
+    let node_end = node.end_byte();
+    let intersects = if node_start == node_end {
+        range.start <= node_start && node_start < range.end
+    } else {
+        node_start < range.end && node_end > range.start
+    };
+    if !intersects {
+        return;
+    }
+    counts.nodes += 1;
     if node.is_error() || node.is_missing() {
-        doc.error_count += 1;
+        counts.errors += 1;
     }
 
-    let kind = node.kind();
+    let kind_id = node.kind_id();
 
     // 函数定义：只给函数名上色，避免整段函数体被染成同一颜色。
-    if kind == "function_item" {
-        let name = node.child_by_field_name("name");
-        if let Some(name) = name {
-            push_highlight(name, HighlightKind::Function, source, line_starts, doc);
-        }
-        walk_children(node, name, source, line_starts, doc);
+    if kind_id == tables.function_item_id {
+        let name_id = tables
+            .name_field_id
+            .and_then(|field| node.child_by_field_id(field))
+            .map(|name| name.id());
+        walk_children_intersecting(node, name_id, None, range, tables, highlights, counts);
         return;
     }
 
     // 函数调用：给被调用者上 Function 色。
-    if kind == "call_expression" {
-        let callee = node.child_by_field_name("function");
-        if let Some(callee) = callee {
-            push_highlight(callee, HighlightKind::Function, source, line_starts, doc);
-        }
-        walk_children(node, callee, source, line_starts, doc);
+    if kind_id == tables.call_expression_id {
+        let callee_id = tables
+            .function_field_id
+            .and_then(|field| node.child_by_field_id(field))
+            .map(|callee| callee.id());
+        walk_children_intersecting(node, None, callee_id, range, tables, highlights, counts);
         return;
     }
 
-    if let Some(highlight_kind) = kind_to_highlight(kind) {
-        push_highlight(node, highlight_kind, source, line_starts, doc);
+    if let Some(highlight_kind) = tables.highlight_kind(kind_id) {
+        push_byte_highlight(node, highlight_kind, highlights);
         // 字符串 / 注释整体上色，不再深入子节点
         if matches!(
             highlight_kind,
@@ -224,24 +499,38 @@ fn walk(node: Node, source: &str, line_starts: &[usize], doc: &mut ParsedDocumen
         }
     }
 
-    walk_children(node, None, source, line_starts, doc);
+    walk_children_intersecting(node, None, None, range, tables, highlights, counts);
 }
 
-/// 遍历子节点；`skip` 用于跳过已经被单独高亮过的子节点（如函数名）。
-fn walk_children(
+/// 遍历命中范围所需的子节点；override 子节点按原位输出并跳过其子树。
+#[allow(clippy::too_many_arguments)]
+fn walk_children_intersecting(
     node: Node,
-    skip: Option<Node>,
-    source: &str,
-    line_starts: &[usize],
-    doc: &mut ParsedDocument,
+    function_name: Option<usize>,
+    call_callee: Option<usize>,
+    range: &Range<usize>,
+    tables: &SyntaxTables,
+    highlights: &mut Vec<ByteHighlight>,
+    counts: &mut TraversalCounts,
 ) {
-    let skip_id = skip.map(|n| n.id());
     let mut cursor = node.walk();
     if cursor.goto_first_child() {
         loop {
             let child = cursor.node();
-            if Some(child.id()) != skip_id {
-                walk(child, source, line_starts, doc);
+            let child_start = child.start_byte();
+            let child_end = child.end_byte();
+            let intersects = if child_start == child_end {
+                range.start <= child_start && child_start < range.end
+            } else {
+                child_start < range.end && child_end > range.start
+            };
+            if intersects {
+                let child_id = child.id();
+                if Some(child_id) == function_name || Some(child_id) == call_callee {
+                    push_byte_highlight(child, HighlightKind::Function, highlights);
+                } else {
+                    walk_intersecting(child, range, tables, highlights, counts);
+                }
             }
             if !cursor.goto_next_sibling() {
                 break;
@@ -250,17 +539,15 @@ fn walk_children(
     }
 }
 
-fn push_highlight(
-    node: Node,
-    kind: HighlightKind,
-    source: &str,
-    line_starts: &[usize],
-    doc: &mut ParsedDocument,
-) {
-    let start = node_point(node.start_position(), source, line_starts);
-    let end = node_point(node.end_position(), source, line_starts);
-    if end > start {
-        doc.highlights.push(Highlight { start, end, kind });
+fn push_byte_highlight(node: Node, kind: HighlightKind, highlights: &mut Vec<ByteHighlight>) {
+    let start_byte = node.start_byte();
+    let end_byte = node.end_byte();
+    if end_byte > start_byte {
+        highlights.push(ByteHighlight {
+            start_byte,
+            end_byte,
+            kind,
+        });
     }
 }
 
@@ -429,6 +716,60 @@ mod tests {
             .expect("string literal");
         // "中文" 之前有 8 个字符：let s = "
         assert_eq!(string_span.start.column, 8);
+    }
+
+    #[test]
+    fn incremental_highlight_cache_matches_fresh_parse_across_edits() {
+        use crate::SourceEdit;
+        use rc_core::TextBuffer;
+
+        let source = "fn alpha() -> usize {\n    let value = \"中文\";\n    value.wrapping_add(1)\n}\n\nfn omega(x: u64) -> u64 {\n    x + 2\n}\n";
+        let mut buffer = TextBuffer::from_str(source);
+        let mut incremental = TreeSitterEngine::rust();
+        incremental.parse(&buffer.to_string());
+
+        let mut verify = |buffer: &TextBuffer, transaction: &rc_core::Transaction, count: usize| {
+            let edit = SourceEdit::from_transaction(buffer, transaction).expect("single edit");
+            let doc = incremental.apply_edit(&edit, &buffer.to_string());
+            assert_eq!(incremental.incremental_reparses(), count);
+            let mut fresh = TreeSitterEngine::rust();
+            let expected = fresh.parse(&buffer.to_string());
+            assert_eq!(doc.root_kind, expected.root_kind);
+            assert_eq!(
+                doc.highlights, expected.highlights,
+                "cache diverged at edit {count}"
+            );
+        };
+
+        let end = buffer.len_chars();
+        let tx = buffer.insert(end, "\nfn added() -> usize { 42 }\n");
+        verify(&buffer, &tx, 1);
+
+        let tx = buffer.insert(0, "const PREFIX: &str = \"中文\";\n");
+        verify(&buffer, &tx, 2);
+
+        let prefix_chars = "const PREFIX: &str = \"中文\";\n".chars().count();
+        let tx = buffer.delete(0..prefix_chars);
+        verify(&buffer, &tx, 3);
+
+        let alpha_start = buffer
+            .rope()
+            .byte_to_char(buffer.to_string().find("alpha").unwrap());
+        let tx = buffer.replace_range(alpha_start..alpha_start + 5, "beta");
+        verify(&buffer, &tx, 4);
+
+        let current = buffer.to_string();
+        let omega_start = buffer
+            .rope()
+            .byte_to_char(current.find("fn omega").unwrap());
+        let added_start = buffer
+            .rope()
+            .byte_to_char(current.find("\nfn added").unwrap());
+        let tx = buffer.delete(omega_start..added_start);
+        verify(&buffer, &tx, 5);
+        assert!(buffer.to_string().contains("fn beta"));
+        assert!(buffer.to_string().contains("fn added"));
+        assert!(!buffer.to_string().contains("fn omega"));
     }
 
     #[test]

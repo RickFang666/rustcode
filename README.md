@@ -8,7 +8,7 @@
 
 **简体中文** | [English](./README.en.md)
 
-> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（RustCode、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%。另完成 RustCode-only 无窗口 CPU 侧交互基准：2,000 行键入到整帧 P50/P99 为 2.111/2.344 ms，10k 行滚轮滚动帧为 1.120/1.314 ms；2,000 函数 Rust 场景通过 120 ms Outline 去抖 + generation 后台线程将键入 P50/P99 从 4.611/5.402 ms 降至 2.730/3.138 ms（-40.8%/-41.9%），到期 UI 帧 2.029 ms、后台扫描完成 2.053 ms。以上不含 OS 事件唤醒与 GPU 呈现。内存明显占优但启动尚未领先，真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
+> **真实状态：早期开发版。** RustCode 已具备可日常试用的核心工作流，但还不是完整 VSCode 替代品。功能完成度见 [VSCode 功能对标矩阵](./docs/VSCode功能对标矩阵.md)；已完成固定版本的 Windows 同机启动/空闲进程树内存对比（固定 RustCode `8000cc1`、RSCode 1.151.0.5、VS Code 1.151.1）：RustCode 5 秒进程树 Working Set 中位数 75.93 MB，约为 RSCode 的 24.3%、VS Code 的 4.4%；首窗口时间 362.57 ms，仍比 RSCode 慢 9.6%、比 VS Code 慢 22.3%（该轮使用较早的纯文本构建，当前启用 tree-sitter 的 GUI 仍需重新做固定版本启动/内存采样）。另完成当前 release 的同机无窗口 CPU 侧交互 A/B 基准（3 轮 × 120 样本，GUI + tree-sitter）：2,000 行 `.txt` 键入到整帧 P50/P99 为 1.948/2.233 ms，10k 行滚轮滚动帧为 0.305/0.381 ms；2,000 函数 Rust 场景采用单编辑增量解析和变更区高亮拼接，均值/P50/P99 为 4.814/4.734/5.639 ms，对比同一二进制强制每键全量重解析的 26.322/24.297/44.039 ms（P50 -80.5%、P99 -87.2%、吞吐 5.47 倍），Outline 仍由 120 ms 去抖后台线程刷新。以上不含 OS 事件唤醒与 GPU 呈现。历史内存数据明显占优但启动尚未领先，当前版本真实桌面输入到呈现、GPU 滚动、LSP/Git 与长会话内存仍未完成，不能宣称全面“性能远超”。详见 [基准报告](./docs/基准报告.md)。
 
 ## 目前能做什么
 
@@ -42,7 +42,7 @@
 
 ## 快速开始
 
-需要 Rust stable。Windows GUI 使用 MSVC 工具链；启用 tree-sitter 还需要 C 编译器。详细依赖、离线环境和目录约定见 [开发环境](./docs/开发环境.md)。
+需要 Rust stable。Windows GUI 使用 MSVC 工具链；`gui` 特性会启用 tree-sitter，因此还需要可用的 C 编译器（Windows 上由 MSVC Build Tools 的 `cl.exe` 提供）；纯 CLI 默认构建不要求 C 编译器。详细依赖、离线环境和目录约定见 [开发环境](./docs/开发环境.md)。
 
 ```bash
 # 构建带 GUI 的发布版
@@ -117,7 +117,7 @@ $env:PATH        = "D:\rust\cargo\bin;$env:PATH"
 ```text
 egui/eframe 工作台（无 Electron / Chromium / Node）
   ├─ rc-core        Rope、事务、撤销、多光标、编码
-  ├─ rc-syntax      tree-sitter（可选）+ 轻量高亮 + Rust 符号
+  ├─ rc-syntax      tree-sitter（GUI 启用）+ 增量高亮缓存/行索引 + 轻量回退 + Rust 符号
   ├─ rc-search      gitignore 感知并行搜索与原子替换
   ├─ rc-workspace   JSONC 设置、快捷键、文件操作、tasks.json
   ├─ rc-tasks       任务变量解析、后台进程与进程树终止
