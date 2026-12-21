@@ -94,6 +94,13 @@ enum CompiledMatcherKind {
 }
 
 #[derive(Debug, Clone)]
+struct CompiledBackgroundMatcher {
+    begins: Option<Regex>,
+    ends: Option<Regex>,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
 struct CompiledProblemMatcher {
     owner: String,
     source: Option<String>,
@@ -101,6 +108,7 @@ struct CompiledProblemMatcher {
     kind: CompiledMatcherKind,
     base_dir: PathBuf,
     absolute: bool,
+    background: Option<CompiledBackgroundMatcher>,
 }
 
 /// Fully resolved task input, ready for process spawning and UI display.
@@ -115,6 +123,7 @@ pub struct ResolvedTask {
     pub echo: bool,
     pub clear: bool,
     pub is_background: bool,
+    pub wait_for_background_ready: bool,
     pub command_line: String,
     pub(crate) problem_matchers: Vec<CompiledProblemMatcher>,
 }
@@ -147,6 +156,7 @@ pub enum TaskEvent {
         text: String,
     },
     Problem(TaskDiagnostic),
+    BackgroundReady,
     Exited {
         code: Option<i32>,
         success: bool,
@@ -325,6 +335,7 @@ pub fn resolve_task(task: &TaskDefinition, context: &TaskContext) -> ResolvedTas
         echo: task.presentation.echo,
         clear: task.presentation.clear,
         is_background: task.is_background,
+        wait_for_background_ready: task.waits_for_background_ready(),
         command_line,
         problem_matchers,
     }
@@ -404,6 +415,7 @@ fn compile_builtin_matcher(name: &str, cwd: &Path) -> Option<CompiledProblemMatc
                 },
                 base_dir: cwd.to_path_buf(),
                 absolute: false,
+                background: None,
             });
         }
         _ => return None,
@@ -415,6 +427,7 @@ fn compile_builtin_matcher(name: &str, cwd: &Path) -> Option<CompiledProblemMatc
         kind: CompiledMatcherKind::Patterns(patterns),
         base_dir: cwd.to_path_buf(),
         absolute: false,
+        background: None,
     })
 }
 
@@ -440,6 +453,21 @@ fn compile_custom_matcher(
     };
     let pattern = &custom.pattern;
     let compiled = compiled_custom_pattern(pattern)?;
+    let background = custom.background.as_ref().and_then(|background| {
+        let begins = match &background.begins_pattern {
+            Some(pattern) => Some(Regex::new(pattern).ok()?),
+            None => None,
+        };
+        let ends = match &background.ends_pattern {
+            Some(pattern) => Some(Regex::new(pattern).ok()?),
+            None => None,
+        };
+        Some(CompiledBackgroundMatcher {
+            begins,
+            ends,
+            active: background.active_on_start,
+        })
+    });
     Some(CompiledProblemMatcher {
         owner: custom.owner.clone(),
         source: custom.source.clone(),
@@ -451,6 +479,7 @@ fn compile_custom_matcher(
         kind: CompiledMatcherKind::Patterns(vec![compiled]),
         base_dir,
         absolute,
+        background,
     })
 }
 
@@ -494,6 +523,29 @@ enum LineMatch {
 }
 
 impl CompiledProblemMatcher {
+    fn observe_background(&mut self, line: &str) -> bool {
+        let Some(background) = &mut self.background else {
+            return false;
+        };
+        if background
+            .begins
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(line))
+        {
+            background.active = true;
+        }
+        if background.active
+            && background
+                .ends
+                .as_ref()
+                .is_some_and(|pattern| pattern.is_match(line))
+        {
+            background.active = false;
+            return true;
+        }
+        false
+    }
+
     fn parse_line(&mut self, line: &str) -> LineMatch {
         let base_dir = self.base_dir.clone();
         let absolute = self.absolute;
@@ -624,6 +676,16 @@ fn diagnostic_path(file: &str, base_dir: &Path, absolute: bool) -> PathBuf {
     } else {
         base_dir.join(path)
     }
+}
+
+fn observe_background_line(line: &str, matchers: &mut [CompiledProblemMatcher]) -> bool {
+    let mut ready = false;
+    for matcher in matchers {
+        if matcher.observe_background(line) {
+            ready = true;
+        }
+    }
+    ready
 }
 
 fn parse_task_output_line(
@@ -836,6 +898,7 @@ pub struct TaskRun {
     finished: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     background: bool,
+    background_ready: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for TaskRun {
@@ -878,11 +941,21 @@ impl TaskRun {
         let (tx, rx) = mpsc::channel();
         let stdout_matchers = task.problem_matchers.clone();
         let stderr_matchers = task.problem_matchers.clone();
+        let background_ready = Arc::new(AtomicBool::new(false));
+        let stdout_ready = Arc::clone(&background_ready);
+        let stderr_ready = Arc::clone(&background_ready);
         let stdout_tx = tx.clone();
         let stdout_join = match std::thread::Builder::new()
             .name(format!("rc-task-stdout-{id}"))
-            .spawn(move || read_stream(stdout, OutputStream::Stdout, stdout_tx, stdout_matchers))
-        {
+            .spawn(move || {
+                read_stream(
+                    stdout,
+                    OutputStream::Stdout,
+                    stdout_tx,
+                    stdout_matchers,
+                    stdout_ready,
+                )
+            }) {
             Ok(handle) => handle,
             Err(source) => {
                 let _ = child.kill();
@@ -896,8 +969,15 @@ impl TaskRun {
         let stderr_tx = tx.clone();
         let stderr_join = match std::thread::Builder::new()
             .name(format!("rc-task-stderr-{id}"))
-            .spawn(move || read_stream(stderr, OutputStream::Stderr, stderr_tx, stderr_matchers))
-        {
+            .spawn(move || {
+                read_stream(
+                    stderr,
+                    OutputStream::Stderr,
+                    stderr_tx,
+                    stderr_matchers,
+                    stderr_ready,
+                )
+            }) {
             Ok(handle) => handle,
             Err(source) => {
                 let _ = child.kill();
@@ -986,6 +1066,7 @@ impl TaskRun {
             finished,
             cancelled,
             background: task.is_background,
+            background_ready,
         })
     }
 
@@ -1011,6 +1092,10 @@ impl TaskRun {
 
     pub fn is_background(&self) -> bool {
         self.background
+    }
+
+    pub fn background_ready(&self) -> bool {
+        self.background_ready.load(Ordering::Acquire)
     }
 
     /// Return all currently queued events without blocking.
@@ -1051,6 +1136,7 @@ fn read_stream<R: Read>(
     stream: OutputStream,
     tx: mpsc::Sender<TaskEvent>,
     mut matchers: Vec<CompiledProblemMatcher>,
+    background_ready: Arc<AtomicBool>,
 ) {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::with_capacity(256);
@@ -1060,9 +1146,16 @@ fn read_stream<R: Read>(
             Ok(0) => break,
             Ok(_) => {
                 let text = String::from_utf8_lossy(&buffer).replace("\r\n", "\n");
-                let diagnostic =
-                    parse_task_output_line(text.trim_end_matches(['\r', '\n']), &mut matchers);
+                let line = text.trim_end_matches(['\r', '\n']);
+                let ready = observe_background_line(line, &mut matchers);
+                let diagnostic = parse_task_output_line(line, &mut matchers);
                 if tx.send(TaskEvent::Output { stream, text }).is_err() {
+                    break;
+                }
+                if ready
+                    && !background_ready.swap(true, Ordering::AcqRel)
+                    && tx.send(TaskEvent::BackgroundReady).is_err()
+                {
                     break;
                 }
                 if let Some(diagnostic) = diagnostic {
@@ -1250,6 +1343,80 @@ mod tests {
         assert!(labels.contains(&"watch"));
         assert!(labels.contains(&"wrapper"));
         assert!(!labels.contains(&"all"));
+    }
+
+    #[test]
+    fn background_matcher_signals_ready_without_waiting_for_exit() {
+        let mut def = if cfg!(windows) {
+            task(
+                "watch",
+                "powershell.exe",
+                &[
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    "Write-Output watching; Start-Sleep -Milliseconds 150; Write-Output ready; Start-Sleep -Seconds 30",
+                ],
+            )
+        } else {
+            task(
+                "watch",
+                "/bin/sh",
+                &["-c", "echo watching; sleep 0.15; echo ready; sleep 30"],
+            )
+        };
+        def.is_background = true;
+        def.problem_matcher = vec![TaskProblemMatcher::Custom(Box::new(CustomProblemMatcher {
+            owner: "watch".into(),
+            source: Some("watch".into()),
+            severity: None,
+            file_location: ProblemFileLocation::Auto,
+            pattern: ProblemPattern {
+                regexp: r"^(\\S+):(\\d+):(\\d+): (.+)$".into(),
+                file: Some(1),
+                line: Some(2),
+                column: Some(3),
+                severity: None,
+                message: Some(4),
+                code: None,
+            },
+            background: Some(rc_workspace::ProblemBackgroundMatcher {
+                active_on_start: false,
+                begins_pattern: Some("watching".into()),
+                ends_pattern: Some("ready".into()),
+            }),
+        }))];
+        assert!(def.waits_for_background_ready());
+        let context = TaskContext::new(std::env::temp_dir(), None);
+        let resolved = resolve_task(&def, &context);
+        assert!(resolved.wait_for_background_ready);
+        let run = TaskRun::spawn(resolved, 9).expect("spawn gated background task");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut saw_ready_event = false;
+        loop {
+            for event in run.drain_events() {
+                if matches!(event, TaskEvent::BackgroundReady) {
+                    saw_ready_event = true;
+                }
+            }
+            if saw_ready_event && run.background_ready() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "background ready timed out");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(run.is_background());
+        assert!(
+            !run.is_finished(),
+            "background process should still be running"
+        );
+        assert!(run.terminate());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !run.is_finished() && Instant::now() < deadline {
+            let _ = run.drain_events();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(run.is_finished(), "background task did not terminate");
     }
 
     #[test]
@@ -1504,6 +1671,7 @@ mod tests {
             source: Some("mylint".into()),
             severity: Some("warning".into()),
             file_location: ProblemFileLocation::Relative(None),
+            background: None,
             pattern: ProblemPattern {
                 regexp: r"^LINT ([^:]+):(\d+):(\d+): (.+)$".into(),
                 file: Some(1),
@@ -1514,8 +1682,11 @@ mod tests {
                 code: None,
             },
         };
-        let mut matchers =
-            compile_problem_matchers(&[TaskProblemMatcher::Custom(custom)], root, &context);
+        let mut matchers = compile_problem_matchers(
+            &[TaskProblemMatcher::Custom(Box::new(custom))],
+            root,
+            &context,
+        );
         let diagnostic =
             parse_task_output_line("LINT lib.rs:4:2: remove this", &mut matchers).unwrap();
         assert_eq!(diagnostic.path, root.join("lib.rs"));

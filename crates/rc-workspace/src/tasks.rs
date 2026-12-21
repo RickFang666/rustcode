@@ -85,6 +85,13 @@ pub struct ProblemPattern {
     pub code: Option<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProblemBackgroundMatcher {
+    pub active_on_start: bool,
+    pub begins_pattern: Option<String>,
+    pub ends_pattern: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomProblemMatcher {
     pub owner: String,
@@ -94,13 +101,15 @@ pub struct CustomProblemMatcher {
     /// Single-line pattern. Arrays with one entry are accepted; multi-pattern
     /// matchers can use the built-in Rust/GCC/TypeScript/MSVC matchers.
     pub pattern: ProblemPattern,
+    /// Optional begins/ends patterns used to signal background-task readiness.
+    pub background: Option<ProblemBackgroundMatcher>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskProblemMatcher {
     /// `$rustc`, `$gcc`, `$tsc` or `$msCompile`.
     Builtin(String),
-    Custom(CustomProblemMatcher),
+    Custom(Box<CustomProblemMatcher>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +128,16 @@ pub struct TaskDefinition {
     pub is_background: bool,
     pub problem_matcher: Vec<TaskProblemMatcher>,
     pub source: PathBuf,
+}
+
+impl TaskDefinition {
+    /// Background tasks with begins/ends matchers wait for a readiness signal.
+    pub fn waits_for_background_ready(&self) -> bool {
+        self.is_background
+            && self.problem_matcher.iter().any(|matcher| {
+                matches!(matcher, TaskProblemMatcher::Custom(custom) if custom.background.is_some())
+            })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -401,9 +420,9 @@ fn parse_problem_matcher(
                     )));
                 }
             }
-            Value::Object(map) => matchers.push(TaskProblemMatcher::Custom(
+            Value::Object(map) => matchers.push(TaskProblemMatcher::Custom(Box::new(
                 parse_custom_problem_matcher(map, task_label, index)?,
-            )),
+            ))),
             _ => {
                 return Err(TaskError::Invalid(format!(
                     "task `{task_label}` problemMatcher[{index}] must be a string or object"
@@ -499,6 +518,7 @@ fn parse_custom_problem_matcher(
             "task `{task_label}` problemMatcher[{index}].pattern.file is required"
         )));
     }
+    let background = parse_background_matcher(map.get("background"), task_label, index)?;
     Ok(CustomProblemMatcher {
         owner,
         source,
@@ -513,6 +533,7 @@ fn parse_custom_problem_matcher(
             message: Some(message),
             code,
         },
+        background,
     })
 }
 
@@ -534,6 +555,56 @@ fn parse_capture_index(
                 ))
             }),
     }
+}
+
+fn parse_background_matcher(
+    value: Option<&Value>,
+    task_label: &str,
+    index: usize,
+) -> Result<Option<ProblemBackgroundMatcher>, TaskError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let map = value.as_object().ok_or_else(|| {
+        TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}].background must be an object"
+        ))
+    })?;
+    let pattern = |key: &str| -> Result<Option<String>, TaskError> {
+        let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let text = value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| {
+                TaskError::Invalid(format!(
+                    "task `{task_label}` problemMatcher[{index}].background.{key} must be a non-empty string"
+                ))
+            })?;
+        regex::Regex::new(text).map_err(|error| {
+            TaskError::Invalid(format!(
+                "task `{task_label}` problemMatcher[{index}].background.{key} is invalid: {error}"
+            ))
+        })?;
+        Ok(Some(text.to_string()))
+    };
+    let begins_pattern = pattern("beginsPattern")?;
+    let ends_pattern = pattern("endsPattern")?;
+    if begins_pattern.is_none() && ends_pattern.is_none() {
+        return Err(TaskError::Invalid(format!(
+            "task `{task_label}` problemMatcher[{index}].background requires beginsPattern or endsPattern"
+        )));
+    }
+    Ok(Some(ProblemBackgroundMatcher {
+        active_on_start: map
+            .get("activeOnStart")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        begins_pattern,
+        ends_pattern,
+    }))
 }
 
 fn parse_file_location(value: Option<&Value>) -> Result<ProblemFileLocation, String> {
@@ -779,6 +850,49 @@ mod tests {
             }
             other => panic!("expected custom matcher, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_background_problem_matcher_and_validates_patterns() {
+        let tasks = parse_tasks(
+            r#"{
+                "tasks": [{
+                    "label": "watch",
+                    "command": "tool",
+                    "isBackground": true,
+                    "problemMatcher": {
+                        "owner": "watch",
+                        "pattern": {"regexp": "^(\\S+):(\\d+): (.*)$", "file": 1, "line": 2, "message": 3},
+                        "background": {
+                            "activeOnStart": true,
+                            "beginsPattern": "watching",
+                            "endsPattern": "ready"
+                        }
+                    }
+                }]
+            }"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap();
+        assert!(tasks[0].waits_for_background_ready());
+        match &tasks[0].problem_matcher[0] {
+            TaskProblemMatcher::Custom(custom) => {
+                let background = custom.background.as_ref().unwrap();
+                assert!(background.active_on_start);
+                assert_eq!(background.begins_pattern.as_deref(), Some("watching"));
+                assert_eq!(background.ends_pattern.as_deref(), Some("ready"));
+            }
+            other => panic!("expected custom matcher, got {other:?}"),
+        }
+
+        let invalid = parse_tasks(
+            r#"{"tasks":[{"label":"watch","command":"tool","problemMatcher":{"pattern":{"regexp":"^(.+)$","file":1,"message":1},"background":{"endsPattern":"["}}}]}"#,
+            Path::new("tasks.json"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(invalid, TaskError::Invalid(message) if message.contains("background.endsPattern"))
+        );
     }
 
     #[test]

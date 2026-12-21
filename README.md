@@ -19,7 +19,7 @@
 | 工作区 | 惰性文件树、嵌套 `.gitignore`、新建/重命名/安全删除、后台全局搜索与原子替换、JSONC 设置与 `keybindings.json` |
 | 界面 | egui/eframe + glow OpenGL 工作台（关闭默认 wgpu/accesskit 堆栈）、VSCode Dark Modern 布局、无边框标题栏、活动栏/侧边栏/标签/面包屑/状态栏/底部面板、官方 Codicons 图标 |
 | 语言智能 | 后台 `rust-analyzer`、诊断、悬停、补全、定义、引用、格式化、重命名、代码动作、120ms 同步防抖、请求取消、过期响应丢弃与崩溃退避重启 |
-| 任务与面板 | 兼容 `tasks.json`、变量替换、`inputs`（`promptString`/`pickString`、密码遮蔽与回显脱敏、`${input:ID}`）、Process/Shell 任务、`dependsOn` 并行/串行计划与循环/缺失检测、复合任务（无 command 仅 dependsOn）与 `isBackground` 长驻任务（不阻塞后续阶段/新任务）、默认生成任务 `Ctrl+Shift+B`、终止进程树与任务链、`problemMatcher`（`$rustc`/`$gcc`/`$tsc`/`$msCompile` 与自定义单行正则）汇入 Problems/状态栏、输出通道 |
+| 任务与面板 | 兼容 `tasks.json`、变量替换、`inputs`（`promptString`/`pickString`、密码遮蔽与回显脱敏、`${input:ID}`）、Process/Shell 任务、`dependsOn` 并行/串行计划与循环/缺失检测、复合任务（无 command 仅 dependsOn）与 `isBackground` 长驻任务（`problemMatcher.background` 的 `beginsPattern`/`endsPattern`/`activeOnStart` 就绪门控；无 matcher 时启动即放行；不阻塞新任务）、默认生成任务 `Ctrl+Shift+B`、终止进程树与任务链、`problemMatcher`（`$rustc`/`$gcc`/`$tsc`/`$msCompile` 与自定义单行正则）汇入 Problems/状态栏、输出通道 |
 | 集成终端 | portable-pty/ConPTY、真实 shell 会话、VT 仿真的屏幕与回滚缓冲、SGR 16/256/TrueColor、光标/擦除/滚动/备用屏、宽字符与流式 UTF-8、多终端标签、新建/切换/关闭/退出状态、聚焦后直接键盘输入/粘贴/Ctrl+C、拖动选区与 `Ctrl+Shift+C` 复制、`Ctrl+F`/`F3` 终端内查找、匹配高亮与定位、Ctrl+Click URL/文件链接（`:行:列` 跳转编辑器）、OSC 8 显式超链接（BEL/ST、`id`/URI 复用、宽字符/回滚保留、HTTP(S) 与 `file://`） |
 | Git | 后台状态、变更分组、统一 diff、暂存/取消暂存、提交、本地分支选择与安全切换、状态栏分支/↑↓同步状态、后台 Fetch/Pull(--ff-only)/Push/Sync、Stash 储藏/应用/弹出/删除与管理面板、合并冲突分组与编辑器解决（两路/diff3、当前/传入/双方、采用光标所在侧、上一处/下一处、全部接受、官方 `merge-conflict.*` 命令（含并排 `merge-conflict.compare`）、单事务撤销、自动跳转设置）、未保存脏缓冲暂存保护、后台 Git Blame（当前行状态栏归属、可选编辑器装饰、模板/短哈希/忽略空白配置、`git.blame.toggle*` 命令、编辑中显示未提交、保存后刷新）、后台 Git Quick Diff（单文件 `--unified=0`、增/改/删行槽标记、`scm.diffDecorations*` 显示/宽度/hover/点击打开 diff 设置、保存/暂存/提交后刷新） |
 | 调试 | DAP 后台传输与请求多路复用、JSONC `launch.json`、适配器显式映射/自动发现、断点、调用栈、作用域/变量、Watch、条件/命中次数/日志断点编辑、适配器声明的异常断点过滤器与 `setExceptionBreakpoints`、异常停驻 `exceptionInfo` 横幅/状态栏、适配器 `inlineValues` 行内值徽标、调试控制台 REPL、继续/暂停/单步/重启、`runInTerminal`、调试工具条与断点边栏；真实 debugpy 普通/异常停驻冒烟通过 |
@@ -29,7 +29,7 @@
 
 - 完整 VSCode 扩展 API、扩展市场与 WASM 扩展宿主
 - 调试高级能力：异常过滤条件、多目标/compound、多会话、更多真实适配器 inlineValues 验收；目前真实适配器冒烟覆盖 debugpy，LLDB/GDB/CodeLLDB 仍待真实环境验收
-- 任务高级能力：`command` 类型输入、`background` begins/ends 就绪匹配与 watch、条件 `dependsOn`、自定义多 pattern `problemMatcher`
+- 任务高级能力：`command` 类型输入、`watch` 选项、自定义多 pattern `problemMatcher`
 - Git 并排三方合并编辑器、内联 diff 预览/概览标尺/minimap、Blame 点击打开提交
 - 分屏编辑、标签拖拽排序、预览标签、多根工作区
 - 终端跨行合并链接高亮与更多 OSC 8 协议

@@ -1635,7 +1635,7 @@ impl EditorApp {
         let all_labels: Vec<String> = first_stage.iter().map(|task| task.label.clone()).collect();
         let wait_labels: Vec<String> = first_stage
             .iter()
-            .filter(|task| !task.is_background)
+            .filter(|task| !task.is_background || task.waits_for_background_ready())
             .map(|task| task.label.clone())
             .collect();
         let background_only_standalone = wait_labels.is_empty() && stages.is_empty();
@@ -1670,7 +1670,7 @@ impl EditorApp {
             return;
         }
         if wait_labels.is_empty() {
-            self.advance_task_plan(&[]);
+            self.advance_task_plan(&[], &[]);
             return;
         }
         self.status = format!(
@@ -1839,6 +1839,9 @@ impl EditorApp {
                     TaskEvent::Problem(diagnostic) => {
                         problem_events.push((channel.clone(), diagnostic));
                     }
+                    TaskEvent::BackgroundReady => {
+                        output.status = "后台任务就绪".into();
+                    }
                     TaskEvent::Exited {
                         code,
                         success,
@@ -1863,7 +1866,10 @@ impl EditorApp {
             if finished && output.running {
                 output.running = false;
                 output.duration_ms = Some(elapsed_ms);
-                if matches!(output.status.as_str(), "正在运行" | "后台运行中") {
+                if matches!(
+                    output.status.as_str(),
+                    "正在运行" | "后台运行中" | "后台任务就绪"
+                ) {
                     output.status = "已结束".into();
                 }
             }
@@ -1880,19 +1886,25 @@ impl EditorApp {
             .filter(|run| run.is_finished())
             .map(|run| run.label().to_string())
             .collect();
+        let ready_labels: Vec<String> = self
+            .running_tasks
+            .iter()
+            .filter(|run| run.is_background() && run.background_ready())
+            .map(|run| run.label().to_string())
+            .collect();
         self.running_tasks.retain(|run| !run.is_finished());
-        self.advance_task_plan(&finished_labels);
+        self.advance_task_plan(&finished_labels, &ready_labels);
     }
 
-    fn advance_task_plan(&mut self, finished_labels: &[String]) {
+    fn advance_task_plan(&mut self, finished_labels: &[String], ready_labels: &[String]) {
         let Some(mut plan) = self.task_plan.take() else {
             return;
         };
         let stage_finished = plan.current_labels.is_empty()
-            || plan
-                .current_labels
-                .iter()
-                .all(|label| finished_labels.iter().any(|finished| finished == label));
+            || plan.current_labels.iter().all(|label| {
+                finished_labels.iter().any(|finished| finished == label)
+                    || ready_labels.iter().any(|ready| ready == label)
+            });
         if !stage_finished {
             self.task_plan = Some(plan);
             return;
@@ -1901,9 +1913,11 @@ impl EditorApp {
             .current_labels
             .iter()
             .find(|label| {
-                self.task_outputs
-                    .get(*label)
-                    .is_none_or(|output| output.exit_code != Some(0))
+                !ready_labels.iter().any(|ready| ready == *label)
+                    && self
+                        .task_outputs
+                        .get(*label)
+                        .is_none_or(|output| output.exit_code != Some(0))
             })
             .cloned();
         if let Some(failed) = failed {
@@ -1917,7 +1931,7 @@ impl EditorApp {
         let all_labels: Vec<String> = next_stage.iter().map(|task| task.label.clone()).collect();
         let wait_labels: Vec<String> = next_stage
             .iter()
-            .filter(|task| !task.is_background)
+            .filter(|task| !task.is_background || task.waits_for_background_ready())
             .map(|task| task.label.clone())
             .collect();
         plan.current_labels = wait_labels.clone();
@@ -1951,7 +1965,7 @@ impl EditorApp {
             return;
         }
         if wait_labels.is_empty() {
-            self.advance_task_plan(&[]);
+            self.advance_task_plan(&[], &[]);
             return;
         }
         self.status = format!(
@@ -7465,6 +7479,166 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert!(app.running_tasks.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn background_problem_matcher_gates_dependent_until_ready() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-task-bg-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let (watch_command, watch_args, quick_command, quick_args) = if cfg!(windows) {
+            (
+                "powershell.exe",
+                vec![
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    "Write-Output watch-start; Start-Sleep -Milliseconds 250; Write-Output watch-ready; Start-Sleep -Seconds 30",
+                ],
+                "cmd.exe",
+                vec!["/D", "/C", "echo dependent-ok"],
+            )
+        } else {
+            (
+                "/bin/sh",
+                vec![
+                    "-c",
+                    "echo watch-start; sleep 0.25; echo watch-ready; sleep 30",
+                ],
+                "echo",
+                vec!["dependent-ok"],
+            )
+        };
+        let tasks = serde_json::json!({
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "watch-gated",
+                    "type": "process",
+                    "command": watch_command,
+                    "args": watch_args,
+                    "isBackground": true,
+                    "problemMatcher": {
+                        "owner": "watch",
+                        "pattern": {
+                            "regexp": "^(\\S+):(\\d+): (.*)$",
+                            "file": 1,
+                            "line": 2,
+                            "message": 3
+                        },
+                        "background": {
+                            "activeOnStart": false,
+                            "beginsPattern": "watch-start",
+                            "endsPattern": "watch-ready"
+                        }
+                    },
+                    "presentation": {"echo": true, "clear": true}
+                },
+                {
+                    "label": "after-gated",
+                    "type": "process",
+                    "command": quick_command,
+                    "args": quick_args,
+                    "dependsOn": ["watch-gated"],
+                    "presentation": {"echo": true, "clear": true}
+                }
+            ]
+        });
+        std::fs::write(
+            root.join(".rustcode/tasks.json"),
+            serde_json::to_string_pretty(&tasks).unwrap(),
+        )
+        .unwrap();
+        let file = root.join("main.txt");
+        std::fs::write(&file, "demo\n").unwrap();
+
+        let mut app = EditorApp::new(file);
+        let target = app
+            .workspace_tasks
+            .iter()
+            .find(|task| task.label == "after-gated")
+            .cloned()
+            .unwrap();
+        app.run_task(target);
+        assert!(app.task_plan.is_some());
+        assert!(!app.task_outputs.contains_key("after-gated"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            let watch_text = app
+                .task_outputs
+                .get("watch-gated")
+                .map(|output| output.text.as_str())
+                .unwrap_or("");
+            let watch_ready = watch_text.contains("watch-ready");
+            let dependent_started = app.task_outputs.contains_key("after-gated");
+            if dependent_started {
+                assert!(
+                    watch_ready,
+                    "dependent task started before background ready marker"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gated background task did not become ready: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(app.task_plan.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.poll_tasks();
+            let dependent_done = app
+                .task_outputs
+                .get("after-gated")
+                .is_some_and(|output| !output.running && output.exit_code == Some(0));
+            if dependent_done && app.task_plan.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dependent after background-ready timed out: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(app.task_outputs["after-gated"]
+            .text
+            .contains("dependent-ok"));
+        assert!(app
+            .running_tasks
+            .iter()
+            .any(|run| run.label() == "watch-gated" && run.background_ready()));
+
+        app.active_output_channel = Some("watch-gated".into());
+        app.terminate_active_task();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        loop {
+            app.poll_tasks();
+            if app.running_tasks.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "gated background task did not terminate: {}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

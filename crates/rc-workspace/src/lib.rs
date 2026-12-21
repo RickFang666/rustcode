@@ -12,9 +12,10 @@ pub use file_ops::{FileOpError, FileOperations};
 pub use keybindings::{ConditionContext, Keybinding, Keymap};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};
 pub use tasks::{
-    load_task_inputs, load_tasks, parse_task_inputs, CustomProblemMatcher, ProblemFileLocation,
-    ProblemPattern, TaskDefinition, TaskDependsOrder, TaskExecution, TaskGroup, TaskInput,
-    TaskInputKind, TaskInputOption, TaskOptions, TaskPresentation, TaskProblemMatcher,
+    load_task_inputs, load_tasks, parse_task_inputs, CustomProblemMatcher,
+    ProblemBackgroundMatcher, ProblemFileLocation, ProblemPattern, TaskDefinition,
+    TaskDependsOrder, TaskExecution, TaskGroup, TaskInput, TaskInputKind, TaskInputOption,
+    TaskOptions, TaskPresentation, TaskProblemMatcher,
 };
 pub use watcher::{FileEvent, Watcher};
 

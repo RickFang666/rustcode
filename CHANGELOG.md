@@ -57,9 +57,11 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 - Compound and background tasks: allow `dependsOn`-only compound tasks with no command, parse `isBackground`, release subsequent plan stages and new work after launching background tasks, track plan-owned tasks for termination, and cover real-process non-blocking orchestration. / 复合与后台任务：支持无 command 的 `dependsOn` 复合任务、解析 `isBackground`、后台任务启动后放行后续阶段与新任务、记录计划归属任务用于终止，并覆盖真实进程非阻塞编排测试。
 
+- Background readiness matchers: parse and validate `problemMatcher.background` (`activeOnStart`, `beginsPattern`, `endsPattern`), signal `BackgroundReady` from task output streams, gate dependent plan stages until ready, and preserve start-ready behavior for matcher-less background tasks. / 后台就绪匹配：解析校验 `problemMatcher.background`（`activeOnStart`、`beginsPattern`、`endsPattern`），从任务输出流发出 `BackgroundReady`，在就绪前阻塞依赖阶段，并保留无 matcher 后台任务的启动即放行行为。
+
 ### Verification / 验证
 
 - Workspace tests, Clippy with tree-sitter + GUI features, ConPTY/task/LSP/DAP real-process tests.
-- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 14 tests, `rc-terminal` has 14 tests, `rc-workspace` has 27 tests, `rc-tasks` has 11 tests and `rc-ui-egui` has 88 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
+- `debugpy_smoke`, `debugpy_workbench_smoke` and `debugpy_exception_smoke`: real Python conditional breakpoint, locals, Watch, REPL, step-over, restart re-hit, `uncaught` exception filter/`ZeroDivisionError` stop and exit; `rc-core` has 46 tests, `rc-git` has 14 tests, `rc-terminal` has 14 tests, `rc-workspace` has 28 tests, `rc-tasks` has 12 tests and `rc-ui-egui` has 89 unit/headless-render tests, including real Git conflict/compare/Blame/Quick Diff, OSC 8 and task-input workflows.
 - `advanced_lsp_smoke` on real rust-analyzer: references, cross-file rename edits and formatting edits.
 - Reference VS Code checkout pinned to `5752945b2d8e` (2026-12-21), outside this repository.
