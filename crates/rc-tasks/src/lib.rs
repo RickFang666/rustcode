@@ -1520,6 +1520,8 @@ mod tests {
                 active_on_start: false,
                 begins_pattern: Some("watching".into()),
                 ends_pattern: Some("ready".into()),
+                begins_file: None,
+                ends_file: None,
             }),
         }))];
         assert!(def.waits_for_background_ready());
