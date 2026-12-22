@@ -12,10 +12,24 @@ use serde_json::Value;
 
 use crate::activation::{manifest_matches, ActivationTrigger};
 use crate::command::{CommandHandler, CommandRegistry, CommandSource};
-use crate::manifest::{ExtensionManifest, KeybindingContribution};
+use crate::manifest::{
+    ConfigurationPropertyContribution, ExtensionManifest, KeybindingContribution,
+};
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmProgram;
 use crate::ExtensionError;
+
+/// Look up a setting by flat dotted key first, then by nested object path.
+pub(crate) fn lookup_configuration_value<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(value) = root.get(key) {
+        return Some(value);
+    }
+    let mut current = root;
+    for segment in key.split('.') {
+        current = current.get(segment)?;
+    }
+    Some(current)
+}
 
 /// 扩展通过 `rustcode.log` 输出的一条日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +145,9 @@ pub struct ExtensionHost {
     /// Serializes foreground and background command dispatch so one
     /// extension instance and its log capture cannot interleave.
     execution_lock: Arc<Mutex<()>>,
+    /// Effective merged settings (`Settings.extra`) shared with every WASM
+    /// instance for the read-only `rustcode.config_get` import.
+    configuration: Arc<Mutex<Value>>,
     /// 已触发激活事件的扩展名（同一次运行内保持激活）。
     activated: BTreeSet<String>,
     startup_finished: bool,
@@ -151,6 +168,7 @@ impl ExtensionHost {
             extensions: Vec::new(),
             logs: Arc::new(Mutex::new(Vec::new())),
             execution_lock: Arc::new(Mutex::new(())),
+            configuration: Arc::new(Mutex::new(Value::Object(Default::default()))),
             activated: BTreeSet::new(),
             startup_finished: false,
             state_dir: None,
@@ -184,6 +202,7 @@ impl ExtensionHost {
             &manifest,
             Arc::clone(&self.logs),
             self.state_dir.clone(),
+            Arc::clone(&self.configuration),
         )?;
 
         #[cfg(not(feature = "wasm"))]
@@ -297,6 +316,52 @@ impl ExtensionHost {
             }
         }
         commands.into_iter().collect()
+    }
+
+    /// Replace the effective merged settings visible to extension `config_get`
+    /// calls. Existing persistent WASM instances observe the update through
+    /// their shared Arc without reinstantiation.
+    pub fn set_configuration(&mut self, extra: Value) {
+        let mut merged = if extra.is_object() {
+            extra.clone()
+        } else {
+            Value::Object(serde_json::Map::new())
+        };
+        if let Some(map) = merged.as_object_mut() {
+            for property in self.configuration_contributions() {
+                if lookup_configuration_value(&extra, &property.key).is_none() {
+                    map.insert(property.key, property.default);
+                }
+            }
+        }
+        *self
+            .configuration
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = merged;
+    }
+
+    /// Read one effective extension setting by flat dotted key or nested path.
+    pub fn configuration_value(&self, key: &str) -> Option<Value> {
+        let guard = self
+            .configuration
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        lookup_configuration_value(&guard, key).cloned()
+    }
+
+    /// 已加载扩展贡献的设置属性；重复 key 由后加载扩展覆盖。
+    pub fn configuration_contributions(&self) -> Vec<ConfigurationPropertyContribution> {
+        let mut out: Vec<ConfigurationPropertyContribution> = Vec::new();
+        for extension in &self.extensions {
+            for property in extension.manifest.configuration_contributions() {
+                if let Some(index) = out.iter().position(|existing| existing.key == property.key) {
+                    out[index] = property;
+                } else {
+                    out.push(property);
+                }
+            }
+        }
+        out
     }
 
     /// 已加载扩展为指定菜单贡献的条目（保持扩展加载顺序，标题为命令面板展示标题）。
@@ -1866,6 +1931,93 @@ mod wasm_tests {
         });
         assert!(!leftover_temp, "atomic write temp files must be cleaned up");
         let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn config_get_returns_merged_json_values_and_enforces_buffer_limits() {
+        let root = temp_workspace("config-get");
+        let response = r#"{"ok":true,"result":{"configured":true}}"#;
+        let source = format!(
+            r#"(module
+              (import "rustcode" "config_get" (func $config_get (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $status i32)
+                (local.set $status
+                  (call $config_get (i32.const 1024) (i32.const 13) (i32.const 2048) (i32.const 64)))
+                (if (i32.ne (local.get $status) (i32.const 4)) (then unreachable))
+                (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 34)) (then unreachable))
+                (if (i32.ne (i32.load8_u (i32.const 2049)) (i32.const 104)) (then unreachable))
+                (if (i32.ne (i32.load8_u (i32.const 2050)) (i32.const 105)) (then unreachable))
+                (local.set $status
+                  (call $config_get (i32.const 1024) (i32.const 13) (i32.const 2048) (i32.const 2)))
+                (if (i32.ne (local.get $status) (i32.const -4)) (then unreachable))
+                (local.set $status
+                  (call $config_get (i32.const 1100) (i32.const 10) (i32.const 2048) (i32.const 64)))
+                (if (i32.ne (local.get $status) (i32.const 1)) (then unreachable))
+                (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 51)) (then unreachable))
+                (local.set $status
+                  (call $config_get (i32.const 1160) (i32.const 12) (i32.const 2048) (i32.const 64)))
+                (if (i32.ne (local.get $status) (i32.const 4)) (then unreachable))
+                (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 116)) (then unreachable))
+                (local.set $status
+                  (call $config_get (i32.const 1220) (i32.const 12) (i32.const 2048) (i32.const 64)))
+                (if (i32.ne (local.get $status) (i32.const -1)) (then unreachable))
+                i64.const 256
+                i64.const 32
+                i64.shl
+                i64.const {}
+                i64.or)
+              (data (i32.const 256) "{}")
+              (data (i32.const 1024) "demo.greeting")
+              (data (i32.const 1100) "demo.level")
+              (data (i32.const 1160) "nested.value")
+              (data (i32.const 1220) "demo.missing"))"#,
+            response.len(),
+            wat_data(response.as_bytes()),
+        );
+        write_extension(
+            &root,
+            "config-reader",
+            &manifest_json(
+                "config-reader",
+                Some("./demo.wasm"),
+                &[],
+                "config.read",
+                "Read config",
+            ),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        host.set_configuration(serde_json::json!({
+            "demo.greeting": "hi",
+            "demo": {"level": 3},
+            "nested": {"value": true}
+        }));
+        assert_eq!(
+            host.configuration_value("demo.greeting"),
+            Some(serde_json::json!("hi"))
+        );
+        assert_eq!(
+            host.configuration_value("demo.level"),
+            Some(serde_json::json!(3))
+        );
+        assert_eq!(
+            host.configuration_value("nested.value"),
+            Some(serde_json::json!(true))
+        );
+        assert!(host.configuration_value("demo.missing").is_none());
+        assert_eq!(
+            host.load_extensions_dir(&root.join(".rustcode").join("extensions"), &root, "0.1.0")
+                .loaded,
+            1
+        );
+        assert_eq!(
+            host.execute("config.read", Value::Null).unwrap(),
+            json!({"configured": true})
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

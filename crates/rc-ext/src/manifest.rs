@@ -56,6 +56,27 @@ impl CommandContribution {
     }
 }
 
+/// 扩展配置项在设置 UI 中使用的控件种类与范围。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigurationValueKind {
+    Bool,
+    Integer { min: i64, max: i64 },
+    Number { min: f64, max: f64, step: f64 },
+    String,
+    Choice(Vec<String>),
+}
+
+/// `contributes.configuration` 中的一项配置属性。
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigurationPropertyContribution {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub category: String,
+    pub default: Value,
+    pub kind: ConfigurationValueKind,
+}
+
 /// `contributes.menus.<menuId>` 中的一项菜单贡献。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuEntryContribution {
@@ -165,6 +186,143 @@ impl ExtensionManifest {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// 解析 `contributes.configuration`（对象或对象数组），展开所有 `properties`。
+    /// 仅支持设置 UI 能安全编辑的 boolean / integer / number / string / string enum；
+    /// array/object 或无有效类型的属性忽略。
+    pub fn configuration_contributions(&self) -> Vec<ConfigurationPropertyContribution> {
+        let Some(configuration) = self.contributes.get("configuration") else {
+            return Vec::new();
+        };
+        let sections: Vec<&Value> = if let Some(array) = configuration.as_array() {
+            array.iter().collect()
+        } else if configuration.is_object() {
+            vec![configuration]
+        } else {
+            return Vec::new();
+        };
+        let default_category = format!(
+            "扩展: {}",
+            self.display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&self.name)
+        );
+        let mut out = Vec::new();
+        for section in sections {
+            let category = section
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| default_category.clone());
+            let Some(properties) = section.get("properties").and_then(Value::as_object) else {
+                continue;
+            };
+            for (key, schema) in properties {
+                let key = key.trim();
+                if key.is_empty() || !schema.is_object() {
+                    continue;
+                }
+                let enum_choices: Vec<String> = schema
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let kind = if !enum_choices.is_empty()
+                    && schema
+                        .get("enum")
+                        .and_then(Value::as_array)
+                        .is_some_and(|values| values.iter().all(Value::is_string))
+                {
+                    ConfigurationValueKind::Choice(enum_choices)
+                } else {
+                    match schema.get("type").and_then(Value::as_str) {
+                        Some("boolean") => ConfigurationValueKind::Bool,
+                        Some("integer") => ConfigurationValueKind::Integer {
+                            min: schema
+                                .get("minimum")
+                                .and_then(Value::as_f64)
+                                .map(|value| value.ceil() as i64)
+                                .unwrap_or(-1_000_000_000),
+                            max: schema
+                                .get("maximum")
+                                .and_then(Value::as_f64)
+                                .map(|value| value.floor() as i64)
+                                .unwrap_or(1_000_000_000),
+                        },
+                        Some("number") => ConfigurationValueKind::Number {
+                            min: schema
+                                .get("minimum")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(-1_000_000_000.0),
+                            max: schema
+                                .get("maximum")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(1_000_000_000.0),
+                            step: schema
+                                .get("multipleOf")
+                                .and_then(Value::as_f64)
+                                .filter(|step| *step > 0.0)
+                                .unwrap_or(1.0),
+                        },
+                        Some("string") => ConfigurationValueKind::String,
+                        _ => continue,
+                    }
+                };
+                let default = schema.get("default").cloned().unwrap_or(match &kind {
+                    ConfigurationValueKind::Bool => Value::Bool(false),
+                    ConfigurationValueKind::Integer { .. } => Value::from(0),
+                    ConfigurationValueKind::Number { .. } => {
+                        serde_json::Number::from_f64(0.0).map_or(Value::Null, Value::Number)
+                    }
+                    ConfigurationValueKind::String => Value::String(String::new()),
+                    ConfigurationValueKind::Choice(choices) => choices
+                        .first()
+                        .cloned()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                });
+                let description = schema
+                    .get("markdownDescription")
+                    .and_then(Value::as_str)
+                    .or_else(|| schema.get("description").and_then(Value::as_str))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let label = schema
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| {
+                        key.rsplit('.')
+                            .next()
+                            .filter(|segment| !segment.is_empty())
+                            .unwrap_or(key)
+                            .to_string()
+                    });
+                out.push(ConfigurationPropertyContribution {
+                    key: key.to_string(),
+                    label,
+                    description,
+                    category: category.clone(),
+                    default,
+                    kind,
+                });
+            }
+        }
+        out
     }
 
     /// 解析某个菜单 id 下的 `contributes.menus` 项；缺少命令的条目忽略。
@@ -517,6 +675,107 @@ mod tests {
         assert_eq!(explorer.len(), 1);
         assert_eq!(explorer[0].group.as_deref(), Some("1_actions"));
         assert!(manifest.menu_contributions("missing/menu").is_empty());
+    }
+
+    #[test]
+    fn parses_extension_configuration_properties_and_controls() {
+        let manifest = ExtensionManifest::from_json(
+            r#"{
+              "name": "config-demo",
+              "displayName": "Config Demo",
+              "version": "0.1.0",
+              "contributes": {
+                "configuration": [
+                  {
+                    "title": "Demo Features",
+                    "properties": {
+                      "demo.enabled": {"type": "boolean", "default": true, "description": "Enable demo"},
+                      "demo.level": {"type": "integer", "minimum": 0, "maximum": 5, "markdownDescription": "**Level**"},
+                      "demo.delay": {"type": "number", "minimum": 0, "maximum": 10, "multipleOf": 0.5, "default": 1.5},
+                      "demo.mode": {"type": "string", "enum": ["fast", "slow"], "default": "fast"},
+                      "demo.greeting": {"type": "string", "description": "Greeting text"},
+                      "demo.items": {"type": "array"},
+                      "demo.weirdEnum": {"type": "string", "enum": ["only", 1]}
+                    }
+                  },
+                  {
+                    "title": "Other",
+                    "properties": {"demo.other": {"type": "boolean"}}
+                  }
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let properties = manifest.configuration_contributions();
+        assert_eq!(properties.len(), 7);
+        let enabled = properties
+            .iter()
+            .find(|property| property.key == "demo.enabled")
+            .unwrap();
+        assert_eq!(enabled.category, "Demo Features");
+        assert_eq!(enabled.label, "enabled");
+        assert_eq!(enabled.description, "Enable demo");
+        assert_eq!(enabled.default, Value::Bool(true));
+        assert_eq!(enabled.kind, ConfigurationValueKind::Bool);
+        let level = properties
+            .iter()
+            .find(|property| property.key == "demo.level")
+            .unwrap();
+        assert_eq!(
+            level.kind,
+            ConfigurationValueKind::Integer { min: 0, max: 5 }
+        );
+        assert_eq!(level.description, "**Level**");
+        let delay = properties
+            .iter()
+            .find(|property| property.key == "demo.delay")
+            .unwrap();
+        assert_eq!(
+            delay.kind,
+            ConfigurationValueKind::Number {
+                min: 0.0,
+                max: 10.0,
+                step: 0.5
+            }
+        );
+        let mode = properties
+            .iter()
+            .find(|property| property.key == "demo.mode")
+            .unwrap();
+        assert_eq!(
+            mode.kind,
+            ConfigurationValueKind::Choice(vec!["fast".into(), "slow".into()])
+        );
+        assert_eq!(mode.default, Value::String("fast".into()));
+        let weird = properties
+            .iter()
+            .find(|property| property.key == "demo.weirdEnum")
+            .unwrap();
+        assert_eq!(weird.kind, ConfigurationValueKind::String);
+        assert_eq!(weird.default, Value::String(String::new()));
+        assert!(!properties
+            .iter()
+            .any(|property| property.key == "demo.items"));
+        assert_eq!(
+            properties
+                .iter()
+                .find(|property| property.key == "demo.other")
+                .unwrap()
+                .category,
+            "Other"
+        );
+
+        let single = ExtensionManifest::from_json(
+            r#"{
+              "name": "single-config", "displayName": "Single Config", "version": "0.1.0",
+              "contributes": {"configuration": {"properties": {"single.value": {"type": "string"}}}}
+            }"#,
+        )
+        .unwrap();
+        let single = single.configuration_contributions();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].category, "扩展: Single Config");
     }
 
     #[test]

@@ -19,7 +19,10 @@ pub use host::{
     ExtensionCommandExecution, ExtensionCommandOutcome, ExtensionCommandPoll, ExtensionHost,
     ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, MenuContribution, WasmLog,
 };
-pub use manifest::{CommandContribution, ExtensionManifest, KeybindingContribution, Permission};
+pub use manifest::{
+    CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,
+    ExtensionManifest, KeybindingContribution, Permission,
+};
 pub use state::{load_extension_state, persist_extension_state, StateError};
 
 /// 扩展宿主错误。

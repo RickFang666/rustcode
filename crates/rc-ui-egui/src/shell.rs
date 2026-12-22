@@ -7634,6 +7634,115 @@ fn paint_inline_diff_highlights(
 
 /// Interactive Settings window: search, grouped controls and immediate writes
 /// to the user settings.json layer (which the config watcher also observes).
+fn render_dynamic_setting_spec(
+    ui: &mut egui::Ui,
+    spec: &crate::settings_ui::DynamicSettingSpec,
+    settings: &Settings,
+    edits: &mut Vec<(String, serde_json::Value)>,
+) {
+    use crate::settings_ui::DynamicSettingKind;
+    let value = spec.effective_value(settings);
+    egui::Frame::NONE
+        .fill(rgb(0x252526))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&spec.label).size(13.0).color(fg_bright()));
+                    if !spec.description.is_empty() {
+                        ui.label(
+                            RichText::new(&spec.description)
+                                .size(11.0)
+                                .color(fg_muted()),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(&spec.key)
+                            .monospace()
+                            .size(10.5)
+                            .color(fg_muted()),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    match &spec.kind {
+                        DynamicSettingKind::Bool => {
+                            let mut checked = value.as_bool().unwrap_or(false);
+                            if ui.checkbox(&mut checked, "").changed() {
+                                edits.push((spec.key.clone(), serde_json::Value::Bool(checked)));
+                            }
+                        }
+                        DynamicSettingKind::Integer { min, max } => {
+                            let mut number = value.as_i64().unwrap_or(*min);
+                            let response = ui.add(
+                                egui::DragValue::new(&mut number)
+                                    .range(*min..=*max)
+                                    .speed(1),
+                            );
+                            if response.changed() {
+                                edits.push((spec.key.clone(), serde_json::Value::from(number)));
+                            }
+                        }
+                        DynamicSettingKind::Float { min, max, step } => {
+                            let mut number = value.as_f64().unwrap_or(*min);
+                            let response = ui.add(
+                                egui::DragValue::new(&mut number)
+                                    .range(*min..=*max)
+                                    .speed(*step)
+                                    .fixed_decimals(2),
+                            );
+                            if response.changed() {
+                                if let Some(number) = serde_json::Number::from_f64(number) {
+                                    edits.push((
+                                        spec.key.clone(),
+                                        serde_json::Value::Number(number),
+                                    ));
+                                }
+                            }
+                        }
+                        DynamicSettingKind::Text => {
+                            let mut text = value.as_str().unwrap_or("").to_string();
+                            let response = ui.add(
+                                TextEdit::singleline(&mut text)
+                                    .desired_width(180.0)
+                                    .margin(Margin::symmetric(8, 4))
+                                    .background_color(bg_input())
+                                    .text_color(fg_primary()),
+                            );
+                            if response.changed() {
+                                edits.push((spec.key.clone(), serde_json::Value::String(text)));
+                            }
+                        }
+                        DynamicSettingKind::Choices(choices) => {
+                            let current = value
+                                .as_str()
+                                .or_else(|| choices.first().map(String::as_str))
+                                .unwrap_or("");
+                            let mut selected = current.to_string();
+                            egui::ComboBox::from_id_salt((
+                                "settings-ui-extension-choice",
+                                spec.key.as_str(),
+                            ))
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for choice in choices {
+                                    ui.selectable_value(
+                                        &mut selected,
+                                        choice.clone(),
+                                        choice.as_str(),
+                                    );
+                                }
+                            });
+                            if selected != current {
+                                edits.push((spec.key.clone(), serde_json::Value::String(selected)));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+}
+
 fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(state) = app.settings_ui.clone() else {
         return;
@@ -7643,8 +7752,18 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
     let mut query = state.query.clone();
     let mut focus_search = state.focus_search;
     let mut error = state.error.clone();
-    let mut edits: Vec<(&'static str, serde_json::Value)> = Vec::new();
-    let categories = crate::settings_ui::setting_categories();
+    let mut edits: Vec<(String, serde_json::Value)> = Vec::new();
+    let extension_specs =
+        crate::settings_ui::dynamic_setting_specs(&app.extensions.configuration_contributions());
+    let mut categories: Vec<String> = crate::settings_ui::setting_categories()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for spec in &extension_specs {
+        if !categories.iter().any(|category| category == &spec.category) {
+            categories.push(spec.category.clone());
+        }
+    }
     egui::Window::new("设置")
         .id(egui::Id::new("vscode-settings-ui"))
         .collapsible(false)
@@ -7683,17 +7802,25 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                             crate::settings_ui::SETTINGS_SPECS
                                 .iter()
                                 .filter(|spec| {
-                                    spec.category == *category
+                                    spec.category == category.as_str()
                                         && crate::settings_ui::setting_matches_query(spec, &query)
                                 })
                                 .collect();
-                        if specs.is_empty() {
+                        let dynamic_specs: Vec<&crate::settings_ui::DynamicSettingSpec> =
+                            extension_specs
+                                .iter()
+                                .filter(|spec| {
+                                    spec.category.as_str() == category.as_str()
+                                        && spec.matches_query(&query)
+                                })
+                                .collect();
+                        if specs.is_empty() && dynamic_specs.is_empty() {
                             continue;
                         }
-                        shown += specs.len();
+                        shown += specs.len() + dynamic_specs.len();
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(*category)
+                            RichText::new(category)
                                 .size(13.0)
                                 .strong()
                                 .color(accent_light()),
@@ -7732,7 +7859,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                                                         value.as_bool().unwrap_or(false);
                                                     if ui.checkbox(&mut checked, "").changed() {
                                                         edits.push((
-                                                            spec.key,
+                                                            spec.key.to_string(),
                                                             serde_json::Value::Bool(checked),
                                                         ));
                                                     }
@@ -7749,7 +7876,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                                                     );
                                                     if response.changed() {
                                                         edits.push((
-                                                            spec.key,
+                                                            spec.key.to_string(),
                                                             serde_json::Value::from(number),
                                                         ));
                                                     }
@@ -7771,7 +7898,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                                                             serde_json::Number::from_f64(number)
                                                         {
                                                             edits.push((
-                                                                spec.key,
+                                                                spec.key.to_string(),
                                                                 serde_json::Value::Number(number),
                                                             ));
                                                         }
@@ -7799,7 +7926,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                                                     });
                                                     if selected != current {
                                                         edits.push((
-                                                            spec.key,
+                                                            spec.key.to_string(),
                                                             serde_json::Value::String(selected),
                                                         ));
                                                     }
@@ -7808,6 +7935,10 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                                         );
                                     });
                                 });
+                            ui.add_space(6.0);
+                        }
+                        for spec in dynamic_specs {
+                            render_dynamic_setting_spec(ui, spec, &settings, &mut edits);
                             ui.add_space(6.0);
                         }
                     }
@@ -7821,7 +7952,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
             }
         });
     for (key, value) in edits {
-        match app.write_user_setting(key, value) {
+        match app.write_user_setting(&key, value) {
             Ok(()) => error = None,
             Err(message) => error = Some(format!("写入设置失败: {message}")),
         }

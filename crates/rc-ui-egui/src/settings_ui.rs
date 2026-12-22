@@ -135,6 +135,107 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
     },
 ];
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DynamicSettingKind {
+    Bool,
+    Integer { min: i64, max: i64 },
+    Float { min: f64, max: f64, step: f64 },
+    Text,
+    Choices(Vec<String>),
+}
+
+/// Settings-window spec derived from an extension `contributes.configuration`
+/// property. Owned strings allow contributions to be reloaded at runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynamicSettingSpec {
+    pub key: String,
+    pub label: String,
+    pub description: String,
+    pub category: String,
+    pub default: Value,
+    pub kind: DynamicSettingKind,
+}
+
+impl DynamicSettingSpec {
+    pub fn effective_value(&self, settings: &Settings) -> Value {
+        lookup_effective_setting(&settings.extra, &self.key)
+            .cloned()
+            .unwrap_or_else(|| self.default.clone())
+    }
+
+    pub fn matches_query(&self, query: &str) -> bool {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() {
+            return true;
+        }
+        query.split_whitespace().all(|term| {
+            self.key.to_lowercase().contains(term)
+                || self.label.to_lowercase().contains(term)
+                || self.description.to_lowercase().contains(term)
+                || self.category.to_lowercase().contains(term)
+                || match &self.kind {
+                    DynamicSettingKind::Choices(choices) => choices
+                        .iter()
+                        .any(|choice| choice.to_lowercase().contains(term)),
+                    _ => false,
+                }
+        })
+    }
+}
+
+fn lookup_effective_setting<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
+    if let Some(value) = root.get(key) {
+        return Some(value);
+    }
+    let mut current = root;
+    for segment in key.split('.') {
+        current = current.get(segment)?;
+    }
+    Some(current)
+}
+
+/// Convert extension configuration contributions into UI specs, keeping the
+/// first declaration position while later duplicate keys win.
+pub fn dynamic_setting_specs(
+    contributions: &[rc_ext::ConfigurationPropertyContribution],
+) -> Vec<DynamicSettingSpec> {
+    let mut specs: Vec<DynamicSettingSpec> = Vec::new();
+    for contribution in contributions {
+        let kind = match &contribution.kind {
+            rc_ext::ConfigurationValueKind::Bool => DynamicSettingKind::Bool,
+            rc_ext::ConfigurationValueKind::Integer { min, max } => DynamicSettingKind::Integer {
+                min: *min,
+                max: (*max).max(*min),
+            },
+            rc_ext::ConfigurationValueKind::Number { min, max, step } => {
+                DynamicSettingKind::Float {
+                    min: *min,
+                    max: (*max).max(*min),
+                    step: if *step > 0.0 { *step } else { 1.0 },
+                }
+            }
+            rc_ext::ConfigurationValueKind::String => DynamicSettingKind::Text,
+            rc_ext::ConfigurationValueKind::Choice(choices) => {
+                DynamicSettingKind::Choices(choices.clone())
+            }
+        };
+        let spec = DynamicSettingSpec {
+            key: contribution.key.clone(),
+            label: contribution.label.clone(),
+            description: contribution.description.clone(),
+            category: contribution.category.clone(),
+            default: contribution.default.clone(),
+            kind,
+        };
+        if let Some(index) = specs.iter().position(|existing| existing.key == spec.key) {
+            specs[index] = spec;
+        } else {
+            specs.push(spec);
+        }
+    }
+    specs
+}
+
 impl SettingSpec {
     /// Current effective value using the same defaults as the consumers.
     pub fn effective_value(&self, settings: &Settings) -> Value {
@@ -410,6 +511,85 @@ mod tests {
             setting_categories(),
             vec!["编辑器", "资源管理器", "Git 与差异"]
         );
+    }
+
+    #[test]
+    fn extension_configuration_specs_use_merged_flat_and_nested_values() {
+        let manifest = rc_ext::ExtensionManifest::from_json(
+            r#"{
+              "name": "demo-config", "displayName": "Demo Config", "version": "0.1.0",
+              "contributes": {
+                "configuration": {
+                  "title": "Demo Settings",
+                  "properties": {
+                    "demo.enabled": {"type": "boolean", "default": true, "description": "Enable demo"},
+                    "demo.level": {"type": "integer", "minimum": 0, "maximum": 8, "default": 2},
+                    "demo.mode": {"type": "string", "enum": ["fast", "slow"], "default": "fast"},
+                    "demo.greeting": {"type": "string", "default": "hi"}
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let specs = dynamic_setting_specs(&manifest.configuration_contributions());
+        assert_eq!(specs.len(), 4);
+        let spec = |key: &str| {
+            specs
+                .iter()
+                .find(|spec| spec.key == key)
+                .unwrap_or_else(|| panic!("missing spec {key}"))
+        };
+        let enabled = spec("demo.enabled");
+        let level = spec("demo.level");
+        let mode = spec("demo.mode");
+        let greeting = spec("demo.greeting");
+        assert_eq!(enabled.kind, DynamicSettingKind::Bool);
+        assert_eq!(level.kind, DynamicSettingKind::Integer { min: 0, max: 8 });
+        assert_eq!(
+            mode.kind,
+            DynamicSettingKind::Choices(vec!["fast".into(), "slow".into()])
+        );
+        assert!(enabled.matches_query("DEMO enabled"));
+        assert!(mode.matches_query("slow"));
+        assert!(!enabled.matches_query("greeting"));
+
+        let defaults = Settings::default_settings();
+        assert_eq!(enabled.effective_value(&defaults), Value::Bool(true));
+        let merged = Settings::from_jsonc(
+            r#"{
+                "demo.enabled": false,
+                "demo": {"level": 6, "mode": "slow"},
+                "demo.greeting": "hello"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(enabled.effective_value(&merged), Value::Bool(false));
+        assert_eq!(level.effective_value(&merged), Value::from(6));
+        assert_eq!(mode.effective_value(&merged), Value::String("slow".into()));
+        assert_eq!(
+            greeting.effective_value(&merged),
+            Value::String("hello".into())
+        );
+
+        // Later contributions for the same key replace the earlier spec in place.
+        let mut duplicate = manifest.configuration_contributions();
+        let mut replacement = duplicate
+            .iter()
+            .find(|property| property.key == "demo.greeting")
+            .unwrap()
+            .clone();
+        replacement.default = Value::String("later".into());
+        replacement.description = "Replacement".into();
+        duplicate.push(replacement);
+        let specs = dynamic_setting_specs(&duplicate);
+        assert_eq!(specs.len(), 4);
+        let replaced = specs
+            .iter()
+            .find(|spec| spec.key == "demo.greeting")
+            .unwrap();
+        assert_eq!(replaced.default, Value::String("later".into()));
+        assert_eq!(replaced.description, "Replacement");
     }
 
     #[test]

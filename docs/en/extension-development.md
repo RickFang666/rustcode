@@ -64,6 +64,7 @@ Parsed fields:
 | `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
 | `contributes.keybindings` | Extension default shortcuts: `key`, platform overrides `win`/`mac`/`linux` (used instead of `key` when present), `command`, optional `when` and `args`; layered between built-in defaults and user/workspace `keybindings.json`, user-overridable, with binding `args` forwarded to extension commands |
 | `contributes.menus` | Menu contributions: `commandPalette` entries gate built-in/extension command visibility by `when`; `explorer/context` entries use `when` (e.g. `resourceIsFile`, `resourceIsFolder`), sort by `group` and append to Explorer file/folder context menus with `{scheme,path,fsPath,selectedPaths}` resource arguments; unsupported advanced `when` syntax hides entries conservatively |
+| `contributes.configuration` | Settings contributions: an object or array of objects whose `properties` support boolean/integer/number/string/string enum (`minimum`/`maximum`/`multipleOf`/`default`/`description`/`markdownDescription`); rendered as dynamic Settings cards merging extension defaults with user/workspace overrides; array/object schemas are ignored; effective values are readable through `rustcode.config_get` |
 | `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
 | `permissions` | Capability declarations; `fs.read` and `fs.write` are exposed. `process.spawn` and `net` are parsed but have no host APIs yet |
@@ -189,7 +190,7 @@ A missing `result` becomes `null`. `ok:false` fails the command and displays `er
 
 ### Host imports
 
-Seven imports are currently exposed, all in module `rustcode`:
+Eight imports are currently exposed, all in module `rustcode`:
 
 ```wat
 (import "rustcode" "log" (func (param i32 i32 i32) (result i32)))
@@ -199,6 +200,7 @@ Seven imports are currently exposed, all in module `rustcode`:
 (import "rustcode" "state_set" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "workspace_state_get" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "workspace_state_set" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "config_get" (func (param i32 i32 i32 i32) (result i32)))
 ```
 
 #### `rustcode.log(level, ptr, len) -> i32`
@@ -251,6 +253,12 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 - Same key/value/entry-count/total-byte limits, return codes, atomic writes and rollback-on-failure semantics as `state_set`, but writes the current workspace's state file and persists across commands and restarts.
 - Workspace state always lives under `<workspace_root>/.rustcode/extension-state/` and never touches the user-level global state file.
 
+#### `rustcode.config_get(key_ptr, key_len, dst_ptr, dst_cap) -> i32`
+
+- Reads the effective merged value of an extension setting without requiring a permission. `key` is a 1–256-byte UTF-8 dotted key; the host checks a flat dotted key first (`demo.enabled`) and otherwise walks nested objects (`{"demo":{"enabled":true}}`).
+- Returns the setting encoded as JSON text (for example `true`, `"fast"`, `42`), capped at 64 KiB. Contributed extension defaults are merged with user/workspace overrides, and configuration hot reload updates existing persistent instances live.
+- Each call consumes one host-call from the per-command budget. Returns: `>=0` JSON bytes; `-1` key missing; `-2` invalid argument/UTF-8/memory range; `-3` value larger than 64 KiB; `-4` destination buffer too small; `-6` host-call budget exhausted.
+
 ## 6. Resource and security limits
 
 | Resource | Current limit |
@@ -266,6 +274,7 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 | Cumulative file reads + writes per command | 4 MiB |
 | Cumulative logs per command | 64 KiB |
 | State key / value | 256 B / 64 KiB |
+| Configuration key / JSON value | 256 B / 64 KiB |
 | State entries / total per extension | 1,024 / 512 KiB |
 
 These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. Memory and table limits cover the lifetime of the reused instance and are not reclaimed when a command returns; extensions should avoid unbounded caches or continuous allocation. The current ABI has no explicit free callback, and hitting a limit or trapping discards and recreates the instance. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
@@ -334,4 +343,4 @@ Troubleshooting:
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
-6. Add configuration and status-bar contributions (keybinding and menu contributions are implemented); packaging/update and signature verification.
+6. Add status-bar contributions (keybinding, menu and configuration contributions are implemented); packaging/update and signature verification.

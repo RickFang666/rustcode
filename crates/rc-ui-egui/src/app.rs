@@ -1925,6 +1925,7 @@ impl EditorApp {
             QuickDiffState::new(workspace_root.clone(), document.path.clone(), &settings);
         let (mut extensions, mut extension_load_failures) =
             load_workspace_extensions(&workspace_root);
+        extensions.set_configuration(settings.extra.clone());
         extensions.activate_startup();
         let relative_workspace_files: Vec<PathBuf> = workspace_files
             .iter()
@@ -4932,6 +4933,8 @@ impl EditorApp {
         let (problem_matcher_registry, matcher_failures) =
             load_workspace_problem_matchers(&extensions);
         self.extensions = extensions;
+        self.extensions
+            .set_configuration(self.settings.extra.clone());
         self.keymap = load_keymap_with_extension_bindings(&new_root, &self.extensions);
         self.problem_matcher_registry = problem_matcher_registry;
         self.extension_load_failures = extension_failures
@@ -9070,6 +9073,8 @@ impl EditorApp {
         let changed = settings != self.settings;
         self.terminal_link_policy = TerminalLinkPolicy::from_settings(&settings.extra);
         self.settings = settings;
+        self.extensions
+            .set_configuration(self.settings.extra.clone());
         self.git_blame.configure(&self.settings);
         self.quick_diff.configure(&self.settings);
         self.minimap.invalidate();
@@ -11751,6 +11756,8 @@ impl EditorApp {
                 let lsp_reload_error = self.reload_lsp_configuration().err();
                 let (extensions, mut failures) = load_workspace_extensions(&self.workspace_root);
                 self.extensions = extensions;
+                self.extensions
+                    .set_configuration(self.settings.extra.clone());
                 self.keymap =
                     load_keymap_with_extension_bindings(&self.workspace_root, &self.extensions);
                 let (registry, matcher_failures) =
@@ -28039,6 +28046,119 @@ fn main() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(app.extensions.is_activated("menu-ext"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_configuration_renders_in_settings_and_updates_host_values() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let ext = root.join(".rustcode/extensions/config-ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        let sample = root.join("sample.txt");
+        std::fs::write(&sample, "config target\n").unwrap();
+        std::fs::write(
+            root.join(".vscode/settings.json"),
+            r#"{
+              "config-ext.enabled": false,
+              "config-ext": {"level": 7, "mode": "slow"}
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "config-ext",
+              "displayName": "Config Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "configuration": {
+                  "title": "Config Extension Settings",
+                  "properties": {
+                    "config-ext.enabled": {"type": "boolean", "default": true, "description": "Enable the demo feature"},
+                    "config-ext.greeting": {"type": "string", "default": "hello", "description": "Greeting message"},
+                    "config-ext.mode": {"type": "string", "enum": ["fast", "slow"], "default": "fast"},
+                    "config-ext.level": {"type": "integer", "minimum": 0, "maximum": 10, "default": 2}
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(sample);
+        assert!(app.extension_load_failures.is_empty());
+        assert_eq!(
+            app.extensions.configuration_value("config-ext.enabled"),
+            Some(serde_json::json!(false))
+        );
+        assert_eq!(
+            app.extensions.configuration_value("config-ext.level"),
+            Some(serde_json::json!(7))
+        );
+        assert_eq!(
+            app.extensions.configuration_value("config-ext.mode"),
+            Some(serde_json::json!("slow"))
+        );
+        assert_eq!(
+            app.extensions.configuration_value("config-ext.greeting"),
+            Some(serde_json::json!("hello"))
+        );
+        assert!(app
+            .extensions
+            .configuration_value("config-ext.missing")
+            .is_none());
+
+        app.settings_ui = Some(SettingsUiState {
+            query: "config-ext".into(),
+            focus_search: false,
+            error: None,
+        });
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..4 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(shapes.contains("Config Extension Settings"));
+        assert!(shapes.contains("Enable the demo feature"));
+        assert!(shapes.contains("Greeting message"));
+        assert!(shapes.contains("config-ext.enabled"));
+
+        let mut updated = app.settings.clone();
+        updated
+            .extra
+            .as_object_mut()
+            .unwrap()
+            .insert("config-ext.enabled".into(), serde_json::json!(true));
+        app.apply_loaded_settings(updated);
+        assert_eq!(
+            app.extensions.configuration_value("config-ext.enabled"),
+            Some(serde_json::json!(true))
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
