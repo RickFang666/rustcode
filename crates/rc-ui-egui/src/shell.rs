@@ -294,11 +294,13 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     }
     app.git_workspace.poll();
     app.poll_git_actions();
+    app.poll_extension_command();
     let immediate_poll = app.any_lsp_busy()
         || app.workspace_search.searching
         || app.git.loading
         || app.git_workspace.loading
         || app.git.action_loading
+        || app.extension_command_pending()
         || app.bottom_panel == Some(BottomPanelTab::Terminal)
         || !app.running_tasks.is_empty()
         || app.lsp_sync_due.is_some()

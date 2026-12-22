@@ -830,6 +830,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.gotoSymbol", "转到文件中的符号"),
     ("workbench.action.showAllSymbols", "转到工作区中的符号"),
     ("workbench.action.gotoLine", "转到行/列…"),
+    (
+        "workbench.action.cancelExtensionCommand",
+        "取消正在执行的扩展命令",
+    ),
     ("editor.action.formatDocument", "格式化文档"),
     ("editor.action.formatSelection", "格式化选区"),
     ("editor.action.format", "格式化选区或文档"),
@@ -1092,6 +1096,14 @@ struct PendingDebugStart {
     restarting: bool,
 }
 
+struct PendingExtensionCommand {
+    id: String,
+    channel: String,
+    reveal_output: bool,
+    started: Instant,
+    execution: rc_ext::ExtensionCommandExecution,
+}
+
 #[derive(Debug)]
 enum TaskProblemUpdate {
     Diagnostic(TaskDiagnostic),
@@ -1322,6 +1334,8 @@ pub struct EditorApp {
     pub(super) minimap: MinimapState,
     pub(super) debug: DebugManager,
     pending_debug_start: Option<PendingDebugStart>,
+    /// One background extension command currently owned by the UI.
+    pending_extension_command: Option<PendingExtensionCommand>,
     pending_git_action: Option<PendingGitOperation>,
     pub(super) git_diff: Option<GitDiffView>,
     pub(super) git_inline_peek: Option<GitInlinePeekState>,
@@ -2001,6 +2015,7 @@ impl EditorApp {
             minimap: MinimapState::new(),
             debug,
             pending_debug_start: None,
+            pending_extension_command: None,
             pending_git_action: None,
             git_diff: None,
             git_inline_peek: None,
@@ -11177,11 +11192,190 @@ impl EditorApp {
         entries
     }
 
-    /// 执行扩展贡献的命令，把日志和返回值写入 Output 面板。
-    fn execute_extension_command(&mut self, id: &str, args: serde_json::Value) {
-        let _ = self.invoke_extension_command(id, args, true);
+    fn extension_command_channel(&self, id: &str) -> String {
+        let label = self
+            .extensions
+            .extension_for_command(id)
+            .map(|extension| {
+                extension
+                    .manifest
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| extension.manifest.name.clone())
+            })
+            .unwrap_or_else(|| id.to_string());
+        format!("扩展: {label}")
     }
 
+    fn record_extension_command_outcome(
+        &mut self,
+        id: &str,
+        channel: &str,
+        reveal_output: bool,
+        elapsed: Duration,
+        outcome: rc_ext::ExtensionCommandOutcome,
+    ) -> Result<serde_json::Value, String> {
+        let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        let mut entry = format!("> {id}\n");
+        for log in &outcome.logs {
+            entry.push_str(&format!("[{}] {}\n", log.level_label(), log.message));
+        }
+        let (status, exit_code) = if outcome.cancelled {
+            entry.push_str("cancelled: extension command cancelled\n");
+            (format!("已取消 · {} ms", elapsed.as_millis()), 130)
+        } else {
+            match &outcome.result {
+                Ok(value) => {
+                    entry.push_str(&format!("result: {value}\n"));
+                    (format!("已完成 · {} ms", elapsed.as_millis()), 0)
+                }
+                Err(error) => {
+                    entry.push_str(&format!("error: {error}\n"));
+                    (format!("失败 · {} ms", elapsed.as_millis()), 1)
+                }
+            }
+        };
+        entry.push('\n');
+
+        let output = self
+            .task_outputs
+            .entry(channel.to_string())
+            .or_insert_with(|| TaskOutputState::new(channel.to_string()));
+        append_output_bounded(&mut output.text, &entry, OUTPUT_LIMIT_BYTES);
+        output.running = false;
+        output.status = status;
+        output.exit_code = Some(exit_code);
+        output.duration_ms = Some(elapsed_ms);
+
+        let should_reveal = reveal_output || outcome.cancelled || outcome.result.is_err();
+        self.active_output_channel = Some(channel.to_string());
+        if should_reveal {
+            self.bottom_panel = Some(BottomPanelTab::Output);
+        }
+        self.status = if outcome.cancelled {
+            format!("扩展命令已取消: {id}")
+        } else {
+            match &outcome.result {
+                Ok(_) => format!("扩展命令完成: {id}"),
+                Err(error) => format!("扩展命令失败: {error}"),
+            }
+        };
+        match outcome.result {
+            Ok(value) => Ok(value),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// 执行扩展贡献的命令。UI 入口使用后台工作线程，不阻塞渲染与输入。
+    fn execute_extension_command(&mut self, id: &str, args: serde_json::Value) {
+        let _ = self.spawn_extension_command(id, args, true);
+    }
+
+    fn spawn_extension_command(
+        &mut self,
+        id: &str,
+        args: serde_json::Value,
+        reveal_output: bool,
+    ) -> Result<serde_json::Value, String> {
+        if self.pending_extension_command.is_some() {
+            let message = "已有扩展命令正在执行，请等待完成或先取消".to_string();
+            self.status = message.clone();
+            return Err(message);
+        }
+        let channel = self.extension_command_channel(id);
+        let started = Instant::now();
+        match self.extensions.spawn_execute(id, args) {
+            Ok(execution) => {
+                let output = self
+                    .task_outputs
+                    .entry(channel.clone())
+                    .or_insert_with(|| TaskOutputState::new(channel.clone()));
+                output.running = true;
+                output.status = "正在执行…".into();
+                output.exit_code = None;
+                output.duration_ms = None;
+                self.active_output_channel = Some(channel.clone());
+                if reveal_output {
+                    self.bottom_panel = Some(BottomPanelTab::Output);
+                }
+                self.status = format!("扩展命令执行中: {id}");
+                self.pending_extension_command = Some(PendingExtensionCommand {
+                    id: id.to_string(),
+                    channel,
+                    reveal_output,
+                    started,
+                    execution,
+                });
+                Ok(serde_json::Value::Null)
+            }
+            Err(error) => {
+                let message = error.to_string();
+                let outcome = rc_ext::ExtensionCommandOutcome {
+                    extension: String::new(),
+                    display_name: String::new(),
+                    result: Err(message.clone()),
+                    logs: Vec::new(),
+                    cancelled: false,
+                };
+                let _ = self.record_extension_command_outcome(
+                    id,
+                    &channel,
+                    reveal_output,
+                    started.elapsed(),
+                    outcome,
+                );
+                Err(message)
+            }
+        }
+    }
+
+    pub(super) fn extension_command_pending(&self) -> bool {
+        self.pending_extension_command.is_some()
+    }
+
+    /// Poll the active background extension command and finalize its Output entry.
+    pub(super) fn poll_extension_command(&mut self) -> bool {
+        let Some(pending) = self.pending_extension_command.as_ref() else {
+            return false;
+        };
+        let outcome = match pending.execution.poll() {
+            rc_ext::ExtensionCommandPoll::Pending => return false,
+            rc_ext::ExtensionCommandPoll::Finished(outcome) => outcome,
+            rc_ext::ExtensionCommandPoll::Disconnected => rc_ext::ExtensionCommandOutcome {
+                extension: String::new(),
+                display_name: String::new(),
+                result: Err("扩展命令后台线程意外断开".into()),
+                logs: Vec::new(),
+                cancelled: false,
+            },
+        };
+        let pending = self
+            .pending_extension_command
+            .take()
+            .expect("pending extension command checked above");
+        let elapsed = pending.started.elapsed();
+        let _ = self.record_extension_command_outcome(
+            &pending.id,
+            &pending.channel,
+            pending.reveal_output,
+            elapsed,
+            outcome,
+        );
+        true
+    }
+
+    pub(super) fn cancel_extension_command(&mut self) {
+        let Some(pending) = self.pending_extension_command.as_ref() else {
+            self.status = "没有正在执行的扩展命令".into();
+            return;
+        };
+        if !pending.execution.is_cancel_requested() {
+            pending.execution.request_cancel();
+            self.status = format!("正在取消扩展命令: {}", pending.id);
+        }
+    }
+
+    /// Blocking invocation used by task command inputs that need a return value.
     fn invoke_extension_command(
         &mut self,
         id: &str,
@@ -11193,57 +11387,30 @@ impl EditorApp {
             self.status = message.clone();
             return Err(message);
         };
-        let extension_name = extension
+        let label = extension
             .manifest
             .display_name
             .clone()
             .unwrap_or_else(|| extension.manifest.name.clone());
-        let channel = format!("扩展: {extension_name}");
-        // 丢弃旧命令遗留的日志，避免串到本次输出。
-        let _ = self.extensions.drain_logs();
+        let channel = format!("扩展: {label}");
         let started = Instant::now();
-        let result = self.extensions.execute(id, args);
-        let elapsed = started.elapsed();
-        let logs = self.extensions.drain_logs();
-
-        let mut entry = format!("> {id}\n");
-        for log in logs {
-            entry.push_str(&format!("[{}] {}\n", log.level_label(), log.message));
-        }
-        let (status, exit_code) = match &result {
-            Ok(value) => {
-                entry.push_str(&format!("result: {value}\n"));
-                (format!("已完成 · {} ms", elapsed.as_millis()), 0)
-            }
-            Err(error) => {
-                entry.push_str(&format!("error: {error}\n"));
-                (format!("失败 · {} ms", elapsed.as_millis()), 1)
-            }
+        let outcome = match self.extensions.execute_captured(id, args) {
+            Ok(outcome) => outcome,
+            Err(error) => rc_ext::ExtensionCommandOutcome {
+                extension: String::new(),
+                display_name: String::new(),
+                result: Err(error.to_string()),
+                logs: Vec::new(),
+                cancelled: false,
+            },
         };
-        entry.push('\n');
-
-        let output = self
-            .task_outputs
-            .entry(channel.clone())
-            .or_insert_with(|| TaskOutputState::new(channel.clone()));
-        append_output_bounded(&mut output.text, &entry, OUTPUT_LIMIT_BYTES);
-        output.running = false;
-        output.status = status;
-        output.exit_code = Some(exit_code);
-        output.duration_ms = Some(elapsed.as_millis().min(u128::from(u64::MAX)) as u64);
-
-        self.active_output_channel = Some(channel);
-        if reveal_output || result.is_err() {
-            self.bottom_panel = Some(BottomPanelTab::Output);
-        }
-        self.status = match &result {
-            Ok(_) => format!("扩展命令完成: {id}"),
-            Err(error) => format!("扩展命令失败: {error}"),
-        };
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => Err(error.to_string()),
-        }
+        self.record_extension_command_outcome(
+            id,
+            &channel,
+            reveal_output,
+            started.elapsed(),
+            outcome,
+        )
     }
 
     /// 打开当前光标行 Blame 对应的提交详情（后台加载，不阻塞 UI）。
@@ -11637,6 +11804,7 @@ impl EditorApp {
                 };
             }
             "workbench.action.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            "workbench.action.cancelExtensionCommand" => self.cancel_extension_command(),
             other if self.extensions.registry().contains(other) => {
                 self.execute_extension_command(other, serde_json::Value::Null)
             }
@@ -17998,6 +18166,17 @@ fn main() {
 
         let ctx = egui::Context::default();
         app.execute_command("demo.greet", &ctx);
+        assert!(app.extension_command_pending());
+        assert!(app.status.contains("扩展命令执行中"), "{}", app.status);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(
+                Instant::now() < deadline,
+                "background extension command timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(app.status.contains("扩展命令完成"), "{}", app.status);
         assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
         let channel = app.active_output_channel.clone().unwrap();
@@ -18011,6 +18190,89 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_extension_command_can_be_cancelled_without_blocking_ui() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-wasm-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext = root.join(".rustcode/extensions/slow");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(root.join("sample.txt"), "hello\n").unwrap();
+        let wat_source = r#"(module
+          (memory (export "memory") 1)
+          (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+          (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+            (loop $forever
+              br $forever)
+            i64.const 0))"#;
+        std::fs::write(ext.join("slow.wasm"), wat::parse_str(wat_source).unwrap()).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "slow",
+              "displayName": "Slow Extension",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onCommand:slow.run"],
+              "contributes": { "commands": [{ "command": "slow.run", "title": "Run" }] },
+              "main": "./slow.wasm",
+              "permissions": []
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(root.join("sample.txt"));
+        // Occupy the extension execution lock so the UI command is queued. The
+        // first command hits the bounded fuel limit; the queued one is cancelled
+        // before it can acquire the lock, so its handler never executes.
+        let first = app
+            .extensions
+            .spawn_execute("slow.run", serde_json::Value::Null)
+            .unwrap();
+        let ctx = egui::Context::default();
+        app.execute_command("slow.run", &ctx);
+        assert!(app.extension_command_pending());
+        assert!(app.status.contains("扩展命令执行中"), "{}", app.status);
+        app.cancel_extension_command();
+        assert!(app.status.contains("正在取消扩展命令"), "{}", app.status);
+        let first_outcome = first.wait().expect("first command outcome");
+        assert!(!first_outcome.cancelled);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(
+                Instant::now() < deadline,
+                "cancelled extension command did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.status.contains("扩展命令已取消"), "{}", app.status);
+        assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
+        let channel = app.active_output_channel.clone().unwrap();
+        assert_eq!(channel, "扩展: Slow Extension");
+        let output = &app.task_outputs[&channel];
+        assert_eq!(output.exit_code, Some(130));
+        assert!(!output.running);
+        assert!(
+            output
+                .text
+                .contains("cancelled: extension command cancelled"),
+            "{}",
+            output.text
+        );
+        assert!(app.extensions.drain_logs().is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
