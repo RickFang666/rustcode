@@ -56,6 +56,44 @@ impl CommandContribution {
     }
 }
 
+/// `contributes.languages` 中声明的语言关联。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageContribution {
+    pub id: String,
+    pub aliases: Vec<String>,
+    pub extensions: Vec<String>,
+    pub filenames: Vec<String>,
+}
+
+impl LanguageContribution {
+    pub fn display_name(&self) -> &str {
+        self.aliases
+            .first()
+            .map(String::as_str)
+            .filter(|alias| !alias.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    pub fn matches_filename(&self, filename: &str) -> bool {
+        self.filenames.iter().any(|candidate| {
+            if cfg!(windows) {
+                candidate.eq_ignore_ascii_case(filename)
+            } else {
+                candidate == filename
+            }
+        })
+    }
+
+    pub fn matches_extension(&self, extension: &str) -> bool {
+        let normalized = normalize_language_extension(extension);
+        !normalized.is_empty()
+            && self
+                .extensions
+                .iter()
+                .any(|candidate| candidate == &normalized)
+    }
+}
+
 /// 扩展配置项在设置 UI 中使用的控件种类与范围。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigurationValueKind {
@@ -186,6 +224,39 @@ impl ExtensionManifest {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// 解析 `contributes.languages` 的语言 id、别名、扩展名与精确文件名关联。
+    /// 缺少 id 或没有任何文件关联的条目仍保留 id/别名供显示，但不参与路径匹配。
+    pub fn language_contributions(&self) -> Vec<LanguageContribution> {
+        let mut out = Vec::new();
+        let Some(languages) = self.contributes.get("languages").and_then(Value::as_array) else {
+            return out;
+        };
+        for item in languages {
+            let Some(id) = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let aliases = string_array(item.get("aliases"));
+            let extensions = string_array(item.get("extensions"))
+                .into_iter()
+                .map(|extension| normalize_language_extension(&extension))
+                .filter(|extension| !extension.is_empty())
+                .collect();
+            let filenames = string_array(item.get("filenames"));
+            out.push(LanguageContribution {
+                id: id.to_string(),
+                aliases,
+                extensions,
+                filenames,
+            });
+        }
+        out
     }
 
     /// 解析 `contributes.configuration`（对象或对象数组），展开所有 `properties`。
@@ -462,6 +533,32 @@ fn platform_keybinding_key(item: &Value) -> Option<&str> {
         .or_else(|| item.get("key").and_then(Value::as_str))
         .map(str::trim)
         .filter(|key| !key.is_empty())
+}
+
+fn string_array(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_language_extension(extension: &str) -> String {
+    let trimmed = extension.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.starts_with('.') {
+        trimmed
+    } else {
+        format!(".{trimmed}")
+    }
 }
 
 /// 极简 semver 匹配（只覆盖 `^x.y.z`），避免引入额外依赖。
@@ -776,6 +873,44 @@ mod tests {
         let single = single.configuration_contributions();
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].category, "扩展: Single Config");
+    }
+
+    #[test]
+    fn parses_language_associations_and_normalizes_extensions() {
+        let manifest = ExtensionManifest::from_json(
+            r#"{
+              "name": "lang-demo", "displayName": "Language Demo", "version": "0.1.0",
+              "contributes": {
+                "languages": [
+                  {
+                    "id": "demo-lang",
+                    "aliases": ["Demo Language", "Demo"],
+                    "extensions": [".demo", "DEMO2"],
+                    "filenames": ["DemoFile"],
+                    "firstLine": "^#!.*demo"
+                  },
+                  {"id": "other-lang", "extensions": ["foo"]},
+                  {"id": "alias-only", "aliases": ["Alias Only"]},
+                  {"extensions": [".invalid"]}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let languages = manifest.language_contributions();
+        assert_eq!(languages.len(), 3);
+        let demo = &languages[0];
+        assert_eq!(demo.id, "demo-lang");
+        assert_eq!(demo.display_name(), "Demo Language");
+        assert_eq!(demo.extensions, vec![".demo", ".demo2"]);
+        assert_eq!(demo.filenames, vec!["DemoFile"]);
+        assert!(demo.matches_extension(".DEMO"));
+        assert!(demo.matches_extension("demo2"));
+        assert!(demo.matches_filename("DemoFile"));
+        assert_eq!(languages[1].extensions, vec![".foo"]);
+        assert!(languages[1].matches_extension("FOO"));
+        assert_eq!(languages[2].display_name(), "Alias Only");
+        assert!(languages[2].extensions.is_empty());
     }
 
     #[test]

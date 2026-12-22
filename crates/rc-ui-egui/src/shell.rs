@@ -959,19 +959,8 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                         }
                         ui.add_space(8.0);
                     }
-                    let language =
-                        rc_syntax::language_for_path(&app.document.path).unwrap_or("Plain Text");
-                    let language_label = match language {
-                        "rust" => "Rust",
-                        "python" => "Python",
-                        "javascript" => "JavaScript",
-                        "typescript" => "TypeScript",
-                        "markdown" => "Markdown",
-                        "json" => "JSON",
-                        "plain" => "Plain Text",
-                        other => other,
-                    };
-                    status_item(ui, language_label);
+                    let language_label = app.document_language_display_name();
+                    status_item(ui, &language_label);
                     status_item(
                         ui,
                         if app.document.buffer.newline() == "\r\n" {

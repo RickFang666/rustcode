@@ -1911,15 +1911,6 @@ impl EditorApp {
         let mut git_workspace = rc_git::GitWorkspaceState::default();
         git_workspace.set_roots(workspace_roots.clone());
         let document_root = workspace_root_for(&workspace_roots, &workspace_root, &document.path);
-        let lsp_selection = resolve_lsp_selection(document_root, &document.path, &lsp_registry);
-        let lsp = lsp_selection
-            .as_ref()
-            .map(|selection| start_lsp_manager(document_root, &document.path, selection))
-            .unwrap_or_else(|| LspManager::disabled("当前文档没有已配置的语言服务器"));
-        let lsp_active_key = lsp_selection
-            .as_ref()
-            .map(|selection| selection.cache_key.clone());
-        let lsp_language_id = language_for_path(&document.path).map(str::to_string);
         let settings = Settings::load_for_workspace(&workspace_root);
         let git_blame =
             GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
@@ -1937,10 +1928,26 @@ impl EditorApp {
             })
             .collect();
         extensions.activate_for_workspace_files(&relative_workspace_files);
-        let extension_language = language_for_path(&document.path).map(str::to_string);
+        let extension_language = extensions
+            .language_id_for_path(&document.path)
+            .or_else(|| language_for_path(&document.path).map(str::to_string));
         if let Some(language) = &extension_language {
             extensions.activate_for_language(language);
         }
+        let lsp_selection = resolve_lsp_selection_with_language(
+            document_root,
+            &document.path,
+            &lsp_registry,
+            extension_language.as_deref(),
+        );
+        let lsp = lsp_selection
+            .as_ref()
+            .map(|selection| start_lsp_manager(document_root, &document.path, selection))
+            .unwrap_or_else(|| LspManager::disabled("当前文档没有已配置的语言服务器"));
+        let lsp_active_key = lsp_selection
+            .as_ref()
+            .map(|selection| selection.cache_key.clone());
+        let lsp_language_id = extension_language.clone();
         let (problem_matcher_registry, matcher_failures) =
             load_workspace_problem_matchers(&extensions);
         extension_load_failures.extend(matcher_failures);
@@ -4698,9 +4705,37 @@ impl EditorApp {
         self.sync_extension_view_activation();
     }
 
+    /// 当前文档语言 id：优先采用扩展贡献的精确文件名/扩展名关联，再回退
+    /// 内置 `language_for_path`。
+    pub(super) fn document_language_id(&self) -> Option<String> {
+        self.extensions
+            .language_id_for_path(&self.document.path)
+            .or_else(|| language_for_path(&self.document.path).map(str::to_string))
+    }
+
+    /// 状态栏语言显示名：扩展贡献使用首个 alias，内置语言沿用既有标签。
+    pub(super) fn document_language_display_name(&self) -> String {
+        let language = self
+            .document_language_id()
+            .unwrap_or_else(|| "plain".to_string());
+        if let Some(alias) = self.extensions.language_display_name(&language) {
+            return alias;
+        }
+        match language.as_str() {
+            "rust" => "Rust".into(),
+            "python" => "Python".into(),
+            "javascript" => "JavaScript".into(),
+            "typescript" => "TypeScript".into(),
+            "markdown" => "Markdown".into(),
+            "json" => "JSON".into(),
+            "plain" => "Plain Text".into(),
+            other => other.to_string(),
+        }
+    }
+
     /// 文档语言变化时触发 `onLanguage:<id>` 激活事件（每帧廉价检查）。
     pub(super) fn sync_extension_language_activation(&mut self) {
-        let language = language_for_path(&self.document.path).map(str::to_string);
+        let language = self.document_language_id();
         if language != self.extension_language {
             if let Some(language) = &language {
                 self.extensions.activate_for_language(language);
@@ -8993,12 +9028,16 @@ impl EditorApp {
             &self.workspace_root,
             &self.document.path,
         );
-        let selection =
-            resolve_lsp_selection(document_root, &self.document.path, &self.lsp_registry);
+        let new_language = self.document_language_id();
+        let selection = resolve_lsp_selection_with_language(
+            document_root,
+            &self.document.path,
+            &self.lsp_registry,
+            new_language.as_deref(),
+        );
         let new_key = selection
             .as_ref()
             .map(|selection| selection.cache_key.clone());
-        let new_language = language_for_path(&self.document.path).map(str::to_string);
         if self.lsp_active_key == new_key {
             self.lsp_language_id = new_language;
             return;
@@ -14156,12 +14195,35 @@ struct LspSelection {
     root: PathBuf,
 }
 
+#[cfg(test)]
 fn resolve_lsp_selection(
     workspace_root: &Path,
     path: &Path,
     registry: &LanguageServerRegistry,
 ) -> Option<LspSelection> {
     let language_id = language_for_path(path)?.to_string();
+    resolve_lsp_selection_for_language(workspace_root, path, registry, language_id)
+}
+
+fn resolve_lsp_selection_with_language(
+    workspace_root: &Path,
+    path: &Path,
+    registry: &LanguageServerRegistry,
+    language_id: Option<&str>,
+) -> Option<LspSelection> {
+    let language_id = language_id?.trim();
+    if language_id.is_empty() {
+        return None;
+    }
+    resolve_lsp_selection_for_language(workspace_root, path, registry, language_id.to_string())
+}
+
+fn resolve_lsp_selection_for_language(
+    workspace_root: &Path,
+    path: &Path,
+    registry: &LanguageServerRegistry,
+    language_id: String,
+) -> Option<LspSelection> {
     if let Some(server) = registry.for_language(&language_id) {
         let workspace = workspace_root
             .canonicalize()
@@ -28325,6 +28387,113 @@ fn main() {
         let channel = app.active_output_channel.clone().unwrap();
         assert_eq!(channel, "扩展: Status Extension");
         assert!(app.task_outputs[&channel].text.contains("clicked"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_language_contributions_drive_activation_status_and_lsp_routing() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-language-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let ext = root.join(".rustcode/extensions/lang-ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        let readme = root.join("readme.txt");
+        let demo = root.join("sample.demo");
+        let exact = root.join("DemoFile");
+        let rust_file = root.join("lib.rs");
+        std::fs::write(&readme, "plain\n").unwrap();
+        std::fs::write(&demo, "demo\n").unwrap();
+        std::fs::write(&exact, "exact filename\n").unwrap();
+        std::fs::write(&rust_file, "fn demo() {}\n").unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "lang-ext",
+              "displayName": "Language Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "activationEvents": ["onLanguage:demo-lang"],
+              "contributes": {
+                "languages": [{
+                  "id": "demo-lang",
+                  "aliases": ["Demo Language"],
+                  "extensions": [".demo"],
+                  "filenames": ["DemoFile"]
+                }],
+                "commands": [{"command": "lang-ext.check", "title": "Check"}]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(readme);
+        assert!(!app.extensions.is_activated("lang-ext"));
+        assert_ne!(app.document_language_id().as_deref(), Some("demo-lang"));
+
+        app.open_path(demo.clone());
+        app.sync_extension_language_activation();
+        assert!(app.extensions.is_activated("lang-ext"));
+        assert_eq!(app.extension_language.as_deref(), Some("demo-lang"));
+        assert_eq!(app.document_language_id().as_deref(), Some("demo-lang"));
+        assert_eq!(app.document_language_display_name(), "Demo Language");
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(
+            shapes.contains("Demo Language"),
+            "contributed language alias missing from status bar"
+        );
+
+        app.open_path(exact);
+        app.sync_extension_language_activation();
+        assert_eq!(app.document_language_id().as_deref(), Some("demo-lang"));
+
+        app.open_path(rust_file);
+        app.sync_extension_language_activation();
+        assert_eq!(app.document_language_id().as_deref(), Some("rust"));
+        assert_eq!(app.document_language_display_name(), "Rust");
+        assert_eq!(app.extension_language.as_deref(), Some("rust"));
+
+        let lsp_path = root.join("lsp.json");
+        std::fs::write(
+            &lsp_path,
+            r#"{"servers":{"demo-lsp":{"command":"fake-demo-lsp","languageIds":["demo-lang"]}}}"#,
+        )
+        .unwrap();
+        let registry = LanguageServerRegistry::load_with_workspace_gate(
+            &lsp_path,
+            &root.join("missing-workspace-lsp.json"),
+        )
+        .unwrap();
+        let selection = resolve_lsp_selection_with_language(
+            &root,
+            &root.join("sample.demo"),
+            &registry,
+            Some("demo-lang"),
+        )
+        .expect("configured custom-language server");
+        assert_eq!(selection.language_id, "demo-lang");
+        assert_eq!(selection.name, "demo-lsp");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

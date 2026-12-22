@@ -22,7 +22,7 @@ pub use host::{
 };
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,
-    ExtensionManifest, KeybindingContribution, Permission,
+    ExtensionManifest, KeybindingContribution, LanguageContribution, Permission,
 };
 pub use state::{load_extension_state, persist_extension_state, StateError};
 

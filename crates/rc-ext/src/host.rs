@@ -14,6 +14,7 @@ use crate::activation::{manifest_matches, ActivationTrigger};
 use crate::command::{CommandHandler, CommandRegistry, CommandSource};
 use crate::manifest::{
     ConfigurationPropertyContribution, ExtensionManifest, KeybindingContribution,
+    LanguageContribution,
 };
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmProgram;
@@ -339,6 +340,56 @@ impl ExtensionHost {
             }
         }
         commands.into_iter().collect()
+    }
+
+    /// Resolve an extension-contributed language id for a path. Exact filename
+    /// contributions win over extension associations; later-loaded extensions
+    /// and later language entries override earlier ones.
+    pub fn language_id_for_path(&self, path: &Path) -> Option<String> {
+        if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
+            for extension in self.extensions.iter().rev() {
+                let languages = extension.manifest.language_contributions();
+                if let Some(language) = languages
+                    .iter()
+                    .rev()
+                    .find(|language| language.matches_filename(filename))
+                {
+                    return Some(language.id.clone());
+                }
+            }
+        }
+        let extension = path.extension().and_then(|ext| ext.to_str())?;
+        for extension_manifest in self.extensions.iter().rev() {
+            let languages = extension_manifest.manifest.language_contributions();
+            if let Some(language) = languages
+                .iter()
+                .rev()
+                .find(|language| language.matches_extension(extension))
+            {
+                return Some(language.id.clone());
+            }
+        }
+        None
+    }
+
+    /// First alias for a contributed language id, or `None` when the id is not
+    /// provided by a loaded extension.
+    pub fn language_display_name(&self, id: &str) -> Option<String> {
+        for extension in self.extensions.iter().rev() {
+            let languages = extension.manifest.language_contributions();
+            if let Some(language) = languages.iter().rev().find(|language| language.id == id) {
+                return Some(language.display_name().to_string());
+            }
+        }
+        None
+    }
+
+    /// All extension language contributions in load order (for tests/tools).
+    pub fn language_contributions(&self) -> Vec<LanguageContribution> {
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.manifest.language_contributions())
+            .collect()
     }
 
     /// Replace the effective merged settings visible to extension `config_get`
@@ -1146,6 +1197,62 @@ mod tests {
             .as_ref()
             .is_err_and(|error| error.contains("cancelled")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_lookup_prefers_filename_and_later_extension_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-ext-languages-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(
+            first.join("package.json"),
+            r#"{"name":"lang-first","version":"0.1.0","contributes":{"languages":[{"id":"first-lang","aliases":["First Language"],"extensions":[".demo"],"filenames":["SpecialDemo"]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            second.join("package.json"),
+            r#"{"name":"lang-second","version":"0.1.0","contributes":{"languages":[{"id":"second-lang","aliases":["Second Language"],"extensions":[".demo",".other"]}]}}"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&first, "0.1.0").unwrap();
+        host.load_dir(&second, "0.1.0").unwrap();
+        assert_eq!(
+            host.language_id_for_path(Path::new("SpecialDemo")),
+            Some("first-lang".to_string())
+        );
+        assert_eq!(
+            host.language_id_for_path(Path::new("src/example.demo")),
+            Some("second-lang".to_string())
+        );
+        assert_eq!(
+            host.language_id_for_path(Path::new("example.OTHER")),
+            Some("second-lang".to_string())
+        );
+        assert!(host
+            .language_id_for_path(Path::new("example.txt"))
+            .is_none());
+        assert_eq!(
+            host.language_display_name("first-lang").as_deref(),
+            Some("First Language")
+        );
+        assert_eq!(
+            host.language_display_name("second-lang").as_deref(),
+            Some("Second Language")
+        );
+        assert!(host.language_display_name("unknown").is_none());
+        assert_eq!(host.language_contributions().len(), 2);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
