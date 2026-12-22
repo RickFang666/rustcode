@@ -154,6 +154,7 @@ fn run_fake_server() {
                                 "foldingRangeProvider": true,
                                 "documentHighlightProvider": true,
                                 "selectionRangeProvider": true,
+                                "documentLinkProvider": { "resolveProvider": true },
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -248,6 +249,56 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write documentHighlight response");
+            }
+            "textDocument/documentLink" => {
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [
+                            {
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                                "target": "https://example.com/configured",
+                                "tooltip": "Configured docs"
+                            },
+                            {
+                                "range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 12}},
+                                "tooltip": "Resolve this link",
+                                "data": {"kind": "lazy", "row": 3}
+                            }
+                        ]
+                    }),
+                )
+                .expect("write documentLink response");
+            }
+            "documentLink/resolve" => {
+                assert_eq!(
+                    message.pointer("/params/data/kind").and_then(Value::as_str),
+                    Some("lazy")
+                );
+                assert_eq!(
+                    message.pointer("/params/data/row").and_then(Value::as_u64),
+                    Some(3)
+                );
+                let range = message
+                    .pointer("/params/range")
+                    .cloned()
+                    .expect("resolved link preserves original range");
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "range": range,
+                            "target": "file:///resolved/target.rs#L3,2",
+                            "tooltip": "Resolved document link",
+                            "data": message.pointer("/params/data").cloned().unwrap_or(Value::Null)
+                        }
+                    }),
+                )
+                .expect("write documentLink resolve response");
             }
             "textDocument/selectionRange" => {
                 let positions = message
@@ -660,6 +711,57 @@ fn main() {
     manager.clear_document_highlights();
     assert!(manager.document_highlights_for(&sample).is_none());
 
+    assert!(manager.supports_document_links());
+    assert!(manager.supports_document_link_resolve());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !manager
+        .document_links_for(&sample)
+        .is_some_and(|links| links.len() == 2)
+        && Instant::now() < deadline
+    {
+        let _ = manager.recv_timeout(Duration::from_millis(200));
+    }
+    let links = manager
+        .document_links_for(&sample)
+        .expect("configured server documentLink timed out");
+    assert_eq!(links.len(), 2);
+    assert_eq!(
+        links[0].target.as_deref(),
+        Some("https://example.com/configured")
+    );
+    assert_eq!(links[0].tooltip.as_deref(), Some("Configured docs"));
+    assert!(links[1].target.is_none());
+    assert_eq!(links[1].tooltip.as_deref(), Some("Resolve this link"));
+    assert!(manager.request_document_link_resolve(&sample, 1));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let resolved_action = loop {
+        if let Some(action @ LspAction::DocumentLinkResolved { .. }) =
+            manager.recv_timeout(Duration::from_millis(200))
+        {
+            break action;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "configured server documentLink/resolve timed out: {}",
+            manager.status
+        );
+    };
+    let LspAction::DocumentLinkResolved {
+        index,
+        target,
+        error,
+        ..
+    } = resolved_action
+    else {
+        unreachable!();
+    };
+    assert_eq!(index, 1);
+    assert!(error.is_none());
+    assert_eq!(target.as_deref(), Some("file:///resolved/target.rs#L3,2"));
+    let link = &manager.document_links_for(&sample).unwrap()[1];
+    assert_eq!(link.tooltip.as_deref(), Some("Resolved document link"));
+    assert_eq!((link.range.start_line, link.range.end_line), (0, 0));
+
     assert!(manager.supports_selection_ranges());
     let requested_positions = vec![(0, 7), (1, 2)];
     assert!(manager.request_selection_ranges(&sample, &requested_positions));
@@ -872,7 +974,7 @@ fn main() {
         .is_some_and(|state| { state.items.iter().any(|item| item.label == "local-snippet") }));
 
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, returned multi-position selectionRange chains, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, lazily resolved documentLink entries, returned multi-position selectionRange chains, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

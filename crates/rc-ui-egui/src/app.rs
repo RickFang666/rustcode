@@ -884,8 +884,9 @@ use crate::folding::FoldRange;
 use crate::line_ops::{plan_line_op, IndentConfig, LineOp, LineOpPlan, LineSelection};
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, CompletionItem,
-    Diagnostic, DocumentHighlight, DocumentHighlightKind, LspAction, LspDocumentSymbol,
-    LspLocation, LspManager, LspPositionRange, LspTextEdit, SemanticToken, SemanticTokensLegend,
+    Diagnostic, DocumentHighlight, DocumentHighlightKind, LspAction, LspDocumentLink,
+    LspDocumentSymbol, LspLocation, LspManager, LspPositionRange, LspTextEdit, SemanticToken,
+    SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -1601,6 +1602,8 @@ pub struct EditorApp {
     smart_select_session: Option<SmartSelectSession>,
     /// In-flight `textDocument/selectionRange` request and queued key presses.
     smart_select_pending: Option<PendingSmartSelect>,
+    /// Ctrl+Click on an unresolved document link waiting for `documentLink/resolve`.
+    pending_document_link_open: Option<(PathBuf, usize)>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
     signature_help_due: Option<Instant>,
     /// Debounced automatic LSP completion scheduled by direct keyboard typing.
@@ -2261,6 +2264,7 @@ impl EditorApp {
             document_highlight_due: None,
             smart_select_session: None,
             smart_select_pending: None,
+            pending_document_link_open: None,
             signature_help_due: None,
             completion_auto_due: None,
             signature_help_trigger: None,
@@ -11375,6 +11379,149 @@ impl EditorApp {
         }
     }
 
+    fn document_link_at_column(&self, line: u32, char_column: usize) -> Option<usize> {
+        let links = self.lsp.document_links_for(&self.document.path)?;
+        let line_text = self.document.buffer.line_text(line as usize);
+        let line_len = line_text.chars().count();
+        links.iter().position(|link| {
+            if link.range.end_line < line || link.range.start_line > line {
+                return false;
+            }
+            let start = if link.range.start_line == line {
+                char_column_from_utf16(&line_text, link.range.start_character) as usize
+            } else {
+                0
+            };
+            let end = if link.range.end_line == line {
+                char_column_from_utf16(&line_text, link.range.end_character) as usize
+            } else {
+                line_len
+            };
+            let (start, end) = (start.min(line_len), end.min(line_len));
+            start < end && start <= char_column && char_column <= end
+        })
+    }
+
+    fn document_link_tooltip(&self, index: usize) -> Option<String> {
+        let link = self
+            .lsp
+            .document_links_for(&self.document.path)?
+            .get(index)?;
+        Some(
+            link.tooltip
+                .clone()
+                .or_else(|| link.target.clone())
+                .unwrap_or_else(|| "Ctrl+单击打开链接".into()),
+        )
+    }
+
+    fn handle_document_link_click(&mut self, index: usize, ctx: &egui::Context) -> bool {
+        let path = self.document.path.clone();
+        let Some(link) = self
+            .lsp
+            .document_links_for(&path)
+            .and_then(|links| links.get(index))
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(target) = link.target.filter(|target| !target.is_empty()) {
+            self.follow_document_link_target(&target);
+            ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            return true;
+        }
+        if self.lsp.request_document_link_resolve(&path, index) {
+            self.pending_document_link_open = Some((path, index));
+            self.status = "正在解析文档链接…".into();
+            return true;
+        }
+        self.status = "文档链接缺少可解析的目标".into();
+        true
+    }
+
+    fn handle_document_link_resolved(
+        &mut self,
+        path: PathBuf,
+        index: usize,
+        target: Option<String>,
+        error: Option<String>,
+    ) {
+        let pending = self.pending_document_link_open.take();
+        if let Some(error) = error {
+            self.status = format!("解析文档链接失败: {error}");
+            return;
+        }
+        let Some((pending_path, pending_index)) = pending else {
+            return;
+        };
+        if !same_file_path(&pending_path, &path) || pending_index != index {
+            return;
+        }
+        let target = target.or_else(|| {
+            self.lsp
+                .document_links_for(&path)
+                .and_then(|links| links.get(index))
+                .and_then(|link| link.target.clone())
+        });
+        if let Some(target) = target {
+            self.follow_document_link_target(&target);
+        } else {
+            self.status = "语言服务器未解析出文档链接目标".into();
+        }
+    }
+
+    fn follow_document_link_target(&mut self, target: &str) {
+        let target = target.trim();
+        if target.is_empty() {
+            self.status = "文档链接目标为空".into();
+            return;
+        }
+        let (uri, fragment) = target
+            .split_once('#')
+            .map_or((target, None), |(uri, fragment)| (uri, Some(fragment)));
+        if let Some(path) = rc_lsp::uri_to_path(uri) {
+            self.open_document_link_path(path, fragment);
+            return;
+        }
+        if uri.contains("://") || uri.starts_with("mailto:") || uri.starts_with("tel:") {
+            match open_external_url_with_policy(target, &self.terminal_link_policy) {
+                Ok(()) => self.status = format!("已打开文档链接: {target}"),
+                Err(error) => self.status = format!("无法打开文档链接: {error}"),
+            }
+            return;
+        }
+        if uri.contains(':')
+            && !Path::new(uri).is_absolute()
+            && !uri.as_bytes().get(1).is_some_and(|byte| *byte == b':')
+        {
+            self.status = format!("暂不支持打开该协议文档链接: {uri}");
+            return;
+        }
+        let path = PathBuf::from(uri);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.document
+                .path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(path)
+        };
+        self.open_document_link_path(path, fragment);
+    }
+
+    fn open_document_link_path(&mut self, path: PathBuf, fragment: Option<&str>) {
+        if !path.is_file() {
+            self.status = format!("文档链接目标不存在: {}", path.display());
+            return;
+        }
+        let (line, utf16_column) = fragment
+            .and_then(parse_document_link_fragment)
+            .unwrap_or((0, 0));
+        self.terminal_keyboard_active = false;
+        self.goto_location(path, line, utf16_column, "已打开文档链接");
+    }
+
     fn handle_lsp_action(&mut self, action: LspAction) {
         match action {
             LspAction::SyncActive => {
@@ -11468,6 +11615,12 @@ impl EditorApp {
             } => {
                 self.apply_lsp_selection_ranges(path, version, positions, chains, error);
             }
+            LspAction::DocumentLinkResolved {
+                path,
+                index,
+                target,
+                error,
+            } => self.handle_document_link_resolved(path, index, target, error),
             LspAction::WorkspaceSymbolResolved {
                 query,
                 index,
@@ -14428,6 +14581,21 @@ impl EditorApp {
                 document_highlights,
             );
         }
+        let document_links = self
+            .lsp
+            .document_links_for(&self.document.path)
+            .unwrap_or(&[]);
+        if document_links
+            .iter()
+            .any(|link| link.range.start_line <= line_number && line_number <= link.range.end_line)
+        {
+            semantic_overlays = merge_document_links_into_semantic_overlays(
+                semantic_overlays,
+                &line.text(),
+                line_number,
+                document_links,
+            );
+        }
 
         let mut rect = ui.available_rect_before_wrap();
         rect.max.y = rect.min.y + self.line_height();
@@ -14714,12 +14882,34 @@ impl EditorApp {
         }
 
         // 鼠标点击定位：把点击位置换算为字符列
-        let response = ui.interact(
+        let mut response = ui.interact(
             rect,
             egui::Id::new(("editor-line", index)),
             egui::Sense::click(),
         );
         let text_left = rect.left() + self.text_x_offset();
+        let hover_modifiers = ui.input(|input| input.modifiers);
+        let hovered_link = if response.hovered()
+            && (hover_modifiers.ctrl || hover_modifiers.command)
+            && !hover_modifiers.alt
+        {
+            response.hover_pos().and_then(|pos| {
+                if pos.x < text_left {
+                    return None;
+                }
+                let text_x = (pos.x - rect.left() - self.text_x_offset()).max(0.0);
+                let col = column_at_x(ui, &line.text(), text_x, font_size);
+                self.document_link_at_column(index as u32, col as usize)
+            })
+        } else {
+            None
+        };
+        if let Some(link_index) = hovered_link {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if let Some(tooltip) = self.document_link_tooltip(link_index) {
+                response = response.on_hover_text(tooltip);
+            }
+        }
         let text_double_click = response.double_clicked()
             && response
                 .interact_pointer_pos()
@@ -14772,7 +14962,17 @@ impl EditorApp {
                 let col = column_at_x(ui, &line.text(), text_x, font_size);
                 let point = Point::new(index as u32, col);
                 let modifiers = ui.input(|input| input.modifiers);
-                if modifiers.alt {
+                let link_index = if (modifiers.ctrl || modifiers.command)
+                    && !modifiers.alt
+                    && pos.x >= text_left
+                {
+                    self.document_link_at_column(index as u32, col as usize)
+                } else {
+                    None
+                };
+                if let Some(link_index) = link_index {
+                    self.handle_document_link_click(link_index, ui.ctx());
+                } else if modifiers.alt {
                     self.add_cursor_at_point(point);
                 } else if modifiers.shift {
                     if self.column_selection_mode_enabled() {
@@ -15364,6 +15564,111 @@ fn semantic_overlay_spans(
         }
     }
     normalized
+}
+
+fn document_link_color() -> rc_ui::Color {
+    rc_ui::Color::rgb(0x4d, 0xaa, 0xfc)
+}
+
+fn merge_document_links_into_semantic_overlays(
+    mut semantic: Vec<SemanticOverlaySpan>,
+    line_text: &str,
+    line_number: u32,
+    links: &[LspDocumentLink],
+) -> Vec<SemanticOverlaySpan> {
+    let line_len = line_text.chars().count();
+    let mut link_spans: Vec<(usize, usize)> = Vec::new();
+    for link in links {
+        if link.range.end_line < line_number || link.range.start_line > line_number {
+            continue;
+        }
+        let start = if link.range.start_line == line_number {
+            char_column_from_utf16(line_text, link.range.start_character) as usize
+        } else {
+            0
+        };
+        let end = if link.range.end_line == line_number {
+            char_column_from_utf16(line_text, link.range.end_character) as usize
+        } else {
+            line_len
+        };
+        let (start, end) = (start.min(line_len), end.min(line_len));
+        if start < end {
+            link_spans.push((start, end));
+        }
+    }
+    if link_spans.is_empty() {
+        return semantic;
+    }
+    semantic.sort_by_key(|overlay| (overlay.start, overlay.end));
+    let mut boundaries = Vec::with_capacity((semantic.len() + link_spans.len()) * 2 + 2);
+    boundaries.push(0);
+    boundaries.push(line_len);
+    for overlay in &semantic {
+        boundaries.push(overlay.start.min(line_len));
+        boundaries.push(overlay.end.min(line_len));
+    }
+    for &(start, end) in &link_spans {
+        boundaries.push(start);
+        boundaries.push(end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    let mut merged: Vec<SemanticOverlaySpan> = Vec::new();
+    for window in boundaries.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if start >= end {
+            continue;
+        }
+        let semantic_style = semantic
+            .iter()
+            .find(|overlay| overlay.start <= start && overlay.end >= end)
+            .map(|overlay| overlay.style);
+        let is_link = link_spans
+            .iter()
+            .any(|&(span_start, span_end)| span_start <= start && span_end >= end);
+        if semantic_style.is_none() && !is_link {
+            continue;
+        }
+        let mut style = semantic_style.unwrap_or_default();
+        if is_link {
+            style.fg = Some(document_link_color());
+            style.underline = true;
+        }
+        if let Some(previous) = merged.last_mut() {
+            if previous.end == start && previous.style == style {
+                previous.end = end;
+                continue;
+            }
+        }
+        merged.push(SemanticOverlaySpan { start, end, style });
+    }
+    merged
+}
+
+fn parse_document_link_fragment(fragment: &str) -> Option<(u32, u32)> {
+    let fragment = fragment.trim();
+    let first = fragment.split('-').next().unwrap_or(fragment);
+    let first = first
+        .strip_prefix('L')
+        .or_else(|| first.strip_prefix('l'))
+        .unwrap_or(first);
+    let (line, column) = if let Some((line, column)) = first.split_once(',') {
+        (line, Some(column))
+    } else if let Some(index) = first.find(['C', 'c']) {
+        (&first[..index], Some(&first[index + 1..]))
+    } else {
+        (first, None)
+    };
+    let line = line.parse::<u32>().ok().filter(|line| *line > 0)?;
+    let column = column
+        .map(str::parse::<u32>)
+        .transpose()
+        .ok()
+        .flatten()
+        .unwrap_or(1)
+        .max(1);
+    Some((line - 1, column - 1))
 }
 
 fn document_highlight_color(kind: DocumentHighlightKind) -> rc_ui::Color {
@@ -25643,6 +25948,125 @@ fn main() {
             alpha + "alpha".len()
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn document_link_overlays_hit_testing_and_vscode_fragments_work() {
+        let bg = rc_ui::Color::rgb(0x30, 0x30, 0x30);
+        let semantic = vec![SemanticOverlaySpan {
+            start: 0,
+            end: 7,
+            style: rc_ui::Style {
+                fg: Some(rc_ui::Color::WHITE),
+                bg: Some(bg),
+                ..Default::default()
+            },
+        }];
+        let link = LspDocumentLink {
+            range: LspPositionRange {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: 3,
+            },
+            target: Some("file:///work/demo.rs#L3,2".into()),
+            tooltip: Some("Open target".into()),
+            raw: serde_json::json!({}),
+        };
+        let merged = merge_document_links_into_semantic_overlays(
+            semantic,
+            "a😀 label",
+            0,
+            std::slice::from_ref(&link),
+        );
+        assert_eq!(merged[0].start, 0);
+        assert_eq!(merged[0].end, 2);
+        assert_eq!(merged[0].style.fg, Some(document_link_color()));
+        assert!(merged[0].style.underline);
+        assert_eq!(merged[0].style.bg, Some(bg));
+        assert_eq!(merged[1].style.fg, Some(rc_ui::Color::WHITE));
+        assert!(!merged[1].style.underline);
+
+        let line = rc_ui::Line {
+            number: 1,
+            spans: vec![rc_ui::StyledSpan::new(
+                "a😀 label",
+                rc_ui::Style {
+                    fg: Some(rc_ui::Color::WHITE),
+                    ..Default::default()
+                },
+            )],
+            is_cursor_line: false,
+        };
+        let job = build_line_job_with_semantic_overlays(
+            &line,
+            &Theme::dark_default(),
+            DEFAULT_FONT_SIZE,
+            &merged,
+        );
+        let link_color = document_link_color().into_color32();
+        assert!(job.sections.iter().any(|section| {
+            job.text
+                .get(section.byte_range.start.0..section.byte_range.end.0)
+                == Some("a😀")
+                && section.format.color == link_color
+                && section.format.underline != Stroke::NONE
+        }));
+
+        let (mut app, root) = new_bracket_test_app("document-link-hit", "txt", "a😀 label\n");
+        let path = app.document.path.clone();
+        app.lsp.set_document_links_for_test(&path, vec![link]);
+        assert_eq!(app.document_link_at_column(0, 0), Some(0));
+        assert_eq!(app.document_link_at_column(0, 2), Some(0));
+        assert_eq!(app.document_link_at_column(0, 3), None);
+        assert_eq!(app.document_link_tooltip(0).as_deref(), Some("Open target"));
+
+        assert_eq!(parse_document_link_fragment("L10"), Some((9, 0)));
+        assert_eq!(parse_document_link_fragment("l10c4"), Some((9, 3)));
+        assert_eq!(parse_document_link_fragment("L10,4-L12"), Some((9, 3)));
+        assert_eq!(parse_document_link_fragment("10,4"), Some((9, 3)));
+        assert_eq!(parse_document_link_fragment("L0"), None);
+        assert_eq!(parse_document_link_fragment("bad"), None);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ctrl_click_document_link_opens_local_file_line_and_column() {
+        let (mut app, root) = new_bracket_test_app("document-link-open", "txt", "open target\n");
+        let target = root.join("linked.rs");
+        std::fs::write(&target, "one\ntwo\n  three\n").unwrap();
+        let target_uri = format!("{}#L3,3", rc_lsp::path_to_uri(&target));
+        let path = app.document.path.clone();
+        app.lsp.set_document_links_for_test(
+            &path,
+            vec![LspDocumentLink {
+                range: LspPositionRange {
+                    start_line: 0,
+                    start_character: 0,
+                    end_line: 0,
+                    end_character: 4,
+                },
+                target: Some(target_uri),
+                tooltip: None,
+                raw: serde_json::json!({}),
+            }],
+        );
+        let ctx = egui::Context::default();
+        assert!(app.handle_document_link_click(0, &ctx));
+        assert_eq!(
+            canonical_or_self(&app.document.path),
+            canonical_or_self(&target),
+            "status={:?}",
+            app.status
+        );
+        assert_eq!(
+            app.document.cursor,
+            Point::new(2, 2),
+            "status={:?}",
+            app.status
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -487,6 +487,7 @@ fn client_capabilities() -> Value {
             "references": {},
             "documentSymbol": {},
             "documentHighlight": {},
+            "documentLink": { "dynamicRegistration": false, "tooltipSupport": true },
             "rename": { "prepareSupport": true },
             "codeAction": {
                 "codeActionLiteralSupport": {
@@ -644,6 +645,10 @@ mod tests {
         assert!(capabilities
             .pointer("/textDocument/documentHighlight")
             .is_some());
+        assert_eq!(
+            capabilities.pointer("/textDocument/documentLink/tooltipSupport"),
+            Some(&json!(true))
+        );
         assert!(capabilities
             .pointer("/workspace/symbol/resolveSupport/properties")
             .and_then(Value::as_array)

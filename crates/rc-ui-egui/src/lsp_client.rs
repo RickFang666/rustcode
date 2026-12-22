@@ -1,7 +1,7 @@
 //! GUI-side LSP manager: diagnostics index, debounced document versions,
-//! stale-response filtering, and hover/document-highlight/completion/lazy
-//! completion-resolve/definition/references, formatting, rename and
-//! code-action requests.
+//! stale-response filtering, and hover/document-highlight/document-link/
+//! completion/lazy completion-resolve/definition/references, formatting,
+//! rename and code-action requests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ const SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES: u32 = 2_000;
 const MAX_DOCUMENT_HIGHLIGHTS: usize = 2_048;
 const MAX_SELECTION_RANGE_POSITIONS: usize = 256;
 const MAX_SELECTION_RANGE_DEPTH: usize = 64;
+const MAX_DOCUMENT_LINKS: usize = 4_096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextDocumentSyncMode {
@@ -191,6 +192,15 @@ pub struct LspSelectionRange {
     pub parent: Option<Box<LspSelectionRange>>,
 }
 
+/// One `textDocument/documentLink` entry (UTF-16 range plus optional target).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspDocumentLink {
+    pub range: LspPositionRange,
+    pub target: Option<String>,
+    pub tooltip: Option<String>,
+    pub(crate) raw: Value,
+}
+
 /// A hierarchical `textDocument/documentSymbol` result item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspDocumentSymbol {
@@ -326,12 +336,21 @@ pub enum LspAction {
         chains: Vec<Vec<LspPositionRange>>,
         error: Option<String>,
     },
+    /// Result of lazily resolving one document link.
+    DocumentLinkResolved {
+        path: PathBuf,
+        index: usize,
+        target: Option<String>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestFamily {
     Hover,
     DocumentHighlights,
+    DocumentLinks,
+    DocumentLinkResolve,
     SelectionRanges,
     Completion,
     CompletionResolve,
@@ -354,6 +373,10 @@ enum RequestFamily {
 enum PendingKind {
     Hover,
     DocumentHighlights,
+    DocumentLinks,
+    DocumentLinkResolve {
+        index: usize,
+    },
     SelectionRanges {
         positions: Vec<(u32, u32)>,
     },
@@ -400,6 +423,8 @@ impl PendingKind {
         match self {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::DocumentHighlights => RequestFamily::DocumentHighlights,
+            PendingKind::DocumentLinks => RequestFamily::DocumentLinks,
+            PendingKind::DocumentLinkResolve { .. } => RequestFamily::DocumentLinkResolve,
             PendingKind::SelectionRanges { .. } => RequestFamily::SelectionRanges,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
@@ -459,6 +484,9 @@ pub struct LspManager {
     pub hover: Option<String>,
     document_highlight_provider: bool,
     document_highlights: HashMap<PathBuf, Vec<DocumentHighlight>>,
+    document_link_provider: bool,
+    document_link_resolve_provider: bool,
+    document_links: HashMap<PathBuf, Vec<LspDocumentLink>>,
     selection_range_provider: bool,
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
@@ -536,6 +564,9 @@ impl LspManager {
             hover: None,
             document_highlight_provider: false,
             document_highlights: HashMap::new(),
+            document_link_provider: false,
+            document_link_resolve_provider: false,
+            document_links: HashMap::new(),
             selection_range_provider: false,
             completions: None,
             signature_help: None,
@@ -759,6 +790,9 @@ impl LspManager {
     fn clear_symbol_caches(&mut self) {
         self.document_highlight_provider = false;
         self.document_highlights.clear();
+        self.document_link_provider = false;
+        self.document_link_resolve_provider = false;
+        self.document_links.clear();
         self.selection_range_provider = false;
         self.document_symbol_provider = false;
         self.document_symbols.clear();
@@ -792,6 +826,61 @@ impl LspManager {
     pub fn clear_document_highlights(&mut self) {
         self.cancel_family(RequestFamily::DocumentHighlights);
         self.document_highlights.clear();
+    }
+
+    pub fn supports_document_links(&self) -> bool {
+        self.ready && self.document_link_provider
+    }
+
+    pub fn supports_document_link_resolve(&self) -> bool {
+        self.supports_document_links() && self.document_link_resolve_provider
+    }
+
+    pub fn document_links_for(&self, path: &Path) -> Option<&[LspDocumentLink]> {
+        self.document_links.get(path).map(Vec::as_slice)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_document_links_for_test(&mut self, path: &Path, links: Vec<LspDocumentLink>) {
+        self.document_link_provider = true;
+        if links.is_empty() {
+            self.document_links.remove(path);
+        } else {
+            self.document_links.insert(path.to_path_buf(), links);
+        }
+    }
+
+    pub fn request_document_links(&mut self, path: &Path) -> bool {
+        if !self.supports_document_links() || self.service.is_none() {
+            return false;
+        }
+        self.document_links.remove(path);
+        self.send_request(
+            "textDocument/documentLink",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+            path,
+            PendingKind::DocumentLinks,
+        )
+    }
+
+    pub fn request_document_link_resolve(&mut self, path: &Path, index: usize) -> bool {
+        if !self.supports_document_link_resolve() || self.service.is_none() {
+            return false;
+        }
+        let Some(raw) = self
+            .document_links
+            .get(path)
+            .and_then(|links| links.get(index))
+            .map(|link| link.raw.clone())
+        else {
+            return false;
+        };
+        self.send_request(
+            "documentLink/resolve",
+            raw,
+            path,
+            PendingKind::DocumentLinkResolve { index },
+        )
     }
 
     pub fn supports_selection_ranges(&self) -> bool {
@@ -1102,6 +1191,7 @@ impl LspManager {
         }
         let use_ranges = self.configure_semantic_token_mode(path, text, false);
         self.document_highlights.remove(path);
+        self.document_links.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
         if !use_ranges {
@@ -1109,6 +1199,7 @@ impl LspManager {
         }
         self.request_document_symbols(path);
         self.request_folding_ranges(path);
+        self.request_document_links(path);
     }
 
     /// Close a document after it was moved or renamed. Clears every cached
@@ -1119,6 +1210,7 @@ impl LspManager {
         self.versions.remove(path);
         self.synced_text.remove(path);
         self.document_highlights.remove(path);
+        self.document_links.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
         self.semantic_tokens.remove(path);
@@ -1165,6 +1257,7 @@ impl LspManager {
         self.cancel_family(RequestFamily::Completion);
         self.signature_help = None;
         self.document_highlights.remove(path);
+        self.document_links.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
         let previous = self
@@ -1220,6 +1313,7 @@ impl LspManager {
         }
         self.request_document_symbols(path);
         self.request_folding_ranges(path);
+        self.request_document_links(path);
     }
 
     /// Record a local edit immediately: bump the expected version and cancel
@@ -1244,6 +1338,7 @@ impl LspManager {
             self.semantic_tokens_stale.insert(path.to_path_buf());
         }
         self.document_highlights.remove(path);
+        self.document_links.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
     }
@@ -1901,6 +1996,13 @@ impl LspManager {
                 self.document_highlight_provider = capabilities
                     .get("documentHighlightProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.document_link_provider = capabilities
+                    .get("documentLinkProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.document_link_resolve_provider = capabilities
+                    .pointer("/documentLinkProvider/resolveProvider")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 self.selection_range_provider = capabilities
                     .get("selectionRangeProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
@@ -2066,6 +2168,46 @@ impl LspManager {
                 }
                 None
             }
+            PendingKind::DocumentLinks => {
+                let links = result
+                    .ok()
+                    .map(|value| parse_document_links(&value))
+                    .unwrap_or_default();
+                if links.is_empty() {
+                    self.document_links.remove(&path);
+                } else {
+                    self.document_links.insert(path, links);
+                }
+                None
+            }
+            PendingKind::DocumentLinkResolve { index } => match result {
+                Ok(value) => {
+                    let resolved = self
+                        .document_links
+                        .get_mut(&path)
+                        .and_then(|links| links.get_mut(index))
+                        .and_then(|link| {
+                            merge_resolved_document_link(link, &value).then(|| link.target.clone())
+                        });
+                    if let Some(target) = resolved {
+                        Some(LspAction::DocumentLinkResolved {
+                            path,
+                            index,
+                            target,
+                            error: None,
+                        })
+                    } else {
+                        self.stale_dropped = self.stale_dropped.saturating_add(1);
+                        None
+                    }
+                }
+                Err(error) => Some(LspAction::DocumentLinkResolved {
+                    path,
+                    index,
+                    target: None,
+                    error: Some(error),
+                }),
+            },
             PendingKind::SelectionRanges { positions } => {
                 let (chains, error) = match result {
                     Err(error) => (vec![Vec::new(); positions.len()], Some(error)),
@@ -3173,6 +3315,76 @@ fn parse_diagnostic(value: &Value) -> Option<Diagnostic> {
     })
 }
 
+fn parse_document_link(item: &Value) -> Option<LspDocumentLink> {
+    let range = parse_lsp_position_range(item.get("range")?)?;
+    let target = match item.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(target)) if target.is_empty() => None,
+        Some(Value::String(target)) => Some(target.clone()),
+        Some(_) => return None,
+    };
+    let tooltip = match item.get("tooltip") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(tooltip)) if tooltip.is_empty() => None,
+        Some(Value::String(tooltip)) => Some(tooltip.clone()),
+        Some(_) => return None,
+    };
+    Some(LspDocumentLink {
+        range,
+        target,
+        tooltip,
+        raw: item.clone(),
+    })
+}
+
+fn parse_document_links(value: &Value) -> Vec<LspDocumentLink> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut links: Vec<LspDocumentLink> = items.iter().filter_map(parse_document_link).collect();
+    links.sort_by_key(|link| {
+        (
+            link.range.start_line,
+            link.range.start_character,
+            link.range.end_line,
+            link.range.end_character,
+            link.target.clone(),
+        )
+    });
+    links.truncate(MAX_DOCUMENT_LINKS);
+    links
+}
+
+fn merge_resolved_document_link(link: &mut LspDocumentLink, value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if let Some(range) = object.get("range") {
+        let Some(parsed) = parse_lsp_position_range(range) else {
+            return false;
+        };
+        link.range = parsed;
+    }
+    if let Some(target) = object.get("target") {
+        link.target = match target {
+            Value::Null => None,
+            Value::String(text) if text.is_empty() => None,
+            Value::String(text) => Some(text.clone()),
+            _ => return false,
+        };
+    }
+    if let Some(tooltip) = object.get("tooltip") {
+        link.tooltip = match tooltip {
+            Value::Null => None,
+            Value::String(text) if text.is_empty() => None,
+            Value::String(text) => Some(text.clone()),
+            _ => return false,
+        };
+    }
+    link.raw = value.clone();
+    true
+}
+
 fn parse_selection_ranges(
     value: &Value,
     expected_positions: usize,
@@ -3864,6 +4076,64 @@ mod tests {
     }
 
     #[test]
+    fn parses_document_links_and_merges_lazy_resolution() {
+        let parsed = parse_document_links(&json!([
+            {
+                "range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}},
+                "data": {"id": "second"}
+            },
+            {
+                "range": {"start": {"line": 0, "character": 1}, "end": {"line": 0, "character": 5}},
+                "target": "https://example.com/docs",
+                "tooltip": "Open docs"
+            },
+            {
+                "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 3}},
+                "target": "https://invalid.example"
+            },
+            {
+                "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 2}},
+                "target": 42
+            }
+        ]));
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].target.as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert_eq!(parsed[0].tooltip.as_deref(), Some("Open docs"));
+        assert_eq!(parsed[1].range.start_line, 1);
+        assert!(parsed[1].target.is_none());
+        assert_eq!(parsed[1].raw.pointer("/data/id"), Some(&json!("second")));
+
+        let mut unresolved = parsed[1].clone();
+        assert!(merge_resolved_document_link(
+            &mut unresolved,
+            &json!({
+                "target": "file:///work/demo.rs#L4,2",
+                "tooltip": "Resolved target"
+            })
+        ));
+        assert_eq!(
+            unresolved.target.as_deref(),
+            Some("file:///work/demo.rs#L4,2")
+        );
+        assert_eq!(unresolved.tooltip.as_deref(), Some("Resolved target"));
+        assert_eq!(
+            (unresolved.range.start_line, unresolved.range.end_line),
+            (1, 1)
+        );
+        assert!(!merge_resolved_document_link(
+            &mut unresolved,
+            &json!("not an object")
+        ));
+        assert!(!merge_resolved_document_link(
+            &mut unresolved,
+            &json!({"range": {"start": {"line": 2, "character": 0}, "end": {"line": 1, "character": 0}}})
+        ));
+    }
+
+    #[test]
     fn parses_signature_help_ranges_documentation_and_active_indices() {
         let value = json!({
             "signatures": [
@@ -4426,6 +4696,104 @@ mod tests {
 
         manager.handle_event(ServiceEvent::Initialized(Err("failed".into())));
         assert!(!manager.supports_selection_ranges());
+    }
+
+    #[test]
+    fn manager_handles_document_link_cache_resolution_and_capability() {
+        let document = PathBuf::from("document-link-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "documentLinkProvider": { "resolveProvider": true }
+        }))));
+        assert!(manager.supports_document_links());
+        assert!(manager.supports_document_link_resolve());
+        manager.versions.insert(document.clone(), 4);
+        manager.pending.insert(
+            91,
+            PendingRequest {
+                kind: PendingKind::DocumentLinks,
+                path: document.clone(),
+                version: 4,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 91,
+            result: Ok(json!([
+                {
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                    "target": "https://example.com"
+                },
+                {
+                    "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 7}},
+                    "tooltip": "unresolved",
+                    "data": {"id": 2}
+                }
+            ])),
+        });
+        let links = manager.document_links_for(&document).unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(links[1].target.is_none());
+
+        manager.pending.insert(
+            92,
+            PendingRequest {
+                kind: PendingKind::DocumentLinkResolve { index: 1 },
+                path: document.clone(),
+                version: 4,
+            },
+        );
+        let action = manager
+            .handle_event(ServiceEvent::Response {
+                id: 92,
+                result: Ok(json!({
+                    "target": "file:///work/target.rs#L8,3",
+                    "tooltip": "resolved"
+                })),
+            })
+            .expect("resolved document link action");
+        let LspAction::DocumentLinkResolved {
+            path,
+            index,
+            target,
+            error,
+        } = action
+        else {
+            panic!("expected document link resolve action");
+        };
+        assert_eq!(path, document);
+        assert_eq!(index, 1);
+        assert_eq!(target.as_deref(), Some("file:///work/target.rs#L8,3"));
+        assert!(error.is_none());
+        let links = manager.document_links_for(&document).unwrap();
+        assert_eq!(
+            links[1].target.as_deref(),
+            Some("file:///work/target.rs#L8,3")
+        );
+        assert_eq!(links[1].tooltip.as_deref(), Some("resolved"));
+        assert_eq!((links[1].range.start_line, links[1].range.end_line), (1, 1));
+
+        let stale_before = manager.stale_responses_dropped();
+        manager.pending.insert(
+            93,
+            PendingRequest {
+                kind: PendingKind::DocumentLinkResolve { index: 99 },
+                path: document.clone(),
+                version: 4,
+            },
+        );
+        assert!(manager
+            .handle_event(ServiceEvent::Response {
+                id: 93,
+                result: Ok(json!({"target": "https://ignored.example"})),
+            })
+            .is_none());
+        assert!(manager.stale_responses_dropped() > stale_before);
+
+        manager.handle_event(ServiceEvent::Initialized(Err("failed".into())));
+        assert!(!manager.supports_document_links());
+        assert!(!manager.supports_document_link_resolve());
+        assert!(manager.document_links_for(&document).is_none());
     }
 
     #[test]

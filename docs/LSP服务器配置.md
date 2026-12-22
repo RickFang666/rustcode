@@ -67,7 +67,7 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
 
 - 只有当前活动文档匹配到服务器键时才按需启动对应进程；工作目录/`rootUri` 为按 `rootMarkers` 选出的最近项目根，缺省为工作区根目录。
 - 每个服务器键维护独立的 `LspManager`。在 Python、TypeScript 等标签间切换时，已初始化的服务器保留在池中；回到旧语言会复用原进程，而不是重启。
-- 当前活动的服务器提供诊断、hover、补全（含惰性 `completionItem/resolve`、`additionalTextEdits` 与 `command`）、定义、引用、文档符号出现高亮（`textDocument/documentHighlight` 的 Text/Read/Write）、智能展开/缩小选择（`textDocument/selectionRange`，支持多位置嵌套链与本地回退）、格式化、重命名、代码动作和签名帮助。
+- 当前活动的服务器提供诊断、hover、补全（含惰性 `completionItem/resolve`、`additionalTextEdits` 与 `command`）、定义、引用、文档符号出现高亮（`textDocument/documentHighlight` 的 Text/Read/Write）、文档链接（`textDocument/documentLink` 自动拉取与 `documentLink/resolve` 惰性解析）、智能展开/缩小选择（`textDocument/selectionRange`，支持多位置嵌套链与本地回退）、格式化、重命名、代码动作和签名帮助。
 - 非活动服务器仍会以约 500 ms 的低频轮询收取后台索引与诊断，避免空闲时持续 25 Hz 唤醒；Problems 面板和状态栏会聚合所有服务器及任务的诊断。
 - 后台文件监视自动监听用户级与工作区级 `lsp.json`（新建、修改、删除均会触发，约 400 ms 轮询修改时间与字节长度并唤醒界面）：重读后仅在有效注册表变化时清理旧池、热替换并启动新选择；仅改空白/注释等无效变更不会重启服务器；写入非法 JSON 时保留正在运行的旧服务器并在状态栏提示，修复文件后的下一次保存会自动恢复；撤销 `allowWorkspaceServers` 后工作区服务器会立即被移除。仍可随时执行 `rustcode.reloadConfig` 手动重载完整设置。
 - 沿用非阻塞多路复用、请求超时、`$/cancelRequest`、过期版本丢弃与指数退避重启。服务器能力来自 `initialize` 返回的 `capabilities`；环境变量覆盖与 `initializationOptions` 在重试/重启时保持不变。
@@ -85,4 +85,4 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
 cargo run -p rc-ui-egui --features gui --offline --example configured_lsp_smoke
 ```
 
-该示例在临时目录中启用用户级信任开关、写入工作区 `lsp.json`，启动外部 stdio 进程（同一示例可执行文件以 `--fake-lsp` 充当最小语言服务器），并验证 `rootMarkers` 嵌套项目根、子进程环境变量、嵌套 `initializationOptions`、`initialize`、文档打开和 `publishDiagnostics` 完整往返；同时有单元测试验证工作区配置在未获用户级信任时被忽略；冒烟还验证 `documentHighlightProvider` 能力协商及 Read/Write/Text 三类 `textDocument/documentHighlight` 范围往返（`DocumentHighlightKind` 为强制断言）；还验证两个位置的 `textDocument/selectionRange` 嵌套 parent 链、版本号和响应顺序。
+该示例在临时目录中启用用户级信任开关、写入工作区 `lsp.json`，启动外部 stdio 进程（同一示例可执行文件以 `--fake-lsp` 充当最小语言服务器），并验证 `rootMarkers` 嵌套项目根、子进程环境变量、嵌套 `initializationOptions`、`initialize`、文档打开和 `publishDiagnostics` 完整往返；同时有单元测试验证工作区配置在未获用户级信任时被忽略；冒烟还验证 `documentHighlightProvider` 能力协商及 Read/Write/Text 三类 `textDocument/documentHighlight` 范围往返（`DocumentHighlightKind` 为强制断言）；还验证两个位置的 `textDocument/selectionRange` 嵌套 parent 链、版本号和响应顺序；文档链接部分验证自动 `textDocument/documentLink` 响应、原始 `data` 透传和 `documentLink/resolve` 目标/tooltip 回填。
