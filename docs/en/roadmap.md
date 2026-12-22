@@ -32,7 +32,7 @@ Next, in order:
 1. Advanced debugging: staged/dynamic multi-target sessions, exception-filter conditions and inline values across more real adapters, and real LLDB/GDB/CodeLLDB validation (compound/multi-session basics are implemented).
 2. Additional terminal URI schemes and remote-link policy.
 3. Editable Git side-by-side three-way merge editor and refined diff minimap patterns.
-4. Extension-host hardening: dedicated worker/host process, activation-event gating, persistent state and cancellation, `fs.write`/`process.spawn`/`net` imports, Rust guest SDK, VS Code `window`/`workspace`/`commands` API subset and menu/keybinding contributions.
+4. Extension-host hardening: dedicated worker/host process, activation-event gating, persistent state and cancellation, `process.spawn`/`net` imports (atomic `fs.write` is implemented), Rust guest SDK, VS Code `window`/`workspace`/`commands` API subset and menu/keybinding contributions.
 5. Advanced tasks: extension TaskProvider/custom execution, live contribution reload, and named-matcher picker labels (named matchers and named patterns are implemented).
 
 Exit: complete edit → task → Problems/Output → debug/terminal → Git commit/sync workflow on a real repository; Python debugging already passes real debugpy single-session and two-process compound/`stopAll` smokes, while other adapters still need real-environment validation.

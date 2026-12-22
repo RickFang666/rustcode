@@ -64,7 +64,7 @@ Parsed fields:
 | `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
 | `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
-| `permissions` | Capability declarations; `fs.read` is currently exposed. `fs.write`, `process.spawn` and `net` are parsed but have no host APIs yet |
+| `permissions` | Capability declarations; `fs.read` and `fs.write` are exposed. `process.spawn` and `net` are parsed but have no host APIs yet |
 | `engines.rustcode` | Lightweight `^x.y` / `^x` compatibility check; incompatible extensions are rejected |
 
 Load failures are counted in the startup/reload status bar message. A broken manifest, missing entry or oversized entry in one folder does not prevent other extensions from loading.
@@ -186,11 +186,12 @@ A missing `result` becomes `null`. `ok:false` fails the command and displays `er
 
 ### Host imports
 
-Only two imports are currently exposed, both in module `rustcode`:
+Three imports are currently exposed, all in module `rustcode`:
 
 ```wat
 (import "rustcode" "log" (func (param i32 i32 i32) (result i32)))
 (import "rustcode" "fs_read" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "fs_write" (func (param i32 i32 i32 i32) (result i32)))
 ```
 
 #### `rustcode.log(level, ptr, len) -> i32`
@@ -210,6 +211,15 @@ Only two imports are currently exposed, both in module `rustcode`:
 
 A guest can retry with a larger destination buffer after receiving `-5`. On success, raw bytes are available at `memory[dst_ptr..dst_ptr+returned_len]`.
 
+#### `rustcode.fs_write(path_ptr, path_len, data_ptr, data_len) -> i32`
+
+- The manifest must declare `"permissions": ["fs.write"]`; otherwise this returns `-1`.
+- Paths use the same UTF-8 workspace-relative validation as `fs_read`; absolute paths, `..`, empty paths and NUL return `-2`.
+- The target parent must already exist and remain inside the canonical workspace root after canonicalization. Directory or symlink targets return `-2` and are never followed outside the workspace.
+- The host creates a unique `.rustcode-write-<pid>-<seq>.tmp` with `create_new` in the target directory, writes and flushes `data_ptr..data_ptr+data_len`, then atomically renames it over the target. Failures remove the temporary file and never leave a partial write.
+- A payload may be at most 1 MiB; writes and reads share the 4 MiB cumulative per-command I/O budget. Zero-byte payloads are valid and create/truncate an empty file.
+- Returns: `>=0` bytes written; `-1` permission denied; `-2` invalid/escaping/directory/symlink path; `-3` I/O error; `-4` per-write or cumulative I/O limit exceeded; `-6` invalid pointer/arguments or host-call budget exhausted.
+
 ## 6. Resource and security limits
 
 | Resource | Current limit |
@@ -222,10 +232,10 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 | Recursion depth | 128 |
 | wasmi value stack | 256 KiB |
 | Host calls per command | 4,096 |
-| Cumulative file reads per command | 4 MiB |
+| Cumulative file reads + writes per command | 4 MiB |
 | Cumulative logs per command | 64 KiB |
 
-These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn`, `net` and `fs.write` have no host implementation yet, and every future API must validate its permission and workspace boundary per call.
+These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
 
 ## 7. Complete minimal example
 
@@ -269,7 +279,7 @@ Coverage includes:
 - named problem pattern/matcher contributions, multi-line patterns, flattened cross-extension `base` chains, later-definition override, isolated invalid/cyclic references and real-process task diagnostics;
 - real `.wasm` file loading, lazy compilation and module caching;
 - JSON command/argument transport, log collection and error envelopes;
-- `fs.read` permission denial, traversal/absolute paths, undersized buffers and oversized files;
+- `fs.read` permission denial, traversal/absolute paths, undersized buffers and oversized files; `fs.write` permission denial, create/overwrite/empty writes, traversal/absolute/directory/missing-parent/oversized rejection, atomic replacement and temporary-file cleanup;
 - infinite-loop fuel termination, memory limits, out-of-bounds responses, invalid UTF-8/JSON and missing exports;
 - command-palette filtering and Output-panel logs/results after execution.
 
@@ -282,12 +292,13 @@ Troubleshooting:
 - **`rustcode_dispatch` / `rustcode_alloc` missing or invalid**: check exported names and exact signatures.
 - **Fuel exhausted**: look for infinite loops or oversized work; split commands and bound inputs.
 - **`fs_read` always fails**: check `permissions: ["fs.read"]`, use a workspace-relative path and ensure `dst_cap` is large enough.
+- **`fs_write` returns a negative code**: check `permissions: ["fs.write"]`, use a workspace-relative path, ensure the parent exists and the target is not a directory/symlink, and keep the payload within 1 MiB and the cumulative budget.
 
 ## 9. Next steps
 
 1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
 2. Add persistent instances, activation-event gating, command queues and timeout management.
-3. Expose least-privilege `fs.write`, workspace editing, `process.spawn` and `net` APIs with per-call authorization.
+3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
 6. Add menus, keybindings, configuration and status-bar contributions; packaging/update and signature verification.

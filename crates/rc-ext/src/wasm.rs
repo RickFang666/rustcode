@@ -1,12 +1,14 @@
 //! 沙箱化 WebAssembly 扩展执行器。
 //!
 //! 每次命令调用都会创建新的 Store 和实例，并施加燃料、内存、表、调用次数与
-//! 文件 I/O 预算。宿主导入目前只暴露日志和受 `fs.read` 权限约束的工作区读取。
+//! 文件 I/O 预算。宿主导入目前暴露日志以及受 `fs.read` / `fs.write` 权限约束的
+//! 工作区读写；写入采用同目录临时文件 + 原子重命名并拒绝符号链接目标。
 
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::{json, Value};
@@ -30,9 +32,9 @@ pub const WASM_MAX_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 pub const WASM_FUEL_LIMIT: u64 = 20_000_000;
 /// 单次命令最多处理的主机调用次数。
 pub const WASM_MAX_HOST_CALLS: usize = 4096;
-/// 单次命令最多读取的工作区数据总量。
+/// 单次命令最多读写的累计工作区数据总量（读取与写入共享）。
 pub const WASM_MAX_TOTAL_IO_BYTES: usize = 4 * 1024 * 1024;
-/// 单个 `fs_read` 调用允许的最大文件大小。
+/// 单个 `fs_read` 文件或 `fs_write` 负载允许的最大字节数。
 pub const WASM_MAX_FILE_BYTES: usize = 1024 * 1024;
 /// 单条日志消息上限。
 pub const WASM_MAX_LOG_MESSAGE_BYTES: usize = 8192;
@@ -54,6 +56,8 @@ const FS_STATUS_TOO_LARGE: i32 = -4;
 const FS_STATUS_BUFFER_TOO_SMALL: i32 = -5;
 const FS_STATUS_INVALID_ARGUMENT: i32 = -6;
 
+static NEXT_ATOMIC_WRITE_TEMP: AtomicU64 = AtomicU64::new(1);
+
 struct HostState {
     extension: String,
     workspace_root: PathBuf,
@@ -62,6 +66,7 @@ struct HostState {
     limits: StoreLimits,
     host_calls: usize,
     io_bytes_read: usize,
+    io_bytes_written: usize,
     log_bytes: usize,
 }
 
@@ -158,6 +163,7 @@ impl WasmProgram {
             limits,
             host_calls: 0,
             io_bytes_read: 0,
+            io_bytes_written: 0,
             log_bytes: 0,
         };
         let mut store = Store::new(&self.engine, state);
@@ -190,6 +196,20 @@ impl WasmProgram {
                 },
             )
             .map_err(|error| format!("failed to register host.fs_read: {error}"))?;
+        linker
+            .func_wrap(
+                "rustcode",
+                "fs_write",
+                |mut caller: Caller<'_, HostState>,
+                 path_ptr: i32,
+                 path_len: i32,
+                 data_ptr: i32,
+                 data_len: i32|
+                 -> i32 {
+                    host_fs_write(&mut caller, path_ptr, path_len, data_ptr, data_len)
+                },
+            )
+            .map_err(|error| format!("failed to register host.fs_write: {error}"))?;
 
         let instance = linker
             .instantiate_and_start(&mut store, module)
@@ -510,7 +530,11 @@ fn host_fs_read(
     if metadata.len() > WASM_MAX_FILE_BYTES as u64 {
         return FS_STATUS_TOO_LARGE;
     }
-    let remaining_io = WASM_MAX_TOTAL_IO_BYTES.saturating_sub(caller.data().io_bytes_read);
+    let total_io_used = caller
+        .data()
+        .io_bytes_read
+        .saturating_add(caller.data().io_bytes_written);
+    let remaining_io = WASM_MAX_TOTAL_IO_BYTES.saturating_sub(total_io_used);
     let read_limit = remaining_io.min(WASM_MAX_FILE_BYTES);
     if read_limit == 0 {
         return FS_STATUS_TOO_LARGE;
@@ -544,6 +568,98 @@ fn host_fs_read(
     }
     caller.data_mut().io_bytes_read += bytes.len();
     i32::try_from(bytes.len()).unwrap_or(FS_STATUS_TOO_LARGE)
+}
+
+fn host_fs_write(
+    caller: &mut Caller<'_, HostState>,
+    path_ptr: i32,
+    path_len: i32,
+    data_ptr: i32,
+    data_len: i32,
+) -> i32 {
+    if !begin_host_call(caller) {
+        return FS_STATUS_INVALID_ARGUMENT;
+    }
+    if !caller.data().permissions.contains(&Permission::FsWrite) {
+        return FS_STATUS_DENIED;
+    }
+    let path_bytes = match read_guest(caller, path_ptr, path_len, MAX_PATH_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return FS_STATUS_INVALID_ARGUMENT,
+    };
+    let Ok(relative) = workspace_relative_path(&path_bytes) else {
+        return FS_STATUS_INVALID_PATH;
+    };
+    let data_len_usize = match usize::try_from(data_len) {
+        Ok(len) if len <= WASM_MAX_FILE_BYTES => len,
+        Ok(_) => return FS_STATUS_TOO_LARGE,
+        Err(_) => return FS_STATUS_INVALID_ARGUMENT,
+    };
+    let total_io_used = caller
+        .data()
+        .io_bytes_read
+        .saturating_add(caller.data().io_bytes_written);
+    let remaining_io = WASM_MAX_TOTAL_IO_BYTES.saturating_sub(total_io_used);
+    if data_len_usize > remaining_io {
+        return FS_STATUS_TOO_LARGE;
+    }
+    let data = match read_guest(caller, data_ptr, data_len, WASM_MAX_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return FS_STATUS_INVALID_ARGUMENT,
+    };
+
+    let workspace_root = caller.data().workspace_root.clone();
+    let candidate = workspace_root.join(&relative);
+    let Some(file_name) = candidate.file_name().map(ToOwned::to_owned) else {
+        return FS_STATUS_INVALID_PATH;
+    };
+    let Some(parent) = candidate.parent() else {
+        return FS_STATUS_INVALID_PATH;
+    };
+    let Ok(canonical_parent) = fs::canonicalize(parent) else {
+        return FS_STATUS_IO;
+    };
+    if !canonical_parent.starts_with(&workspace_root) || !canonical_parent.is_dir() {
+        return FS_STATUS_INVALID_PATH;
+    }
+    let target = canonical_parent.join(file_name);
+    if let Ok(metadata) = fs::symlink_metadata(&target) {
+        if metadata.file_type().is_symlink() || metadata.is_dir() {
+            return FS_STATUS_INVALID_PATH;
+        }
+    }
+    if atomic_write_workspace_file(&canonical_parent, &target, &data).is_err() {
+        return FS_STATUS_IO;
+    }
+    caller.data_mut().io_bytes_written = caller.data().io_bytes_written.saturating_add(data.len());
+    i32::try_from(data.len()).unwrap_or(FS_STATUS_TOO_LARGE)
+}
+
+fn atomic_write_workspace_file(parent: &Path, target: &Path, data: &[u8]) -> Result<(), ()> {
+    for _ in 0..8 {
+        let sequence = NEXT_ATOMIC_WRITE_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".rustcode-write-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(()),
+        };
+        if file.write_all(data).and_then(|_| file.flush()).is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Err(());
+        }
+        drop(file);
+        if fs::rename(&temp, target).is_err() {
+            let _ = fs::remove_file(&temp);
+            return Err(());
+        }
+        return Ok(());
+    }
+    Err(())
 }
 
 fn workspace_relative_path(bytes: &[u8]) -> Result<PathBuf, ()> {

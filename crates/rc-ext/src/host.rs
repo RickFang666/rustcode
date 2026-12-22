@@ -636,6 +636,68 @@ mod wasm_tests {
         )
     }
 
+    fn fs_write_guest_wat(
+        path: &str,
+        data: &[u8],
+        data_len_override: Option<usize>,
+        expect_success: bool,
+    ) -> String {
+        let yes = r#"{"ok":true,"result":{"written":true}}"#;
+        let no = r#"{"ok":true,"result":{"written":false}}"#;
+        let (then_response, else_response) = if expect_success { (yes, no) } else { (no, yes) };
+        let data_len = data_len_override.unwrap_or(data.len());
+        let check = if expect_success {
+            format!("(i32.eq (local.get $status) (i32.const {data_len}))")
+        } else {
+            "(i32.lt_s (local.get $status) (i32.const 0))".to_string()
+        };
+        let data_segment = if data.is_empty() {
+            String::new()
+        } else {
+            format!("(data (i32.const 2048) \"{}\")", wat_data(data))
+        };
+        format!(
+            r#"(module
+              (import "rustcode" "fs_write" (func $fs_write (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $status i32)
+                (local.set $status
+                  (call $fs_write
+                    (i32.const 1024)
+                    (i32.const {})
+                    (i32.const 2048)
+                    (i32.const {})))
+                (if (result i64)
+                  {}
+                  (then
+                    i64.const 256
+                    i64.const 32
+                    i64.shl
+                    i64.const {}
+                    i64.or)
+                  (else
+                    i64.const 512
+                    i64.const 32
+                    i64.shl
+                    i64.const {}
+                    i64.or)))
+              (data (i32.const 256) "{}")
+              (data (i32.const 512) "{}")
+              (data (i32.const 1024) "{}") {})"#,
+            path.len(),
+            data_len,
+            check,
+            then_response.len(),
+            else_response.len(),
+            wat_data(then_response.as_bytes()),
+            wat_data(else_response.as_bytes()),
+            wat_data(path.as_bytes()),
+            data_segment
+        )
+    }
+
     #[test]
     fn fs_read_enforces_permission_root_and_buffer_bounds() {
         let temp = temp_workspace("fs-read");
@@ -695,6 +757,183 @@ mod wasm_tests {
                 .unwrap_or_else(|error| panic!("{name} failed: {error}"));
             assert_eq!(value, json!({"read": expected}), "extension {name}");
         }
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn fs_write_enforces_permission_root_limits_and_atomic_replacement() {
+        let temp = temp_workspace("fs-write");
+        let workspace = temp.join("workspace");
+        fs::create_dir_all(workspace.join("dir")).unwrap();
+        fs::write(workspace.join("existing.txt"), "old").unwrap();
+        fs::write(temp.join("outside.txt"), "outside").unwrap();
+        let absolute_target = workspace
+            .join("absolute.txt")
+            .to_string_lossy()
+            .into_owned();
+
+        struct Case {
+            name: &'static str,
+            permissions: Vec<&'static str>,
+            path: String,
+            data: Vec<u8>,
+            data_len_override: Option<usize>,
+            expect_success: bool,
+        }
+        let cases = vec![
+            Case {
+                name: "create",
+                permissions: vec!["fs.write"],
+                path: "created.txt".into(),
+                data: b"hello\nworld".to_vec(),
+                data_len_override: None,
+                expect_success: true,
+            },
+            Case {
+                name: "overwrite",
+                permissions: vec!["fs.write"],
+                path: "existing.txt".into(),
+                data: b"replacement".to_vec(),
+                data_len_override: None,
+                expect_success: true,
+            },
+            Case {
+                name: "empty",
+                permissions: vec!["fs.write"],
+                path: "empty.txt".into(),
+                data: Vec::new(),
+                data_len_override: None,
+                expect_success: true,
+            },
+            Case {
+                name: "denied",
+                permissions: vec![],
+                path: "denied.txt".into(),
+                data: b"no".to_vec(),
+                data_len_override: None,
+                expect_success: false,
+            },
+            Case {
+                name: "read-only",
+                permissions: vec!["fs.read"],
+                path: "read-only.txt".into(),
+                data: b"no".to_vec(),
+                data_len_override: None,
+                expect_success: false,
+            },
+            Case {
+                name: "traversal",
+                permissions: vec!["fs.write"],
+                path: "../escaped.txt".into(),
+                data: b"no".to_vec(),
+                data_len_override: None,
+                expect_success: false,
+            },
+            Case {
+                name: "absolute",
+                permissions: vec!["fs.write"],
+                path: absolute_target.clone(),
+                data: b"no".to_vec(),
+                data_len_override: None,
+                expect_success: false,
+            },
+            Case {
+                name: "directory",
+                permissions: vec!["fs.write"],
+                path: "dir".into(),
+                data: b"no".to_vec(),
+                data_len_override: None,
+                expect_success: false,
+            },
+            Case {
+                name: "missing-parent",
+                permissions: vec!["fs.write"],
+                path: "missing/child.txt".into(),
+                data: b"no".to_vec(),
+                data_len_override: None,
+                expect_success: false,
+            },
+            Case {
+                name: "too-large",
+                permissions: vec!["fs.write"],
+                path: "too-large.txt".into(),
+                data: Vec::new(),
+                data_len_override: Some(WASM_MAX_FILE_BYTES + 1),
+                expect_success: false,
+            },
+        ];
+
+        let mut host = ExtensionHost::new();
+        for case in &cases {
+            write_extension(
+                &workspace,
+                case.name,
+                &manifest_json(
+                    case.name,
+                    Some("./demo.wasm"),
+                    &case.permissions,
+                    &format!("{}.run", case.name),
+                    "Run",
+                ),
+                &fs_write_guest_wat(
+                    &case.path,
+                    &case.data,
+                    case.data_len_override,
+                    case.expect_success,
+                ),
+            );
+        }
+        let report = host.load_extensions_dir(
+            &workspace.join(".rustcode").join("extensions"),
+            &workspace,
+            "0.1.0",
+        );
+        assert_eq!(report.loaded, cases.len());
+        assert!(report.failures.is_empty());
+
+        for case in &cases {
+            let value = host
+                .execute(&format!("{}.run", case.name), Value::Null)
+                .unwrap_or_else(|error| panic!("{} failed: {error}", case.name));
+            assert_eq!(
+                value,
+                json!({"written": case.expect_success}),
+                "extension {}",
+                case.name
+            );
+        }
+
+        assert_eq!(
+            fs::read(workspace.join("created.txt")).unwrap(),
+            b"hello\nworld"
+        );
+        assert_eq!(
+            fs::read(workspace.join("existing.txt")).unwrap(),
+            b"replacement"
+        );
+        assert_eq!(fs::metadata(workspace.join("empty.txt")).unwrap().len(), 0);
+        for rejected in [
+            "denied.txt",
+            "read-only.txt",
+            "absolute.txt",
+            "too-large.txt",
+            "missing/child.txt",
+        ] {
+            assert!(
+                !workspace.join(rejected).exists(),
+                "{rejected} must not exist"
+            );
+        }
+        assert!(workspace.join("dir").is_dir());
+        assert!(!temp.join("escaped.txt").exists());
+        assert_eq!(fs::read(temp.join("outside.txt")).unwrap(), b"outside");
+        let leftover_temp = fs::read_dir(&workspace).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".rustcode-write-")
+        });
+        assert!(!leftover_temp, "atomic write temp files must be cleaned up");
         let _ = fs::remove_dir_all(&temp);
     }
 
