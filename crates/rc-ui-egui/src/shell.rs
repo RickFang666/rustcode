@@ -229,6 +229,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.rename_prompt.is_some()
         || app.close_tab_prompt.is_some()
         || app.external_change_prompt.is_some()
+        || app.external_compare.is_some()
         || app.git_stash_prompt.is_some()
         || app.task_input_prompt.is_some()
         || app.debug.breakpoint_editor.is_some()
@@ -253,6 +254,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.rename_prompt.is_none()
         && app.close_tab_prompt.is_none()
         && app.external_change_prompt.is_none()
+        && app.external_compare.is_none()
         && app.git_stash_prompt.is_none()
         && app.task_input_prompt.is_none()
         && app.debug.breakpoint_editor.is_none()
@@ -321,6 +323,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_file_prompt(app, &ctx);
     render_rename_prompt(app, &ctx);
     render_close_tab_prompt(app, &ctx);
+    render_external_compare_window(app, &ctx);
     render_external_change_prompt(app, &ctx);
     render_git_stash_prompt(app, &ctx);
     render_task_input_prompt(app, &ctx);
@@ -7451,6 +7454,131 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
     }
 }
 
+fn render_diff_rows_grid(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    rows: &[ConflictDiffRow],
+    pane_width: f32,
+    empty_text: &str,
+) {
+    if rows.is_empty() {
+        ui.label(RichText::new(empty_text).size(12.0).color(fg_muted()));
+    }
+    egui::Grid::new(id_salt)
+        .num_columns(4)
+        .spacing([8.0, 0.0])
+        .show(ui, |ui| {
+            for row in rows {
+                let (left_no, left_text, left_bg, left_fg) = match &row.left {
+                    Some((number, text)) => (
+                        format!("{number:>4}"),
+                        text.as_str(),
+                        if row.kind == ConflictDiffKind::Removed {
+                            rgb(0x442222)
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                        if row.kind == ConflictDiffKind::Removed {
+                            rgb(0xf48771)
+                        } else {
+                            fg_primary()
+                        },
+                    ),
+                    None => ("    ".into(), "", Color32::TRANSPARENT, fg_muted()),
+                };
+                let (right_no, right_text, right_bg, right_fg) = match &row.right {
+                    Some((number, text)) => (
+                        format!("{number:>4}"),
+                        text.as_str(),
+                        if row.kind == ConflictDiffKind::Added {
+                            rgb(0x1e3a24)
+                        } else {
+                            Color32::TRANSPARENT
+                        },
+                        if row.kind == ConflictDiffKind::Added {
+                            rgb(0xb5cea8)
+                        } else {
+                            fg_primary()
+                        },
+                    ),
+                    None => ("    ".into(), "", Color32::TRANSPARENT, fg_muted()),
+                };
+                ui.label(
+                    RichText::new(left_no)
+                        .monospace()
+                        .size(11.5)
+                        .color(fg_muted()),
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(pane_width, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(left_bg)
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if left_text.is_empty() {
+                                            " "
+                                        } else {
+                                            left_text
+                                        })
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(left_fg),
+                                    )
+                                    .extend(),
+                                );
+                            });
+                    },
+                );
+                ui.label(
+                    RichText::new(right_no)
+                        .monospace()
+                        .size(11.5)
+                        .color(fg_muted()),
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(pane_width, 20.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(right_bg)
+                            .inner_margin(Margin::symmetric(4, 1))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if right_text.is_empty() {
+                                            " "
+                                        } else {
+                                            right_text
+                                        })
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(right_fg),
+                                    )
+                                    .extend(),
+                                );
+                            });
+                    },
+                );
+                ui.end_row();
+            }
+        });
+}
+
+fn diff_rows_pane_width(rows: &[ConflictDiffRow]) -> f32 {
+    let max_chars = rows
+        .iter()
+        .flat_map(|row| [row.left.as_ref(), row.right.as_ref()])
+        .flatten()
+        .map(|(_, line)| line.chars().count())
+        .max()
+        .unwrap_or(20);
+    ((max_chars as f32 * 7.8) + 72.0).clamp(360.0, 1400.0)
+}
+
 fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(view) = app.conflict_compare.clone() else {
         return;
@@ -7458,15 +7586,7 @@ fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
     let mut close = false;
     let display = relative_display(&view.path, &app.workspace_root);
     let title = format!("{display}: 当前更改 ↔ 传入更改");
-    let max_chars = view
-        .rows
-        .iter()
-        .flat_map(|row| [row.left.as_ref(), row.right.as_ref()])
-        .flatten()
-        .map(|(_, line)| line.chars().count())
-        .max()
-        .unwrap_or(20);
-    let pane_width = ((max_chars as f32 * 7.8) + 72.0).clamp(360.0, 1400.0);
+    let pane_width = diff_rows_pane_width(&view.rows);
     egui::Window::new(title)
         .id(egui::Id::new("vscode-conflict-compare"))
         .collapsible(false)
@@ -7504,119 +7624,93 @@ fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
             egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if view.rows.is_empty() {
-                        ui.label(
-                            RichText::new("该冲突块两侧均为空")
-                                .size(12.0)
-                                .color(fg_muted()),
-                        );
-                    }
-                    egui::Grid::new(("conflict-compare-grid", view.index, view.total))
-                        .num_columns(4)
-                        .spacing([8.0, 0.0])
-                        .show(ui, |ui| {
-                            for row in &view.rows {
-                                let (left_no, left_text, left_bg, left_fg) = match &row.left {
-                                    Some((number, text)) => (
-                                        format!("{number:>4}"),
-                                        text.as_str(),
-                                        if row.kind == ConflictDiffKind::Removed {
-                                            rgb(0x442222)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        },
-                                        if row.kind == ConflictDiffKind::Removed {
-                                            rgb(0xf48771)
-                                        } else {
-                                            fg_primary()
-                                        },
-                                    ),
-                                    None => ("    ".into(), "", Color32::TRANSPARENT, fg_muted()),
-                                };
-                                let (right_no, right_text, right_bg, right_fg) = match &row.right {
-                                    Some((number, text)) => (
-                                        format!("{number:>4}"),
-                                        text.as_str(),
-                                        if row.kind == ConflictDiffKind::Added {
-                                            rgb(0x1e3a24)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        },
-                                        if row.kind == ConflictDiffKind::Added {
-                                            rgb(0xb5cea8)
-                                        } else {
-                                            fg_primary()
-                                        },
-                                    ),
-                                    None => ("    ".into(), "", Color32::TRANSPARENT, fg_muted()),
-                                };
-                                ui.label(
-                                    RichText::new(left_no)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(fg_muted()),
-                                );
-                                ui.allocate_ui_with_layout(
-                                    vec2(pane_width, 20.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        egui::Frame::NONE
-                                            .fill(left_bg)
-                                            .inner_margin(Margin::symmetric(4, 1))
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(if left_text.is_empty() {
-                                                            " "
-                                                        } else {
-                                                            left_text
-                                                        })
-                                                        .monospace()
-                                                        .size(12.5)
-                                                        .color(left_fg),
-                                                    )
-                                                    .extend(),
-                                                );
-                                            });
-                                    },
-                                );
-                                ui.label(
-                                    RichText::new(right_no)
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(fg_muted()),
-                                );
-                                ui.allocate_ui_with_layout(
-                                    vec2(pane_width, 20.0),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        egui::Frame::NONE
-                                            .fill(right_bg)
-                                            .inner_margin(Margin::symmetric(4, 1))
-                                            .show(ui, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(if right_text.is_empty() {
-                                                            " "
-                                                        } else {
-                                                            right_text
-                                                        })
-                                                        .monospace()
-                                                        .size(12.5)
-                                                        .color(right_fg),
-                                                    )
-                                                    .extend(),
-                                                );
-                                            });
-                                    },
-                                );
-                                ui.end_row();
-                            }
-                        });
+                    render_diff_rows_grid(
+                        ui,
+                        ("conflict-compare-grid", view.index, view.total),
+                        &view.rows,
+                        pane_width,
+                        "该冲突块两侧均为空",
+                    );
                 });
         });
     if close {
         app.conflict_compare = None;
+    }
+}
+
+fn render_external_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(view) = app.external_compare.clone() else {
+        return;
+    };
+    let display = relative_display(&view.prompt.path, &app.workspace_root);
+    let title = format!("{display}: 编辑器 ↔ 磁盘");
+    let pane_width = diff_rows_pane_width(&view.rows);
+    let mut close = false;
+    let mut decision: Option<ExternalChangeDecision> = None;
+    egui::Window::new(title)
+        .id(egui::Id::new("vscode-external-compare"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([1120.0, 660.0])
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("编辑器（未保存）")
+                        .size(12.0)
+                        .color(accent_light()),
+                );
+                ui.label(RichText::new("↔").size(13.0).color(fg_muted()));
+                ui.label(
+                    RichText::new("磁盘（已更改）")
+                        .size(12.0)
+                        .color(warning_orange()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .max_height(520.0)
+                .show(ui, |ui| {
+                    render_diff_rows_grid(
+                        ui,
+                        "external-compare-grid",
+                        &view.rows,
+                        pane_width,
+                        "编辑器与磁盘内容一致",
+                    );
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("从磁盘重新加载").color(fg_bright()))
+                            .fill(accent()),
+                    )
+                    .clicked()
+                {
+                    decision = Some(ExternalChangeDecision::ReloadFromDisk);
+                }
+                if ui.button("用编辑器内容覆盖磁盘").clicked() {
+                    decision = Some(ExternalChangeDecision::OverwriteDisk);
+                }
+                if ui.button("保留编辑器内容").clicked() {
+                    decision = Some(ExternalChangeDecision::Dismiss);
+                }
+            });
+        });
+    if let Some(decision) = decision {
+        app.resolve_external_compare(Some(decision));
+    } else if close {
+        app.resolve_external_compare(None);
     }
 }
 
@@ -8002,6 +8096,7 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let removed = prompt.observed_stamp.is_none();
     let display = relative_display(&path, &app.workspace_root);
     let mut decision: Option<ExternalChangeDecision> = None;
+    let mut compare = false;
     egui::Window::new("文件已在磁盘上更改")
         .collapsible(false)
         .resizable(false)
@@ -8027,6 +8122,9 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.label(RichText::new(display).size(10.5).color(fg_muted()));
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
+                if !removed && ui.button("比较差异").clicked() {
+                    compare = true;
+                }
                 if !removed
                     && ui
                         .add(
@@ -8053,7 +8151,9 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 decision = Some(ExternalChangeDecision::Dismiss);
             }
         });
-    if let Some(decision) = decision {
+    if compare {
+        app.open_external_compare();
+    } else if let Some(decision) = decision {
         app.resolve_external_change_prompt(decision);
     }
 }

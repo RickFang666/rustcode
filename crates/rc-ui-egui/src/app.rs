@@ -1135,6 +1135,15 @@ pub(super) enum ExternalChangeDecision {
     Dismiss,
 }
 
+/// Side-by-side read-only comparison of the unsaved editor buffer (left) and
+/// the conflicting on-disk revision (right). The original prompt is retained
+/// so closing the comparison restores the decision dialog.
+#[derive(Debug, Clone)]
+pub(super) struct ExternalCompareView {
+    pub prompt: ExternalChangePrompt,
+    pub rows: Vec<ConflictDiffRow>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct RenamePrompt {
     pub path: PathBuf,
@@ -1246,6 +1255,7 @@ pub struct EditorApp {
     pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) close_tab_prompt: Option<usize>,
     pub(super) external_change_prompt: Option<ExternalChangePrompt>,
+    pub(super) external_compare: Option<ExternalCompareView>,
     deferred_external_changes: Vec<ExternalFileChange>,
     pub(super) file_monitor: FileMonitor,
     pub(super) terminals: TerminalManager,
@@ -1560,6 +1570,7 @@ impl EditorApp {
             rename_prompt: None,
             close_tab_prompt: None,
             external_change_prompt: None,
+            external_compare: None,
             deferred_external_changes: Vec::new(),
             file_monitor,
             terminals: TerminalManager::new(),
@@ -9484,12 +9495,13 @@ impl EditorApp {
             self.file_monitor.unwatch(&change.path);
             return;
         };
-        if self.external_change_prompt.is_some() {
-            if self
+        if self.external_change_prompt.is_some() || self.external_compare.is_some() {
+            let active_prompt_path = self
                 .external_change_prompt
                 .as_ref()
-                .is_some_and(|prompt| prompt.path != change.path)
-            {
+                .map(|prompt| &prompt.path)
+                .or_else(|| self.external_compare.as_ref().map(|view| &view.prompt.path));
+            if active_prompt_path.is_some_and(|path| path != &change.path) {
                 self.deferred_external_changes.push(change);
             }
             return;
@@ -9517,6 +9529,53 @@ impl EditorApp {
         let deferred = std::mem::take(&mut self.deferred_external_changes);
         for change in deferred {
             self.handle_external_change(change);
+        }
+    }
+
+    /// Open the read-only side-by-side comparison for the pending external
+    /// change. Removed/unreadable files keep the decision dialog intact.
+    pub(super) fn open_external_compare(&mut self) -> bool {
+        let Some(prompt) = self.external_change_prompt.take() else {
+            return false;
+        };
+        let display = relative_display(&prompt.path, &self.workspace_root);
+        if prompt.observed_stamp.is_none() {
+            self.status = "文件已从磁盘删除，没有可比较的磁盘内容".into();
+            self.external_change_prompt = Some(prompt);
+            return false;
+        }
+        if self.document.path != prompt.path {
+            if let Some(index) = self.tabs.index_of(&prompt.path) {
+                self.activate_tab(index);
+            }
+        }
+        match std::fs::read_to_string(&prompt.path) {
+            Ok(disk) => {
+                let editor = self.document.buffer.to_string();
+                let rows = build_conflict_diff_rows(&editor, &disk);
+                self.external_compare = Some(ExternalCompareView { prompt, rows });
+                self.status = format!("正在比较 {display} 的编辑器内容与磁盘内容");
+                true
+            }
+            Err(error) => {
+                self.status = format!("无法读取磁盘内容进行比较: {error}");
+                self.external_change_prompt = Some(prompt);
+                false
+            }
+        }
+    }
+
+    /// Close the comparison and either resolve the underlying external-change
+    /// prompt with the chosen action or restore the prompt for later decision.
+    pub(super) fn resolve_external_compare(&mut self, decision: Option<ExternalChangeDecision>) {
+        let Some(view) = self.external_compare.take() else {
+            return;
+        };
+        self.external_change_prompt = Some(view.prompt);
+        if let Some(decision) = decision {
+            self.resolve_external_change_prompt(decision);
+        } else {
+            self.status = "已关闭差异比较，可继续选择如何处理外部更改".into();
         }
     }
 
@@ -23821,5 +23880,144 @@ fn main() {
         drop(app);
         let _ = std::fs::remove_dir_all(root);
         let _ = std::fs::remove_file(outside);
+    }
+    #[test]
+    fn external_change_compare_renders_both_versions_and_resolves_actions() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-external-compare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("notes.txt");
+        std::fs::write(&file, "base\n").unwrap();
+        let file = std::fs::canonicalize(&file).unwrap();
+        let mut app = EditorApp::new(file.clone());
+        app.select_all();
+        app.insert_text("editor-one\nshared\neditor-three\n");
+        assert!(app.document.dirty);
+        std::fs::write(&file, "disk-one\nshared\ndisk-three\n").unwrap();
+        app.external_change_prompt = Some(ExternalChangePrompt {
+            path: file.clone(),
+            observed_stamp: file_stamp(&file),
+        });
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut prompt_output = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        prompt_output.textures_delta.clear();
+        let prompt_shapes = format!("{:?}", prompt_output.shapes);
+        assert!(prompt_shapes.contains("比较差异"), "compare button missing");
+
+        assert!(app.open_external_compare());
+        assert!(app.external_change_prompt.is_none());
+        let view = app
+            .external_compare
+            .as_ref()
+            .expect("external compare view");
+        assert_eq!(view.prompt.path, file);
+        let kinds: Vec<_> = view.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ConflictDiffKind::Removed,
+                ConflictDiffKind::Added,
+                ConflictDiffKind::Equal,
+                ConflictDiffKind::Removed,
+                ConflictDiffKind::Added,
+            ]
+        );
+        assert_eq!(view.rows[0].left.as_ref().unwrap().1, "editor-one");
+        assert_eq!(view.rows[1].right.as_ref().unwrap().1, "disk-one");
+        assert_eq!(view.rows[2].left.as_ref().unwrap().1, "shared");
+        assert_eq!(view.rows[3].left.as_ref().unwrap().1, "editor-three");
+        assert_eq!(view.rows[4].right.as_ref().unwrap().1, "disk-three");
+
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut compare_output = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        compare_output.textures_delta.clear();
+        let compare_shapes = format!("{:?}", compare_output.shapes);
+        for expected in [
+            "编辑器（未保存）",
+            "磁盘（已更改）",
+            "editor-one",
+            "disk-one",
+            "从磁盘重新加载",
+            "用编辑器内容覆盖磁盘",
+        ] {
+            assert!(
+                compare_shapes.contains(expected),
+                "missing compare UI text {expected:?}"
+            );
+        }
+
+        // Closing restores the original prompt without touching either version.
+        app.resolve_external_compare(None);
+        assert!(app.external_compare.is_none());
+        assert!(app.external_change_prompt.is_some());
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "editor-one\nshared\neditor-three\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "disk-one\nshared\ndisk-three\n"
+        );
+
+        // Overwrite writes the editor buffer and clears the dirty state.
+        assert!(app.open_external_compare());
+        app.resolve_external_compare(Some(ExternalChangeDecision::OverwriteDisk));
+        assert!(app.external_change_prompt.is_none());
+        assert!(app.external_compare.is_none());
+        assert!(!app.document.dirty);
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "editor-one\nshared\neditor-three\n"
+        );
+
+        // Reload replaces the buffer with a newer disk revision.
+        app.select_all();
+        app.insert_text("local-draft\n");
+        std::fs::write(&file, "disk-new\n").unwrap();
+        app.external_change_prompt = Some(ExternalChangePrompt {
+            path: file.clone(),
+            observed_stamp: file_stamp(&file),
+        });
+        assert!(app.open_external_compare());
+        app.resolve_external_compare(Some(ExternalChangeDecision::ReloadFromDisk));
+        assert_eq!(app.document.buffer.to_string(), "disk-new\n");
+        assert!(!app.document.dirty);
+        assert!(app.external_change_prompt.is_none());
+
+        // Deleted files cannot be compared and keep their prompt open.
+        std::fs::remove_file(&file).unwrap();
+        app.external_change_prompt = Some(ExternalChangePrompt {
+            path: file.clone(),
+            observed_stamp: None,
+        });
+        assert!(!app.open_external_compare());
+        assert!(app.external_change_prompt.is_some());
+        assert!(app.status.contains("没有可比较的磁盘内容"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
