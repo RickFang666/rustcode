@@ -16,7 +16,7 @@ use rc_core::{
     BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
     SelectionRange, SelectionState, TextBuffer, Transaction,
 };
-use rc_ext::ExtensionHost;
+use rc_ext::{AutoClosingPair, ExtensionHost};
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
@@ -2380,18 +2380,26 @@ impl EditorApp {
         }
     }
 
-    fn document_auto_closing_pairs(&self) -> Vec<(char, char)> {
+    fn document_auto_closing_pairs(&self) -> Vec<AutoClosingPair> {
         if let Some(language) = self.document_language_id() {
             if let Some(config) = self.extensions.language_configuration(&language) {
                 if !config.auto_closing_pairs.is_empty() {
                     return config.auto_closing_pairs;
                 }
                 if !config.brackets.is_empty() {
-                    return config.brackets;
+                    return config
+                        .brackets
+                        .into_iter()
+                        .map(|(open, close)| AutoClosingPair::unconditional(open, close))
+                        .collect();
                 }
             }
         }
-        DEFAULT_AUTO_CLOSING_PAIRS.to_vec()
+        DEFAULT_AUTO_CLOSING_PAIRS
+            .iter()
+            .copied()
+            .map(|(open, close)| AutoClosingPair::unconditional(open, close))
+            .collect()
     }
 
     fn document_surrounding_pairs(&self) -> Vec<(char, char)> {
@@ -2403,6 +2411,34 @@ impl EditorApp {
             }
         }
         self.document_auto_closing_pairs()
+            .into_iter()
+            .map(|pair| (pair.open, pair.close))
+            .collect()
+    }
+
+    /// VS Code evaluates `notIn` from the token before each caret and only
+    /// auto-closes when every caret permits the pair. We mirror that for the
+    /// string/comment classes exposed by the syntax highlighter; a line start
+    /// inherits the token beginning at that column (and an empty line is free).
+    fn auto_closing_pair_allowed(&self, pair: AutoClosingPair) -> bool {
+        if !pair.conditions.not_in_string && !pair.conditions.not_in_comment {
+            return true;
+        }
+        self.all_selection_offsets().into_iter().all(|(start, _)| {
+            let point = self.document.buffer.char_to_point(start);
+            let kind = if point.column > 0 {
+                self.document
+                    .view
+                    .highlight_kind_at(Point::new(point.line, point.column - 1))
+            } else {
+                self.document.view.highlight_kind_at(point)
+            };
+            match kind {
+                Some(HighlightKind::String) => !pair.conditions.not_in_string,
+                Some(HighlightKind::Comment) => !pair.conditions.not_in_comment,
+                _ => true,
+            }
+        })
     }
 
     fn document_bracket_pairs(&self) -> Vec<(char, char)> {
@@ -3377,7 +3413,7 @@ impl EditorApp {
         self.column_selection = None;
         self.column_drag_origin = None;
         let auto_pairs = self.document_auto_closing_pairs();
-        let is_closing = auto_pairs.iter().any(|(_, close)| *close == ch);
+        let is_closing = auto_pairs.iter().any(|pair| pair.close == ch);
         if is_closing && !self.has_selection() {
             let offsets = self.all_selection_offsets();
             if !offsets.is_empty()
@@ -3392,15 +3428,20 @@ impl EditorApp {
             }
         }
 
-        let pairs = if self.has_selection() {
+        let pair_to_insert = if self.has_selection() {
             self.document_surrounding_pairs()
+                .into_iter()
+                .find(|(open, _)| *open == ch)
         } else {
             auto_pairs
+                .into_iter()
+                .find(|pair| pair.open == ch && self.auto_closing_pair_allowed(*pair))
+                .map(|pair| (pair.open, pair.close))
         };
-        if let Some((_, close)) = pairs.iter().find(|(open, _)| *open == ch).copied() {
-            self.insert_pair(ch, close);
-            self.maybe_schedule_signature_help(ch);
-            self.maybe_schedule_auto_completion(ch);
+        if let Some((open, close)) = pair_to_insert {
+            self.insert_pair(open, close);
+            self.maybe_schedule_signature_help(open);
+            self.maybe_schedule_auto_completion(open);
             return;
         }
 
@@ -29567,7 +29608,18 @@ fn main() {
 
         assert_eq!(
             app.document_auto_closing_pairs(),
-            vec![('<', '>'), ('"', '"')]
+            vec![
+                AutoClosingPair {
+                    open: '<',
+                    close: '>',
+                    conditions: rc_ext::AutoClosingConditions {
+                        not_in_string: true,
+                        not_in_comment: false,
+                        not_in_regex: false,
+                    },
+                },
+                AutoClosingPair::unconditional('"', '"'),
+            ]
         );
         assert_eq!(
             app.document_surrounding_pairs(),
@@ -29607,7 +29659,10 @@ fn main() {
             vec![('(', ')'), ('[', ']'), ('{', '}')]
         );
         assert_eq!(
-            app.document_auto_closing_pairs(),
+            app.document_auto_closing_pairs()
+                .into_iter()
+                .map(|pair| (pair.open, pair.close))
+                .collect::<Vec<_>>(),
             DEFAULT_AUTO_CLOSING_PAIRS
         );
         assert_eq!(app.document_surrounding_pairs(), DEFAULT_AUTO_CLOSING_PAIRS);
@@ -29620,6 +29675,103 @@ fn main() {
             app.document_block_comment_tokens(),
             Some(("/*".to_string(), "*/".to_string()))
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn auto_closing_pairs_respect_not_in_string_and_comment_contexts() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-auto-closing-not-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/rust-pairs");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "rust-pairs",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "rust",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{
+              "autoClosingPairs": [
+                {"open": "(", "close": ")", "notIn": ["string", "comment"]},
+                {"open": "[", "close": "]"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let sample = root.join("sample.rs");
+        let original = "fn main() {\n    let text = \"value\";\n    // note\n}\n";
+        std::fs::write(&sample, original).unwrap();
+
+        let mut app = EditorApp::new(sample);
+        assert_eq!(app.document_language_id().as_deref(), Some("rust"));
+
+        let string_offset = original.find("value").unwrap() + 2;
+        let point = app.document.buffer.char_to_point(string_offset);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.type_char('(');
+        let in_string = app.document.buffer.to_string();
+        assert!(in_string.contains("\"va(lue\""), "{in_string}");
+        assert!(!in_string.contains("\"va()lue\""), "{in_string}");
+
+        app.type_char('[');
+        let after_unconditional = app.document.buffer.to_string();
+        assert!(
+            after_unconditional.contains("\"va([]lue\""),
+            "{after_unconditional}"
+        );
+        app.type_char(']');
+        assert_eq!(app.document.buffer.to_string(), after_unconditional);
+
+        let text = app.document.buffer.to_string();
+        let comment_offset = text.find("// note").unwrap() + "// no".len();
+        let point = app.document.buffer.char_to_point(comment_offset);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.view.set_cursor(point);
+        app.type_char('(');
+        let in_comment = app.document.buffer.to_string();
+        assert!(in_comment.contains("// no(te"), "{in_comment}");
+        assert!(!in_comment.contains("// no()te"), "{in_comment}");
+
+        // If any caret is in a forbidden context, VS Code skips auto-closing at all carets.
+        let text = app.document.buffer.to_string();
+        let string_offset = text.find("\"va").unwrap() + 3;
+        let code_offset = text.find("fn main").unwrap() + 2;
+        let point = app.document.buffer.char_to_point(string_offset);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections = vec![(code_offset, code_offset)];
+        app.document.view.set_cursor(point);
+        app.type_char('(');
+        let mixed = app.document.buffer.to_string();
+        assert!(mixed.contains("\"va(([]lue\""), "{mixed}");
+        assert!(!mixed.contains("\"va(()[]lue\""), "{mixed}");
+        assert!(mixed.starts_with("fn( main"), "{mixed}");
+        assert!(!mixed.starts_with("fn() main"), "{mixed}");
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

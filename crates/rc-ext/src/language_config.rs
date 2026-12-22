@@ -17,6 +17,39 @@ pub const MAX_BRACKET_PAIRS: usize = 32;
 /// Maximum auto-closing/surrounding pairs retained from one configuration.
 pub const MAX_AUTO_PAIRS: usize = 64;
 
+/// Standard token classes that can disable an `autoClosingPairs` entry via `notIn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AutoClosingConditions {
+    /// Do not auto-close when the preceding token is a string literal.
+    pub not_in_string: bool,
+    /// Do not auto-close when the preceding token is a comment.
+    pub not_in_comment: bool,
+    /// Parsed `regex` exclusion. Current syntax engines do not classify RegEx tokens separately.
+    pub not_in_regex: bool,
+}
+
+/// One single-character `autoClosingPairs` entry and its `notIn` conditions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoClosingPair {
+    pub open: char,
+    pub close: char,
+    pub conditions: AutoClosingConditions,
+}
+
+impl AutoClosingPair {
+    pub const fn unconditional(open: char, close: char) -> Self {
+        Self {
+            open,
+            close,
+            conditions: AutoClosingConditions {
+                not_in_string: false,
+                not_in_comment: false,
+                not_in_regex: false,
+            },
+        }
+    }
+}
+
 /// The subset of a language configuration consumed by the workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageConfigurationContribution {
@@ -27,7 +60,7 @@ pub struct LanguageConfigurationContribution {
     /// Single-character `brackets` pairs used for matching and navigation.
     pub brackets: Vec<(char, char)>,
     /// Single-character `autoClosingPairs` used for typing open/close pairs.
-    pub auto_closing_pairs: Vec<(char, char)>,
+    pub auto_closing_pairs: Vec<AutoClosingPair>,
     /// Single-character `surroundingPairs` used when typing over a selection.
     pub surrounding_pairs: Vec<(char, char)>,
 }
@@ -57,7 +90,7 @@ pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationC
                 .then(|| (open.to_string(), close.to_string()))
         });
     let brackets = parse_brackets(root.get("brackets"));
-    let auto_closing_pairs = parse_character_pairs(root.get("autoClosingPairs"), MAX_AUTO_PAIRS);
+    let auto_closing_pairs = parse_auto_closing_pairs(root.get("autoClosingPairs"), MAX_AUTO_PAIRS);
     let surrounding_pairs = parse_character_pairs(root.get("surroundingPairs"), MAX_AUTO_PAIRS);
     Some(LanguageConfigurationContribution {
         line_comment,
@@ -107,35 +140,55 @@ fn parse_brackets(value: Option<&Value>) -> Vec<(char, char)> {
     out
 }
 
+fn parse_auto_closing_pairs(value: Option<&Value>, limit: usize) -> Vec<AutoClosingPair> {
+    let mut out = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let Some((open, close)) = parse_character_pair(item) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|candidate: &AutoClosingPair| candidate.open == open)
+        {
+            continue;
+        }
+        let mut conditions = AutoClosingConditions::default();
+        if let Some(labels) = item
+            .as_object()
+            .and_then(|object| object.get("notIn"))
+            .and_then(Value::as_array)
+        {
+            for label in labels {
+                match label.as_str() {
+                    Some("string") => conditions.not_in_string = true,
+                    Some("comment") => conditions.not_in_comment = true,
+                    Some("regex") => conditions.not_in_regex = true,
+                    _ => {}
+                }
+            }
+        }
+        out.push(AutoClosingPair {
+            open,
+            close,
+            conditions,
+        });
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
 fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char)> {
     let mut out = Vec::new();
     let Some(items) = value.and_then(Value::as_array) else {
         return out;
     };
     for item in items {
-        let pair = if let Some(array) = item.as_array() {
-            if array.len() != 2 {
-                continue;
-            }
-            (
-                array[0].as_str().and_then(single_char),
-                array[1].as_str().and_then(single_char),
-            )
-        } else if let Some(object) = item.as_object() {
-            (
-                object
-                    .get("open")
-                    .and_then(Value::as_str)
-                    .and_then(single_char),
-                object
-                    .get("close")
-                    .and_then(Value::as_str)
-                    .and_then(single_char),
-            )
-        } else {
-            continue;
-        };
-        let (Some(open), Some(close)) = pair else {
+        let Some((open, close)) = parse_character_pair(item) else {
             continue;
         };
         if out
@@ -150,6 +203,31 @@ fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char
         }
     }
     out
+}
+
+fn parse_character_pair(item: &Value) -> Option<(char, char)> {
+    if let Some(array) = item.as_array() {
+        if array.len() != 2 {
+            return None;
+        }
+        Some((
+            array[0].as_str().and_then(single_char)?,
+            array[1].as_str().and_then(single_char)?,
+        ))
+    } else if let Some(object) = item.as_object() {
+        Some((
+            object
+                .get("open")
+                .and_then(Value::as_str)
+                .and_then(single_char)?,
+            object
+                .get("close")
+                .and_then(Value::as_str)
+                .and_then(single_char)?,
+        ))
+    } else {
+        None
+    }
 }
 
 fn single_char(value: &str) -> Option<char> {
@@ -192,7 +270,7 @@ mod tests {
               "comments": { "lineComment": ";;", "blockComment": ["#|", "|#"] },
               "brackets": [["(", ")"], ["[", "]"], ["<", ">"], ["<", ">"], ["<<", ">>"]],
               "autoClosingPairs": [
-                {"open": "(", "close": ")", "notIn": ["string"]},
+                {"open": "(", "close": ")", "notIn": ["string", "comment", "regex", "unknown", 1]},
                 {"open": "{", "close": "}"},
                 {"open": "(", "close": ")"},
                 ["<", ">"],
@@ -211,7 +289,19 @@ mod tests {
         assert_eq!(config.brackets, vec![('(', ')'), ('[', ']'), ('<', '>')]);
         assert_eq!(
             config.auto_closing_pairs,
-            vec![('(', ')'), ('{', '}'), ('<', '>')]
+            vec![
+                AutoClosingPair {
+                    open: '(',
+                    close: ')',
+                    conditions: AutoClosingConditions {
+                        not_in_string: true,
+                        not_in_comment: true,
+                        not_in_regex: true,
+                    },
+                },
+                AutoClosingPair::unconditional('{', '}'),
+                AutoClosingPair::unconditional('<', '>'),
+            ]
         );
         assert_eq!(config.surrounding_pairs, vec![('(', ')'), ('[', ']')]);
 
@@ -310,7 +400,13 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(bad_pairs.auto_closing_pairs, vec![('(', ')'), ('[', ']')]);
+        assert_eq!(
+            bad_pairs.auto_closing_pairs,
+            vec![
+                AutoClosingPair::unconditional('(', ')'),
+                AutoClosingPair::unconditional('[', ']'),
+            ]
+        );
         assert_eq!(bad_pairs.surrounding_pairs, vec![('<', '>')]);
     }
 

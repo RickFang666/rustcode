@@ -22,7 +22,9 @@ pub use host::{
     ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, MenuContribution,
     StatusBarAlignment, StatusBarItem, WasmLog,
 };
-pub use language_config::LanguageConfigurationContribution;
+pub use language_config::{
+    AutoClosingConditions, AutoClosingPair, LanguageConfigurationContribution,
+};
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,
     ExtensionManifest, KeybindingContribution, LanguageContribution, Permission,

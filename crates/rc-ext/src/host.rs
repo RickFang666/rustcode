@@ -990,6 +990,7 @@ impl ExtensionHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::language_config::{AutoClosingConditions, AutoClosingPair};
     use std::fs;
 
     fn temp_extension(name: &str) -> PathBuf {
@@ -1491,7 +1492,7 @@ mod tests {
         .unwrap();
         fs::write(
             first.join("shell-config.json"),
-            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}"}],"surroundingPairs":[["[","]"]]}"##,
+            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}","notIn":["comment"]}],"surroundingPairs":[["[","]"]]}"##,
         )
         .unwrap();
         fs::write(
@@ -1555,7 +1556,18 @@ mod tests {
             Some(("/*".to_string(), "*/".to_string()))
         );
         assert_eq!(config.brackets, vec![('(', ')'), ('<', '>')]);
-        assert_eq!(config.auto_closing_pairs, vec![('{', '}')]);
+        assert_eq!(
+            config.auto_closing_pairs,
+            vec![AutoClosingPair {
+                open: '{',
+                close: '}',
+                conditions: AutoClosingConditions {
+                    not_in_string: false,
+                    not_in_comment: true,
+                    not_in_regex: false,
+                },
+            }]
+        );
         assert_eq!(config.surrounding_pairs, vec![('[', ']')]);
         assert!(host.language_configuration("archive").is_none());
         assert!(host.language_configuration("bad-config").is_none());
