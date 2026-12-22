@@ -106,6 +106,25 @@ impl Keymap {
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
             ("ctrl+,", "workbench.action.openSettings", None),
+            ("ctrl+shift+[", "editor.fold", Some("editorTextFocus")),
+            ("ctrl+shift+]", "editor.unfold", Some("editorTextFocus")),
+            (
+                "ctrl+k ctrl+l",
+                "editor.toggleFold",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+k ctrl+[",
+                "editor.foldRecursively",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+k ctrl+]",
+                "editor.unfoldRecursively",
+                Some("editorTextFocus"),
+            ),
+            ("ctrl+k ctrl+0", "editor.foldAll", Some("editorTextFocus")),
+            ("ctrl+k ctrl+j", "editor.unfoldAll", Some("editorTextFocus")),
             (
                 "ctrl+k ctrl+s",
                 "workbench.action.openGlobalKeybindings",
@@ -765,6 +784,23 @@ mod tests {
                 .command,
             "workbench.action.openGlobalKeybindings"
         );
+        for (spec, command) in [
+            ("ctrl+shift+[", "editor.fold"),
+            ("ctrl+shift+]", "editor.unfold"),
+            ("ctrl+k ctrl+l", "editor.toggleFold"),
+            ("ctrl+k ctrl+[", "editor.foldRecursively"),
+            ("ctrl+k ctrl+]", "editor.unfoldRecursively"),
+            ("ctrl+k ctrl+0", "editor.foldAll"),
+            ("ctrl+k ctrl+j", "editor.unfoldAll"),
+        ] {
+            assert_eq!(
+                defaults
+                    .resolve_sequence_best(&sequence(spec), &context)
+                    .unwrap()
+                    .command,
+                command
+            );
+        }
     }
 
     #[test]

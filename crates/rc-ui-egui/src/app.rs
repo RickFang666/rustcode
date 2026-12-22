@@ -42,6 +42,17 @@ enum KeybindingOutcome {
     NoMatch,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldAction {
+    Fold,
+    FoldRecursively,
+    Unfold,
+    UnfoldRecursively,
+    Toggle,
+    FoldAll,
+    UnfoldAll,
+}
+
 /// Cached character-level highlights for one aligned side-by-side diff row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct InlineDiffRow {
@@ -84,6 +95,86 @@ impl GitDiffView {
             side_by_side,
             inline,
         }
+    }
+}
+
+/// Cache key for folding-aware display rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoldDisplayCacheKey {
+    underlying_rows: usize,
+    collapsed: Vec<FoldRange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FoldHiddenSegment {
+    display_start: usize,
+    cumulative_hidden: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoldDisplayLayout {
+    total_rows: usize,
+    underlying_total: usize,
+    hidden: Vec<FoldHiddenSegment>,
+}
+
+impl FoldDisplayLayout {
+    fn build(inline: &InlineDiffLayout, collapsed: &[FoldRange], line_count: usize) -> Self {
+        let mut hidden_ranges: Vec<std::ops::Range<usize>> = collapsed
+            .iter()
+            .filter_map(|range| {
+                let start_line = range.start.saturating_add(1);
+                let end_line = range.end.saturating_add(1).min(line_count);
+                if start_line >= end_line {
+                    return None;
+                }
+                let rows = inline.underlying_range_for_buffer_lines(start_line, end_line);
+                (rows.start < rows.end).then_some(rows)
+            })
+            .collect();
+        hidden_ranges.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::new();
+        for range in hidden_ranges {
+            if let Some(last) = merged.last_mut() {
+                if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        let mut cumulative = 0usize;
+        let mut hidden = Vec::with_capacity(merged.len());
+        for range in merged {
+            let hidden_before = cumulative;
+            cumulative += range.end.saturating_sub(range.start);
+            hidden.push(FoldHiddenSegment {
+                display_start: range.start.saturating_sub(hidden_before),
+                cumulative_hidden: cumulative,
+            });
+        }
+        Self {
+            total_rows: inline.total_rows.saturating_sub(cumulative),
+            underlying_total: inline.total_rows,
+            hidden,
+        }
+    }
+
+    fn map_row(&self, display_row: usize) -> usize {
+        if self.underlying_total == 0 {
+            return 0;
+        }
+        let display_row = display_row.min(self.total_rows.saturating_sub(1));
+        let count = self
+            .hidden
+            .partition_point(|segment| segment.display_start <= display_row);
+        let skipped = count
+            .checked_sub(1)
+            .and_then(|index| self.hidden.get(index))
+            .map_or(0, |segment| segment.cumulative_hidden);
+        display_row
+            .saturating_add(skipped)
+            .min(self.underlying_total.saturating_sub(1))
     }
 }
 
@@ -409,6 +500,32 @@ impl InlineDiffLayout {
             .min(self.line_count.saturating_sub(1))
     }
 
+    /// Underlying row interval covering buffer lines `[start_line, end_line)`,
+    /// including virtual removed rows anchored to those hidden lines.
+    fn underlying_range_for_buffer_lines(
+        &self,
+        start_line: usize,
+        end_line: usize,
+    ) -> std::ops::Range<usize> {
+        let start = if start_line >= self.line_count {
+            self.total_rows
+        } else {
+            start_line
+                + self
+                    .virtual_rows
+                    .partition_point(|row| row.anchor_line < start_line)
+        };
+        let end = if end_line >= self.line_count {
+            self.total_rows
+        } else {
+            end_line
+                + self
+                    .virtual_rows
+                    .partition_point(|row| row.anchor_line < end_line)
+        };
+        start.min(self.total_rows)..end.max(start).min(self.total_rows)
+    }
+
     fn visible_buffer_range(&self, rows: std::ops::Range<usize>) -> std::ops::Range<u32> {
         let end = rows.end.min(self.total_rows);
         if rows.start >= end {
@@ -595,6 +712,7 @@ use crate::document::DocumentState;
 use crate::explorer::FileTree;
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
+use crate::folding::FoldRange;
 use crate::line_ops::{plan_line_op, IndentConfig, LineOp, LineOpPlan, LineSelection};
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, Diagnostic,
@@ -754,6 +872,13 @@ const COMMANDS: &[(&str, &str)] = &[
         "editor.action.insertCursorBelow",
         "在下方添加光标 (Ctrl+Alt+Down)",
     ),
+    ("editor.fold", "折叠当前区域 (Ctrl+Shift+[)"),
+    ("editor.unfold", "展开当前区域 (Ctrl+Shift+])"),
+    ("editor.toggleFold", "切换折叠 (Ctrl+K Ctrl+L)"),
+    ("editor.foldRecursively", "递归折叠"),
+    ("editor.unfoldRecursively", "递归展开"),
+    ("editor.foldAll", "全部折叠 (Ctrl+K Ctrl+0)"),
+    ("editor.unfoldAll", "全部展开 (Ctrl+K Ctrl+J)"),
     ("edit.toggleComment", "切换行注释"),
     (
         "editor.action.jumpToBracket",
@@ -1033,6 +1158,8 @@ pub struct EditorApp {
     pub(super) git_blame: GitBlameState,
     pub(super) quick_diff: QuickDiffState,
     inline_diff_layout: Option<InlineDiffLayout>,
+    fold_display_layout: Option<FoldDisplayLayout>,
+    fold_display_key: Option<FoldDisplayCacheKey>,
     bracket_cache: BracketHighlightCache,
     pub(super) minimap: MinimapState,
     pub(super) debug: DebugManager,
@@ -1130,6 +1257,8 @@ pub struct EditorApp {
     signature_help_is_retrigger: bool,
     /// 最近一次编辑后的 Outline 重建截止时间（防抖，避免每键全量扫描）。
     pub(super) outline_refresh_due: Option<Instant>,
+    /// Debounced recomputation deadline for indentation fold candidates.
+    pub(super) fold_refresh_due: Option<Instant>,
     /// 当前文档版本号；后台 Outline 结果只有与它一致才会被采用。
     outline_generation: u64,
     outline_applied_generation: u64,
@@ -1301,7 +1430,7 @@ impl EditorApp {
         let outline_symbols =
             rc_syntax::document_symbols(&document.buffer.to_string(), outline_language);
 
-        Self {
+        let mut app = Self {
             tabs: TabManager::new(document.path.clone()),
             document,
             inactive_document: None,
@@ -1325,6 +1454,8 @@ impl EditorApp {
             git_blame,
             quick_diff,
             inline_diff_layout: None,
+            fold_display_layout: None,
+            fold_display_key: None,
             bracket_cache: BracketHighlightCache::default(),
             minimap: MinimapState::new(),
             debug,
@@ -1392,6 +1523,7 @@ impl EditorApp {
             signature_help_trigger_kind: 1,
             signature_help_is_retrigger: false,
             outline_refresh_due: None,
+            fold_refresh_due: None,
             outline_generation: 0,
             outline_applied_generation: 0,
             lsp_outline_generation: 0,
@@ -1419,7 +1551,9 @@ impl EditorApp {
             tab_drag_group: EditorGroupSide::Left,
             #[cfg(test)]
             last_tab_pane_rects: None,
-        }
+        };
+        app.rebuild_folding_now();
+        app
     }
 
     /// 当前路径。
@@ -1448,7 +1582,7 @@ impl EditorApp {
     }
 
     fn gutter_width(&self) -> f32 {
-        (self.font_size() * 3.8).max(48.0)
+        (self.font_size() * 3.8).max(48.0) + 14.0
     }
 
     fn tab_stop(&self) -> String {
@@ -1858,6 +1992,12 @@ impl EditorApp {
         }
         self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_refresh_due = Some(Instant::now() + Duration::from_millis(120));
+        self.document
+            .folding
+            .invalidate(self.document.buffer.len_lines());
+        self.fold_display_layout = None;
+        self.fold_display_key = None;
+        self.fold_refresh_due = Some(Instant::now() + Duration::from_millis(200));
         self.schedule_lsp_sync();
     }
 
@@ -4625,26 +4765,53 @@ impl EditorApp {
         };
     }
 
-    fn ensure_inline_diff_layout(&mut self) {
-        let revision = self.quick_diff.revision();
+    pub(super) fn ensure_inline_diff_layout(&mut self) {
         let line_count = self.document.view.line_count().max(1);
+        if self
+            .document
+            .folding
+            .reveal_line(self.document.cursor.line as usize)
+        {
+            self.fold_display_layout = None;
+            self.fold_display_key = None;
+        }
+        let revision = self.quick_diff.revision();
         let reusable = self
             .inline_diff_layout
             .as_ref()
             .is_some_and(|layout| layout.revision == revision && layout.line_count == line_count);
-        if reusable {
-            return;
+        if !reusable {
+            let hunks: &[rc_git::DiffHunk] = if self.quick_diff.inline_deletions_visible() {
+                self.quick_diff.hunks()
+            } else {
+                &[]
+            };
+            let layout = InlineDiffLayout::build(revision, line_count, hunks);
+            self.inline_diff_layout = Some(layout);
+            self.fold_display_layout = None;
+            self.fold_display_key = None;
         }
-        let hunks: &[rc_git::DiffHunk] = if self.quick_diff.inline_deletions_visible() {
-            self.quick_diff.hunks()
-        } else {
-            &[]
+
+        let collapsed = self.document.folding.collapsed_ranges();
+        let inline = self
+            .inline_diff_layout
+            .as_ref()
+            .expect("inline diff layout is ensured above");
+        let key = FoldDisplayCacheKey {
+            underlying_rows: inline.total_rows,
+            collapsed: collapsed.clone(),
         };
-        let layout = InlineDiffLayout::build(revision, line_count, hunks);
-        self.inline_diff_layout = Some(layout);
+        if self.fold_display_key.as_ref() != Some(&key) {
+            self.fold_display_layout =
+                Some(FoldDisplayLayout::build(inline, &collapsed, line_count));
+            self.fold_display_key = Some(key);
+        }
     }
 
     pub(super) fn editor_row_count(&self) -> usize {
+        if let Some(layout) = &self.fold_display_layout {
+            return layout.total_rows;
+        }
         self.inline_diff_layout.as_ref().map_or_else(
             || self.document.view.line_count().max(1),
             |layout| layout.total_rows,
@@ -4655,6 +4822,18 @@ impl EditorApp {
         &self,
         rows: std::ops::Range<usize>,
     ) -> std::ops::Range<u32> {
+        if rows.start >= rows.end {
+            return 0..0;
+        }
+        if let (Some(fold), Some(layout)) = (&self.fold_display_layout, &self.inline_diff_layout) {
+            if rows.start >= fold.total_rows || fold.total_rows == 0 {
+                return 0..0;
+            }
+            let first = fold.map_row(rows.start);
+            let last_display = rows.end.saturating_sub(1).min(fold.total_rows - 1);
+            let last = fold.map_row(last_display);
+            return layout.visible_buffer_range(first..last.saturating_add(1));
+        }
         if let Some(layout) = &self.inline_diff_layout {
             return layout.visible_buffer_range(rows);
         }
@@ -4669,10 +4848,15 @@ impl EditorApp {
     }
 
     pub(super) fn render_editor_row(&mut self, ui: &mut egui::Ui, row_index: usize) {
+        self.ensure_inline_diff_layout();
+        let underlying_row = self
+            .fold_display_layout
+            .as_ref()
+            .map_or(row_index, |layout| layout.map_row(row_index));
         let Some(row) = self
             .inline_diff_layout
             .as_ref()
-            .and_then(|layout| layout.row(row_index))
+            .and_then(|layout| layout.row(underlying_row))
         else {
             return;
         };
@@ -4721,7 +4905,7 @@ impl EditorApp {
         );
         if self.show_line_numbers {
             ui.painter().text(
-                egui::pos2(rect.left() + self.gutter_width() - 14.0, rect.center().y),
+                egui::pos2(rect.left() + self.gutter_width() - 28.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
                 old_line.to_string(),
                 FontId::monospace(font_size),
@@ -4773,10 +4957,14 @@ impl EditorApp {
         let row_count = self.editor_row_count().max(1);
         let (target_row, offset) =
             scroll_target_for_fraction(fraction, row_count, self.line_height(), viewport_height);
+        let underlying_row = self
+            .fold_display_layout
+            .as_ref()
+            .map_or(target_row, |layout| layout.map_row(target_row));
         let target_line = self
             .inline_diff_layout
             .as_ref()
-            .and_then(|layout| layout.row(target_row))
+            .and_then(|layout| layout.row(underlying_row))
             .map(|row| match row {
                 EditorDisplayRow::BufferLine(line) => line,
                 EditorDisplayRow::RemovedLine { anchor_line, .. } => anchor_line,
@@ -5568,6 +5756,174 @@ impl EditorApp {
         self.outline_worker.is_some()
     }
 
+    fn active_fold_lines(&self) -> Vec<usize> {
+        let mut lines = vec![self.document.cursor.line as usize];
+        for &(start, end) in &self.document.extra_selections {
+            let offset = start.max(end);
+            lines.push(self.document.buffer.char_to_point(offset).line as usize);
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    fn refresh_selection_after_fold(&mut self) {
+        let (primary, reverse, extras) = {
+            let buffer = &self.document.buffer;
+            let folding = &self.document.folding;
+            let map_offset = |offset: usize| {
+                let point = buffer.char_to_point(offset);
+                let line = folding.mapped_visible_line(point.line as usize);
+                let column = point
+                    .column
+                    .min(buffer.line_text(line).chars().count() as u32);
+                buffer.point_to_char(Point::new(line as u32, column))
+            };
+            let anchor = map_offset(buffer.point_to_char(self.document.anchor));
+            let active = map_offset(buffer.point_to_char(self.document.cursor));
+            let primary = SelectionRange::new(anchor, active);
+            let extras = self
+                .document
+                .extra_selections
+                .iter()
+                .map(|&(start, end)| {
+                    SelectionRange::new(map_offset(start.min(end)), map_offset(start.max(end)))
+                })
+                .collect();
+            (primary, active < anchor, extras)
+        };
+        self.set_primary_aware_selections(primary, reverse, extras);
+        self.fold_display_layout = None;
+        self.fold_display_key = None;
+        self.lsp.hover = None;
+        self.ensure_cursor_visible = true;
+    }
+
+    fn run_fold_action(&mut self, action: FoldAction) {
+        if !self.folding_enabled() {
+            self.status = "代码折叠已通过 editor.folding=false 禁用".into();
+            return;
+        }
+        self.ensure_folding_fresh();
+        let lines = self.active_fold_lines();
+        let mut changed = 0usize;
+        match action {
+            FoldAction::Fold => {
+                for line in lines {
+                    changed += usize::from(self.document.folding.fold_at(line, false).is_some());
+                }
+            }
+            FoldAction::FoldRecursively => {
+                for line in lines {
+                    changed += usize::from(self.document.folding.fold_at(line, true).is_some());
+                }
+            }
+            FoldAction::Unfold => {
+                for line in lines {
+                    changed += usize::from(self.document.folding.unfold_at(line, false).is_some());
+                }
+            }
+            FoldAction::UnfoldRecursively => {
+                for line in lines {
+                    changed += usize::from(self.document.folding.unfold_at(line, true).is_some());
+                }
+            }
+            FoldAction::Toggle => {
+                for line in lines {
+                    changed += usize::from(self.document.folding.toggle_at(line).is_some());
+                }
+            }
+            FoldAction::FoldAll => {
+                let before = self.document.folding.collapsed_ranges().len();
+                self.document.folding.fold_all();
+                changed = self
+                    .document
+                    .folding
+                    .collapsed_ranges()
+                    .len()
+                    .saturating_sub(before);
+            }
+            FoldAction::UnfoldAll => {
+                changed = self.document.folding.unfold_all();
+            }
+        }
+        if changed == 0 {
+            self.status = match action {
+                FoldAction::Unfold | FoldAction::UnfoldRecursively | FoldAction::UnfoldAll => {
+                    "当前位置没有已折叠区域".into()
+                }
+                FoldAction::FoldAll => "没有可折叠区域".into(),
+                _ => "当前位置没有可折叠区域".into(),
+            };
+            return;
+        }
+        self.refresh_selection_after_fold();
+        self.status = match action {
+            FoldAction::Fold | FoldAction::FoldRecursively => format!("已折叠 {changed} 个区域"),
+            FoldAction::Unfold | FoldAction::UnfoldRecursively => {
+                format!("已展开 {changed} 个区域")
+            }
+            FoldAction::Toggle => format!("已切换 {changed} 个折叠区域"),
+            FoldAction::FoldAll => format!("已折叠 {changed} 个顶层区域"),
+            FoldAction::UnfoldAll => format!("已展开 {changed} 个区域"),
+        };
+    }
+
+    fn toggle_fold_at_line(&mut self, line: usize) {
+        if !self.folding_enabled() {
+            self.status = "代码折叠已禁用".into();
+            return;
+        }
+        self.ensure_folding_fresh();
+        let Some((collapsed, range)) = self.document.folding.toggle_at(line) else {
+            return;
+        };
+        self.refresh_selection_after_fold();
+        self.status = if collapsed {
+            format!("已折叠 {} 行", range.span_lines())
+        } else {
+            "已展开折叠区域".into()
+        };
+    }
+
+    fn folding_enabled(&self) -> bool {
+        self.settings
+            .extra
+            .get("editor.folding")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true)
+    }
+
+    fn rebuild_folding_now(&mut self) {
+        let tab_size = self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize;
+        let enabled = self.folding_enabled();
+        self.document
+            .folding
+            .rebuild(&self.document.buffer, tab_size, enabled);
+        self.fold_display_layout = None;
+        self.fold_display_key = None;
+        self.fold_refresh_due = None;
+    }
+
+    fn ensure_folding_fresh(&mut self) {
+        if self.document.folding.is_dirty() {
+            self.rebuild_folding_now();
+        }
+    }
+
+    pub(super) fn flush_folding_refresh_if_due(&mut self) {
+        if self
+            .fold_refresh_due
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if self.document.folding.is_dirty() {
+                self.rebuild_folding_now();
+            } else {
+                self.fold_refresh_due = None;
+            }
+        }
+    }
+
     pub(super) fn flush_outline_refresh_if_due(&mut self) {
         if self.outline_worker.is_none()
             && self
@@ -5924,6 +6280,9 @@ impl EditorApp {
         self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
         if changed {
             self.inline_diff_layout = None;
+            self.fold_display_layout = None;
+            self.fold_display_key = None;
+            self.rebuild_folding_now();
         }
     }
 
@@ -7157,6 +7516,9 @@ impl EditorApp {
         self.ensure_cursor_visible = false;
         self.git_inline_peek = None;
         self.inline_diff_layout = None;
+        self.fold_display_layout = None;
+        self.fold_display_key = None;
+        self.fold_refresh_due = None;
         self.bracket_cache = BracketHighlightCache::default();
         self.pending_editor_scroll = None;
         self.minimap.invalidate();
@@ -7164,6 +7526,7 @@ impl EditorApp {
             .set_document(&self.workspace_root, &self.document.path);
         self.quick_diff
             .set_document(&self.workspace_root, &self.document.path);
+        self.rebuild_folding_now();
     }
 
     /// Create (when missing) and open the user-level settings or keybindings
@@ -8313,6 +8676,13 @@ impl EditorApp {
             "edit.selectAll" => self.select_all(),
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
+            "editor.fold" => self.run_fold_action(FoldAction::Fold),
+            "editor.foldRecursively" => self.run_fold_action(FoldAction::FoldRecursively),
+            "editor.unfold" => self.run_fold_action(FoldAction::Unfold),
+            "editor.unfoldRecursively" => self.run_fold_action(FoldAction::UnfoldRecursively),
+            "editor.toggleFold" => self.run_fold_action(FoldAction::Toggle),
+            "editor.foldAll" => self.run_fold_action(FoldAction::FoldAll),
+            "editor.unfoldAll" => self.run_fold_action(FoldAction::UnfoldAll),
             "editor.action.jumpToBracket" => self.jump_to_bracket(),
             "editor.action.selectToBracket" => self.select_to_bracket(),
             "editor.action.removeBrackets" => self.remove_brackets(),
@@ -8872,6 +9242,9 @@ impl EditorApp {
         let theme = self.document.view.theme().clone();
         let font_size = self.font_size();
         let line = self.document.view.render_line(index);
+        let fold_range = self.document.folding.range_starting_at(index);
+        let fold_collapsed = self.document.folding.is_collapsed_start(index);
+        let folded_lines = self.document.folding.collapsed_line_count_at_start(index);
         let bracket_columns = self.bracket_columns_for_line(index);
         let semantic_overlays = self
             .lsp
@@ -8954,6 +9327,26 @@ impl EditorApp {
                 debug_icon_font,
                 color,
             );
+        }
+
+        if let Some(range) = fold_range {
+            let icon = if fold_collapsed {
+                "chevron-right"
+            } else {
+                "chevron-down"
+            };
+            let fold_font = FontId::new(
+                13.0,
+                egui::FontFamily::Name(crate::codicons::FONT_FAMILY.into()),
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + self.gutter_width() - 9.0, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                debug_icon(icon),
+                fold_font,
+                Color32::from_rgb(0xc5, 0xc5, 0xc5),
+            );
+            let _ = range;
         }
 
         // Quick Diff 行内装饰（相对暂存区）：仅 scm.diffDecorations="all" 时
@@ -9148,6 +9541,12 @@ impl EditorApp {
                     pos.x >= rect.left()
                         && pos.x <= rect.left() + self.quick_diff.gutter_width() + 8.0
                 });
+            let fold_gutter = self.show_line_numbers
+                && fold_range.is_some()
+                && pointer.is_some_and(|pos| {
+                    pos.x >= rect.left() + self.gutter_width() - 22.0
+                        && pos.x <= rect.left() + self.gutter_width() + 2.0
+                });
             let breakpoint_gutter =
                 self.show_line_numbers && pointer.is_some_and(|pos| pos.x <= rect.left() + 29.0);
             if quick_diff_gutter {
@@ -9160,6 +9559,8 @@ impl EditorApp {
                 ) {
                     self.open_git_diff(path, false);
                 }
+            } else if fold_gutter {
+                self.toggle_fold_at_line(index);
             } else if breakpoint_gutter {
                 let path = self.document.path.clone();
                 let enabled = self.debug.toggle_breakpoint(&path, line.number as u32);
@@ -9192,7 +9593,7 @@ impl EditorApp {
                     egui::Sense::hover(),
                 );
                 ui.painter().text(
-                    egui::pos2(gutter_rect.right() - 14.0, gutter_rect.center().y),
+                    egui::pos2(gutter_rect.right() - 28.0, gutter_rect.center().y),
                     egui::Align2::RIGHT_CENTER,
                     format!("{}", line.number),
                     FontId::monospace(self.font_size()),
@@ -9214,6 +9615,24 @@ impl EditorApp {
                 build_line_job_with_semantic_overlays(&line, &theme, font_size, &semantic_overlays)
             };
             ui.label(job);
+            if let Some(hidden_lines) = folded_lines.filter(|count| *count > 0) {
+                ui.add_space(4.0);
+                let placeholder_bg = Color32::from_rgb(0x3a, 0x3a, 0x3a);
+                let placeholder_fg = Color32::from_rgb(0x9d, 0x9d, 0x9d);
+                egui::Frame::NONE
+                    .fill(placeholder_bg)
+                    .corner_radius(egui::CornerRadius::same(3))
+                    .inner_margin(egui::Margin::symmetric(4, 0))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(
+                            RichText::new("...")
+                                .monospace()
+                                .size((font_size - 2.0).max(10.0))
+                                .color(placeholder_fg),
+                        ))
+                        .on_hover_text(format!("已折叠 {hidden_lines} 行"));
+                    });
+            }
             if self.debug.is_stopped() {
                 let values = self
                     .debug
@@ -19879,6 +20298,290 @@ fn main() {
         output.textures_delta.clear();
         assert_eq!(app.document.extra_selections, vec![(5, 5)]);
         assert_eq!(app.document.cursor, Point::new(0, 2));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn folding_commands_collapse_map_cursors_and_unfold_all() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-folding-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("folding.rs");
+        let source = "fn main() {\n    let x = 1;\n    if x > 0 {\n        work();\n    }\n}\n\nfn other() {\n    other_work();\n}";
+        std::fs::write(&path, source).unwrap();
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        assert_eq!(app.document.folding.ranges().len(), 3);
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 10);
+
+        // Folding from a hidden body line selects the innermost containing block
+        // and moves the cursor to its visible header.
+        app.document.cursor = Point::new(1, 6);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.fold", &ctx);
+        assert!(app.document.folding.is_collapsed_start(0));
+        assert_eq!(app.document.cursor, Point::new(0, 6));
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 6);
+        assert_eq!(app.visible_buffer_lines_for_rows(1..2), 5..6);
+        assert_eq!(app.visible_buffer_lines_for_rows(0..1), 0..1);
+        assert_eq!(app.visible_buffer_lines_for_rows(5..6), 9..10);
+
+        // Unfold at the header restores the body and keeps the caret there.
+        app.execute_command("editor.unfold", &ctx);
+        assert!(!app.document.folding.is_collapsed_start(0));
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 10);
+        assert_eq!(app.document.cursor, Point::new(0, 6));
+
+        // Gutter toggling collapses and expands the secondary function.
+        app.toggle_fold_at_line(7);
+        assert!(app.document.folding.is_collapsed_start(7));
+        assert!(app.status.contains("已折叠 1 行"));
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 9);
+        app.toggle_fold_at_line(7);
+        assert!(!app.document.folding.is_collapsed_start(7));
+        assert!(app.status.contains("已展开"));
+
+        // Fold All collapses both top-level blocks and maps multi-cursors to
+        // their visible fold headers; Unfold All restores the full row count.
+        app.document.cursor = Point::new(3, 7);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(
+            app.document.buffer.line_to_char(8) + 3,
+            app.document.buffer.line_to_char(8) + 3,
+        )];
+        app.execute_command("editor.foldAll", &ctx);
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.document.folding.collapsed_ranges().len(), 2);
+        assert_eq!(app.editor_row_count(), 5);
+        assert_eq!(app.document.cursor, Point::new(0, 7));
+        assert_eq!(
+            app.document.extra_selections,
+            vec![(
+                app.document.buffer.line_to_char(7) + 3,
+                app.document.buffer.line_to_char(7) + 3
+            )]
+        );
+        app.execute_command("editor.unfoldAll", &ctx);
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 10);
+        assert!(app.document.folding.collapsed_ranges().is_empty());
+
+        // Disabling folding removes candidates and rejects fold commands.
+        app.settings.extra = serde_json::json!({"editor.folding": false});
+        app.rebuild_folding_now();
+        assert!(app.document.folding.ranges().is_empty());
+        app.execute_command("editor.fold", &ctx);
+        assert!(app.status.contains("禁用"));
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 10);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn fold_display_layout_hides_virtual_diff_rows_with_folded_lines() {
+        let removed = |text: &str| rc_git::DiffLine {
+            kind: rc_git::DiffLineKind::Removed,
+            text: text.into(),
+        };
+        let hunks = vec![
+            rc_git::DiffHunk {
+                old_start: 2,
+                old_lines: 1,
+                new_start: 2,
+                new_lines: 1,
+                lines: vec![removed("old-1")],
+            },
+            rc_git::DiffHunk {
+                old_start: 5,
+                old_lines: 1,
+                new_start: 5,
+                new_lines: 1,
+                lines: vec![removed("old-4")],
+            },
+        ];
+        let inline = InlineDiffLayout::build(3, 9, &hunks);
+        assert_eq!(inline.total_rows, 11);
+        let folded = FoldDisplayLayout::build(&inline, &[FoldRange { start: 0, end: 4 }], 9);
+        assert_eq!(folded.total_rows, 5);
+        assert_eq!(folded.map_row(0), 0);
+        // Underlying row 1 is a virtual deletion anchored to line 1; rows for
+        // lines 1..=4 (plus the deletion anchored at 4) are all skipped.
+        assert_eq!(folded.map_row(1), 7);
+        assert_eq!(inline.buffer_line_for_row(folded.map_row(1)), 5);
+        assert_eq!(folded.map_row(4), 10);
+        assert_eq!(inline.buffer_line_for_row(folded.map_row(4)), 8);
+    }
+
+    #[test]
+    fn folding_chord_toggle_placeholder_and_gutter_click_render_headlessly() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-folding-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("fold-ui.rs");
+        std::fs::write(&path, "fn main() {\n    hidden_body_marker();\n}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.keymap = Keymap::default_keymap();
+        app.settings.editor.minimap_enabled = Some(false);
+        app.settings.extra = serde_json::json!({"editor.minimap.enabled": false});
+        app.document.cursor = Point::new(1, 4);
+        app.document.anchor = app.document.cursor;
+
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        let mut settled = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        settled.textures_delta.clear();
+
+        // Ctrl+K Ctrl+L toggles the fold containing the cursor.
+        for key in [egui::Key::K, egui::Key::L] {
+            ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            let ctrl = egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(
+                frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: ctrl,
+                }]),
+                |ui| shell::render_workbench(&mut app, ui),
+            );
+            output.textures_delta.clear();
+        }
+        assert!(app.document.folding.is_collapsed_start(0));
+        assert_eq!(app.document.cursor, Point::new(0, 4));
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("..."), "fold placeholder missing: {shapes}");
+        assert!(
+            !shapes.contains("hidden_body_marker"),
+            "hidden body must not render while folded"
+        );
+
+        // Clicking the fold gutter chevron unfolds without moving through text.
+        let rect = app.last_cursor_rect.expect("fold header rect");
+        let click_pos = egui::pos2(rect.left() + app.gutter_width() - 8.0, rect.center().y);
+        let press = frame(vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let mut output = ctx.run_ui(press, |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let release = frame(vec![egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let mut output = ctx.run_ui(release, |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        assert!(!app.document.folding.is_collapsed_start(0));
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("hidden_body_marker"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn folding_refresh_debounces_and_reveals_hidden_navigation_targets() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-folding-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("refresh.rs");
+        std::fs::write(&path, "root\n  child\n  more\n").unwrap();
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        assert_eq!(app.document.folding.ranges().len(), 1);
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.toggleFold", &ctx);
+        assert!(app.document.folding.is_collapsed_start(0));
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 2);
+
+        // Editing invalidates candidate ranges but keeps the fold structure
+        // until the 200 ms debounce deadline is flushed.
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections.clear();
+        app.insert_text("    deeper\n");
+        assert!(app.document.folding.is_dirty());
+        assert!(app.fold_refresh_due.is_some());
+        app.flush_folding_refresh_if_due();
+        assert!(app.document.folding.is_dirty());
+        app.fold_refresh_due = Some(Instant::now() - Duration::from_millis(1));
+        app.flush_folding_refresh_if_due();
+        assert!(!app.document.folding.is_dirty());
+        assert!(app.fold_refresh_due.is_none());
+
+        // Navigation into a hidden line unfolds the covering block on ensure.
+        assert!(app.document.folding.is_collapsed_start(0));
+        let hidden_line = 1;
+        let point = Point::new(hidden_line, 0);
+        app.document.cursor = point;
+        app.document.anchor = point;
+        app.ensure_inline_diff_layout();
+        assert!(!app.document.folding.is_collapsed_start(0));
+        assert!(app.editor_row_count() >= 4);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

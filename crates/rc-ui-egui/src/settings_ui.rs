@@ -84,6 +84,13 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         kind: SettingKind::Choices(MATCH_BRACKETS_CHOICES),
     },
     SettingSpec {
+        key: "editor.folding",
+        label: "代码折叠",
+        description: "显示折叠槽并按缩进计算可折叠区域",
+        category: "编辑器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
         key: "editor.formatOnSave",
         label: "保存时格式化",
         description: "保存前向语言服务器请求格式化",
@@ -145,6 +152,12 @@ impl SettingSpec {
                     _ => Value::String("always".into()),
                 }
             }
+            "editor.folding" => Value::Bool(
+                extra
+                    .get("editor.folding")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            ),
             "editor.formatOnSave" => Value::Bool(settings.editor.format_on_save.unwrap_or(false)),
             "scm.diffDecorations" => Value::String(
                 extra
@@ -258,6 +271,10 @@ mod tests {
             Value::Bool(false)
         );
         assert_eq!(
+            spec("editor.folding").effective_value(&defaults),
+            Value::Bool(true)
+        );
+        assert_eq!(
             spec("editor.matchBrackets").effective_value(&defaults),
             Value::String("always".into())
         );
@@ -279,6 +296,7 @@ mod tests {
                 "editor.fontSize": 20,
                 "editor.lineNumbers": false,
                 "editor.minimap.enabled": false,
+                "editor.folding": false,
                 "editor.matchBrackets": "near",
                 "scm.diffDecorations": "none",
                 "diffEditor.renderSideBySide": false,
@@ -298,6 +316,10 @@ mod tests {
         assert_eq!(
             spec("editor.matchBrackets").effective_value(&custom),
             Value::String("near".into())
+        );
+        assert_eq!(
+            spec("editor.folding").effective_value(&custom),
+            Value::Bool(false)
         );
         assert_eq!(
             spec("scm.diffDecorations").effective_value(&custom),

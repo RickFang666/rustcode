@@ -11,6 +11,7 @@ use rc_syntax::{
 use rc_ui::EditorView;
 
 use crate::file_monitor::{file_stamp, FileStamp};
+use crate::folding::FoldingState;
 
 /// Persistent syntax engine plus the last parsed source kept for incremental edits.
 pub(crate) struct SyntaxSession {
@@ -105,6 +106,7 @@ pub struct DocumentState {
     pub history: History,
     pub view: EditorView,
     pub(crate) syntax: SyntaxSession,
+    pub(crate) folding: FoldingState,
     pub cursor: Point,
     pub anchor: Point,
     /// 主选区之外的额外选区（字符偏移，含零长度光标）。
@@ -142,6 +144,7 @@ impl DocumentState {
                 history: History::new(),
                 view,
                 syntax,
+                folding: FoldingState::default(),
                 cursor: Point::ZERO,
                 anchor: Point::ZERO,
                 extra_selections: Vec::new(),
@@ -169,6 +172,7 @@ impl DocumentState {
             history: self.history.clone(),
             view,
             syntax,
+            folding: self.folding.clone(),
             cursor: self.cursor,
             anchor: self.anchor,
             extra_selections: self.extra_selections.clone(),
@@ -189,6 +193,7 @@ impl DocumentState {
         self.view.set_document(self.buffer.snapshot(), parsed);
         self.history.push(transaction.clone(), Merge::None);
         self.dirty = true;
+        self.folding.invalidate(self.buffer.len_lines());
         self.extra_selections.clear();
         self.cursor = self.clamp_point(self.cursor);
         self.anchor = self.clamp_point(self.anchor);

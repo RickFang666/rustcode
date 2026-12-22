@@ -32,6 +32,9 @@ pub mod explorer;
 pub mod file_monitor;
 #[cfg(feature = "gui")]
 pub mod find;
+
+#[cfg(feature = "gui")]
+pub mod folding;
 #[cfg(feature = "gui")]
 pub mod layout;
 #[cfg(feature = "gui")]
