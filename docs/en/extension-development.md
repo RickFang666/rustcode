@@ -186,7 +186,7 @@ A missing `result` becomes `null`. `ok:false` fails the command and displays `er
 
 ### Host imports
 
-Five imports are currently exposed, all in module `rustcode`:
+Seven imports are currently exposed, all in module `rustcode`:
 
 ```wat
 (import "rustcode" "log" (func (param i32 i32 i32) (result i32)))
@@ -194,6 +194,8 @@ Five imports are currently exposed, all in module `rustcode`:
 (import "rustcode" "fs_write" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "state_get" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "state_set" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "workspace_state_get" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "workspace_state_set" (func (param i32 i32 i32 i32) (result i32)))
 ```
 
 #### `rustcode.log(level, ptr, len) -> i32`
@@ -235,6 +237,16 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 - Limits: key 1–256 bytes, value ≤64 KiB, ≤1,024 entries and ≤512 KiB total (keys + values) per extension; over-limit writes leave state unchanged. An empty string is a valid value.
 - Returns: `0` success; `-2` invalid argument; `-3` over limit; `-5` I/O failure (in-memory change rolled back); `-6` host-call budget exhausted.
 - Without a configured state directory (for example an embedded `ExtensionHost` that never calls `set_state_dir`), state is shared only in memory per extension within the current host process.
+
+#### `rustcode.workspace_state_get(key_ptr, key_len, dst_ptr, dst_cap) -> i32`
+
+- Same parameters, return codes and host-call budget as `state_get`, but reads the state table for the **current workspace root** (persisted at `<workspace_root>/.rustcode/extension-state/extension-state.json`).
+- Workspace roots are isolated from each other; the global state file is never read or written.
+
+#### `rustcode.workspace_state_set(key_ptr, key_len, value_ptr, value_len) -> i32`
+
+- Same key/value/entry-count/total-byte limits, return codes, atomic writes and rollback-on-failure semantics as `state_set`, but writes the current workspace's state file and persists across commands and restarts.
+- Workspace state always lives under `<workspace_root>/.rustcode/extension-state/` and never touches the user-level global state file.
 
 ## 6. Resource and security limits
 
@@ -315,7 +327,7 @@ Troubleshooting:
 ## 9. Next steps
 
 1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
-2. Add persistent extension instances, a workspace-scoped state API, remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues and timeout management (basic activation-event gating and global persistent key/value state are implemented).
+2. Add persistent extension instances, remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues and timeout management (basic activation-event gating and global/workspace-scoped persistent key/value state are implemented).
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.

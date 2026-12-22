@@ -1540,4 +1540,120 @@ mod wasm_tests {
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&state_dir);
     }
+
+    #[test]
+    fn wasm_workspace_state_is_scoped_to_the_workspace_root() {
+        let global_dir = temp_workspace("wsstate-global");
+        let root_a = temp_workspace("wsstate-a");
+        let root_b = temp_workspace("wsstate-b");
+        let first = r#"{"ok":true,"result":{"scope":"first"}}"#;
+        let second = r#"{"ok":true,"result":{"scope":"second"}}"#;
+        let wat_source = format!(
+            r#"(module
+              (import "rustcode" "workspace_state_get" (func $get (param i32 i32 i32 i32) (result i32)))
+              (import "rustcode" "workspace_state_set" (func $set (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $n i32)
+                (local.set $n (call $get (i32.const 1024) (i32.const 7) (i32.const 1200) (i32.const 128)))
+                (if (result i64) (i32.gt_s (local.get $n) (i32.const 0))
+                  (then
+                    (i64.or
+                      (i64.shl (i64.const 1200) (i64.const 32))
+                      (i64.extend_i32_u (local.get $n))))
+                  (else
+                    (drop (call $set (i32.const 1024) (i32.const 7) (i32.const 1500) (i32.const {})))
+                    (i64.or
+                      (i64.shl (i64.const 1800) (i64.const 32))
+                      (i64.const {})))))
+              (data (i32.const 1024) "counter")
+              (data (i32.const 1500) "{}")
+              (data (i32.const 1800) "{}"))"#,
+            second.len(),
+            first.len(),
+            wat_data(second.as_bytes()),
+            wat_data(first.as_bytes()),
+        );
+        for root in [&root_a, &root_b] {
+            write_extension(
+                root,
+                "ws-state",
+                &manifest_json(
+                    "ws-state",
+                    Some("./demo.wasm"),
+                    &[],
+                    "wsstate.demo",
+                    "Workspace State Demo",
+                ),
+                &wat_source,
+            );
+        }
+        let ext_a = root_a.join(".rustcode").join("extensions");
+        let ext_b = root_b.join(".rustcode").join("extensions");
+
+        let mut host_a = ExtensionHost::new();
+        host_a.set_state_dir(global_dir.clone());
+        assert_eq!(
+            host_a.load_extensions_dir(&ext_a, &root_a, "0.1.0").loaded,
+            1
+        );
+        assert_eq!(
+            host_a.execute("wsstate.demo", Value::Null).unwrap(),
+            json!({"scope": "first"})
+        );
+        assert_eq!(
+            host_a.execute("wsstate.demo", Value::Null).unwrap(),
+            json!({"scope": "second"})
+        );
+        let file_a = root_a
+            .join(".rustcode")
+            .join("extension-state")
+            .join("extension-state.json");
+        assert!(file_a.is_file(), "workspace state file was not created");
+        assert!(fs::read_to_string(&file_a).unwrap().contains("second"));
+        assert!(
+            !global_dir.join("extension-state.json").exists(),
+            "workspace_state_set must not touch the global state file"
+        );
+
+        // A fresh host for the same workspace root loads the persisted value.
+        let mut host_a_fresh = ExtensionHost::new();
+        host_a_fresh.set_state_dir(global_dir.clone());
+        assert_eq!(
+            host_a_fresh
+                .load_extensions_dir(&ext_a, &root_a, "0.1.0")
+                .loaded,
+            1
+        );
+        assert_eq!(
+            host_a_fresh.execute("wsstate.demo", Value::Null).unwrap(),
+            json!({"scope": "second"})
+        );
+
+        // Another workspace root sharing the same global state dir starts clean.
+        let mut host_b = ExtensionHost::new();
+        host_b.set_state_dir(global_dir.clone());
+        assert_eq!(
+            host_b.load_extensions_dir(&ext_b, &root_b, "0.1.0").loaded,
+            1
+        );
+        assert_eq!(
+            host_b.execute("wsstate.demo", Value::Null).unwrap(),
+            json!({"scope": "first"})
+        );
+        assert_eq!(
+            host_b.execute("wsstate.demo", Value::Null).unwrap(),
+            json!({"scope": "second"})
+        );
+        assert!(root_b
+            .join(".rustcode")
+            .join("extension-state")
+            .join("extension-state.json")
+            .is_file());
+
+        for dir in [global_dir, root_a, root_b] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }

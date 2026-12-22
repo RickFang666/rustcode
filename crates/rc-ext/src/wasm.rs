@@ -3,7 +3,8 @@
 //! 每次命令调用都会创建新的 Store 和实例，并施加燃料、内存、表、调用次数与
 //! 文件 I/O 预算。宿主导入暴露日志、受 `fs.read` / `fs.write` 权限约束的工作区
 //! 读写（同目录临时文件 + 原子重命名并拒绝符号链接目标），以及持久键值状态
-//! `state_get` / `state_set`。
+//! `state_get` / `state_set`（全局）与 `workspace_state_get` / `workspace_state_set`
+//! （按工作区根隔离）。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -93,9 +94,12 @@ pub(crate) struct WasmProgram {
     module: Arc<OnceLock<Result<Module, String>>>,
     permissions: Vec<Permission>,
     logs: Arc<Mutex<Vec<WasmLog>>>,
-    /// 该扩展的持久状态（每次命令间共享；配置了目录时写穿到磁盘）。
+    /// 该扩展的持久全局状态（每次命令间共享；配置了目录时写穿到磁盘）。
     state: Arc<Mutex<BTreeMap<String, String>>>,
     state_dir: Option<PathBuf>,
+    /// 按工作区根隔离的持久状态（保存在 `<workspace>/.rustcode/extension-state`）。
+    workspace_state: Arc<Mutex<BTreeMap<String, String>>>,
+    workspace_state_dir: PathBuf,
 }
 
 impl WasmProgram {
@@ -115,6 +119,8 @@ impl WasmProgram {
             Some(dir) => load_extension_state(dir, &manifest.name),
             None => BTreeMap::new(),
         };
+        let workspace_state_dir = workspace_root.join(".rustcode").join("extension-state");
+        let initial_workspace_state = load_extension_state(&workspace_state_dir, &manifest.name);
 
         let mut config = Config::default();
         config.consume_fuel(true);
@@ -133,6 +139,8 @@ impl WasmProgram {
             logs,
             state: Arc::new(Mutex::new(initial_state)),
             state_dir,
+            workspace_state: Arc::new(Mutex::new(initial_workspace_state)),
+            workspace_state_dir,
         }))
     }
 
@@ -279,6 +287,52 @@ impl WasmProgram {
                 },
             )
             .map_err(|error| format!("failed to register host.state_set: {error}"))?;
+        let workspace_state_get_store = Arc::clone(&self.workspace_state);
+        let workspace_state_set_store = Arc::clone(&self.workspace_state);
+        let workspace_state_dir = self.workspace_state_dir.clone();
+        linker
+            .func_wrap(
+                "rustcode",
+                "workspace_state_get",
+                move |mut caller: Caller<'_, HostState>,
+                      key_ptr: i32,
+                      key_len: i32,
+                      dst_ptr: i32,
+                      dst_cap: i32|
+                      -> i32 {
+                    host_state_get(
+                        &mut caller,
+                        &workspace_state_get_store,
+                        key_ptr,
+                        key_len,
+                        dst_ptr,
+                        dst_cap,
+                    )
+                },
+            )
+            .map_err(|error| format!("failed to register host.workspace_state_get: {error}"))?;
+        linker
+            .func_wrap(
+                "rustcode",
+                "workspace_state_set",
+                move |mut caller: Caller<'_, HostState>,
+                      key_ptr: i32,
+                      key_len: i32,
+                      value_ptr: i32,
+                      value_len: i32|
+                      -> i32 {
+                    host_state_set(
+                        &mut caller,
+                        &workspace_state_set_store,
+                        Some(workspace_state_dir.as_path()),
+                        key_ptr,
+                        key_len,
+                        value_ptr,
+                        value_len,
+                    )
+                },
+            )
+            .map_err(|error| format!("failed to register host.workspace_state_set: {error}"))?;
 
         let instance = linker
             .instantiate_and_start(&mut store, module)
