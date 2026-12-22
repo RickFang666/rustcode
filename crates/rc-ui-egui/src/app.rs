@@ -717,6 +717,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.find", "查找"),
     ("workbench.action.replace", "替换"),
     ("edit.toggleComment", "切换行注释"),
+    ("editor.action.indentLines", "增加行缩进"),
+    ("editor.action.outdentLines", "减少行缩进"),
     ("editor.action.moveLinesUpAction", "向上移动行 (Alt+Up)"),
     ("editor.action.moveLinesDownAction", "向下移动行 (Alt+Down)"),
     (
@@ -1598,6 +1600,130 @@ impl EditorApp {
         if let Some(tabs) = self.inactive_tabs.as_mut() {
             tabs.mark_path_saved(path, stamp);
         }
+    }
+
+    /// Whether the current selection spans multiple lines or covers a whole
+    /// single line. Those are the cases where Tab indents lines instead of
+    /// replacing the selection with indentation, matching VS Code.
+    fn selection_wants_line_indent(&self) -> bool {
+        let anchor = self.document.anchor;
+        let cursor = self.document.cursor;
+        if anchor == cursor {
+            return false;
+        }
+        let (start_pt, end_pt) = if (anchor.line, anchor.column) <= (cursor.line, cursor.column) {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        };
+        if start_pt.line != end_pt.line {
+            return true;
+        }
+        let line_len = self
+            .document
+            .buffer
+            .line_text(start_pt.line as usize)
+            .chars()
+            .count() as u32;
+        start_pt.column == 0 && line_len > 0 && end_pt.column >= line_len
+    }
+
+    /// Indent or outdent every logical line touched by the selection or caret.
+    /// One multi-edit transaction keeps undo, shared split documents,
+    /// incremental syntax and LSP sync atomic. Returns true when the buffer
+    /// changed.
+    fn indent_selection_lines(&mut self, outdent: bool) -> bool {
+        if self.has_extra_cursors() {
+            self.status = "多光标模式下暂不支持整行缩进".into();
+            return false;
+        }
+        let buffer = &self.document.buffer;
+        let len = buffer.len_chars();
+        let raw_lines = buffer.len_lines().max(1);
+        let trailing_newline = len > 0 && buffer.text_range(len - 1..len) == "\n";
+        let logical_count = if trailing_newline && raw_lines > 1 {
+            raw_lines - 1
+        } else {
+            raw_lines
+        }
+        .max(1);
+        let anchor = self.document.anchor;
+        let cursor = self.document.cursor;
+        let has_selection = anchor != cursor;
+        let (start_pt, end_pt) = if (anchor.line, anchor.column) <= (cursor.line, cursor.column) {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        };
+        let start_line = (start_pt.line as usize).min(logical_count - 1);
+        let mut end_line = (end_pt.line as usize).min(logical_count - 1);
+        if has_selection
+            && end_pt.column == 0
+            && end_pt.line > start_pt.line
+            && end_line > start_line
+        {
+            end_line -= 1;
+        }
+        let tab_size = self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize;
+        let tab_stop = self.tab_stop();
+        let mut edits: Vec<Edit> = Vec::new();
+        let mut deltas: std::collections::BTreeMap<usize, isize> =
+            std::collections::BTreeMap::new();
+        for line in start_line..=end_line {
+            let text = buffer.line_text(line);
+            let line_start = buffer.line_to_char(line);
+            if outdent {
+                let remove = if text.starts_with('\t') {
+                    1
+                } else {
+                    text.chars()
+                        .take(tab_size)
+                        .take_while(|ch| *ch == ' ')
+                        .count()
+                };
+                if remove > 0 {
+                    let old: String = text.chars().take(remove).collect();
+                    edits.push(Edit::delete(line_start, line_start + remove, old));
+                    deltas.insert(line, -(remove as isize));
+                }
+            } else if !text.is_empty() || has_selection {
+                let added = tab_stop.chars().count() as isize;
+                edits.push(Edit::insert(line_start, tab_stop.clone()));
+                deltas.insert(line, added);
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        let transaction = Transaction::from_edits(edits);
+        self.document.buffer.apply(&transaction);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        self.snippet_session = None;
+        let max_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
+        let adjust = |point: Point| -> Point {
+            let line = point.line.min(max_line) as usize;
+            let delta = deltas.get(&line).copied().unwrap_or(0);
+            let max_col = self.document.buffer.line_text(line).chars().count() as u32;
+            let column = if point.column == 0 {
+                0
+            } else {
+                (point.column as isize + delta).max(0) as u32
+            };
+            Point::new(line as u32, column.min(max_col))
+        };
+        self.document.anchor = adjust(self.document.anchor);
+        self.document.cursor = adjust(self.document.cursor);
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        self.refresh_view_with_transaction(&transaction);
+        self.status = if outdent {
+            "已减少行缩进"
+        } else {
+            "已增加行缩进"
+        }
+        .into();
+        true
     }
 
     /// Move or copy the selected/current logical lines. `direction < 0` means
@@ -7467,6 +7593,12 @@ impl EditorApp {
             "edit.selectAll" => self.select_all(),
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
+            "editor.action.indentLines" => {
+                self.indent_selection_lines(false);
+            }
+            "editor.action.outdentLines" => {
+                self.indent_selection_lines(true);
+            }
             "editor.action.moveLinesUpAction" => self.move_or_copy_lines(-1, false),
             "editor.action.moveLinesDownAction" => self.move_or_copy_lines(1, false),
             "editor.action.copyLinesUpAction" => self.move_or_copy_lines(-1, true),
@@ -7971,6 +8103,10 @@ impl EditorApp {
                         egui::Key::Tab => {
                             if self.snippet_session.is_some() {
                                 self.advance_snippet(!shift);
+                            } else if shift {
+                                self.indent_selection_lines(true);
+                            } else if self.selection_wants_line_indent() {
+                                self.indent_selection_lines(false);
                             } else {
                                 let tab_stop = self.tab_stop();
                                 self.insert_text(&tab_stop);
@@ -17739,6 +17875,150 @@ fn main() {
 
         drop(app);
         drop(single);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tab_shift_tab_and_indent_commands_indent_lines_and_respect_selection_kinds() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-indent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        let original = "fn a() {\nlet x = 1;\nlet y = 2;\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let press_tab = |shift| egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                shift,
+                ..Default::default()
+            },
+        };
+        let send_tab = |app: &mut EditorApp, shift: bool| {
+            ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            let mut output = ctx.run_ui(frame(vec![press_tab(shift)]), |ui| {
+                super::shell::render_workbench(app, ui)
+            });
+            output.textures_delta.clear();
+        };
+
+        // `editor.action.indentLines` indents all selected lines (a selection
+        // ending at column 0 excludes that boundary line) in one transaction.
+        app.document.anchor = Point::new(1, 0);
+        app.document.cursor = Point::new(3, 0);
+        assert!(app.selection_wants_line_indent());
+        app.execute_command("editor.action.indentLines", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn a() {\n    let x = 1;\n    let y = 2;\n}\n"
+        );
+        assert_eq!(app.document.anchor, Point::new(1, 0));
+        assert_eq!(app.document.cursor, Point::new(3, 0));
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        // Tab on a multi-line selection indents every covered line; Shift+Tab
+        // then outdents the same lines and shifts columns back.
+        let line1_len = app.document.buffer.line_text(1).chars().count() as u32;
+        let line2_len = app.document.buffer.line_text(2).chars().count() as u32;
+        app.document.anchor = Point::new(1, 0);
+        app.document.cursor = Point::new(2, line2_len);
+        send_tab(&mut app, false);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn a() {\n    let x = 1;\n    let y = 2;\n}\n"
+        );
+        assert_eq!(app.document.anchor, Point::new(1, 0));
+        assert_eq!(app.document.cursor, Point::new(2, line2_len + 4));
+        send_tab(&mut app, true);
+        assert_eq!(app.document.buffer.to_string(), original);
+        assert_eq!(app.document.cursor, Point::new(2, line2_len));
+        assert!(app.status.contains("减少行缩进"), "status={}", app.status);
+
+        // A whole single-line selection also indents that line with Tab.
+        app.document.anchor = Point::new(1, 0);
+        app.document.cursor = Point::new(1, line1_len);
+        assert!(app.selection_wants_line_indent());
+        send_tab(&mut app, false);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn a() {\n    let x = 1;\nlet y = 2;\n}\n"
+        );
+
+        // A partial single-line selection keeps VS Code's replace-with-indent
+        // behavior instead of indenting the whole line.
+        app.execute_command("edit.undo", &ctx);
+        app.document.anchor = Point::new(1, 4);
+        app.document.cursor = Point::new(1, 5);
+        assert!(!app.selection_wants_line_indent());
+        send_tab(&mut app, false);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            format!("fn a() {{\nlet{} = 1;\nlet y = 2;\n}}\n", " ".repeat(5))
+        );
+
+        // Shift+Tab with a collapsed caret outdents the current line and moves
+        // the caret left by the removed indentation.
+        app.execute_command("edit.undo", &ctx);
+        app.document.anchor = Point::new(1, 0);
+        app.document.cursor = Point::new(1, line1_len);
+        app.indent_selection_lines(false);
+        app.document.anchor = Point::new(1, 6);
+        app.document.cursor = Point::new(1, 6);
+        send_tab(&mut app, true);
+        assert_eq!(app.document.buffer.to_string(), original);
+        assert_eq!(
+            (app.document.cursor.line, app.document.cursor.column),
+            (1, 2)
+        );
+
+        // Tab size and insertSpaces are honored, including tab characters.
+        let tabs_path = root.join("tabs.rs");
+        std::fs::write(&tabs_path, "a\nb\n").unwrap();
+        let mut tabs = EditorApp::new(tabs_path);
+        tabs.settings.editor.tab_size = Some(2);
+        tabs.settings.editor.insert_spaces = Some(false);
+        tabs.document.anchor = Point::new(0, 0);
+        tabs.document.cursor = Point::new(1, 1);
+        assert!(tabs.indent_selection_lines(false));
+        assert_eq!(tabs.document.buffer.to_string(), "\ta\n\tb\n");
+        assert!(tabs.indent_selection_lines(true));
+        assert_eq!(tabs.document.buffer.to_string(), "a\nb\n");
+
+        // Outdent removes one leading tab or up to tabSize leading spaces per
+        // line via the command, leaving other lines untouched.
+        let mixed_path = root.join("mixed.rs");
+        std::fs::write(&mixed_path, "\t  x\n   y\n z\n").unwrap();
+        let mut mixed = EditorApp::new(mixed_path);
+        mixed.settings.editor.tab_size = Some(2);
+        mixed.settings.editor.insert_spaces = Some(true);
+        mixed.document.anchor = Point::new(0, 0);
+        mixed.document.cursor = Point::new(2, 2);
+        mixed.execute_command("editor.action.outdentLines", &ctx);
+        assert_eq!(mixed.document.buffer.to_string(), "  x\n y\nz\n");
+
+        drop(app);
+        drop(tabs);
+        drop(mixed);
         let _ = std::fs::remove_dir_all(root);
     }
 }
