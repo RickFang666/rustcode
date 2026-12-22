@@ -769,9 +769,9 @@ use rc_search::{list_files, SearchOptions};
 use rc_syntax::{language_for_path, HighlightKind};
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
-    load_task_inputs, load_tasks_with_registry, Chord, ConditionContext, FileOperations, Keymap,
-    LanguageServerRegistry, ProblemMatcherRegistry, Settings, TaskDefinition, TaskGroup, TaskInput,
-    TaskInputKind,
+    copy_across_roots, load_task_inputs, load_tasks_with_registry, move_across_roots, Chord,
+    ConditionContext, CrossRootCopy, FileOperations, Keymap, LanguageServerRegistry,
+    ProblemMatcherRegistry, Settings, TaskDefinition, TaskGroup, TaskInput, TaskInputKind,
 };
 
 use crate::blame::GitBlameState;
@@ -4372,6 +4372,9 @@ impl EditorApp {
         if moves.is_empty() {
             return;
         }
+        let workspace_root_changed = moves.iter().any(|(old, new)| {
+            self.workspace_root_for_path(old) != self.workspace_root_for_path(new)
+        });
         for (old, _) in moves {
             self.file_monitor.unwatch(old);
             self.lsp.did_close(old);
@@ -4391,6 +4394,13 @@ impl EditorApp {
                 document.remap_path(mapped);
             }
         }
+        if workspace_root_changed {
+            // LSP cache keys do not encode the owning workspace root, so a
+            // cross-root move drops pooled managers and lets the active
+            // document reinitialize a server rooted in its new folder.
+            self.lsp_active_key = None;
+            self.lsp_inactive.clear();
+        }
         self.git_blame
             .set_document(&self.workspace_root, &self.document.path);
         self.quick_diff
@@ -4399,11 +4409,15 @@ impl EditorApp {
         self.sync_file_monitor_with_open_tabs();
     }
 
-    /// Move selected Explorer paths into `target_dir`. The entire batch is
-    /// preflighted by `FileOperations::rename_many` so a conflict or invalid
-    /// target leaves every source untouched; successful moves rewrite any
-    /// open tabs and select the destinations for follow-up actions.
+    /// Move selected Explorer paths into `target_dir`. Same-root entries use
+    /// `FileOperations::rename_many`; entries owned by another workspace root
+    /// use the preflighted copy-then-delete `move_across_roots` transfer. The
+    /// whole batch is validated before mutation, including destination
+    /// duplicates spanning both groups; a same-root commit is reversed if the
+    /// cross-root transfer fails during preflight or copying.
     pub(super) fn move_explorer_paths(&mut self, paths: &[PathBuf], target_dir: &Path) -> bool {
+        self.explorer_drag_paths = None;
+        self.explorer_drop_target = None;
         let paths = crate::explorer::normalize_move_paths(paths);
         if paths.is_empty() {
             self.status = "请先在资源管理器中选择要移动的项目".into();
@@ -4426,13 +4440,22 @@ impl EditorApp {
             self.status = "移动目标不在当前工作区内".into();
             return false;
         };
-        let mut requests: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut old_paths: Vec<PathBuf> = Vec::new();
+        let mut same_requests: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut same_old_paths: Vec<PathBuf> = Vec::new();
+        let mut cross_requests: Vec<CrossRootCopy> = Vec::new();
+        let mut cross_old_paths: Vec<PathBuf> = Vec::new();
+        let mut destinations: BTreeSet<PathBuf> = BTreeSet::new();
         for source in &paths {
+            if self
+                .workspace_roots
+                .iter()
+                .any(|workspace| workspace == source)
+            {
+                self.status = "不能移动工作区根目录".into();
+                return false;
+            }
             if source == &target_dir || target_dir.starts_with(source) {
                 self.status = "不能把文件夹移动到自身或其子文件夹中".into();
-                self.explorer_drag_paths = None;
-                self.explorer_drop_target = None;
                 return false;
             }
             if source.parent() == Some(target_dir.as_path()) {
@@ -4442,68 +4465,110 @@ impl EditorApp {
                 self.status = "无法确定源文件名".into();
                 return false;
             };
-            let Ok(from_relative) = source.strip_prefix(&root) else {
-                self.status = "暂不支持跨工作区根移动；请选择同一文件夹内的目标".into();
+            let Some(source_root) = self.workspace_root_for_path(source).map(Path::to_path_buf)
+            else {
+                self.status = "移动源不在当前工作区内".into();
                 return false;
             };
-            requests.push((from_relative.to_path_buf(), target_relative.join(file_name)));
-            old_paths.push(source.clone());
+            let Ok(from_relative) = source.strip_prefix(&source_root) else {
+                self.status = "源路径不在所属工作区根内".into();
+                return false;
+            };
+            if !destinations.insert(target_dir.join(file_name)) {
+                self.status = "移动失败（未覆盖任何现有文件）: 多个源项目会冲突到同一目标".into();
+                return false;
+            }
+            let to_relative = target_relative.join(file_name);
+            if source_root == root {
+                same_requests.push((from_relative.to_path_buf(), to_relative));
+                same_old_paths.push(source.clone());
+            } else {
+                cross_requests.push(CrossRootCopy {
+                    source_root,
+                    from: from_relative.to_path_buf(),
+                    to: to_relative,
+                });
+                cross_old_paths.push(source.clone());
+            }
         }
-        if requests.is_empty() {
+        if same_requests.is_empty() && cross_requests.is_empty() {
             self.status = "所选项目已位于该文件夹中".into();
-            self.explorer_drag_paths = None;
-            self.explorer_drop_target = None;
             return false;
         }
-        let Ok(operations) = FileOperations::new(&root) else {
-            self.status = "无法打开工作区文件操作".into();
-            return false;
-        };
-        self.explorer_drag_paths = None;
-        self.explorer_drop_target = None;
-        match operations.rename_many(&requests) {
-            Ok(destinations) => {
-                let mapping: Vec<(PathBuf, PathBuf)> =
-                    old_paths.into_iter().zip(destinations).collect();
-                let moved_count = mapping.len();
-                if target_dir != root {
-                    self.explorer.expand(&target_dir);
+        let mut mapping: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if !same_requests.is_empty() {
+            let Ok(operations) = FileOperations::new(&root) else {
+                self.status = "无法打开工作区文件操作".into();
+                return false;
+            };
+            match operations.rename_many(&same_requests) {
+                Ok(renamed) => mapping.extend(same_old_paths.into_iter().zip(renamed)),
+                Err(error) => {
+                    self.status = format!("移动失败（未覆盖任何现有文件）: {error}");
+                    return false;
                 }
-                self.remap_open_paths_after_move(&mapping);
-                self.explorer_selection.clear();
-                self.refresh_explorer_after_fs_change();
-                let visible = self.explorer_visible_paths();
-                let destinations: Vec<PathBuf> =
-                    mapping.iter().map(|(_, target)| target.clone()).collect();
-                let visible_destinations: Vec<PathBuf> = visible
-                    .iter()
-                    .filter(|path| destinations.contains(path))
-                    .cloned()
-                    .collect();
-                for (index, path) in visible_destinations.iter().enumerate() {
-                    if index == 0 {
-                        self.explorer_selection.select_single(path);
-                    } else {
-                        self.explorer_selection.click(
-                            &visible,
-                            path,
-                            crate::explorer::ExplorerSelectMode::Toggle,
-                        );
-                    }
-                }
-                if self.explorer_selection.is_empty() {
-                    if let Some(path) = destinations.first() {
-                        self.explorer_selection.select_single(path);
-                    }
-                }
-                self.status = format!("已移动 {moved_count} 项");
-                true
-            }
-            Err(error) => {
-                self.status = format!("移动失败（未覆盖任何现有文件）: {error}");
-                false
             }
         }
+        if !cross_requests.is_empty() {
+            match move_across_roots(&root, &cross_requests) {
+                Ok(moved) => mapping.extend(cross_old_paths.into_iter().zip(moved)),
+                Err(error) => {
+                    if !mapping.is_empty() {
+                        if let Ok(operations) = FileOperations::new(&root) {
+                            let reversed: Vec<(PathBuf, PathBuf)> = mapping
+                                .iter()
+                                .filter_map(|(old, new)| {
+                                    let from = new.strip_prefix(&root).ok()?;
+                                    let to = old.strip_prefix(&root).ok()?;
+                                    Some((from.to_path_buf(), to.to_path_buf()))
+                                })
+                                .collect();
+                            let _ = operations.rename_many(&reversed);
+                        }
+                        self.refresh_explorer_after_fs_change();
+                    }
+                    self.status = format!("跨根移动失败（未覆盖任何现有文件）: {error}");
+                    return false;
+                }
+            }
+        }
+        if mapping.is_empty() {
+            self.status = "没有可移动的项目".into();
+            return false;
+        }
+        let moved_count = mapping.len();
+        if target_dir != root {
+            self.explorer.expand(&target_dir);
+        }
+        self.remap_open_paths_after_move(&mapping);
+        self.explorer_selection.clear();
+        self.refresh_explorer_after_fs_change();
+        let visible = self.explorer_visible_paths();
+        let destinations: Vec<PathBuf> = mapping.iter().map(|(_, target)| target.clone()).collect();
+        let visible_destinations: Vec<PathBuf> = visible
+            .iter()
+            .filter(|path| destinations.contains(path))
+            .cloned()
+            .collect();
+        for (index, path) in visible_destinations.iter().enumerate() {
+            if index == 0 {
+                self.explorer_selection.select_single(path);
+            } else {
+                self.explorer_selection.click(
+                    &visible,
+                    path,
+                    crate::explorer::ExplorerSelectMode::Toggle,
+                );
+            }
+        }
+        if self.explorer_selection.is_empty() {
+            if let Some(path) = destinations.first() {
+                self.explorer_selection.select_single(path);
+            }
+        }
+        self.explorer_keyboard_active = true;
+        self.status = format!("已移动 {moved_count} 项");
+        true
     }
 
     fn explorer_paste_target_dir(&self) -> PathBuf {
@@ -4552,6 +4617,9 @@ impl EditorApp {
 
     /// Copy a batch into a target directory, generating "name copy" suffixes
     /// for every collision so existing workspace files are never overwritten.
+    /// Entries owned by the target root use `FileOperations::copy_many`;
+    /// entries from other workspace roots use the preflighted cross-root
+    /// copy transfer, with same-root copies rolled back if it fails.
     pub(super) fn copy_explorer_paths_to(
         &mut self,
         paths: &[PathBuf],
@@ -4577,20 +4645,34 @@ impl EditorApp {
             return false;
         }
         let mut requests: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut cross_requests: Vec<CrossRootCopy> = Vec::new();
         let mut reserved_destinations: BTreeSet<PathBuf> = BTreeSet::new();
         for source in &paths {
-            if self.workspace_root_for_path(source) != Some(root.as_path()) {
-                self.status = "暂不支持跨工作区根复制；请粘贴到源文件所在的工作区根".into();
+            if self
+                .workspace_roots
+                .iter()
+                .any(|workspace| workspace == source)
+            {
+                self.status = "不能复制工作区根目录".into();
                 return false;
             }
-            let Ok(from_rel) = source.strip_prefix(&root) else {
-                self.status = "源路径不在目标工作区根内".into();
+            let Some(source_root) = self.workspace_root_for_path(source).map(Path::to_path_buf)
+            else {
+                self.status = "复制源不在当前工作区内".into();
+                return false;
+            };
+            let Ok(from_rel) = source.strip_prefix(&source_root) else {
+                self.status = "源路径不在所属工作区根内".into();
                 return false;
             };
             let Some(name) = source.file_name() else {
                 self.status = "无法确定源名称".into();
                 return false;
             };
+            if !source.exists() {
+                self.status = format!("复制源不存在: {}", source.display());
+                return false;
+            }
             let destination =
                 unique_copy_path(&target_dir, name, source.is_dir(), &reserved_destinations);
             reserved_destinations.insert(destination.clone());
@@ -4598,51 +4680,80 @@ impl EditorApp {
                 self.status = "复制目标不在当前工作区内".into();
                 return false;
             };
-            requests.push((from_rel.to_path_buf(), to_rel.to_path_buf()));
-        }
-        let Ok(operations) = FileOperations::new(&root) else {
-            self.status = "无法打开工作区文件操作".into();
-            return false;
-        };
-        match operations.copy_many(&requests) {
-            Ok(destinations) => {
-                let count = destinations.len();
-                if target_dir != root {
-                    self.explorer.expand(&target_dir);
-                }
-                self.explorer_selection.clear();
-                self.refresh_explorer_after_fs_change();
-                let visible = self.explorer_visible_paths();
-                let visible_destinations: Vec<PathBuf> = visible
-                    .iter()
-                    .filter(|path| destinations.contains(path))
-                    .cloned()
-                    .collect();
-                for (index, path) in visible_destinations.iter().enumerate() {
-                    if index == 0 {
-                        self.explorer_selection.select_single(path);
-                    } else {
-                        self.explorer_selection.click(
-                            &visible,
-                            path,
-                            crate::explorer::ExplorerSelectMode::Toggle,
-                        );
-                    }
-                }
-                if self.explorer_selection.is_empty() {
-                    if let Some(path) = destinations.first() {
-                        self.explorer_selection.select_single(path);
-                    }
-                }
-                self.explorer_keyboard_active = true;
-                self.status = format!("已复制 {count} 项");
-                true
-            }
-            Err(error) => {
-                self.status = format!("复制失败（未覆盖任何现有文件）: {error}");
-                false
+            if source_root == root {
+                requests.push((from_rel.to_path_buf(), to_rel.to_path_buf()));
+            } else {
+                cross_requests.push(CrossRootCopy {
+                    source_root,
+                    from: from_rel.to_path_buf(),
+                    to: to_rel.to_path_buf(),
+                });
             }
         }
+        let mut destinations: Vec<PathBuf> = Vec::new();
+        if !requests.is_empty() {
+            let Ok(operations) = FileOperations::new(&root) else {
+                self.status = "无法打开工作区文件操作".into();
+                return false;
+            };
+            match operations.copy_many(&requests) {
+                Ok(mut copied) => destinations.append(&mut copied),
+                Err(error) => {
+                    self.status = format!("复制失败（未覆盖任何现有文件）: {error}");
+                    return false;
+                }
+            }
+        }
+        if !cross_requests.is_empty() {
+            match copy_across_roots(&root, &cross_requests) {
+                Ok(mut copied) => destinations.append(&mut copied),
+                Err(error) => {
+                    if !destinations.is_empty() {
+                        if let Ok(operations) = FileOperations::new(&root) {
+                            for path in &destinations {
+                                if let Ok(relative) = path.strip_prefix(&root) {
+                                    let _ = operations.delete_recursive(relative);
+                                }
+                            }
+                        }
+                        self.refresh_explorer_after_fs_change();
+                    }
+                    self.status = format!("跨根复制失败（未覆盖任何现有文件）: {error}");
+                    return false;
+                }
+            }
+        }
+        let count = destinations.len();
+        if target_dir != root {
+            self.explorer.expand(&target_dir);
+        }
+        self.explorer_selection.clear();
+        self.refresh_explorer_after_fs_change();
+        let visible = self.explorer_visible_paths();
+        let visible_destinations: Vec<PathBuf> = visible
+            .iter()
+            .filter(|path| destinations.contains(path))
+            .cloned()
+            .collect();
+        for (index, path) in visible_destinations.iter().enumerate() {
+            if index == 0 {
+                self.explorer_selection.select_single(path);
+            } else {
+                self.explorer_selection.click(
+                    &visible,
+                    path,
+                    crate::explorer::ExplorerSelectMode::Toggle,
+                );
+            }
+        }
+        if self.explorer_selection.is_empty() {
+            if let Some(path) = destinations.first() {
+                self.explorer_selection.select_single(path);
+            }
+        }
+        self.explorer_keyboard_active = true;
+        self.status = format!("已复制 {count} 项");
+        true
     }
 
     pub(super) fn duplicate_explorer_paths(&mut self, paths: &[PathBuf]) -> bool {
@@ -4712,15 +4823,6 @@ impl EditorApp {
             self.status = "文件操作目标不在任何工作区根内".into();
             return;
         };
-        if let FilePromptKind::Delete(paths) = &prompt.kind {
-            if paths
-                .iter()
-                .any(|path| self.workspace_root_for_path(path) != Some(ops_root.as_path()))
-            {
-                self.status = "批量删除暂不支持跨工作区根；请按根分别操作".into();
-                return;
-            }
-        }
         let Ok(ops) = FileOperations::new(&ops_root) else {
             self.status = "无法打开工作区文件操作".into();
             return;
@@ -4761,11 +4863,24 @@ impl EditorApp {
                 let mut deleted = 0usize;
                 let mut failure = None;
                 for path in &paths {
-                    let relative = path.strip_prefix(&ops_root).unwrap_or(path);
-                    match ops.delete_recursive(relative) {
+                    if self.workspace_roots.iter().any(|root| root == path) {
+                        failure = Some((path.clone(), "不能删除工作区根目录".to_string()));
+                        break;
+                    }
+                    let Some(root) = self.workspace_root_for_path(path).map(Path::to_path_buf)
+                    else {
+                        failure = Some((path.clone(), "路径不在任何工作区根内".to_string()));
+                        break;
+                    };
+                    let Ok(root_ops) = FileOperations::new(&root) else {
+                        failure = Some((path.clone(), "无法打开工作区文件操作".to_string()));
+                        break;
+                    };
+                    let relative = path.strip_prefix(&root).unwrap_or(path);
+                    match root_ops.delete_recursive(relative) {
                         Ok(()) => deleted += 1,
                         Err(error) => {
-                            failure = Some((path.clone(), error));
+                            failure = Some((path.clone(), error.to_string()));
                             break;
                         }
                     }
@@ -4773,7 +4888,7 @@ impl EditorApp {
                 match failure {
                     Some((path, error)) => Err(format!(
                         "已删除 {deleted} 项；{}: {error}",
-                        relative_display(&path, &ops_root)
+                        self.workspace_relative_path(&path)
                     )),
                     None => Ok(None),
                 }
@@ -25919,6 +26034,161 @@ fn main() {
 
         drop(app);
         drop(fallback);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_root_cross_root_move_copy_clipboard_and_conflict_guards() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-cross-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        std::fs::create_dir_all(root.join("frontend/src/sub")).unwrap();
+        std::fs::create_dir_all(root.join("backend/nested")).unwrap();
+        std::fs::create_dir_all(root.join("backend/dest")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        let moved = frontend.join("move.txt");
+        let moved_to = backend.join("nested/move.txt");
+        std::fs::write(&moved, "move me").unwrap();
+        std::fs::write(frontend.join("src/sub/data.txt"), "data").unwrap();
+        std::fs::write(frontend.join("src/note.txt"), "note").unwrap();
+        std::fs::write(backend.join("keep.txt"), "keep").unwrap();
+        std::fs::write(backend.join("rootmove.txt"), "root").unwrap();
+        let workspace_file = root.join("workspace/demo.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{"folders":[{"path":"../frontend","name":"Frontend"},{"path":"../backend","name":"Backend"}]}"#,
+        )
+        .unwrap();
+        let mut app = EditorApp::new(workspace_file);
+
+        // Cross-root drops are enabled between the two Explorer root trees.
+        assert!(crate::explorer::can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&moved),
+            &backend.join("nested"),
+            &app.workspace_roots
+        ));
+
+        // An open file moved to another root keeps its buffer and document path.
+        app.open_path(moved.clone());
+        assert_eq!(app.document.path, moved);
+        assert!(app.move_explorer_paths(std::slice::from_ref(&moved), &backend.join("nested")));
+        assert!(!moved.exists());
+        assert_eq!(std::fs::read_to_string(&moved_to).unwrap(), "move me");
+        assert_eq!(app.document.path, moved_to);
+        assert!(app.workspace_files.contains(&moved_to));
+        assert!(!app.workspace_files.contains(&moved));
+        assert!(app.status.contains("已移动 1 项"));
+
+        // Cut in the backend root and paste into a frontend folder.
+        let keep = backend.join("keep.txt");
+        app.explorer_selection.select_single(&keep);
+        assert!(app.copy_explorer_selection(true));
+        app.explorer_selection.select_single(&frontend.join("src"));
+        assert!(app.paste_explorer_clipboard());
+        let pasted = frontend.join("src/keep.txt");
+        assert!(!keep.exists());
+        assert_eq!(std::fs::read_to_string(&pasted).unwrap(), "keep");
+        assert!(app.explorer_clipboard.is_none());
+
+        // Cut in the backend and paste onto the frontend root header itself.
+        let rootmove = backend.join("rootmove.txt");
+        app.explorer_selection.select_single(&rootmove);
+        assert!(app.copy_explorer_selection(true));
+        app.explorer_selection.select_single(&frontend);
+        assert!(app.paste_explorer_clipboard());
+        assert!(!rootmove.exists());
+        assert_eq!(
+            std::fs::read_to_string(frontend.join("rootmove.txt")).unwrap(),
+            "root"
+        );
+
+        // Copying back generates "name copy" and then "name copy 2" for the
+        // collisions; the source file is never overwritten.
+        let dest = backend.join("dest");
+        assert!(app.copy_explorer_paths_to(std::slice::from_ref(&pasted), &dest, true));
+        assert!(app.copy_explorer_paths_to(std::slice::from_ref(&pasted), &dest, true));
+        assert!(app.copy_explorer_paths_to(std::slice::from_ref(&pasted), &dest, true));
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep copy.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("keep copy 2.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(std::fs::read_to_string(&pasted).unwrap(), "keep");
+
+        // Directories move across roots with their whole subtree.
+        let source_dir = frontend.join("src/sub");
+        assert!(app.move_explorer_paths(std::slice::from_ref(&source_dir), &backend));
+        assert!(!source_dir.exists());
+        assert_eq!(
+            std::fs::read_to_string(backend.join("sub/data.txt")).unwrap(),
+            "data"
+        );
+        assert!(app.workspace_files.contains(&backend.join("sub/data.txt")));
+
+        // Existing targets reject the cross-root move without touching either side.
+        let front_conflict = frontend.join("conflict.txt");
+        let back_conflict = backend.join("conflict.txt");
+        std::fs::write(&front_conflict, "front").unwrap();
+        std::fs::write(&back_conflict, "back").unwrap();
+        assert!(!app.move_explorer_paths(std::slice::from_ref(&front_conflict), &backend));
+        assert_eq!(std::fs::read_to_string(&front_conflict).unwrap(), "front");
+        assert_eq!(std::fs::read_to_string(&back_conflict).unwrap(), "back");
+        assert!(app.status.contains("移动失败"));
+
+        // Two same-named sources in one batch are rejected before any move.
+        std::fs::create_dir_all(frontend.join("a")).unwrap();
+        std::fs::create_dir_all(frontend.join("b")).unwrap();
+        std::fs::write(frontend.join("a/dup.txt"), "a").unwrap();
+        std::fs::write(frontend.join("b/dup.txt"), "b").unwrap();
+        assert!(!app.move_explorer_paths(
+            &[frontend.join("a/dup.txt"), frontend.join("b/dup.txt")],
+            &backend
+        ));
+        assert!(frontend.join("a/dup.txt").exists());
+        assert!(frontend.join("b/dup.txt").exists());
+        assert!(!backend.join("dup.txt").exists());
+
+        // One delete confirmation removes selections spanning both roots.
+        let front_delete = frontend.join("src/note.txt");
+        let back_delete = dest.join("keep copy 2.txt");
+        app.begin_file_prompt(FilePromptKind::Delete(vec![
+            front_delete.clone(),
+            back_delete.clone(),
+        ]));
+        app.submit_file_prompt(true);
+        assert!(!front_delete.exists());
+        assert!(!back_delete.exists());
+        assert!(app.status.contains("已删除 2 项"));
+        assert!(frontend.join("src/keep.txt").exists());
+
+        // Workspace root folders themselves can never be deleted, moved or copied.
+        app.begin_file_prompt(FilePromptKind::Delete(vec![frontend.clone()]));
+        app.submit_file_prompt(true);
+        assert!(frontend.is_dir());
+        assert!(app.status.contains("不能删除工作区根目录"));
+        assert!(!app.copy_explorer_paths_to(std::slice::from_ref(&frontend), &backend, true));
+        assert!(!app.move_explorer_paths(std::slice::from_ref(&frontend), &backend));
+        assert!(frontend.is_dir());
+        assert!(backend.is_dir());
+
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 }

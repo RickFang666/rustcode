@@ -1,6 +1,6 @@
 //! 工作区内安全文件操作：禁止路径穿越、绝对路径、符号链接逃逸与递归删除。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -44,6 +44,14 @@ struct ResolvedEntry {
     file_type: fs::FileType,
 }
 
+/// 一条跨工作区根复制/移动请求：`from` 相对 `source_root`，`to` 相对目标根。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrossRootCopy {
+    pub source_root: PathBuf,
+    pub from: PathBuf,
+    pub to: PathBuf,
+}
+
 fn remove_tree_nofollow(path: &Path) -> Result<(), FileOpError> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() {
@@ -61,6 +69,60 @@ fn remove_tree_nofollow(path: &Path) -> Result<(), FileOpError> {
         fs::remove_dir(path)?;
     } else {
         fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// 删除本批次刚创建的副本（回滚用）；先清除从源文件复制来的只读位，
+/// 避免 Windows 上无法清理只读副本。
+#[allow(clippy::permissions_set_readonly_false)]
+fn remove_copy_best_effort(path: &Path) {
+    if remove_tree_nofollow(path).is_ok() {
+        return;
+    }
+    clear_readonly_recursive(path);
+    let _ = remove_tree_nofollow(path);
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_recursive(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+    if metadata.is_dir() {
+        if let Ok(children) = fs::read_dir(path) {
+            for child in children.flatten() {
+                clear_readonly_recursive(&child.path());
+            }
+        }
+    }
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        let _ = fs::set_permissions(path, permissions);
+    }
+}
+
+fn copy_tree_nofollow(source: &Path, target: &Path, root: &Path) -> Result<(), FileOpError> {
+    let metadata = fs::symlink_metadata(source)?;
+    let relative = source.strip_prefix(root).unwrap_or(source).to_path_buf();
+    if metadata.file_type().is_symlink() {
+        return Err(FileOpError::Symlink(relative));
+    }
+    if metadata.is_dir() {
+        fs::create_dir(target)?;
+        let mut children: Vec<_> = fs::read_dir(source)?.flatten().collect();
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            copy_tree_nofollow(&child.path(), &target.join(child.file_name()), root)?;
+        }
+    } else if metadata.is_file() {
+        fs::copy(source, target)?;
+    } else {
+        return Err(FileOpError::Invalid(relative));
     }
     Ok(())
 }
@@ -369,27 +431,7 @@ impl FileOperations {
     }
 
     fn copy_tree(&self, source: &Path, target: &Path) -> Result<(), FileOpError> {
-        let metadata = fs::symlink_metadata(source)?;
-        let relative = source
-            .strip_prefix(&self.root)
-            .unwrap_or(source)
-            .to_path_buf();
-        if metadata.file_type().is_symlink() {
-            return Err(FileOpError::Symlink(relative));
-        }
-        if metadata.is_dir() {
-            fs::create_dir(target)?;
-            let mut children: Vec<_> = fs::read_dir(source)?.flatten().collect();
-            children.sort_by_key(|entry| entry.file_name());
-            for child in children {
-                self.copy_tree(&child.path(), &target.join(child.file_name()))?;
-            }
-        } else if metadata.is_file() {
-            fs::copy(source, target)?;
-        } else {
-            return Err(FileOpError::Invalid(relative));
-        }
-        Ok(())
+        copy_tree_nofollow(source, target, &self.root)
     }
 
     /// 删除文件或空目录；非空目录拒绝递归删除。
@@ -408,6 +450,167 @@ impl FileOperations {
     }
 }
 
+struct PreparedTransfer {
+    source_root: PathBuf,
+    source: PathBuf,
+    target: PathBuf,
+}
+
+struct CreatedTransfer {
+    source_root: PathBuf,
+    source: PathBuf,
+    target: PathBuf,
+}
+
+fn prepare_cross_root_transfer(
+    target_ops: &FileOperations,
+    requests: &[CrossRootCopy],
+) -> Result<Vec<PreparedTransfer>, FileOpError> {
+    let mut source_ops: HashMap<PathBuf, FileOperations> = HashMap::new();
+    let mut prepared: Vec<PreparedTransfer> = Vec::with_capacity(requests.len());
+    let mut destinations = BTreeSet::new();
+    let mut total_entries = 0usize;
+    let mut total_bytes = 0u64;
+    for request in requests {
+        FileOperations::validate(&request.from)?;
+        let source_root = fs::canonicalize(&request.source_root)?;
+        if !source_root.is_dir() {
+            return Err(FileOpError::Invalid(request.source_root.clone()));
+        }
+        let ops = source_ops
+            .entry(source_root.clone())
+            .or_insert_with(|| FileOperations {
+                root: source_root.clone(),
+            });
+        let entry = ops.resolve_existing_entry(&request.from)?;
+        if entry.file_type.is_symlink() {
+            return Err(FileOpError::Symlink(request.from.clone()));
+        }
+        let target = target_ops.resolve_new(&request.to)?;
+        if entry.is_dir && target.starts_with(&entry.path) {
+            return Err(FileOpError::CopyIntoDescendant(request.to.clone()));
+        }
+        if target.exists() || !destinations.insert(target.clone()) {
+            return Err(FileOpError::AlreadyExists(request.to.clone()));
+        }
+        if prepared.iter().any(|other| {
+            entry.path.starts_with(&other.source) || other.source.starts_with(&entry.path)
+        }) {
+            return Err(FileOpError::Invalid(request.from.clone()));
+        }
+        let mut entries = 0usize;
+        let mut bytes = 0u64;
+        measure_copy_tree(
+            &source_root,
+            &entry.path,
+            &request.from,
+            &mut entries,
+            &mut bytes,
+        )?;
+        total_entries = total_entries.saturating_add(entries);
+        total_bytes = total_bytes.saturating_add(bytes);
+        if total_entries > MAX_COPY_ENTRIES || total_bytes > MAX_COPY_BYTES {
+            return Err(FileOpError::CopyTooLarge(request.from.clone()));
+        }
+        prepared.push(PreparedTransfer {
+            source_root,
+            source: entry.path,
+            target,
+        });
+    }
+    Ok(prepared)
+}
+
+fn execute_cross_root_transfer(
+    target_root: &Path,
+    requests: &[CrossRootCopy],
+    remove_sources: bool,
+) -> Result<Vec<PathBuf>, FileOpError> {
+    execute_cross_root_transfer_with(target_root, requests, remove_sources, |path| {
+        remove_tree_nofollow(path)
+    })
+}
+
+fn execute_cross_root_transfer_with<F>(
+    target_root: &Path,
+    requests: &[CrossRootCopy],
+    remove_sources: bool,
+    remove_source: F,
+) -> Result<Vec<PathBuf>, FileOpError>
+where
+    F: Fn(&Path) -> Result<(), FileOpError>,
+{
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target_ops = FileOperations::new(target_root)?;
+    let prepared = prepare_cross_root_transfer(&target_ops, requests)?;
+    let mut created: Vec<CreatedTransfer> = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        if let Err(error) = copy_tree_nofollow(&item.source, &item.target, &item.source_root) {
+            remove_copy_best_effort(&item.target);
+            for done in created.iter().rev() {
+                remove_copy_best_effort(&done.target);
+            }
+            return Err(error);
+        }
+        created.push(CreatedTransfer {
+            source_root: item.source_root,
+            source: item.source,
+            target: item.target,
+        });
+    }
+    if remove_sources {
+        for index in 0..created.len() {
+            let item = &created[index];
+            if let Err(error) = remove_source(&item.source) {
+                // 尽力回滚：已删除的源从副本恢复；尚未处理且源仍在的副本删除；
+                // 源文件删除失败时源仍完整，可安全清理副本；目录删除半途失败则
+                // 保留目标副本作为数据安全网。
+                for (restore_index, done) in created.iter().enumerate() {
+                    if restore_index < index {
+                        if copy_tree_nofollow(&done.target, &done.source, &done.source_root).is_ok()
+                        {
+                            remove_copy_best_effort(&done.target);
+                        }
+                    } else if restore_index > index
+                        || fs::symlink_metadata(&done.source)
+                            .is_ok_and(|metadata| metadata.is_file())
+                    {
+                        remove_copy_best_effort(&done.target);
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(created.into_iter().map(|item| item.target).collect())
+}
+
+/// 把来自一个或多个工作区根的条目复制到 `target_root`。
+///
+/// 整批预检先于任何写入：相对路径穿越、符号链接源、已存在或重复目标、
+/// 把目录复制进自身后代，以及跨请求共享的条目/字节上限都会拒绝整批。
+/// 复制中途失败时清理本批已创建的副本。返回值是目标根内的绝对路径。
+pub fn copy_across_roots(
+    target_root: impl AsRef<Path>,
+    requests: &[CrossRootCopy],
+) -> Result<Vec<PathBuf>, FileOpError> {
+    execute_cross_root_transfer(target_root.as_ref(), requests, false)
+}
+
+/// 在工作区根之间移动条目：先完整复制整批，全部成功后再删除源。
+///
+/// 跨卷移动无法用单次原子 rename 完成；若删除某个源失败，会尽力回滚
+/// （从副本恢复已删除的源、清理尚未处理的副本），恢复失败或目录删除
+/// 半途失败时保留目标副本，绝不删除唯一的数据拷贝。
+pub fn move_across_roots(
+    target_root: impl AsRef<Path>,
+    requests: &[CrossRootCopy],
+) -> Result<Vec<PathBuf>, FileOpError> {
+    execute_cross_root_transfer(target_root.as_ref(), requests, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +621,234 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let ops = FileOperations::new(&root).unwrap();
         (root, ops)
+    }
+
+    fn cross_root_fixture(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("rc-fileops-xroot-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+        (
+            fs::canonicalize(&base).unwrap(),
+            fs::canonicalize(&root_a).unwrap(),
+            fs::canonicalize(&root_b).unwrap(),
+        )
+    }
+
+    #[test]
+    fn copy_across_roots_preflights_conflicts_and_copies_nested_batches() {
+        let (base, root_a, root_b) = cross_root_fixture("copy");
+        fs::create_dir_all(root_a.join("src/nested")).unwrap();
+        fs::create_dir_all(root_a.join("src/empty")).unwrap();
+        fs::create_dir_all(root_b.join("dest")).unwrap();
+        fs::write(root_a.join("src/nested/file.txt"), "nested").unwrap();
+        fs::write(root_a.join("single.txt"), "single").unwrap();
+        fs::write(root_b.join("dest/conflict.txt"), "keep").unwrap();
+
+        let conflict = copy_across_roots(
+            &root_b,
+            &[CrossRootCopy {
+                source_root: root_a.clone(),
+                from: "src".into(),
+                to: "dest/conflict.txt".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, FileOpError::AlreadyExists(_)));
+        assert_eq!(
+            fs::read_to_string(root_b.join("dest/conflict.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!root_b.join("src").exists());
+
+        let duplicate = copy_across_roots(
+            &root_b,
+            &[
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "single.txt".into(),
+                    to: "dup.txt".into(),
+                },
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "src".into(),
+                    to: "dup.txt".into(),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate, FileOpError::AlreadyExists(_)));
+        assert!(!root_b.join("dup.txt").exists());
+
+        let escape = copy_across_roots(
+            &root_b,
+            &[CrossRootCopy {
+                source_root: root_a.clone(),
+                from: "../escape".into(),
+                to: "escape.txt".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(escape, FileOpError::Invalid(_)));
+
+        let copied = copy_across_roots(
+            &root_b,
+            &[
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "src".into(),
+                    to: "src".into(),
+                },
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "single.txt".into(),
+                    to: "single.txt".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(copied, vec![root_b.join("src"), root_b.join("single.txt")]);
+        assert_eq!(
+            fs::read_to_string(root_b.join("src/nested/file.txt")).unwrap(),
+            "nested"
+        );
+        assert!(root_b.join("src/empty").is_dir());
+        assert_eq!(
+            fs::read_to_string(root_b.join("single.txt")).unwrap(),
+            "single"
+        );
+        assert!(
+            root_a.join("src/nested/file.txt").exists(),
+            "copy must keep the source"
+        );
+
+        let nested_root = root_a.join("src/nested-root");
+        fs::create_dir_all(nested_root.join("src")).unwrap();
+        let nested = copy_across_roots(
+            &nested_root,
+            &[CrossRootCopy {
+                source_root: root_a.clone(),
+                from: "src".into(),
+                to: "src/inside".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(nested, FileOpError::CopyIntoDescendant(_)));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn move_across_roots_preflights_and_removes_sources_only_after_success() {
+        let (base, root_a, root_b) = cross_root_fixture("move");
+        fs::create_dir_all(root_a.join("docs/sub")).unwrap();
+        fs::write(root_a.join("docs/a.txt"), "a").unwrap();
+        fs::write(root_a.join("docs/sub/b.txt"), "b").unwrap();
+        fs::write(root_b.join("keep.txt"), "keep").unwrap();
+        fs::create_dir_all(root_b.join("moved")).unwrap();
+
+        let conflict = move_across_roots(
+            &root_b,
+            &[
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "docs/a.txt".into(),
+                    to: "moved/a.txt".into(),
+                },
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "docs/sub/b.txt".into(),
+                    to: "keep.txt".into(),
+                },
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, FileOpError::AlreadyExists(_)));
+        assert!(root_a.join("docs/a.txt").exists());
+        assert!(root_a.join("docs/sub/b.txt").exists());
+        assert!(!root_b.join("moved/a.txt").exists());
+        assert_eq!(fs::read_to_string(root_b.join("keep.txt")).unwrap(), "keep");
+
+        let moved = move_across_roots(
+            &root_b,
+            &[
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "docs/a.txt".into(),
+                    to: "moved/a.txt".into(),
+                },
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "docs/sub".into(),
+                    to: "moved/sub".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            moved,
+            vec![root_b.join("moved/a.txt"), root_b.join("moved/sub")]
+        );
+        assert!(!root_a.join("docs/a.txt").exists());
+        assert!(!root_a.join("docs/sub").exists());
+        assert_eq!(fs::read_to_string(root_b.join("moved/a.txt")).unwrap(), "a");
+        assert_eq!(
+            fs::read_to_string(root_b.join("moved/sub/b.txt")).unwrap(),
+            "b"
+        );
+        assert_eq!(fs::read_to_string(root_b.join("keep.txt")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn move_across_roots_rolls_back_when_source_deletion_fails() {
+        let (base, root_a, root_b) = cross_root_fixture("rollback");
+        fs::write(root_a.join("first.txt"), "first").unwrap();
+        fs::write(root_a.join("second.txt"), "second").unwrap();
+        let failing = root_a.join("second.txt");
+
+        let error = execute_cross_root_transfer_with(
+            &root_b,
+            &[
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "first.txt".into(),
+                    to: "first.txt".into(),
+                },
+                CrossRootCopy {
+                    source_root: root_a.clone(),
+                    from: "second.txt".into(),
+                    to: "second.txt".into(),
+                },
+            ],
+            true,
+            |source| {
+                if source == failing {
+                    Err(FileOpError::Io(std::io::Error::other(
+                        "injected delete failure",
+                    )))
+                } else {
+                    remove_tree_nofollow(source)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, FileOpError::Io(_)), "{error}");
+        // The first source had already been removed and must be restored from
+        // its copy; the second source was never removed. No target copies stay.
+        assert_eq!(
+            fs::read_to_string(root_a.join("first.txt")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            fs::read_to_string(root_a.join("second.txt")).unwrap(),
+            "second"
+        );
+        assert!(!root_b.join("first.txt").exists());
+        assert!(!root_b.join("second.txt").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

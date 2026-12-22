@@ -418,19 +418,16 @@ pub fn normalize_move_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
 /// Files are dropped only on directories; dropping a directory into itself or
 /// into one of its descendants is rejected. Dropping every item into its own
 /// current parent is a no-op and therefore not a valid drop target.
-pub fn can_drop_explorer_paths(
+fn can_drop_explorer_paths_with(
     dragged: &[PathBuf],
     target_dir: &Path,
-    workspace_root: &Path,
+    in_workspace: impl Fn(&Path) -> bool,
 ) -> bool {
-    if !target_dir.starts_with(workspace_root) || !target_dir.is_dir() {
+    if !in_workspace(target_dir) || !target_dir.is_dir() {
         return false;
     }
     let dragged = normalize_move_paths(dragged);
-    if !dragged
-        .iter()
-        .all(|source| source.starts_with(workspace_root))
-    {
+    if dragged.is_empty() || !dragged.iter().all(|source| in_workspace(source)) {
         return false;
     }
     let mut movable = false;
@@ -443,6 +440,27 @@ pub fn can_drop_explorer_paths(
         }
     }
     movable
+}
+
+pub fn can_drop_explorer_paths(
+    dragged: &[PathBuf],
+    target_dir: &Path,
+    workspace_root: &Path,
+) -> bool {
+    can_drop_explorer_paths_with(dragged, target_dir, |path| path.starts_with(workspace_root))
+}
+
+/// Multi-root variant: sources and the target directory may belong to any
+/// workspace root, so dragging between Explorer root trees performs a
+/// cross-root move (or copy with the drag-copy modifier).
+pub fn can_drop_explorer_paths_across_roots(
+    dragged: &[PathBuf],
+    target_dir: &Path,
+    workspace_roots: &[PathBuf],
+) -> bool {
+    can_drop_explorer_paths_with(dragged, target_dir, |path| {
+        workspace_roots.iter().any(|root| path.starts_with(root))
+    })
 }
 
 #[cfg(test)]
@@ -525,6 +543,66 @@ mod tests {
             &root
         ));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cross_root_drop_accepts_other_roots_and_rejects_descendants_and_outsiders() {
+        let base = std::env::temp_dir().join(format!("rc-explorer-xroot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("frontend/src/nested")).unwrap();
+        fs::create_dir_all(base.join("backend/dest")).unwrap();
+        fs::create_dir_all(base.join("outside")).unwrap();
+        let base = fs::canonicalize(&base).unwrap();
+        let frontend = base.join("frontend");
+        let backend = base.join("backend");
+        let roots = vec![frontend.clone(), backend.clone()];
+        let source_dir = frontend.join("src");
+        let source_file = source_dir.join("nested/a.rs");
+        let dest = backend.join("dest");
+        let outside = base.join("outside/file.rs");
+
+        assert!(can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&source_file),
+            &dest,
+            &roots
+        ));
+        assert!(can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&source_dir),
+            &backend,
+            &roots
+        ));
+        assert!(!can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&source_dir),
+            &source_dir.join("nested"),
+            &roots
+        ));
+        assert!(can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&source_file),
+            &source_dir,
+            &roots
+        ));
+        assert!(!can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&source_file),
+            &source_dir.join("nested"),
+            &roots
+        ));
+        assert!(!can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&outside),
+            &dest,
+            &roots
+        ));
+        assert!(!can_drop_explorer_paths_across_roots(
+            std::slice::from_ref(&source_dir),
+            &outside,
+            &roots
+        ));
+        // The single-root helper still refuses cross-root drops.
+        assert!(!can_drop_explorer_paths(
+            std::slice::from_ref(&source_dir),
+            &dest,
+            &frontend
+        ));
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

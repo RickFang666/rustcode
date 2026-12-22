@@ -2556,17 +2556,14 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                         }
 
                         let pointer_pos = ui.input(|input| input.pointer.interact_pos());
-                        let target_root = app
-                            .workspace_root_for_path(&row.path)
-                            .unwrap_or(&app.workspace_root);
                         let drop_target_here =
                             app.explorer_drag_paths.as_ref().is_some_and(|dragged| {
                                 row.is_dir
                                     && pointer_pos.is_some_and(|pointer| rect.contains(pointer))
-                                    && crate::explorer::can_drop_explorer_paths(
+                                    && crate::explorer::can_drop_explorer_paths_across_roots(
                                         dragged,
                                         &row.path,
-                                        target_root,
+                                        &app.workspace_roots,
                                     )
                             });
                         if drop_target_here {
@@ -2935,10 +2932,11 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                 .rev()
                 .find(|(_, is_dir, rect)| *is_dir && rect.contains(pointer))
             {
-                let target_root = app
-                    .workspace_root_for_path(path)
-                    .unwrap_or(&app.workspace_root);
-                if crate::explorer::can_drop_explorer_paths(dragged, path, target_root) {
+                if crate::explorer::can_drop_explorer_paths_across_roots(
+                    dragged,
+                    path,
+                    &app.workspace_roots,
+                ) {
                     drop_target = Some(path.clone());
                 }
             }

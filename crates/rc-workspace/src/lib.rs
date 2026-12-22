@@ -10,7 +10,9 @@ pub mod settings;
 pub mod tasks;
 pub mod watcher;
 
-pub use file_ops::{FileOpError, FileOperations};
+pub use file_ops::{
+    copy_across_roots, move_across_roots, CrossRootCopy, FileOpError, FileOperations,
+};
 pub use keybindings::{Chord, ConditionContext, Keybinding, Keymap};
 pub use lsp::{LanguageServerConfig, LanguageServerRegistry, LspConfigError};
 pub use problem_matchers::{ProblemMatcherRegistration, ProblemMatcherRegistry};
