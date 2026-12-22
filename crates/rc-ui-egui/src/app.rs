@@ -413,16 +413,37 @@ struct BracketHighlightCache {
 }
 
 #[derive(Debug, Clone)]
-struct BlockCommentSelectionPlan {
+struct CommentSelectionPlan {
     original_range: (usize, usize),
     new_range: (usize, usize),
     edits: Vec<Edit>,
     is_primary: bool,
 }
 
+/// Map an original-coordinate offset through edits that are already sorted by
+/// start offset. Insertions at the exact offset move it with the following
+/// text; offsets inside a deleted/replaced range collapse to the edit start.
+fn map_offset_through_edits(offset: usize, edits: &[Edit]) -> usize {
+    let mut delta = 0isize;
+    for edit in edits {
+        if edit.start == edit.end {
+            if edit.start <= offset {
+                delta += edit.delta();
+            }
+        } else if offset >= edit.end {
+            delta += edit.delta();
+        } else if offset > edit.start {
+            return (edit.start as isize + delta).max(0) as usize;
+        } else {
+            break;
+        }
+    }
+    (offset as isize + delta).max(0) as usize
+}
+
 /// Reject two per-selection comment plans whose edits overlap or touch at the
 /// same boundary, so they can be committed as one sorted transaction.
-fn block_comment_edits_conflict(left: &Edit, right: &Edit) -> bool {
+fn comment_plan_edits_conflict(left: &Edit, right: &Edit) -> bool {
     if left.start == left.end && right.start == right.end {
         return left.start == right.start;
     }
@@ -5291,21 +5312,15 @@ impl EditorApp {
             .and_then(|config| config.block_comment.clone())
     }
 
-    fn toggle_block_comment(&mut self) {
-        self.snippet_session = None;
-        self.column_selection = None;
-        self.column_drag_origin = None;
-        let Some((open, close)) = self.document_block_comment_tokens() else {
-            self.status = "当前语言没有块注释语法".into();
-            return;
-        };
+    /// Normalize every active selection and return it in primary-first order.
+    fn ordered_selection_ranges(&self) -> Vec<((usize, usize), bool)> {
         let primary_range = self.selection_offsets().unwrap_or_else(|| {
             let offset = self.document.buffer.point_to_char(self.document.cursor);
             (offset, offset)
         });
         let normalized = self.all_selection_offsets();
         if normalized.is_empty() {
-            return;
+            return Vec::new();
         }
         let primary_cursor = self.document.buffer.point_to_char(self.document.cursor);
         let primary_index = normalized
@@ -5324,37 +5339,30 @@ impl EditorApp {
                 ordered.push((range, false));
             }
         }
+        ordered
+    }
 
-        let mut plans: Vec<BlockCommentSelectionPlan> = Vec::new();
-        for (range, is_primary) in ordered {
-            let (edits, new_range) =
-                self.document
-                    .buffer
-                    .plan_block_comment_toggle(range.0..range.1, &open, &close);
-            if edits.is_empty() {
-                continue;
-            }
-            let conflicts = edits.iter().any(|candidate| {
-                plans.iter().any(|plan| {
-                    plan.edits
-                        .iter()
-                        .any(|existing| block_comment_edits_conflict(candidate, existing))
-                })
-            });
-            if conflicts {
-                continue;
-            }
-            plans.push(BlockCommentSelectionPlan {
-                original_range: range,
-                new_range: (new_range.start, new_range.end),
-                edits,
-                is_primary,
-            });
-        }
+    fn comment_plan_conflicts(candidate: &[Edit], plans: &[CommentSelectionPlan]) -> bool {
+        candidate.iter().any(|edit| {
+            plans.iter().any(|plan| {
+                plan.edits
+                    .iter()
+                    .any(|existing| comment_plan_edits_conflict(edit, existing))
+            })
+        })
+    }
+
+    /// Commit all accepted per-selection comment plans as one transaction and
+    /// map every resulting range through edits made by earlier selections.
+    fn commit_comment_selection_plans(
+        &mut self,
+        plans: Vec<CommentSelectionPlan>,
+        primary_reverse: bool,
+        status_label: &str,
+    ) -> bool {
         if plans.is_empty() {
-            return;
+            return false;
         }
-
         let before_selections = self.capture_selection_state();
         let old_len = self.document.buffer.len_chars();
         let mut all_edits: Vec<Edit> = plans
@@ -5399,7 +5407,7 @@ impl EditorApp {
             .filter(|(index, _)| *index != primary_mapped)
             .map(|(_, (range, _))| *range)
             .collect();
-        self.set_primary_aware_selections(primary, false, extras);
+        self.set_primary_aware_selections(primary, primary_reverse, extras);
         let after_selections = self.capture_selection_state();
         self.document.history.push_with_selection_states(
             transaction.clone(),
@@ -5409,11 +5417,73 @@ impl EditorApp {
         );
         self.ensure_cursor_visible = true;
         self.status = if plans.len() > 1 {
-            format!("切换块注释（{} 处）", plans.len())
+            format!("{status_label}（{} 处）", plans.len())
         } else {
-            "切换块注释".into()
+            status_label.to_string()
         };
         self.refresh_view_with_transaction(&transaction);
+        true
+    }
+
+    fn toggle_block_comment(&mut self) {
+        self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
+        let Some((open, close)) = self.document_block_comment_tokens() else {
+            self.status = "当前语言没有块注释语法".into();
+            return;
+        };
+        let mut plans: Vec<CommentSelectionPlan> = Vec::new();
+        for (range, is_primary) in self.ordered_selection_ranges() {
+            let (edits, new_range) =
+                self.document
+                    .buffer
+                    .plan_block_comment_toggle(range.0..range.1, &open, &close);
+            if edits.is_empty() || Self::comment_plan_conflicts(&edits, &plans) {
+                continue;
+            }
+            plans.push(CommentSelectionPlan {
+                original_range: range,
+                new_range: (new_range.start, new_range.end),
+                edits,
+                is_primary,
+            });
+        }
+        self.commit_comment_selection_plans(plans, false, "切换块注释");
+    }
+
+    fn toggle_line_comment(&mut self) {
+        self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
+        let Some(prefix) = self.document_comment_prefix() else {
+            self.status = "当前语言没有行注释语法".into();
+            return;
+        };
+        let primary_reverse = self.document.anchor != self.document.cursor
+            && self.document.buffer.point_to_char(self.document.anchor)
+                > self.document.buffer.point_to_char(self.document.cursor);
+        let mut plans: Vec<CommentSelectionPlan> = Vec::new();
+        for (range, is_primary) in self.ordered_selection_ranges() {
+            let edits = self
+                .document
+                .buffer
+                .plan_line_comment_toggle(range.0..range.1, &prefix);
+            if edits.is_empty() || Self::comment_plan_conflicts(&edits, &plans) {
+                continue;
+            }
+            let new_range = (
+                map_offset_through_edits(range.0, &edits),
+                map_offset_through_edits(range.1, &edits),
+            );
+            plans.push(CommentSelectionPlan {
+                original_range: range,
+                new_range,
+                edits,
+                is_primary,
+            });
+        }
+        self.commit_comment_selection_plans(plans, primary_reverse, "切换行注释");
     }
 
     /// 状态栏语言显示名：扩展贡献使用首个 alias，内置语言沿用既有标签。
@@ -13206,28 +13276,7 @@ impl EditorApp {
             "editor.action.moveLinesDownAction" => self.move_or_copy_lines(1, false),
             "editor.action.copyLinesUpAction" => self.move_or_copy_lines(-1, true),
             "editor.action.copyLinesDownAction" => self.move_or_copy_lines(1, true),
-            "edit.toggleComment" => {
-                self.snippet_session = None;
-                let (start, end) = self.selection_offsets().unwrap_or_else(|| {
-                    let line = self.document.cursor.line as usize;
-                    (
-                        self.document.buffer.line_to_char(line),
-                        self.document.buffer.line_to_char(line + 1),
-                    )
-                });
-                let Some(prefix) = self.document_comment_prefix() else {
-                    self.status = "当前语言没有行注释语法".into();
-                    return;
-                };
-                let tx = self
-                    .document
-                    .buffer
-                    .toggle_line_comments(start..end, &prefix);
-                self.document.history.push(tx.clone(), Merge::None);
-                self.document.dirty = true;
-                self.status = "切换行注释".into();
-                self.refresh_view_with_transaction(&tx);
-            }
+            "edit.toggleComment" => self.toggle_line_comment(),
             "editor.action.blockComment" => self.toggle_block_comment(),
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
             "cursorColumnSelectUp" => self.run_column_selection_command(-1, 0),
@@ -30888,6 +30937,156 @@ fn main() {
         assert_eq!(app.document.buffer.to_string(), source);
         assert_eq!(app.all_selection_offsets(), vec![(5, 5), (8, 8)]);
         assert_eq!(app.document.cursor, app.document.buffer.char_to_point(5));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_cursor_line_comment_toggles_multiple_selections_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-line-comment-selections-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("comments.rs");
+        let source = "alpha\nbeta\ngamma\n";
+        std::fs::write(&path, source).unwrap();
+
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        app.document.extra_selections = vec![(0, 5)];
+        // Primary selection is reversed and covers `beta` on the second line.
+        app.document.anchor = app.document.buffer.char_to_point(10);
+        app.document.cursor = app.document.buffer.char_to_point(6);
+        app.document.view.set_cursor(app.document.cursor);
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "// alpha\n// beta\ngamma\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((12, 16)));
+        assert_eq!(app.all_selection_offsets(), vec![(3, 8), (12, 16)]);
+        assert_eq!(app.document.anchor, app.document.buffer.char_to_point(16));
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(12));
+
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.selection_offsets(), Some((6, 10)));
+        assert_eq!(app.all_selection_offsets(), vec![(0, 5), (6, 10)]);
+        assert_eq!(app.document.anchor, app.document.buffer.char_to_point(10));
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(6));
+
+        app.redo_once();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "// alpha\n// beta\ngamma\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((12, 16)));
+        assert_eq!(app.all_selection_offsets(), vec![(3, 8), (12, 16)]);
+
+        // Toggling again unwraps both selected lines as one transaction.
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.selection_offsets(), Some((6, 10)));
+        assert_eq!(app.all_selection_offsets(), vec![(0, 5), (6, 10)]);
+        assert_eq!(app.document.anchor, app.document.buffer.char_to_point(10));
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(6));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_cursor_line_comment_wraps_and_unwraps_carets_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-line-comment-carets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("carets.rs");
+        let source = "one\ntwo\nthree\n";
+        std::fs::write(&path, source).unwrap();
+
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        app.document.extra_selections = vec![(0, 0), (4, 4)];
+        let primary = app.document.buffer.char_to_point(8);
+        app.document.anchor = primary;
+        app.document.cursor = primary;
+        app.document.view.set_cursor(primary);
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "// one\n// two\n// three\n"
+        );
+        assert_eq!(
+            app.all_selection_offsets(),
+            vec![(3, 3), (10, 10), (17, 17)]
+        );
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(17));
+
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 0), (4, 4), (8, 8)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(8));
+
+        app.undo_once();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "// one\n// two\n// three\n"
+        );
+        assert_eq!(
+            app.all_selection_offsets(),
+            vec![(3, 3), (10, 10), (17, 17)]
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_cursor_line_comment_skips_conflicting_same_line_carets() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-line-comment-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("conflict.rs");
+        let source = "foo\n";
+        std::fs::write(&path, source).unwrap();
+
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        app.document.extra_selections = vec![(0, 0)];
+        let primary = app.document.buffer.char_to_point(2);
+        app.document.anchor = primary;
+        app.document.cursor = primary;
+        app.document.view.set_cursor(primary);
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "// foo\n");
+        assert_eq!(app.all_selection_offsets(), vec![(5, 5)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(5));
+
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 0), (2, 2)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(2));
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

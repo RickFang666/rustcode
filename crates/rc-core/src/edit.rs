@@ -219,10 +219,15 @@ impl TextBuffer {
         left_boundary && right_boundary
     }
 
-    /// 切换行注释：已全部注释则取消，否则添加。
-    ///
-    /// 返回单个事务，可整体撤销。
-    pub fn toggle_line_comments(&mut self, range: Range<usize>, prefix: &str) -> Transaction {
+    /// Plan a line-comment toggle without mutating the buffer. Non-empty
+    /// lines touched by `range` are either all uncommented (removing `prefix`
+    /// plus one optional following space at each line's first non-whitespace
+    /// column) or all commented (inserting `prefix + " "` there). Empty lines
+    /// are skipped.
+    pub fn plan_line_comment_toggle(&self, range: Range<usize>, prefix: &str) -> Vec<Edit> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
         let len = self.len_chars();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
@@ -252,11 +257,11 @@ impl TextBuffer {
         }
 
         let mut edits = Vec::new();
+        let prefix_len = prefix.chars().count();
         for line in first..=last {
             let text = self.line_text(line);
             let indent = text.chars().take_while(|c| matches!(c, ' ' | '\t')).count();
             let at = self.line_to_char(line) + indent;
-            let prefix_len = prefix.chars().count();
 
             if all_commented && has_content {
                 let mut remove_end = (at + prefix_len).min(len);
@@ -271,10 +276,19 @@ impl TextBuffer {
                 edits.push(Edit::insert(at, format!("{prefix} ")));
             }
         }
+        edits
+    }
 
-        let tx = Transaction::from_edits(edits);
-        self.apply(&tx);
-        tx
+    /// 切换行注释：已全部注释则取消，否则添加。
+    ///
+    /// 返回单个事务，可整体撤销。
+    pub fn toggle_line_comments(&mut self, range: Range<usize>, prefix: &str) -> Transaction {
+        let edits = self.plan_line_comment_toggle(range, prefix);
+        let transaction = Transaction::from_edits(edits);
+        if !transaction.is_empty() {
+            self.apply(&transaction);
+        }
+        transaction
     }
 
     /// Plan a block-comment toggle without mutating the buffer. Returns the
@@ -633,6 +647,25 @@ mod tests {
         let (_, unwrapped) = html.toggle_block_comment(wrapped, "<!--", "-->");
         assert_eq!(html.to_string(), "hello\n");
         assert_eq!(unwrapped, 0..5);
+    }
+
+    #[test]
+    fn line_comment_planner_is_pure_and_returns_composable_edits() {
+        let buffer = TextBuffer::from_str("alpha\n\n  beta\n");
+        let edits = buffer.plan_line_comment_toggle(0..buffer.len_chars(), "//");
+        assert_eq!(buffer.to_string(), "alpha\n\n  beta\n");
+        let transaction = Transaction::from_edits(edits);
+        let mut applied = buffer.clone();
+        applied.apply(&transaction);
+        assert_eq!(applied.to_string(), "// alpha\n\n  // beta\n");
+
+        let remove = applied.plan_line_comment_toggle(0..applied.len_chars(), "//");
+        let mut restored = applied.clone();
+        restored.apply(&Transaction::from_edits(remove));
+        assert_eq!(restored.to_string(), "alpha\n\n  beta\n");
+        assert!(buffer
+            .plan_line_comment_toggle(0..buffer.len_chars(), "")
+            .is_empty());
     }
 
     #[test]
