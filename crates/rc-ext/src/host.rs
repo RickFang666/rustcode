@@ -12,9 +12,11 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::activation::{manifest_matches, ActivationTrigger};
+use crate::builtin_languages::builtin_language_configuration;
 use crate::command::{CommandHandler, CommandRegistry, CommandSource};
 use crate::language_config::{
-    load_language_configuration_in_dir, LanguageConfigurationContribution,
+    load_language_configuration_in_dir, merge_language_configurations,
+    LanguageConfigurationContribution,
 };
 use crate::manifest::{
     ConfigurationPropertyContribution, ExtensionManifest, KeybindingContribution,
@@ -202,6 +204,10 @@ pub struct ExtensionHost {
     /// Winning `(extension dir, relative config path)` for each language id;
     /// `None` caches a miss so typing does not rescan manifests.
     language_configuration_winners: Mutex<BTreeMap<String, Option<(PathBuf, String)>>>,
+    /// Built-in configuration overlaid with the winning extension contribution.
+    /// Misses are cached too so hot editor paths never re-run manifest scans.
+    resolved_language_configuration_cache:
+        Mutex<BTreeMap<String, Option<Arc<LanguageConfigurationContribution>>>>,
     /// Changes whenever this host is created or an extension is loaded.
     revision: u64,
     startup_finished: bool,
@@ -229,6 +235,7 @@ impl ExtensionHost {
             first_line_patterns: Mutex::new(BTreeMap::new()),
             language_configuration_cache: Mutex::new(BTreeMap::new()),
             language_configuration_winners: Mutex::new(BTreeMap::new()),
+            resolved_language_configuration_cache: Mutex::new(BTreeMap::new()),
             revision: next_extension_host_revision(),
             startup_finished: false,
             state_dir: None,
@@ -316,6 +323,10 @@ impl ExtensionHost {
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
         self.language_configuration_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.resolved_language_configuration_cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
@@ -535,6 +546,58 @@ impl ExtensionHost {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(language_id.to_string(), winner);
         loaded
+    }
+
+    /// Effective language configuration for editor hot paths.
+    ///
+    /// The built-in defaults are used as the base and the winning extension
+    /// contribution is overlaid onto them with VS Code's top-level field
+    /// replacement semantics. Both built-in and extension `Arc`s are already
+    /// cached; this final merge is cached per language until the host revision
+    /// changes. A built-in-only result reuses the static `Arc` directly.
+    pub fn resolved_language_configuration_arc(
+        &self,
+        language_id: &str,
+    ) -> Option<Arc<LanguageConfigurationContribution>> {
+        let language_id = language_id.trim();
+        if language_id.is_empty() {
+            return None;
+        }
+        {
+            let cache = self
+                .resolved_language_configuration_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = cache.get(language_id) {
+                return cached.clone();
+            }
+        }
+        let builtin = builtin_language_configuration(language_id);
+        let contributed = self.language_configuration_arc(language_id);
+        let resolved = match (builtin, contributed) {
+            (Some(base), Some(overlay)) => {
+                Some(Arc::new(merge_language_configurations(&base, &overlay)))
+            }
+            (Some(base), None) => Some(base),
+            (None, Some(overlay)) => Some(overlay),
+            (None, None) => None,
+        };
+        self.resolved_language_configuration_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(language_id.to_string(), resolved.clone());
+        resolved
+    }
+
+    /// Clone-friendly effective configuration lookup retained for callers that
+    /// need an owned value; hot paths should prefer
+    /// [`Self::resolved_language_configuration_arc`].
+    pub fn resolved_language_configuration(
+        &self,
+        language_id: &str,
+    ) -> Option<LanguageConfigurationContribution> {
+        self.resolved_language_configuration_arc(language_id)
+            .map(|configuration| (*configuration).clone())
     }
 
     fn cached_language_configuration(
@@ -1082,6 +1145,29 @@ mod tests {
             }"#,
         )
         .unwrap();
+        dir
+    }
+
+    fn language_extension(name: &str, language_id: &str, configuration: &str) -> PathBuf {
+        let dir = temp_extension(name);
+        fs::write(
+            dir.join("package.json"),
+            format!(
+                r#"{{
+                  "name": "demo",
+                  "version": "0.1.0",
+                  "engines": {{ "rustcode": "^0.1" }},
+                  "contributes": {{
+                    "languages": [{{
+                      "id": "{language_id}",
+                      "configuration": "./language-configuration.json"
+                    }}]
+                  }}
+                }}"#
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("language-configuration.json"), configuration).unwrap();
         dir
     }
 
@@ -1692,6 +1778,99 @@ mod tests {
             Some(";;")
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolved_language_configuration_merges_and_caches_builtin_defaults() {
+        let mut host = ExtensionHost::new();
+        let builtin = host
+            .resolved_language_configuration_arc("javascript")
+            .expect("built-in JavaScript configuration");
+        let builtin_again = host
+            .resolved_language_configuration_arc("javascript")
+            .expect("cached built-in configuration");
+        assert!(Arc::ptr_eq(&builtin, &builtin_again));
+        assert!(Arc::ptr_eq(
+            &builtin,
+            &crate::builtin_languages::builtin_language_configuration("javascript").unwrap()
+        ));
+        assert!(host.resolved_language_configuration_arc("   ").is_none());
+        assert!(host
+            .resolved_language_configuration_arc("unknown")
+            .is_none());
+        assert!(host.resolved_language_configuration("unknown").is_none());
+
+        let overlay = language_extension(
+            "resolved-language-overlay",
+            "javascript",
+            r#"{
+              "comments": {"lineComment": ";;"},
+              "autoClosingPairs": [["<", ">"]],
+              "wordPattern": "[unclosed"
+            }"#,
+        );
+        host.load_dir(&overlay, "0.1.0").unwrap();
+        let merged = host
+            .resolved_language_configuration_arc("javascript")
+            .expect("merged JavaScript configuration");
+        let merged_again = host
+            .resolved_language_configuration_arc("javascript")
+            .expect("cached merged configuration");
+        assert!(Arc::ptr_eq(&merged, &merged_again));
+        assert!(!Arc::ptr_eq(&builtin, &merged));
+        assert_eq!(merged.line_comment.as_deref(), Some(";;"));
+        assert!(
+            merged.block_comment.is_none(),
+            "comments must be replaced as one top-level field"
+        );
+        assert_eq!(
+            merged
+                .auto_closing_pairs
+                .iter()
+                .map(|pair| (pair.open.as_str(), pair.close.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("<", ">")]
+        );
+        // Fields absent from the extension contribution stay inherited.
+        assert_eq!(merged.brackets, builtin.brackets);
+        assert_eq!(merged.surrounding_pairs, builtin.surrounding_pairs);
+        assert_eq!(merged.word_pattern, builtin.word_pattern);
+        assert_eq!(merged.indentation_rules, builtin.indentation_rules);
+        assert_eq!(merged.on_enter_rules.len(), 6);
+
+        let replacement = language_extension(
+            "resolved-language-replacement",
+            "javascript",
+            r#"{
+              "brackets": [],
+              "onEnterRules": [],
+              "indentationRules": {
+                "increaseIndentPattern": "\\{$",
+                "decreaseIndentPattern": "^\\}"
+              }
+            }"#,
+        );
+        let before_revision = host.revision();
+        host.load_dir(&replacement, "0.1.0").unwrap();
+        assert_ne!(host.revision(), before_revision);
+        let replaced = host
+            .resolved_language_configuration_arc("javascript")
+            .expect("replacement configuration");
+        assert!(!Arc::ptr_eq(&merged, &replaced));
+        assert!(replaced.brackets.is_empty());
+        assert!(replaced.on_enter_rules.is_empty());
+        let rules = replaced.indentation_rules.as_ref().unwrap();
+        assert!(rules.increase_indent_pattern.is_match("{"));
+        assert!(rules.decrease_indent_pattern.is_match("}"));
+        // The latest winning extension does not provide comments, so the
+        // built-in comment configuration remains authoritative.
+        assert_eq!(replaced.line_comment.as_deref(), Some("//"));
+        assert_eq!(
+            replaced.block_comment,
+            Some(("/*".to_string(), "*/".to_string()))
+        );
+        let _ = fs::remove_dir_all(&overlay);
+        let _ = fs::remove_dir_all(&replacement);
     }
 
     #[test]

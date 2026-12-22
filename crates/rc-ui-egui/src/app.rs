@@ -20,7 +20,9 @@ use rc_core::{
     Point, Selection, SelectionRange, SelectionState, TextBuffer, Transaction,
     USUAL_WORD_SEPARATORS,
 };
-use rc_ext::{AutoClosingPair, ExtensionHost, LanguageConfigurationContribution};
+use rc_ext::{
+    AutoClosingPair, ExtensionHost, LanguageConfigurationContribution, LanguageConfigurationField,
+};
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
@@ -2400,12 +2402,15 @@ impl EditorApp {
 
     fn document_language_configuration(&self) -> Option<Arc<LanguageConfigurationContribution>> {
         let language = self.document_language_id()?;
-        self.extensions.language_configuration_arc(&language)
+        self.extensions
+            .resolved_language_configuration_arc(&language)
     }
 
     fn document_auto_closing_pairs(&self) -> Vec<AutoClosingPair> {
         if let Some(config) = self.document_language_configuration() {
-            if !config.auto_closing_pairs.is_empty() {
+            // An explicitly supplied empty list suppresses the bracket
+            // fallback; only an absent field defers to brackets.
+            if config.provides(LanguageConfigurationField::AutoClosingPairs) {
                 return config.auto_closing_pairs.clone();
             }
             if !config.brackets.is_empty() {
@@ -2429,7 +2434,7 @@ impl EditorApp {
 
     fn document_surrounding_pairs(&self) -> Vec<(char, char)> {
         if let Some(config) = self.document_language_configuration() {
-            if !config.surrounding_pairs.is_empty() {
+            if config.provides(LanguageConfigurationField::SurroundingPairs) {
                 return config.surrounding_pairs.clone();
             }
         }
@@ -2510,7 +2515,7 @@ impl EditorApp {
 
     fn document_bracket_pairs(&self) -> Vec<(char, char)> {
         if let Some(config) = self.document_language_configuration() {
-            if !config.brackets.is_empty() {
+            if config.provides(LanguageConfigurationField::Brackets) {
                 return config.brackets.clone();
             }
         }
@@ -3484,14 +3489,12 @@ impl EditorApp {
             tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
             tab_stop: self.tab_stop(),
         };
-        let language_config = self
-            .document_language_id()
-            .and_then(|language| self.extensions.language_configuration(&language));
+        let language_config = self.document_language_configuration();
         let plan = plan_enter(
             &self.document.buffer,
             &selections,
             &config,
-            language_config.as_ref(),
+            language_config.as_deref(),
         );
         if plan.transaction.is_empty() {
             return;
@@ -3516,13 +3519,13 @@ impl EditorApp {
         let language_config = self.document_language_configuration();
         let configured_pairs = language_config
             .as_deref()
-            .map(|config| config.auto_closing_pairs.as_slice())
-            .filter(|pairs| !pairs.is_empty());
+            .filter(|config| config.provides(LanguageConfigurationField::AutoClosingPairs))
+            .map(|config| config.auto_closing_pairs.as_slice());
         let bracket_pairs = if configured_pairs.is_none() {
             language_config
                 .as_deref()
+                .filter(|config| config.provides(LanguageConfigurationField::Brackets))
                 .map(|config| config.brackets.as_slice())
-                .filter(|pairs| !pairs.is_empty())
         } else {
             None
         };
@@ -5145,37 +5148,22 @@ impl EditorApp {
         language
     }
 
-    /// 当前文档的行注释前缀：优先读取扩展语言配置的
-    /// `comments.lineComment`，其次内置语言映射，最后沿用路径回退。
+    /// Effective line-comment prefix: built-in defaults overlaid with the
+    /// winning extension configuration. Only languages without any effective
+    /// configuration fall back to the path map.
     fn document_comment_prefix(&self) -> Option<String> {
-        let language = self.document_language_id();
-        if let Some(language) = language.as_deref() {
-            if let Some(config) = self.extensions.language_configuration_arc(language) {
-                if let Some(prefix) = &config.line_comment {
-                    return Some(prefix.clone());
-                }
-            }
-            if let Some(prefix) = comment_prefix_for_language(language) {
-                return Some(prefix.to_string());
-            }
+        if let Some(config) = self.document_language_configuration() {
+            return config.line_comment.clone();
         }
         comment_prefix_for_path(&self.document.path).map(str::to_string)
     }
 
-    /// 当前文档的块注释起止标记：优先使用扩展语言配置，再回退内置语言。
+    /// Effective block-comment tokens. A configured language with no
+    /// `blockComment` (for example CSS or Shell for line comments) must not be
+    /// overridden by a stale hard-coded fallback.
     fn document_block_comment_tokens(&self) -> Option<(String, String)> {
-        let language = self.document_language_id();
-        if let Some(language) = language.as_deref() {
-            if let Some(config) = self.extensions.language_configuration_arc(language) {
-                if let Some(tokens) = &config.block_comment {
-                    return Some(tokens.clone());
-                }
-            }
-            if let Some((open, close)) = builtin_block_comment_tokens(language) {
-                return Some((open.to_string(), close.to_string()));
-            }
-        }
-        None
+        self.document_language_configuration()
+            .and_then(|config| config.block_comment.clone())
     }
 
     fn toggle_block_comment(&mut self) {
@@ -14729,32 +14717,12 @@ fn detect_document_language(
         .or_else(|| rc_syntax::language_for_first_line(first_line).map(str::to_string))
 }
 
-/// Built-in block-comment tokens by canonical language id.
-fn builtin_block_comment_tokens(language: &str) -> Option<(&'static str, &'static str)> {
-    match language {
-        "rust" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "c"
-        | "cpp" | "java" | "go" | "css" | "json" | "jsonc" => Some(("/*", "*/")),
-        "html" => Some(("<!--", "-->")),
-        _ => None,
-    }
-}
-
-/// Built-in line-comment prefix by canonical language id.
-fn comment_prefix_for_language(language: &str) -> Option<&'static str> {
-    match language {
-        "rust" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "c"
-        | "cpp" | "java" | "go" | "css" | "json" | "jsonc" => Some("//"),
-        "python" | "shell" | "toml" | "yaml" | "ini" | "conf" => Some("#"),
-        _ => None,
-    }
-}
-
 /// 根据文件语言返回行注释前缀。
 fn comment_prefix_for_path(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
-        "rs" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "cc" | "hpp" | "java" | "go"
-        | "css" | "json" | "jsonc" => Some("//"),
+        "rs" | "js" | "ts" | "jsx" | "tsx" | "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "java"
+        | "go" | "json" | "jsonc" => Some("//"),
         "py" | "sh" | "toml" | "yaml" | "yml" | "ini" | "conf" => Some("#"),
         _ => None,
     }
@@ -29954,22 +29922,34 @@ fn main() {
         assert_eq!(app.document_language_id().as_deref(), Some("python"));
         assert_eq!(app.document_language_display_name(), "Python");
         assert_eq!(app.document_comment_prefix().as_deref(), Some("#"));
-        assert_eq!(app.document_block_comment_tokens(), None);
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("\"\"\"".to_string(), "\"\"\"".to_string()))
+        );
         assert_eq!(
             app.document_bracket_pairs(),
-            vec![('(', ')'), ('[', ']'), ('{', '}')]
+            vec![('{', '}'), ('[', ']'), ('(', ')')]
         );
+        let python_pairs: Vec<(String, String)> = app
+            .document_auto_closing_pairs()
+            .into_iter()
+            .map(|pair| (pair.open, pair.close))
+            .collect();
+        assert_eq!(python_pairs.len(), 22);
+        assert!(python_pairs.contains(&("(".to_string(), ")".to_string())));
+        assert!(python_pairs.contains(&("f\"".to_string(), "\"".to_string())));
+        assert!(python_pairs.contains(&("r'".to_string(), "'".to_string())));
         assert_eq!(
-            app.document_auto_closing_pairs()
-                .into_iter()
-                .map(|pair| (pair.open, pair.close))
-                .collect::<Vec<_>>(),
-            DEFAULT_AUTO_CLOSING_PAIRS
-                .iter()
-                .map(|(open, close)| (open.to_string(), close.to_string()))
-                .collect::<Vec<_>>()
+            app.document_surrounding_pairs(),
+            vec![
+                ('{', '}'),
+                ('[', ']'),
+                ('(', ')'),
+                ('"', '"'),
+                ('\'', '\''),
+                ('`', '`'),
+            ]
         );
-        assert_eq!(app.document_surrounding_pairs(), DEFAULT_AUTO_CLOSING_PAIRS);
 
         app.open_path(node);
         assert_eq!(app.document_language_id().as_deref(), Some("javascript"));
@@ -29981,6 +29961,299 @@ fn main() {
         );
 
         drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builtin_language_defaults_drive_editing_without_extensions() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-builtin-language-defaults-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let rust_brackets = root.join("brackets.rs");
+        let rust_brackets_source = "fn main() {}\n";
+        std::fs::write(&rust_brackets, rust_brackets_source).unwrap();
+        let mut app = EditorApp::new(rust_brackets);
+        let place_caret = |app: &mut EditorApp, offset: usize| {
+            let point = app.document.buffer.char_to_point(offset);
+            app.document.anchor = point;
+            app.document.cursor = point;
+            app.document.extra_selections.clear();
+            app.document.view.set_cursor(point);
+        };
+
+        assert_eq!(app.document_language_id().as_deref(), Some("rust"));
+        assert_eq!(app.document_comment_prefix().as_deref(), Some("//"));
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("/*".to_string(), "*/".to_string()))
+        );
+        assert_eq!(
+            app.document_bracket_pairs(),
+            vec![('{', '}'), ('[', ']'), ('(', ')')]
+        );
+        let rust_pairs = app.document_auto_closing_pairs();
+        assert_eq!(rust_pairs.len(), 4);
+        assert!(!rust_pairs.iter().any(|pair| pair.open == "'"));
+        assert!(rust_pairs
+            .iter()
+            .any(|pair| { pair.open == "\"" && pair.conditions.not_in_string }));
+        assert!(app.document_surrounding_pairs().contains(&('<', '>')));
+
+        let between_braces = rust_brackets_source.find('}').unwrap();
+        place_caret(&mut app, between_braces);
+        app.apply_enter();
+        assert_eq!(app.document.buffer.to_string(), "fn main() {\n    \n}\n");
+        assert_eq!(app.document.cursor, Point::new(1, 4));
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), rust_brackets_source);
+
+        let rust_quote = root.join("quotes.rs");
+        std::fs::write(&rust_quote, "let value = ").unwrap();
+        app.open_path(rust_quote);
+        let end = app.document.buffer.len_chars();
+        place_caret(&mut app, end);
+        app.type_char('"');
+        assert_eq!(app.document.buffer.to_string(), "let value = \"\"");
+        app.type_char('"');
+        assert_eq!(app.document.buffer.to_string(), "let value = \"\"");
+        app.type_char('\'');
+        assert!(app.document.buffer.to_string().contains("\"\"'"));
+        assert!(
+            !app.document.buffer.to_string().contains("''"),
+            "Rust lifetime syntax must not auto-close apostrophes"
+        );
+
+        let rust_outdent = root.join("outdent.rs");
+        std::fs::write(&rust_outdent, "fn main() {\n    \n").unwrap();
+        app.open_path(rust_outdent);
+        place_caret(&mut app, "fn main() {\n    ".len());
+        app.type_char('}');
+        assert_eq!(app.document.buffer.to_string(), "fn main() {\n}\n");
+
+        let rust_comment = root.join("comment.rs");
+        let comment_source = "fn main() {\n    // note\n}\n";
+        std::fs::write(&rust_comment, comment_source).unwrap();
+        app.open_path(rust_comment);
+        let split_at = comment_source.find("// no").unwrap() + "// no".len();
+        let rust_config = app.document_language_configuration().unwrap();
+        assert!(rust_config.on_enter_rules[0]
+            .before_text
+            .is_match("    // no"));
+        assert!(rust_config.on_enter_rules[0]
+            .after_text
+            .as_ref()
+            .unwrap()
+            .is_match("te"));
+        assert_eq!(
+            rust_config.on_enter_rules[0].action.append_text.as_deref(),
+            Some("// ")
+        );
+        place_caret(&mut app, split_at);
+        app.apply_enter();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn main() {\n    // no\n    // te\n}\n"
+        );
+
+        let javascript = root.join("main.js");
+        std::fs::write(&javascript, "const value = 1;\n").unwrap();
+        app.open_path(javascript);
+        let js_config = app
+            .document_language_configuration()
+            .expect("built-in JavaScript configuration");
+        assert!(js_config.word_pattern.is_some());
+        assert!(js_config.indentation_rules.is_some());
+        assert_eq!(js_config.on_enter_rules.len(), 6);
+        assert!(js_config
+            .auto_closing_pairs
+            .iter()
+            .any(|pair| pair.open == "${" && pair.close == "}"));
+        assert!(js_config
+            .auto_closing_pairs
+            .iter()
+            .any(|pair| pair.open == "/**" && pair.close == " */"));
+
+        let javascript_doc = root.join("doc.js");
+        std::fs::write(&javascript_doc, "/** */\n").unwrap();
+        app.open_path(javascript_doc);
+        place_caret(&mut app, "/** ".len());
+        app.apply_enter();
+        assert_eq!(app.document.buffer.to_string(), "/** \n * \n*/\n");
+        assert_eq!(app.document.cursor, Point::new(1, 3));
+
+        let python = root.join("sample.py");
+        std::fs::write(&python, "def run():").unwrap();
+        app.open_path(python);
+        assert_eq!(app.document_comment_prefix().as_deref(), Some("#"));
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("\"\"\"".to_string(), "\"\"\"".to_string()))
+        );
+        assert!(app
+            .document_auto_closing_pairs()
+            .iter()
+            .any(|pair| pair.open == "f\"" && pair.close == "\""));
+        assert_eq!(
+            app.document_language_configuration()
+                .unwrap()
+                .on_enter_rules
+                .len(),
+            1
+        );
+        let python_end = app.document.buffer.len_chars();
+        place_caret(&mut app, python_end);
+        app.apply_enter();
+        assert_eq!(app.document.buffer.to_string(), "def run():\n    ");
+        assert_eq!(app.document.cursor, Point::new(1, 4));
+
+        let css = root.join("style.css");
+        std::fs::write(&css, "a {}\n").unwrap();
+        app.open_path(css);
+        assert_eq!(app.document_comment_prefix(), None);
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("/*".to_string(), "*/".to_string()))
+        );
+
+        let markdown = root.join("README.md");
+        std::fs::write(&markdown, "# Title\n").unwrap();
+        app.open_path(markdown);
+        assert_eq!(app.document_comment_prefix(), None);
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("<!--".to_string(), "-->".to_string()))
+        );
+        assert!(app.document_surrounding_pairs().contains(&('`', '`')));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_extension_language_configuration_keeps_builtin_defaults_in_editor() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-partial-language-overlay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/partial-rust-config");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "partial-rust-config",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "rust",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{"autoClosingPairs": [["<", ">"]]}"#,
+        )
+        .unwrap();
+        let sample = root.join("main.rs");
+        let original = "fn main() {}\n// note\n";
+        std::fs::write(&sample, original).unwrap();
+        let mut app = EditorApp::new(sample);
+        assert_eq!(app.document_comment_prefix().as_deref(), Some("//"));
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("/*".to_string(), "*/".to_string()))
+        );
+        assert_eq!(
+            app.document_bracket_pairs(),
+            vec![('{', '}'), ('[', ']'), ('(', ')')]
+        );
+        assert_eq!(
+            app.document_auto_closing_pairs()
+                .into_iter()
+                .map(|pair| (pair.open, pair.close))
+                .collect::<Vec<_>>(),
+            vec![("<".to_string(), ">".to_string())]
+        );
+        assert!(app
+            .document_language_configuration()
+            .unwrap()
+            .indentation_rules
+            .is_some());
+
+        let brace = original.find('}').unwrap();
+        let point = app.document.buffer.char_to_point(brace);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.apply_enter();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn main() {\n    \n}\n// note\n"
+        );
+
+        drop(app);
+
+        // A later extension explicitly clearing autoClosingPairs must suppress
+        // both the inherited list and the bracket/legacy fallback.
+        let empty_ext = root.join(".rustcode/extensions/z-empty-rust-pairs");
+        std::fs::create_dir_all(&empty_ext).unwrap();
+        std::fs::write(
+            empty_ext.join("package.json"),
+            r#"{
+              "name": "z-empty-rust-pairs",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "rust",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            empty_ext.join("language-configuration.json"),
+            r#"{"autoClosingPairs": []}"#,
+        )
+        .unwrap();
+        let empty_sample = root.join("empty_pairs.rs");
+        std::fs::write(&empty_sample, "let value = ").unwrap();
+        let mut empty_app = EditorApp::new(empty_sample);
+        assert_eq!(empty_app.document_comment_prefix().as_deref(), Some("//"));
+        assert!(empty_app
+            .document_language_configuration()
+            .unwrap()
+            .indentation_rules
+            .is_some());
+        assert!(empty_app.document_auto_closing_pairs().is_empty());
+        let empty_end = empty_app.document.buffer.len_chars();
+        let point = empty_app.document.buffer.char_to_point(empty_end);
+        empty_app.document.anchor = point;
+        empty_app.document.cursor = point;
+        empty_app.document.view.set_cursor(point);
+        empty_app.type_char('"');
+        assert_eq!(empty_app.document.buffer.to_string(), "let value = \"");
+
+        drop(empty_app);
         let _ = std::fs::remove_dir_all(&root);
     }
 

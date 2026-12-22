@@ -181,6 +181,48 @@ pub struct IndentationRules {
     pub un_indented_line_pattern: Option<RegexPattern>,
 }
 
+/// Tracks which top-level VS Code configuration fields were explicitly
+/// present in a parsed contribution. A field is overlaid as a unit when it is
+/// present, matching `combineLanguageConfigurations` in VS Code rather than
+/// merging individual pairs or regex properties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct SpecifiedLanguageFields(u8);
+
+impl SpecifiedLanguageFields {
+    const COMMENTS: u8 = 1 << 0;
+    const BRACKETS: u8 = 1 << 1;
+    const AUTO_CLOSING_PAIRS: u8 = 1 << 2;
+    const SURROUNDING_PAIRS: u8 = 1 << 3;
+    const WORD_PATTERN: u8 = 1 << 4;
+    const INDENTATION_RULES: u8 = 1 << 5;
+    const ON_ENTER_RULES: u8 = 1 << 6;
+
+    fn contains(self, field: u8) -> bool {
+        self.0 & field != 0
+    }
+
+    fn insert(&mut self, field: u8) {
+        self.0 |= field;
+    }
+}
+
+/// Top-level fields that may be provided by a language configuration.
+///
+/// Consumers use [`LanguageConfigurationContribution::provides`] to distinguish
+/// an absent field (use the consumer fallback) from an explicitly supplied
+/// empty collection (suppress the fallback), matching VS Code's truthy-array
+/// replacement behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LanguageConfigurationField {
+    Comments,
+    Brackets,
+    AutoClosingPairs,
+    SurroundingPairs,
+    WordPattern,
+    IndentationRules,
+    OnEnterRules,
+}
+
 /// The subset of a language configuration consumed by the workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageConfigurationContribution {
@@ -200,6 +242,99 @@ pub struct LanguageConfigurationContribution {
     pub indentation_rules: Option<IndentationRules>,
     /// Ordered `onEnterRules` (up to `MAX_ON_ENTER_RULES`).
     pub on_enter_rules: Vec<OnEnterRule>,
+    /// Presence bits are intentionally private: callers consume the resolved
+    /// value through [`merge_language_configurations`] instead of guessing
+    /// whether an empty vector means "absent" or "explicitly cleared".
+    specified: SpecifiedLanguageFields,
+}
+
+impl LanguageConfigurationContribution {
+    fn with_specified_fields(mut self, specified: SpecifiedLanguageFields) -> Self {
+        self.specified = specified;
+        self
+    }
+
+    /// Whether this configuration (or any base it was merged with) supplied
+    /// the given top-level field. An explicitly supplied empty list still
+    /// reports `true`.
+    pub fn provides(&self, field: LanguageConfigurationField) -> bool {
+        let bit = match field {
+            LanguageConfigurationField::Comments => SpecifiedLanguageFields::COMMENTS,
+            LanguageConfigurationField::Brackets => SpecifiedLanguageFields::BRACKETS,
+            LanguageConfigurationField::AutoClosingPairs => {
+                SpecifiedLanguageFields::AUTO_CLOSING_PAIRS
+            }
+            LanguageConfigurationField::SurroundingPairs => {
+                SpecifiedLanguageFields::SURROUNDING_PAIRS
+            }
+            LanguageConfigurationField::WordPattern => SpecifiedLanguageFields::WORD_PATTERN,
+            LanguageConfigurationField::IndentationRules => {
+                SpecifiedLanguageFields::INDENTATION_RULES
+            }
+            LanguageConfigurationField::OnEnterRules => SpecifiedLanguageFields::ON_ENTER_RULES,
+        };
+        self.specified.contains(bit)
+    }
+}
+
+/// Overlay an extension configuration on a built-in/base configuration using
+/// VS Code's top-level field replacement semantics.
+///
+/// `comments` is replaced as one unit (so an extension that only supplies
+/// `lineComment` also clears a built-in `blockComment`), and each pair/regex
+/// collection is replaced when its field is present. Fields absent from the
+/// overlay retain the base value. Explicit empty arrays are therefore able to
+/// clear built-in pairs.
+pub fn merge_language_configurations(
+    base: &LanguageConfigurationContribution,
+    overlay: &LanguageConfigurationContribution,
+) -> LanguageConfigurationContribution {
+    let mut merged = base.clone();
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::COMMENTS)
+    {
+        merged.line_comment = overlay.line_comment.clone();
+        merged.block_comment = overlay.block_comment.clone();
+    }
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::BRACKETS)
+    {
+        merged.brackets = overlay.brackets.clone();
+    }
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::AUTO_CLOSING_PAIRS)
+    {
+        merged.auto_closing_pairs = overlay.auto_closing_pairs.clone();
+    }
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::SURROUNDING_PAIRS)
+    {
+        merged.surrounding_pairs = overlay.surrounding_pairs.clone();
+    }
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::WORD_PATTERN)
+    {
+        merged.word_pattern = overlay.word_pattern.clone();
+    }
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::INDENTATION_RULES)
+    {
+        merged.indentation_rules = overlay.indentation_rules.clone();
+    }
+    if overlay
+        .specified
+        .contains(SpecifiedLanguageFields::ON_ENTER_RULES)
+    {
+        merged.on_enter_rules = overlay.on_enter_rules.clone();
+    }
+    merged.specified.0 |= overlay.specified.0;
+    merged
 }
 
 /// Parse one language-configuration JSON document. Returns `None` only when the
@@ -226,22 +361,54 @@ pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationC
             (valid_comment_token(open) && valid_comment_token(close))
                 .then(|| (open.to_string(), close.to_string()))
         });
-    let brackets = parse_brackets(root.get("brackets"));
-    let auto_closing_pairs = parse_auto_closing_pairs(root.get("autoClosingPairs"), MAX_AUTO_PAIRS);
-    let surrounding_pairs = parse_character_pairs(root.get("surroundingPairs"), MAX_AUTO_PAIRS);
+    let brackets_value = root.get("brackets");
+    let auto_closing_value = root.get("autoClosingPairs");
+    let surrounding_value = root.get("surroundingPairs");
+    let on_enter_value = root.get("onEnterRules");
+    let brackets = parse_brackets(brackets_value);
+    let auto_closing_pairs = parse_auto_closing_pairs(auto_closing_value, MAX_AUTO_PAIRS);
+    let surrounding_pairs = parse_character_pairs(surrounding_value, MAX_AUTO_PAIRS);
     let word_pattern = root.get("wordPattern").and_then(parse_regex_pattern);
     let indentation_rules = parse_indentation_rules(root.get("indentationRules"));
-    let on_enter_rules = parse_on_enter_rules(root.get("onEnterRules"));
-    Some(LanguageConfigurationContribution {
-        line_comment,
-        block_comment,
-        brackets,
-        auto_closing_pairs,
-        surrounding_pairs,
-        word_pattern,
-        indentation_rules,
-        on_enter_rules,
-    })
+    let on_enter_rules = parse_on_enter_rules(on_enter_value);
+
+    let mut specified = SpecifiedLanguageFields::default();
+    if comments.is_some() {
+        specified.insert(SpecifiedLanguageFields::COMMENTS);
+    }
+    if brackets_value.is_some_and(Value::is_array) {
+        specified.insert(SpecifiedLanguageFields::BRACKETS);
+    }
+    if auto_closing_value.is_some_and(Value::is_array) {
+        specified.insert(SpecifiedLanguageFields::AUTO_CLOSING_PAIRS);
+    }
+    if surrounding_value.is_some_and(Value::is_array) {
+        specified.insert(SpecifiedLanguageFields::SURROUNDING_PAIRS);
+    }
+    if word_pattern.is_some() {
+        specified.insert(SpecifiedLanguageFields::WORD_PATTERN);
+    }
+    if indentation_rules.is_some() {
+        specified.insert(SpecifiedLanguageFields::INDENTATION_RULES);
+    }
+    if on_enter_value.is_some_and(Value::is_array) {
+        specified.insert(SpecifiedLanguageFields::ON_ENTER_RULES);
+    }
+
+    Some(
+        LanguageConfigurationContribution {
+            line_comment,
+            block_comment,
+            brackets,
+            auto_closing_pairs,
+            surrounding_pairs,
+            word_pattern,
+            indentation_rules,
+            on_enter_rules,
+            specified: SpecifiedLanguageFields::default(),
+        }
+        .with_specified_fields(specified),
+    )
 }
 
 fn valid_comment_token(token: &str) -> bool {
@@ -548,6 +715,123 @@ pub fn load_language_configuration_in_dir(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_replaces_present_top_level_fields_and_preserves_absent_fields() {
+        let base = parse_language_configuration(
+            r##"{
+              "comments": {"lineComment": "//", "blockComment": ["/*", "*/"]},
+              "brackets": [["{", "}"], ["[", "]"]],
+              "autoClosingPairs": [["{", "}"], ["\"", "\""]],
+              "surroundingPairs": [["{", "}"]],
+              "wordPattern": "[A-Za-z_]+",
+              "indentationRules": {
+                "increaseIndentPattern": "\\{$",
+                "decreaseIndentPattern": "^\\}"
+              },
+              "onEnterRules": [
+                {"beforeText": "^//", "action": {"indent": "none", "appendText": "// "}}
+              ]
+            }"##,
+        )
+        .unwrap();
+        let partial =
+            parse_language_configuration(r#"{"autoClosingPairs": [["(", ")"]]}"#).unwrap();
+        let merged = merge_language_configurations(&base, &partial);
+        assert_eq!(merged.line_comment.as_deref(), Some("//"));
+        assert_eq!(
+            merged.block_comment,
+            Some(("/*".to_string(), "*/".to_string()))
+        );
+        assert_eq!(merged.brackets, base.brackets);
+        assert_eq!(merged.auto_closing_pairs, partial.auto_closing_pairs);
+        assert_eq!(merged.surrounding_pairs, base.surrounding_pairs);
+        assert_eq!(merged.word_pattern, base.word_pattern);
+        assert_eq!(merged.indentation_rules, base.indentation_rules);
+        assert_eq!(merged.on_enter_rules, base.on_enter_rules);
+        assert!(merged.provides(LanguageConfigurationField::AutoClosingPairs));
+        assert!(merged.provides(LanguageConfigurationField::IndentationRules));
+    }
+
+    #[test]
+    fn field_presence_distinguishes_absent_from_explicit_empty_collections() {
+        let absent = parse_language_configuration("{}").unwrap();
+        assert!(!absent.provides(LanguageConfigurationField::Comments));
+        assert!(!absent.provides(LanguageConfigurationField::Brackets));
+        assert!(!absent.provides(LanguageConfigurationField::AutoClosingPairs));
+        assert!(!absent.provides(LanguageConfigurationField::SurroundingPairs));
+        assert!(!absent.provides(LanguageConfigurationField::OnEnterRules));
+
+        let explicit = parse_language_configuration(
+            r#"{"brackets": [], "autoClosingPairs": [], "surroundingPairs": [], "onEnterRules": []}"#,
+        )
+        .unwrap();
+        assert!(explicit.provides(LanguageConfigurationField::Brackets));
+        assert!(explicit.provides(LanguageConfigurationField::AutoClosingPairs));
+        assert!(explicit.provides(LanguageConfigurationField::SurroundingPairs));
+        assert!(explicit.provides(LanguageConfigurationField::OnEnterRules));
+        assert!(explicit.brackets.is_empty());
+        assert!(explicit.auto_closing_pairs.is_empty());
+        assert!(explicit.surrounding_pairs.is_empty());
+        assert!(explicit.on_enter_rules.is_empty());
+    }
+
+    #[test]
+    fn merge_treats_comments_as_one_field_and_allows_explicit_empty_collections() {
+        let base = parse_language_configuration(
+            r##"{
+              "comments": {"lineComment": "//", "blockComment": ["/*", "*/"]},
+              "brackets": [["{", "}"]],
+              "autoClosingPairs": [["{", "}"]],
+              "surroundingPairs": [["{", "}"]],
+              "wordPattern": "[A-Za-z_]+",
+              "indentationRules": {
+                "increaseIndentPattern": "\\{$",
+                "decreaseIndentPattern": "^\\}"
+              },
+              "onEnterRules": [
+                {"beforeText": "^//", "action": {"indent": "none", "appendText": "// "}}
+              ]
+            }"##,
+        )
+        .unwrap();
+        let cleared = parse_language_configuration(
+            r#"{
+              "comments": {"lineComment": ";;"},
+              "brackets": [],
+              "autoClosingPairs": [],
+              "surroundingPairs": [],
+              "onEnterRules": [],
+              "wordPattern": "[unclosed",
+              "indentationRules": {"increaseIndentPattern": "[unclosed"}
+            }"#,
+        )
+        .unwrap();
+        let merged = merge_language_configurations(&base, &cleared);
+        // VS Code replaces `comments` as one object, so a partial comments
+        // object cannot retain the built-in block-comment tokens.
+        assert_eq!(merged.line_comment.as_deref(), Some(";;"));
+        assert!(merged.block_comment.is_none());
+        assert!(merged.brackets.is_empty());
+        assert!(merged.auto_closing_pairs.is_empty());
+        assert!(merged.surrounding_pairs.is_empty());
+        assert!(merged.on_enter_rules.is_empty());
+        // Malformed regex fields were not accepted as contributions and must
+        // not erase a valid base configuration.
+        assert_eq!(merged.word_pattern, base.word_pattern);
+        assert_eq!(merged.indentation_rules, base.indentation_rules);
+    }
+
+    #[test]
+    fn empty_override_preserves_all_base_fields() {
+        let base = parse_language_configuration(r#"{"comments":{"blockComment":["<!--","-->"]}}"#)
+            .unwrap();
+        let empty = parse_language_configuration("{}").unwrap();
+        let merged = merge_language_configurations(&base, &empty);
+        assert_eq!(merged.block_comment, base.block_comment);
+        assert_eq!(merged.brackets, base.brackets);
+        assert_eq!(merged.auto_closing_pairs, base.auto_closing_pairs);
+    }
 
     #[test]
     fn parses_comments_and_single_char_brackets_and_ignores_other_fields() {

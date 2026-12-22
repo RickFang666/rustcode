@@ -38,8 +38,9 @@ git -C D:\ep-work\reference\vscode reset --hard origin/main
 ## 当前参考重点
 
 - `src/vs/workbench/`：工作台布局、活动栏、侧边栏、编辑器组、面板与状态栏。
-- `src/vs/editor/`：编辑交互、查找、建议、代码动作、格式化与导航。
+- `src/vs/editor/`：编辑交互、查找、建议、代码动作、格式化与导航；`common/languages/languageConfigurationRegistry.ts`、`supports/onEnter.ts`、`supports/characterPair.ts` 用于核对语言配置合并与编辑语义。
 - `src/vs/workbench/contrib/tasks/`：`tasks.json` 与任务执行表现。
 - `src/vs/workbench/contrib/terminal/`：终端面板与多实例交互。
 - `src/vs/workbench/contrib/scm/`：源代码管理与分支选择交互。
+- `extensions/*/language-configuration.json`：内置语言默认注释、括号、配对、词模式、缩进与回车规则的参考来源（经 Rust 安全子集适配并在 `THIRD_PARTY_NOTICES.md` 归属）。
 - `src/vs/platform/languagePacks/`：后续本地化词条组织方式参考。

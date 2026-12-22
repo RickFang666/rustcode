@@ -6,7 +6,10 @@
 //! buffer. All edits for every selection are returned as one transaction.
 
 use rc_core::{Edit, TextBuffer, Transaction};
-use rc_ext::{EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution};
+use rc_ext::{
+    EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
+    LanguageConfigurationField,
+};
 
 use crate::line_ops::{IndentConfig, LineSelection};
 
@@ -52,10 +55,15 @@ pub(super) fn plan_enter(
     }
     accepted.sort_by_key(|selection| (selection.start, selection.end));
 
-    let brackets = configuration
-        .map(|config| config.brackets.as_slice())
-        .filter(|pairs| !pairs.is_empty())
-        .unwrap_or(DEFAULT_ENTER_BRACKETS);
+    let brackets = match configuration {
+        Some(config)
+            if config.provides(LanguageConfigurationField::Brackets)
+                || !config.brackets.is_empty() =>
+        {
+            config.brackets.as_slice()
+        }
+        _ => DEFAULT_ENTER_BRACKETS,
+    };
     let mut edits = Vec::with_capacity(accepted.len());
     let mut extras = Vec::new();
     let mut primary = None;

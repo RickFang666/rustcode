@@ -5,6 +5,7 @@
 //! 有限 API 访问工作区资源。
 
 pub mod activation;
+pub mod builtin_languages;
 pub mod command;
 pub mod host;
 pub mod language_config;
@@ -16,6 +17,7 @@ pub mod state;
 pub mod wasm;
 
 pub use activation::{manifest_matches, workspace_contains_matches, ActivationTrigger};
+pub use builtin_languages::{builtin_language_configuration, BUILTIN_LANGUAGE_CONFIGURATION_IDS};
 pub use command::{CommandEntry, CommandRegistry};
 pub use host::{
     ExtensionCommandExecution, ExtensionCommandOutcome, ExtensionCommandPoll, ExtensionHost,
@@ -23,8 +25,9 @@ pub use host::{
     StatusBarAlignment, StatusBarItem, WasmLog,
 };
 pub use language_config::{
-    AutoClosingConditions, AutoClosingPair, BeforeTextPattern, EnterAction, IndentAction,
-    IndentationRules, LanguageConfigurationContribution, OnEnterRule, RegexPattern,
+    merge_language_configurations, AutoClosingConditions, AutoClosingPair, BeforeTextPattern,
+    EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
+    LanguageConfigurationField, OnEnterRule, RegexPattern,
 };
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,
