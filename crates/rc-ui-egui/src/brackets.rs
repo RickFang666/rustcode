@@ -85,6 +85,8 @@ enum TokenKind {
     Open(usize),
     /// A closing token; its text is checked against the expected pair close.
     Close,
+    /// A token that is both the opening and closing side of one pair.
+    SelfPair(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +106,23 @@ fn matched_token_at(
     }
     let mut best: Option<MatchedToken> = None;
     for (pair_index, pair) in pairs.iter().enumerate() {
+        if pair.open == pair.close {
+            if pair.open.is_empty() {
+                continue;
+            }
+            let len = token_len(&pair.open);
+            if best.is_some_and(|candidate| len <= candidate.len) {
+                continue;
+            }
+            if token_matches_at(buffer, offset, &pair.open) {
+                best = Some(MatchedToken {
+                    start: offset,
+                    len,
+                    kind: TokenKind::SelfPair(pair_index),
+                });
+            }
+            continue;
+        }
         // Open is checked before close so equal-length ties keep the opening
         // side first; longer tokens always replace shorter prefix matches.
         for (is_open, text) in [(true, pair.open.as_str()), (false, pair.close.as_str())] {
@@ -194,6 +213,9 @@ fn single_char_pairs(pairs: &[CharacterPair]) -> Option<SingleCharPairs> {
     for (index, pair) in pairs.iter().enumerate() {
         let open = pair.open_char()?;
         let close = pair.close_char()?;
+        if open == close {
+            return None;
+        }
         if converted[..index]
             .iter()
             .any(|&(existing_open, existing_close)| {
@@ -315,6 +337,76 @@ fn close_token_matches_pair_at(
     token_len(&pair.close) == close_len && token_matches_at(buffer, close_start, &pair.close)
 }
 
+fn match_self_pair_forward(
+    buffer: &TextBuffer,
+    open_start: usize,
+    open_len: usize,
+    pair_index: usize,
+    pairs: &[CharacterPair],
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    let target_pair = pairs.get(pair_index)?;
+    if target_pair.open != target_pair.close || target_pair.close.is_empty() {
+        return None;
+    }
+    let close_len = token_len(&target_pair.close);
+    let mut cursor = open_start.saturating_add(open_len);
+    let limit = cursor
+        .saturating_add(MAX_BRACKET_SCAN_CHARS)
+        .min(buffer.len_chars());
+    while let Some(token) = next_token(buffer, cursor, limit, pairs, is_ignored) {
+        cursor = token.start.saturating_add(token.len);
+        if token.kind == TokenKind::SelfPair(pair_index) {
+            return Some(BracketPair {
+                open: open_start,
+                close: token.start,
+                open_len,
+                close_len,
+            });
+        }
+    }
+    None
+}
+
+/// Resolve a self-pair token by pairing occurrences in order: the first token
+/// is an opener, the next closes it, and so on within a bounded scan window.
+/// Ignored tokens are skipped by `next_token`, so strings/comments do not flip
+/// the pairing parity.
+fn match_self_pair_at(
+    buffer: &TextBuffer,
+    offset: usize,
+    token_len_at: usize,
+    pair_index: usize,
+    pairs: &[CharacterPair],
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    let target_pair = pairs.get(pair_index)?;
+    if target_pair.open != target_pair.close || target_pair.close.is_empty() {
+        return None;
+    }
+    let window_start = offset.saturating_sub(MAX_BRACKET_SCAN_CHARS);
+    let mut preceding = 0usize;
+    let mut previous = None;
+    let mut cursor = window_start;
+    while let Some(token) = next_token(buffer, cursor, offset, pairs, is_ignored) {
+        cursor = token.start.saturating_add(token.len);
+        if token.kind == TokenKind::SelfPair(pair_index) {
+            preceding += 1;
+            previous = Some(token);
+        }
+    }
+    if preceding.is_multiple_of(2) {
+        match_self_pair_forward(buffer, offset, token_len_at, pair_index, pairs, is_ignored)
+    } else {
+        previous.map(|open| BracketPair {
+            open: open.start,
+            close: offset,
+            open_len: open.len,
+            close_len: token_len_at,
+        })
+    }
+}
+
 /// Scan forward from an opening token. All openings that share the target
 /// closing token contribute to nesting depth; unrelated bracket types do not
 /// interfere, preserving VS Code's per-pair behavior for mismatched nesting.
@@ -329,6 +421,11 @@ fn match_forward_from_open(
     let target_pair = pairs.get(pair_index)?;
     if target_pair.close.is_empty() {
         return None;
+    }
+    if target_pair.open == target_pair.close {
+        return match_self_pair_forward(
+            buffer, open_start, open_len, pair_index, pairs, is_ignored,
+        );
     }
     let close_len = token_len(&target_pair.close);
     let mut depth = 1usize;
@@ -421,6 +518,14 @@ fn match_matched_token(
         TokenKind::Close => {
             match_backward_from_close(buffer, token.start, token.len, pairs, is_ignored)
         }
+        TokenKind::SelfPair(pair_index) => match_self_pair_at(
+            buffer,
+            token.start,
+            token.len,
+            pair_index,
+            pairs,
+            is_ignored,
+        ),
     }
 }
 
@@ -616,7 +721,7 @@ fn find_generic_enclosing(
     let mut group_ids = vec![usize::MAX; pairs.len()];
     let mut group_reps: Vec<usize> = Vec::new();
     for (index, pair) in pairs.iter().enumerate() {
-        if pair.close.is_empty() {
+        if pair.close.is_empty() || pair.open == pair.close {
             continue;
         }
         let group = group_reps
@@ -628,15 +733,25 @@ fn find_generic_enclosing(
             });
         group_ids[index] = group;
     }
-    if group_reps.is_empty() {
+    if pairs.iter().all(|pair| pair.close.is_empty()) {
         return None;
     }
     let len = buffer.len_chars();
     let cursor_offset = cursor_offset.min(len);
     let window_start = cursor_offset.saturating_sub(MAX_BRACKET_SCAN_CHARS);
+    let max_token_len = pairs
+        .iter()
+        .map(|pair| token_len(&pair.open).max(token_len(&pair.close)))
+        .max()
+        .unwrap_or(0);
+    let scan_limit = cursor_offset.saturating_add(max_token_len).min(len);
     let mut stacks: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); group_reps.len()];
+    let mut self_open: Vec<Option<(usize, usize)>> = vec![None; pairs.len()];
     let mut cursor = window_start;
-    while let Some(token) = next_token(buffer, cursor, cursor_offset, pairs, is_ignored) {
+    while let Some(token) = next_token(buffer, cursor, scan_limit, pairs, is_ignored) {
+        if token.start >= cursor_offset {
+            break;
+        }
         cursor = token.start.saturating_add(token.len);
         match token.kind {
             TokenKind::Open(index) => {
@@ -657,12 +772,24 @@ fn find_generic_enclosing(
                     stacks[group].pop();
                 }
             }
+            TokenKind::SelfPair(index) => {
+                if self_open[index].take().is_none() {
+                    self_open[index] = Some((token.start, token.len));
+                }
+            }
         }
     }
     let mut candidates: Vec<(usize, usize, usize)> = stacks
         .into_iter()
         .filter_map(|stack| stack.last().copied())
         .collect();
+    for (index, pair) in pairs.iter().enumerate() {
+        if pair.open == pair.close {
+            if let Some((open, open_len)) = self_open[index] {
+                candidates.push((open, index, open_len));
+            }
+        }
+    }
     candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.0));
     candidates
         .into_iter()
@@ -979,6 +1106,111 @@ mod tests {
                 open_len: 4,
                 close_len: 3,
             })
+        );
+    }
+
+    #[test]
+    fn self_pair_brackets_pair_in_order_and_find_enclosing() {
+        let configured = pairs(&[("|", "|")]);
+        assert!(single_char_pairs(&configured).is_none());
+        let buffer = TextBuffer::from_str("|a| |b|");
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 0, &never_ignored, &configured),
+            Some(one(0, 2))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 2, &never_ignored, &configured),
+            Some(one(0, 2))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 4, &never_ignored, &configured),
+            Some(one(4, 6))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 6, &never_ignored, &configured),
+            Some(one(4, 6))
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 1, &never_ignored, &configured),
+            Some(one(0, 2))
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 3, &never_ignored, &configured),
+            None
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 5, &never_ignored, &configured),
+            Some(one(4, 6))
+        );
+        assert_eq!(
+            match_bracket_at_cursor_with_pairs(&buffer, 1, &never_ignored, &configured),
+            Some(one(0, 2))
+        );
+
+        let odd = TextBuffer::from_str("|a| |");
+        assert_eq!(
+            match_bracket_at_with_pairs(&odd, 4, &never_ignored, &configured),
+            None
+        );
+    }
+
+    #[test]
+    fn self_pair_brackets_support_multichar_mixed_and_ignored_tokens() {
+        let configured = pairs(&[("::", "::"), ("(", ")")]);
+        let source = "::a:: ::b::";
+        let buffer = TextBuffer::from_str(source);
+        let hits: Vec<usize> = source
+            .match_indices("::")
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(hits, vec![0, 3, 6, 9]);
+        let multi = |open: usize, close: usize| BracketPair {
+            open,
+            close,
+            open_len: 2,
+            close_len: 2,
+        };
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 0, &never_ignored, &configured),
+            Some(multi(0, 3))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 3, &never_ignored, &configured),
+            Some(multi(0, 3))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 6, &never_ignored, &configured),
+            Some(multi(6, 9))
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 7, &never_ignored, &configured),
+            Some(multi(6, 9))
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 4, &never_ignored, &configured),
+            None
+        );
+
+        let mixed = pairs(&[("|", "|"), ("(", ")")]);
+        let buffer = TextBuffer::from_str("| (x) |");
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 3, &never_ignored, &mixed),
+            Some(one(2, 4))
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, 1, &never_ignored, &mixed),
+            Some(one(0, 6))
+        );
+
+        let buffer = TextBuffer::from_str("|a| |ignored|");
+        let ignored = |point: Point| point.column >= 4;
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 0, &ignored, &pairs(&[("|", "|")])),
+            Some(one(0, 2))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 4, &ignored, &pairs(&[("|", "|")])),
+            None
         );
     }
 }

@@ -460,14 +460,13 @@ fn parse_brackets(value: Option<&Value>) -> Vec<CharacterPair> {
         let Some((open, close)) = parse_character_token_pair(item, false) else {
             continue;
         };
-        // An opening token must be unique and cannot collide with either side
-        // of another pair. Multiple openings may share one closing token (JS
-        // uses both `${` and `{` closing with `}`).
-        if open == close
-            || out.iter().any(|candidate: &CharacterPair| {
-                candidate.open == open || candidate.close == open || candidate.open == close
-            })
-        {
+        // A pair token must be unique as an opening token and cannot collide
+        // with either side of another pair. Self-pairs (`open == close`) are
+        // accepted while unique. Multiple openings may still share one closing
+        // token (JS uses both `${` and `{` closing with `}`).
+        if out.iter().any(|candidate: &CharacterPair| {
+            candidate.open == open || candidate.close == open || candidate.open == close
+        }) {
             continue;
         }
         out.push(CharacterPair::new(open, close));
@@ -949,6 +948,28 @@ mod tests {
         assert_eq!(empty.brackets, vec![CharacterPair::new("(", ")")]);
         assert!(empty.auto_closing_pairs.is_empty());
         assert!(empty.surrounding_pairs.is_empty());
+    }
+
+    #[test]
+    fn allows_unique_self_pair_brackets_and_rejects_collisions() {
+        let parsed = parse_language_configuration(
+            r#"{"brackets":[
+              ["|", "|"], ["\"", "\""], ["|", "x"], ["x", "|"],
+              ["(", ")"], ["|", "|"], ["(", "x"],
+              ["::", "::"], ["::", "::"], ["<", ">"], ["<", "<>"]
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.brackets,
+            vec![
+                CharacterPair::new("|", "|"),
+                CharacterPair::new("\"", "\""),
+                CharacterPair::new("(", ")"),
+                CharacterPair::new("::", "::"),
+                CharacterPair::new("<", ">"),
+            ]
+        );
     }
 
     #[test]

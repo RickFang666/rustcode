@@ -32093,6 +32093,90 @@ fn main() {
     }
 
     #[test]
+    fn self_pair_brackets_drive_matching_auto_closing_and_enter() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-self-pair-brackets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/self-pair-brackets");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "self-pair-brackets",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "pipe",
+                  "extensions": [".pipe"],
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{"brackets": [["|", "|"], ["(", ")"]]}"#,
+        )
+        .unwrap();
+
+        let match_path = root.join("matching.pipe");
+        std::fs::write(&match_path, "|a| |b|").unwrap();
+        let mut matching = EditorApp::new(match_path);
+        assert_eq!(
+            matching.document_bracket_pairs(),
+            vec![CharacterPair::new("|", "|"), CharacterPair::new("(", ")")]
+        );
+        let pair = matching.match_bracket_near_cursor(0).unwrap();
+        assert_eq!((pair.open, pair.close), (0, 2));
+        let point = matching.document.buffer.char_to_point(1);
+        matching.document.anchor = point;
+        matching.document.cursor = point;
+        matching.document.view.set_cursor(point);
+        matching.jump_to_bracket();
+        assert_eq!(matching.document.cursor, Point::new(0, 2));
+        matching.jump_to_bracket();
+        assert_eq!(matching.document.cursor, Point::new(0, 0));
+        drop(matching);
+
+        let auto_path = root.join("auto.pipe");
+        std::fs::write(&auto_path, "").unwrap();
+        let mut auto = EditorApp::new(auto_path);
+        auto.type_char('|');
+        assert_eq!(auto.document.buffer.to_string(), "||");
+        assert_eq!(auto.document.cursor, Point::new(0, 1));
+        auto.type_char('|');
+        assert_eq!(auto.document.buffer.to_string(), "||");
+        assert_eq!(auto.document.cursor, Point::new(0, 2));
+        drop(auto);
+
+        let enter_path = root.join("enter.pipe");
+        let original = "||";
+        std::fs::write(&enter_path, original).unwrap();
+        let mut enter = EditorApp::new(enter_path);
+        let point = enter.document.buffer.char_to_point(1);
+        enter.document.anchor = point;
+        enter.document.cursor = point;
+        enter.document.view.set_cursor(point);
+        enter.apply_enter();
+        assert_eq!(enter.document.buffer.to_string(), "|\n    \n|");
+        assert_eq!(enter.document.cursor, Point::new(1, 4));
+        enter.undo_once();
+        assert_eq!(enter.document.buffer.to_string(), original);
+        drop(enter);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn workspace_and_user_snippets_complete_and_insert_via_picker_and_command_args() {
         let root = std::env::temp_dir().join(format!(
             "rc-gui-local-snippets-{}-{}",
