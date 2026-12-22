@@ -6616,6 +6616,47 @@ fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
     }
 }
 
+/// Paint character-level diff highlights behind text that is drawn separately.
+/// The text is laid out with the row's monospace font so character-indexed
+/// cursor positions yield accurate pixel spans, including CJK fallback widths.
+#[allow(clippy::too_many_arguments)]
+fn paint_inline_diff_highlights(
+    painter: &egui::Painter,
+    clip_rect: egui::Rect,
+    text_x: f32,
+    row_rect: egui::Rect,
+    text: &str,
+    ranges: &[std::ops::Range<usize>],
+    color: Color32,
+    char_offset: usize,
+) {
+    if ranges.is_empty() || text.is_empty() || color == Color32::TRANSPARENT {
+        return;
+    }
+    let galley = painter.layout_no_wrap(text.to_string(), FontId::monospace(13.0), color);
+    let clipped = painter.with_clip_rect(clip_rect);
+    for range in ranges {
+        if range.start >= range.end {
+            continue;
+        }
+        let start = range.start + char_offset;
+        let end = range.end + char_offset;
+        let x0 = text_x
+            + galley
+                .pos_from_cursor(egui::text::CCursor::new(start))
+                .left();
+        let x1 = text_x + galley.pos_from_cursor(egui::text::CCursor::new(end)).left();
+        if x1 <= x0 {
+            continue;
+        }
+        let highlight = egui::Rect::from_min_max(
+            egui::pos2(x0, row_rect.top() + 1.5),
+            egui::pos2(x1, row_rect.bottom() - 1.5),
+        );
+        clipped.rect_filled(highlight, CornerRadius::same(2), color);
+    }
+}
+
 fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(mut view) = app.git_diff.clone() else {
         return;
@@ -6682,7 +6723,7 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                                 .color(fg_muted()),
                         );
                     }
-                    for file in &view.files {
+                    for (file_index, file) in view.files.iter().enumerate() {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(relative_display(&file.path, &app.workspace_root))
@@ -6698,7 +6739,11 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                             );
                             continue;
                         }
-                        for hunk in &file.hunks {
+                        for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+                            let inline_hunk = view
+                                .inline
+                                .get(file_index)
+                                .and_then(|file_hunks| file_hunks.get(hunk_index));
                             let header = format!(
                                 "@@ -{},{} +{},{} @@",
                                 hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
@@ -6719,7 +6764,9 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                             if view.side_by_side {
                                 let total_width = ui.available_width().max(900.0);
                                 let half = ((total_width - 1.0) / 2.0).max(200.0);
-                                for row in side_by_side_diff_rows(hunk) {
+                                for (row_index, row) in
+                                    side_by_side_diff_rows(hunk).into_iter().enumerate()
+                                {
                                     let (rect, _) = ui.allocate_exact_size(
                                         vec2(total_width, 20.0),
                                         Sense::hover(),
@@ -6761,6 +6808,36 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                                         ],
                                         Stroke::new(1.0, rgb(0x3c3c3c)),
                                     );
+                                    if row.kind == SideBySideDiffKind::Modified {
+                                        if let Some(inline_row) =
+                                            inline_hunk.and_then(|hunk| hunk.rows.get(row_index))
+                                        {
+                                            if let Some(text) = row.old_text {
+                                                paint_inline_diff_highlights(
+                                                    ui.painter(),
+                                                    left_rect,
+                                                    left_rect.left() + 42.0,
+                                                    rect,
+                                                    text,
+                                                    &inline_row.old_ranges,
+                                                    rgb(0x7a2b2b),
+                                                    0,
+                                                );
+                                            }
+                                            if let Some(text) = row.new_text {
+                                                paint_inline_diff_highlights(
+                                                    ui.painter(),
+                                                    right_rect,
+                                                    right_rect.left() + 42.0,
+                                                    rect,
+                                                    text,
+                                                    &inline_row.new_ranges,
+                                                    rgb(0x2d5d35),
+                                                    0,
+                                                );
+                                            }
+                                        }
+                                    }
                                     let left_painter = ui.painter().with_clip_rect(left_rect);
                                     if let Some(number) = row.old_line {
                                         left_painter.text(
@@ -6801,7 +6878,7 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                                     }
                                 }
                             } else {
-                                for line in &hunk.lines {
+                                for (line_index, line) in hunk.lines.iter().enumerate() {
                                     let (prefix, bg, color) = match line.kind {
                                         rc_git::DiffLineKind::Added => {
                                             ('+', rgb(0x1e3a24), rgb(0xb5cea8))
@@ -6820,10 +6897,31 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                                     if bg != Color32::TRANSPARENT {
                                         ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
                                     }
+                                    let full_text = format!("{prefix}{}", line.text);
+                                    if let Some(ranges) = inline_hunk
+                                        .and_then(|hunk| hunk.unified.get(line_index))
+                                        .and_then(|ranges| ranges.as_deref())
+                                    {
+                                        let highlight = match line.kind {
+                                            rc_git::DiffLineKind::Removed => rgb(0x7a2b2b),
+                                            rc_git::DiffLineKind::Added => rgb(0x2d5d35),
+                                            rc_git::DiffLineKind::Context => Color32::TRANSPARENT,
+                                        };
+                                        paint_inline_diff_highlights(
+                                            ui.painter(),
+                                            rect,
+                                            rect.left() + 8.0,
+                                            rect,
+                                            &full_text,
+                                            ranges,
+                                            highlight,
+                                            1,
+                                        );
+                                    }
                                     ui.painter().text(
                                         egui::pos2(rect.left() + 8.0, rect.center().y),
                                         Align2::LEFT_CENTER,
-                                        format!("{prefix}{}", line.text),
+                                        &full_text,
                                         FontId::monospace(13.0),
                                         color,
                                     );

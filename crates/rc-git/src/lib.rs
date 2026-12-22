@@ -1,5 +1,9 @@
 //! Git 集成：调用本机 git 获取分支与工作区变更，并提供后台刷新状态。
 
+pub mod inline;
+
+pub use inline::{inline_diff, InlineDiff};
+
 use std::collections::HashMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};

@@ -26,6 +26,21 @@ use crate::snippet::{
     expand_snippet, indent_multiline_snippet, SnippetContext, SnippetMirror, SnippetStop,
 };
 
+/// Cached character-level highlights for one aligned side-by-side diff row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct InlineDiffRow {
+    pub old_ranges: Vec<std::ops::Range<usize>>,
+    pub new_ranges: Vec<std::ops::Range<usize>>,
+}
+
+/// Inline highlights for one hunk. `rows` parallels `side_by_side_diff_rows`
+/// and `unified` parallels `hunk.lines`, holding ranges for that line's side.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct InlineDiffHunk {
+    pub rows: Vec<InlineDiffRow>,
+    pub unified: Vec<Option<Vec<std::ops::Range<usize>>>>,
+}
+
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
 pub(super) struct GitDiffView {
@@ -33,6 +48,27 @@ pub(super) struct GitDiffView {
     pub staged: bool,
     pub files: Vec<rc_git::FileDiff>,
     pub side_by_side: bool,
+    /// Character-level inline highlights precomputed when the view opens.
+    /// Wrapped in `Arc` so the per-frame view clone stays cheap.
+    pub inline: std::sync::Arc<Vec<Vec<InlineDiffHunk>>>,
+}
+
+impl GitDiffView {
+    pub(super) fn new(
+        path: PathBuf,
+        staged: bool,
+        files: Vec<rc_git::FileDiff>,
+        side_by_side: bool,
+    ) -> Self {
+        let inline = std::sync::Arc::new(build_inline_diff_cache(&files));
+        Self {
+            path,
+            staged,
+            files,
+            side_by_side,
+            inline,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +171,73 @@ pub(super) fn side_by_side_diff_rows(hunk: &rc_git::DiffHunk) -> Vec<SideBySideD
         }
     }
     rows
+}
+
+/// Precompute character-level highlights for every aligned modified row and
+/// every unified diff line of each file.
+pub(super) fn build_inline_diff_cache(files: &[rc_git::FileDiff]) -> Vec<Vec<InlineDiffHunk>> {
+    files
+        .iter()
+        .map(|file| file.hunks.iter().map(build_inline_diff_hunk).collect())
+        .collect()
+}
+
+/// Pair removed/added lines exactly like `side_by_side_diff_rows`, computing
+/// `rc_git::inline_diff` only for aligned modified pairs.
+pub(super) fn build_inline_diff_hunk(hunk: &rc_git::DiffHunk) -> InlineDiffHunk {
+    let lines = &hunk.lines;
+    let mut cache = InlineDiffHunk {
+        rows: Vec::with_capacity(lines.len()),
+        unified: vec![None; lines.len()],
+    };
+    let mut index = 0usize;
+    while index < lines.len() {
+        match lines[index].kind {
+            rc_git::DiffLineKind::Context => {
+                cache.rows.push(InlineDiffRow::default());
+                index += 1;
+            }
+            rc_git::DiffLineKind::Removed => {
+                let removed_start = index;
+                while index < lines.len() && lines[index].kind == rc_git::DiffLineKind::Removed {
+                    index += 1;
+                }
+                let removed_end = index;
+                let added_start = index;
+                while index < lines.len() && lines[index].kind == rc_git::DiffLineKind::Added {
+                    index += 1;
+                }
+                let added_end = index;
+                let removed = &lines[removed_start..removed_end];
+                let added = &lines[added_start..added_end];
+                for offset in 0..removed.len().max(added.len()) {
+                    let row = match (removed.get(offset), added.get(offset)) {
+                        (Some(old), Some(new)) => {
+                            let diff = rc_git::inline_diff(&old.text, &new.text);
+                            if !diff.old_ranges.is_empty() {
+                                cache.unified[removed_start + offset] =
+                                    Some(diff.old_ranges.clone());
+                            }
+                            if !diff.new_ranges.is_empty() {
+                                cache.unified[added_start + offset] = Some(diff.new_ranges.clone());
+                            }
+                            InlineDiffRow {
+                                old_ranges: diff.old_ranges,
+                                new_ranges: diff.new_ranges,
+                            }
+                        }
+                        _ => InlineDiffRow::default(),
+                    };
+                    cache.rows.push(row);
+                }
+            }
+            rc_git::DiffLineKind::Added => {
+                cache.rows.push(InlineDiffRow::default());
+                index += 1;
+            }
+        }
+    }
+    cache
 }
 
 /// One visual editor row: either a real buffer line or a virtual removed line
@@ -3548,12 +3651,7 @@ impl EditorApp {
                     .get("diffEditor.renderSideBySide")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true);
-                self.git_diff = Some(GitDiffView {
-                    path,
-                    staged,
-                    files,
-                    side_by_side,
-                });
+                self.git_diff = Some(GitDiffView::new(path, staged, files, side_by_side));
             }
             Err(error) => self.status = format!("读取 Git diff 失败: {error}"),
         }
@@ -13073,6 +13171,16 @@ fn main() {
         let _ = std::fs::remove_dir_all(canonical_root);
     }
 
+    fn shape_tree_contains_fill(shape: &egui::Shape, target: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => rect.fill == target,
+            egui::Shape::Vec(shapes) => shapes
+                .iter()
+                .any(|shape| shape_tree_contains_fill(shape, target)),
+            _ => false,
+        }
+    }
+
     #[test]
     fn side_by_side_diff_rows_align_context_modifications_and_removals() {
         let hunk = rc_git::DiffHunk {
@@ -13137,6 +13245,65 @@ fn main() {
     }
 
     #[test]
+    fn inline_diff_cache_maps_side_by_side_rows_and_unified_lines() {
+        let hunk = rc_git::DiffHunk {
+            old_start: 1,
+            old_lines: 3,
+            new_start: 1,
+            new_lines: 1,
+            lines: vec![
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Removed,
+                    text: "let x = 1;".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Added,
+                    text: "let y = 2;".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Removed,
+                    text: "only-old".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Context,
+                    text: "keep".into(),
+                },
+            ],
+        };
+        let rows = side_by_side_diff_rows(&hunk);
+        let cache = build_inline_diff_hunk(&hunk);
+        assert_eq!(cache.rows.len(), rows.len());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].kind, SideBySideDiffKind::Modified);
+        assert_eq!(cache.rows[0].old_ranges, vec![4..5, 8..9]);
+        assert_eq!(cache.rows[0].new_ranges, vec![4..5, 8..9]);
+        assert_eq!(rows[1].kind, SideBySideDiffKind::Removed);
+        assert!(cache.rows[1].old_ranges.is_empty());
+        assert!(cache.rows[1].new_ranges.is_empty());
+        assert_eq!(rows[2].kind, SideBySideDiffKind::Context);
+        assert!(cache.rows[2].old_ranges.is_empty());
+
+        // Unified lines keep their own side's ranges; unpaired and context
+        // lines rely on whole-line backgrounds only.
+        assert_eq!(cache.unified.len(), hunk.lines.len());
+        assert_eq!(cache.unified[0], Some(vec![4..5, 8..9]));
+        assert_eq!(cache.unified[1], Some(vec![4..5, 8..9]));
+        assert_eq!(cache.unified[2], None);
+        assert_eq!(cache.unified[3], None);
+
+        // The per-file cache stays parallel to FileDiff::hunks.
+        let file = rc_git::FileDiff {
+            path: PathBuf::from("demo.rs"),
+            old_path: None,
+            hunks: vec![hunk],
+            binary: false,
+        };
+        let cache = build_inline_diff_cache(std::slice::from_ref(&file));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[0].len(), 1);
+    }
+
+    #[test]
     fn git_diff_window_renders_side_by_side_and_unified_modes() {
         let root = std::env::temp_dir().join(format!(
             "rc-gui-git-diff-modes-{}-{}",
@@ -13175,17 +13342,17 @@ fn main() {
                 },
             ],
         };
-        app.git_diff = Some(GitDiffView {
-            path: path.clone(),
-            staged: false,
-            side_by_side: true,
-            files: vec![rc_git::FileDiff {
+        app.git_diff = Some(GitDiffView::new(
+            path.clone(),
+            false,
+            vec![rc_git::FileDiff {
                 path,
                 old_path: None,
                 hunks: vec![hunk],
                 binary: false,
             }],
-        });
+            true,
+        ));
         let ctx = egui::Context::default();
         super::shell::configure_style(&ctx);
         let frame = || egui::RawInput {
@@ -13195,7 +13362,7 @@ fn main() {
             )),
             ..Default::default()
         };
-        for _ in 0..2 {
+        for _ in 0..40 {
             let mut warmup = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
             warmup.textures_delta.clear();
         }
@@ -13210,9 +13377,27 @@ fn main() {
         assert!(side_by_side.contains("old-one"));
         assert!(side_by_side.contains("new-one"));
         assert!(side_by_side.contains("keep"));
+        let removed_inline = egui::Color32::from_rgb(0x7a, 0x2b, 0x2b);
+        let added_inline = egui::Color32::from_rgb(0x2d, 0x5d, 0x35);
+        assert!(
+            rendered
+                .shapes
+                .iter()
+                .any(|clipped| shape_tree_contains_fill(&clipped.shape, removed_inline)),
+            "side-by-side view must paint a character-level removed highlight"
+        );
+        assert!(
+            rendered
+                .shapes
+                .iter()
+                .any(|clipped| shape_tree_contains_fill(&clipped.shape, added_inline)),
+            "side-by-side view must paint a character-level added highlight"
+        );
 
         app.git_diff.as_mut().unwrap().side_by_side = false;
-        for _ in 0..2 {
+        // Newly opened egui windows fade in, so advance enough frames for the
+        // overlay opacity to settle before matching exact highlight colors.
+        for _ in 0..40 {
             let mut warmup = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
             warmup.textures_delta.clear();
         }
@@ -13221,6 +13406,20 @@ fn main() {
         let unified = format!("{:?}", rendered.shapes);
         assert!(unified.contains("-old-one"), "unified removed line missing");
         assert!(unified.contains("+new-one"), "unified added line missing");
+        assert!(
+            rendered
+                .shapes
+                .iter()
+                .any(|clipped| shape_tree_contains_fill(&clipped.shape, removed_inline)),
+            "unified view must paint a character-level removed highlight"
+        );
+        assert!(
+            rendered
+                .shapes
+                .iter()
+                .any(|clipped| shape_tree_contains_fill(&clipped.shape, added_inline)),
+            "unified view must paint a character-level added highlight"
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
