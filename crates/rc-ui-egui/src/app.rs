@@ -21,7 +21,8 @@ use rc_core::{
     USUAL_WORD_SEPARATORS,
 };
 use rc_ext::{
-    AutoClosingPair, ExtensionHost, LanguageConfigurationContribution, LanguageConfigurationField,
+    AutoClosingPair, CharacterPair, ExtensionHost, LanguageConfigurationContribution,
+    LanguageConfigurationField,
 };
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
@@ -796,9 +797,9 @@ use rc_workspace::{
 
 use crate::blame::GitBlameState;
 use crate::brackets::{
-    cursor_touches_bracket, find_enclosing_brackets_with_pairs, find_next_bracket_with_pairs,
-    match_bracket_at_cursor_with_pairs, match_bracket_at_with_pairs, BracketPair,
-    DEFAULT_BRACKET_PAIRS,
+    cursor_touches_bracket, default_bracket_pairs, find_enclosing_brackets_with_pairs,
+    find_next_bracket_with_pairs, match_bracket_at_cursor_with_pairs, match_bracket_at_with_pairs,
+    BracketPair,
 };
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
@@ -2413,12 +2414,13 @@ impl EditorApp {
             if config.provides(LanguageConfigurationField::AutoClosingPairs) {
                 return config.auto_closing_pairs.clone();
             }
-            if !config.brackets.is_empty() {
+            if config.provides(LanguageConfigurationField::Brackets) {
                 return config
                     .brackets
                     .iter()
-                    .map(|&(open, close)| {
-                        AutoClosingPair::unconditional(open.to_string(), close.to_string())
+                    .filter(|pair| !pair.open.is_empty() && !pair.close.is_empty())
+                    .map(|pair| {
+                        AutoClosingPair::unconditional(pair.open.as_str(), pair.close.as_str())
                     })
                     .collect();
             }
@@ -2432,7 +2434,7 @@ impl EditorApp {
             .collect()
     }
 
-    fn document_surrounding_pairs(&self) -> Vec<(char, char)> {
+    fn document_surrounding_pairs(&self) -> Vec<CharacterPair> {
         if let Some(config) = self.document_language_configuration() {
             if config.provides(LanguageConfigurationField::SurroundingPairs) {
                 return config.surrounding_pairs.clone();
@@ -2440,13 +2442,49 @@ impl EditorApp {
         }
         self.document_auto_closing_pairs()
             .into_iter()
-            .filter_map(|pair| {
-                Some((
-                    single_char_token(&pair.open)?,
-                    single_char_token(&pair.close)?,
-                ))
-            })
+            .map(|pair| CharacterPair::new(pair.open, pair.close))
             .collect()
+    }
+
+    /// All selection offsets must currently be preceded by `prefix`. Used by
+    /// both multi-character auto-closing opens and typed surrounding pairs.
+    fn matching_character_pair<'a>(
+        &self,
+        ch: char,
+        pairs: &'a [CharacterPair],
+        allow_selections: bool,
+    ) -> Option<&'a CharacterPair> {
+        pairs
+            .iter()
+            .filter(|pair| pair.open.ends_with(ch))
+            .filter(|pair| {
+                pair.open
+                    .strip_suffix(ch)
+                    .is_some_and(|prefix| self.open_prefix_matches(prefix, allow_selections))
+            })
+            .max_by_key(|pair| pair.open.chars().count())
+    }
+
+    fn open_prefix_matches(&self, prefix: &str, allow_selections: bool) -> bool {
+        self.all_selection_offsets()
+            .into_iter()
+            .all(|(start, end)| {
+                if !allow_selections && start != end {
+                    return false;
+                }
+                let rope = self.document.buffer.rope();
+                let mut cursor = start;
+                for expected in prefix.chars().rev() {
+                    if cursor == 0 {
+                        return false;
+                    }
+                    cursor -= 1;
+                    if rope.get_char(cursor) != Some(expected) {
+                        return false;
+                    }
+                }
+                true
+            })
     }
 
     /// Whether every collapsed caret is immediately preceded by `prefix`.
@@ -2513,56 +2551,57 @@ impl EditorApp {
         })
     }
 
-    fn document_bracket_pairs(&self) -> Vec<(char, char)> {
-        if let Some(config) = self.document_language_configuration() {
-            if config.provides(LanguageConfigurationField::Brackets) {
-                return config.brackets.clone();
-            }
-        }
-        DEFAULT_BRACKET_PAIRS.to_vec()
+    #[cfg(test)]
+    fn document_bracket_pairs(&self) -> Vec<CharacterPair> {
+        let config = self.document_language_configuration();
+        bracket_pairs_for_config(config.as_deref()).to_vec()
     }
 
     fn match_bracket_near_cursor(&self, offset: usize) -> Option<BracketPair> {
         let view = &self.document.view;
-        let pairs = self.document_bracket_pairs();
+        let config = self.document_language_configuration();
+        let pairs = bracket_pairs_for_config(config.as_deref());
         match_bracket_at_cursor_with_pairs(
             &self.document.buffer,
             offset,
             &|point| bracket_position_ignored(view, point),
-            &pairs,
+            pairs,
         )
     }
 
     fn match_bracket_at_offset(&self, offset: usize) -> Option<BracketPair> {
         let view = &self.document.view;
-        let pairs = self.document_bracket_pairs();
+        let config = self.document_language_configuration();
+        let pairs = bracket_pairs_for_config(config.as_deref());
         match_bracket_at_with_pairs(
             &self.document.buffer,
             offset,
             &|point| bracket_position_ignored(view, point),
-            &pairs,
+            pairs,
         )
     }
 
     fn find_enclosing_bracket_pair(&self, offset: usize) -> Option<BracketPair> {
         let view = &self.document.view;
-        let pairs = self.document_bracket_pairs();
+        let config = self.document_language_configuration();
+        let pairs = bracket_pairs_for_config(config.as_deref());
         find_enclosing_brackets_with_pairs(
             &self.document.buffer,
             offset,
             &|point| bracket_position_ignored(view, point),
-            &pairs,
+            pairs,
         )
     }
 
     fn find_next_bracket_offset(&self, offset: usize) -> Option<usize> {
         let view = &self.document.view;
-        let pairs = self.document_bracket_pairs();
+        let config = self.document_language_configuration();
+        let pairs = bracket_pairs_for_config(config.as_deref());
         find_next_bracket_with_pairs(
             &self.document.buffer,
             offset,
             &|point| bracket_position_ignored(view, point),
-            &pairs,
+            pairs,
         )
     }
 
@@ -2612,10 +2651,12 @@ impl EditorApp {
         let mut columns = Vec::new();
         if line < self.document.view.line_count() {
             for pair in &self.bracket_cache.pairs {
-                for offset in [pair.open, pair.close] {
-                    let point = self.document.buffer.char_to_point(offset);
-                    if point.line as usize == line {
-                        columns.push(point.column as usize);
+                for (start, len) in [(pair.open, pair.open_len), (pair.close, pair.close_len)] {
+                    for offset in start..start.saturating_add(len) {
+                        let point = self.document.buffer.char_to_point(offset);
+                        if point.line as usize == line {
+                            columns.push(point.column as usize);
+                        }
                     }
                 }
             }
@@ -2643,11 +2684,11 @@ impl EditorApp {
         let mut changed = false;
         for offset in cursors {
             let target = if let Some(pair) = self.match_bracket_near_cursor(offset) {
-                if cursor_touches_bracket(offset, pair.open)
-                    && !cursor_touches_bracket(offset, pair.close)
+                if cursor_touches_bracket(offset, pair.open, pair.open_len)
+                    && !cursor_touches_bracket(offset, pair.close, pair.close_len)
                 {
                     pair.close
-                } else if cursor_touches_bracket(offset, pair.close) {
+                } else if cursor_touches_bracket(offset, pair.close, pair.close_len) {
                     pair.open
                 } else {
                     pair.close
@@ -2689,9 +2730,9 @@ impl EditorApp {
             let Some(pair) = pair else {
                 continue;
             };
-            let range = SelectionRange::new(pair.open, pair.close.saturating_add(1));
+            let range = SelectionRange::new(pair.open, pair.close_end());
             requested.push(range);
-            reverse_flags.push(cursor_touches_bracket(start, pair.close));
+            reverse_flags.push(cursor_touches_bracket(start, pair.close, pair.close_len));
         }
         if requested.is_empty() {
             return;
@@ -2724,8 +2765,8 @@ impl EditorApp {
         self.status = format!("已选择匹配括号（{} 处）", normalized.len());
     }
 
-    /// Delete the opening and closing characters of every matched/enclosing
-    /// pair in one undoable multi-edit transaction.
+    /// Delete the complete opening and closing tokens of every matched or
+    /// enclosing pair in one undoable multi-edit transaction.
     fn remove_brackets(&mut self) {
         let selections = self.all_selection_offsets();
         let mut pairs = Vec::new();
@@ -2739,20 +2780,38 @@ impl EditorApp {
         }
         pairs.sort();
         pairs.dedup();
-        let mut removed_offsets: Vec<usize> = pairs
-            .iter()
-            .flat_map(|pair| [pair.open, pair.close])
-            .collect();
-        removed_offsets.sort_unstable();
-        removed_offsets.dedup();
-        if removed_offsets.is_empty() {
+        if pairs.is_empty() {
             return;
         }
-        let edits = removed_offsets
+        let mut removed_ranges: Vec<(usize, usize)> = Vec::new();
+        for pair in &pairs {
+            removed_ranges.push((pair.open, pair.open_end()));
+            removed_ranges.push((pair.close, pair.close_end()));
+        }
+        removed_ranges.sort_unstable();
+        // Merge overlapping/adjacent intervals so a shared token is deleted once
+        // and edits never overlap in one transaction.
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in removed_ranges {
+            if start >= end {
+                continue;
+            }
+            if let Some(last) = merged.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+        if merged.is_empty() {
+            return;
+        }
+        let edits: Vec<Edit> = merged
             .iter()
-            .filter_map(|&offset| {
-                let old = self.document.buffer.rope().get_char(offset)?;
-                Some(Edit::delete(offset, offset + 1, old.to_string()))
+            .map(|&(start, end)| {
+                let old = self.document.buffer.text_range(start..end);
+                Edit::delete(start, end, old)
             })
             .collect();
         let transaction = Transaction::from_edits(edits);
@@ -2760,8 +2819,19 @@ impl EditorApp {
         let before_selections = self.capture_selection_state();
         self.document.buffer.apply(&transaction);
         self.document.dirty = true;
-        let shift_after_deletions =
-            |offset: usize| offset - removed_offsets.partition_point(|&removed| removed < offset);
+        let shift_after_deletions = |offset: usize| {
+            let mut removed_before = 0usize;
+            for &(start, end) in &merged {
+                if offset >= end {
+                    removed_before += end - start;
+                } else if offset > start {
+                    return start.saturating_sub(removed_before);
+                } else {
+                    break;
+                }
+            }
+            offset.saturating_sub(removed_before)
+        };
         let shifted: Vec<SelectionRange> = selections
             .iter()
             .map(|&(start, end)| {
@@ -3529,24 +3599,22 @@ impl EditorApp {
         } else {
             None
         };
-        let is_closing = if let Some(pairs) = configured_pairs {
-            pairs.iter().any(|pair| {
-                let mut close = pair.close.chars();
-                close.next() == Some(ch) && close.next().is_none()
-            })
+        let may_overtype_closing = if let Some(pairs) = configured_pairs {
+            pairs.iter().any(|pair| pair.close.contains(ch))
         } else if let Some(pairs) = bracket_pairs {
-            pairs.iter().any(|(_, close)| *close == ch)
+            pairs.iter().any(|pair| pair.close.contains(ch))
         } else {
             DEFAULT_AUTO_CLOSING_PAIRS
                 .iter()
                 .any(|(_, close)| *close == ch)
         };
-        if is_closing && !self.has_selection() {
+        if may_overtype_closing && !self.has_selection() {
             let offsets = self.all_selection_offsets();
             if !offsets.is_empty()
-                && offsets
-                    .iter()
-                    .all(|&(start, _)| self.document.buffer.rope().get_char(start) == Some(ch))
+                && offsets.iter().all(|&(start, end)| {
+                    start == end
+                        && self.can_overtype_closing_at(start, ch, configured_pairs, bracket_pairs)
+                })
             {
                 let next: Vec<usize> = offsets.iter().map(|&(start, _)| start + 1).collect();
                 self.apply_multi_cursors(&next);
@@ -3556,14 +3624,17 @@ impl EditorApp {
         }
 
         if self.has_selection() {
-            if let Some((open, close)) = self
-                .document_surrounding_pairs()
-                .into_iter()
-                .find(|(open, _)| *open == ch)
-            {
-                self.insert_pair(open, close);
-                self.maybe_schedule_signature_help(open);
-                self.maybe_schedule_auto_completion(open);
+            let surrounding = self.document_surrounding_pairs();
+            let pair = self
+                .matching_character_pair(ch, &surrounding, true)
+                .cloned();
+            if let Some(pair) = pair {
+                // Any prefix before the typed character already exists in the
+                // document, so only the typed suffix plus the close is inserted.
+                let inserted_open = ch.to_string();
+                self.insert_pair(&inserted_open, &pair.open, &pair.close);
+                self.maybe_schedule_signature_help(ch);
+                self.maybe_schedule_auto_completion(ch);
                 return;
             }
         } else if let Some(pair) = configured_pairs.and_then(|pairs| {
@@ -3582,23 +3653,26 @@ impl EditorApp {
             self.maybe_schedule_signature_help(ch);
             self.maybe_schedule_auto_completion(ch);
             return;
-        } else if !self.has_selection() && self.auto_closing_open_prefix_matches("") {
-            let fallback =
-                bracket_pairs.and_then(|pairs| pairs.iter().copied().find(|(open, _)| *open == ch));
-            let fallback = fallback.or_else(|| {
-                (configured_pairs.is_none() && bracket_pairs.is_none())
-                    .then(|| {
-                        DEFAULT_AUTO_CLOSING_PAIRS
-                            .iter()
-                            .copied()
-                            .find(|(open, _)| *open == ch)
-                    })
-                    .flatten()
-            });
-            if let Some((open, close)) = fallback {
-                self.insert_pair(open, close);
-                self.maybe_schedule_signature_help(open);
-                self.maybe_schedule_auto_completion(open);
+        } else if let Some(pair) =
+            bracket_pairs.and_then(|pairs| self.matching_character_pair(ch, pairs, false))
+        {
+            self.insert_auto_closing_suffix(ch, &pair.open, &pair.close);
+            self.maybe_schedule_signature_help(ch);
+            self.maybe_schedule_auto_completion(ch);
+            return;
+        } else if configured_pairs.is_none()
+            && bracket_pairs.is_none()
+            && self.auto_closing_open_prefix_matches("")
+        {
+            if let Some(&(open, close)) = DEFAULT_AUTO_CLOSING_PAIRS
+                .iter()
+                .find(|(open, _)| *open == ch)
+            {
+                let open = open.to_string();
+                let close = close.to_string();
+                self.insert_pair(&open, &open, &close);
+                self.maybe_schedule_signature_help(ch);
+                self.maybe_schedule_auto_completion(ch);
                 return;
             }
         }
@@ -3635,6 +3709,28 @@ impl EditorApp {
             self.maybe_show_snippet_completion();
         }
         self.maybe_schedule_auto_completion(ch);
+    }
+
+    fn can_overtype_closing_at(
+        &self,
+        offset: usize,
+        ch: char,
+        configured_pairs: Option<&[AutoClosingPair]>,
+        bracket_pairs: Option<&[CharacterPair]>,
+    ) -> bool {
+        if let Some(pairs) = configured_pairs {
+            return pairs.iter().any(|pair| {
+                closing_token_overtype_matches(&self.document.buffer, offset, ch, &pair.close)
+            });
+        }
+        if let Some(pairs) = bracket_pairs {
+            return pairs.iter().any(|pair| {
+                closing_token_overtype_matches(&self.document.buffer, offset, ch, &pair.close)
+            });
+        }
+        DEFAULT_AUTO_CLOSING_PAIRS.iter().any(|&(_, close)| {
+            close == ch && self.document.buffer.rope().get_char(offset) == Some(ch)
+        })
     }
 
     fn cursor_is_in_leading_whitespace(&self) -> bool {
@@ -3678,59 +3774,62 @@ impl EditorApp {
     }
 
     /// 插入成对括号/引号；单光标时包裹选区，多光标时成对插入并回退一格。
-    fn insert_pair(&mut self, open: char, close: char) {
+    fn insert_pair(&mut self, insert_open: &str, display_open: &str, close: &str) {
+        let open_len = insert_open.chars().count();
+        let close_len = close.chars().count();
         if self.has_extra_cursors() {
-            self.insert_text(&format!("{open}{close}"));
+            self.insert_text(&format!("{insert_open}{close}"));
             let mut offsets = self.all_selection_offsets();
             for (start, _) in &mut offsets {
-                *start = start.saturating_sub(1);
+                *start = start.saturating_sub(close_len);
             }
             let carets: Vec<usize> = offsets.into_iter().map(|(start, _)| start).collect();
             self.apply_multi_cursors(&carets);
-            self.status = format!("在多个光标处配对 {open}{close}");
+            self.status = format!("在多个光标处配对 {display_open}{close}");
             return;
         }
 
         if let Some((start, end)) = self.selection_offsets() {
             if self.snippet_session.is_some() {
-                self.insert_text(&format!("{open}{close}"));
+                self.insert_text(&format!("{insert_open}{close}"));
                 let caret = self
                     .document
                     .buffer
                     .point_to_char(self.document.cursor)
-                    .saturating_sub(1);
+                    .saturating_sub(close_len);
                 let point = self.document.buffer.char_to_point(caret);
                 self.document.cursor = point;
                 self.document.anchor = point;
                 self.document.view.set_cursor(point);
                 self.ensure_cursor_visible = true;
-                self.status = format!("自动配对 {open}{close}");
+                self.status = format!("自动配对 {display_open}{close}");
                 return;
             }
             let selected = self.document.buffer.text_range(start..end);
-            let wrapped = format!("{open}{selected}{close}");
+            let selected_len = selected.chars().count();
+            let wrapped = format!("{insert_open}{selected}{close}");
             let tx = self.document.buffer.replace_range(start..end, &wrapped);
             let tx = self.update_snippet_session_after_transaction(tx, false);
             self.document.history.push(tx.clone(), Merge::None);
-            self.document.anchor = self.document.buffer.char_to_point(start + 1);
+            self.document.anchor = self.document.buffer.char_to_point(start + open_len);
             self.document.cursor = self
                 .document
                 .buffer
-                .char_to_point(start + 1 + selected.chars().count());
+                .char_to_point(start + open_len + selected_len);
             self.document.dirty = true;
             self.document.view.set_cursor(self.document.cursor);
             self.ensure_cursor_visible = true;
             self.refresh_view_with_transaction(&tx);
-            self.status = format!("用 {open}{close} 包裹选区");
+            self.status = format!("用 {display_open}{close} 包裹选区");
             return;
         }
 
-        let text = format!("{open}{close}");
+        let text = format!("{insert_open}{close}");
         self.insert_text(&text);
-        self.document.cursor.column = self.document.cursor.column.saturating_sub(1);
+        self.document.cursor.column = self.document.cursor.column.saturating_sub(close_len as u32);
         self.document.anchor = self.document.cursor;
         self.document.view.set_cursor(self.document.cursor);
-        self.status = format!("自动配对 {open}{close}");
+        self.status = format!("自动配对 {display_open}{close}");
     }
 
     /// 退格删除光标前一个字符（多光标/多选区为单事务）。
@@ -14390,13 +14489,57 @@ fn split_clipboard_lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_string).collect()
 }
 
-fn single_char_token(text: &str) -> Option<char> {
-    let mut chars = text.chars();
-    let ch = chars.next()?;
-    chars.next().is_none().then_some(ch)
+/// 取前 count 个字符。
+/// Whether typing `ch` at `offset` should transparently pass over the next
+/// character because the following text is a full closing token or one of its
+/// suffixes. Single-character closes retain the original overtype behavior;
+/// multi-character closes (for example `*/` or `-->`) advance one character at
+/// a time without duplicating the auto-inserted sequence.
+fn closing_token_overtype_matches(
+    buffer: &TextBuffer,
+    offset: usize,
+    ch: char,
+    close: &str,
+) -> bool {
+    let mut close_chars = close.chars();
+    let Some(first) = close_chars.next() else {
+        return false;
+    };
+    let rope = buffer.rope();
+    if close_chars.next().is_none() {
+        return first == ch && rope.get_char(offset) == Some(ch);
+    }
+    for (suffix_start, suffix_first) in close.chars().enumerate() {
+        if suffix_first != ch {
+            continue;
+        }
+        let mut matched = 0usize;
+        let mut ok = true;
+        for (delta, expected) in close.chars().skip(suffix_start).enumerate() {
+            if rope.get_char(offset.saturating_add(delta)) != Some(expected) {
+                ok = false;
+                break;
+            }
+            matched += 1;
+        }
+        if ok && matched > 0 {
+            return true;
+        }
+    }
+    false
 }
 
-/// 取前 count 个字符。
+fn bracket_pairs_for_config(
+    config: Option<&LanguageConfigurationContribution>,
+) -> &[CharacterPair] {
+    if let Some(config) = config {
+        if config.provides(LanguageConfigurationField::Brackets) {
+            return config.brackets.as_slice();
+        }
+    }
+    default_bracket_pairs()
+}
+
 fn bracket_position_ignored(view: &EditorView, point: Point) -> bool {
     matches!(
         view.highlight_kind_at(point),
@@ -15969,6 +16112,10 @@ pub fn run_interactive_benchmarks_with_mode(
 mod tests {
     use super::*;
 
+    fn cp(open: &str, close: &str) -> CharacterPair {
+        CharacterPair::new(open, close)
+    }
+
     fn test_lsp_registry(json: &str) -> LanguageServerRegistry {
         LanguageServerRegistry::parse_layers(&[(PathBuf::from("test-lsp.json"), json.into())])
             .unwrap()
@@ -16250,7 +16397,7 @@ mod tests {
         std::fs::write(&path, "abc\n").unwrap();
 
         let mut app = EditorApp::new(path);
-        app.insert_pair('(', ')');
+        app.insert_pair("(", "(", ")");
         assert_eq!(app.document.buffer.to_string(), "()abc\n");
         assert_eq!(app.document.cursor, Point::new(0, 1));
         assert!(!app.has_selection());
@@ -16283,7 +16430,7 @@ mod tests {
         let mut app = EditorApp::new(path);
         app.document.anchor = Point::new(0, 0);
         app.document.cursor = Point::new(0, 3);
-        app.insert_pair('[', ']');
+        app.insert_pair("[", "[", "]");
         assert_eq!(app.document.buffer.to_string(), "[abc]\n");
         assert_eq!(app.document.anchor, Point::new(0, 1));
         assert_eq!(app.document.cursor, Point::new(0, 4));
@@ -24336,7 +24483,9 @@ fn main() {
             app.match_bracket_near_cursor(59),
             Some(BracketPair {
                 open: 59,
-                close: 61
+                close: 61,
+                open_len: 1,
+                close_len: 1,
             })
         );
         assert_eq!(app.bracket_columns_for_line(0), vec![59, 61]);
@@ -29850,13 +29999,18 @@ fn main() {
             app.document_block_comment_tokens(),
             Some(("#|".to_string(), "|#".to_string()))
         );
-        assert_eq!(app.document_bracket_pairs(), vec![('(', ')'), ('<', '>')]);
+        assert_eq!(
+            app.document_bracket_pairs(),
+            vec![cp("(", ")"), cp("<", ">")]
+        );
         let angle = original_script.find('<').unwrap();
         assert_eq!(
             app.match_bracket_at_offset(angle),
             Some(BracketPair {
                 open: angle,
                 close: angle + 2,
+                open_len: 1,
+                close_len: 1,
             })
         );
         let line_one = app.document.buffer.line_to_char(1);
@@ -29892,7 +30046,7 @@ fn main() {
         );
         assert_eq!(
             app.document_surrounding_pairs(),
-            vec![('[', ']'), ('<', '>')]
+            vec![cp("[", "]"), cp("<", ">")]
         );
         let end = app.document.buffer.len_chars();
         app.document.cursor = app.document.buffer.char_to_point(end);
@@ -29908,11 +30062,14 @@ fn main() {
         app.document.cursor = app.document.buffer.char_to_point(line_one + 8);
         app.document.view.set_cursor(app.document.cursor);
         app.type_char('[');
-        assert!(app
-            .document
-            .buffer
-            .to_string()
-            .starts_with("#!/usr/bin/env lispy\n(print [1])\n(print <1>)\n<>"));
+        assert!(
+            app.document
+                .buffer
+                .to_string()
+                .starts_with("#!/usr/bin/env lispy\n(print [1])\n(print <1>)\n<>"),
+            "{}",
+            app.document.buffer.to_string()
+        );
 
         app.open_path(archive);
         assert_eq!(app.document_language_id().as_deref(), Some("archive"));
@@ -29928,7 +30085,7 @@ fn main() {
         );
         assert_eq!(
             app.document_bracket_pairs(),
-            vec![('{', '}'), ('[', ']'), ('(', ')')]
+            vec![cp("{", "}"), cp("[", "]"), cp("(", ")")]
         );
         let python_pairs: Vec<(String, String)> = app
             .document_auto_closing_pairs()
@@ -29942,12 +30099,12 @@ fn main() {
         assert_eq!(
             app.document_surrounding_pairs(),
             vec![
-                ('{', '}'),
-                ('[', ']'),
-                ('(', ')'),
-                ('"', '"'),
-                ('\'', '\''),
-                ('`', '`'),
+                cp("{", "}"),
+                cp("[", "]"),
+                cp("(", ")"),
+                cp("\"", "\""),
+                cp("'", "'"),
+                cp("`", "`"),
             ]
         );
 
@@ -29997,7 +30154,7 @@ fn main() {
         );
         assert_eq!(
             app.document_bracket_pairs(),
-            vec![('{', '}'), ('[', ']'), ('(', ')')]
+            vec![cp("{", "}"), cp("[", "]"), cp("(", ")")]
         );
         let rust_pairs = app.document_auto_closing_pairs();
         assert_eq!(rust_pairs.len(), 4);
@@ -30005,7 +30162,10 @@ fn main() {
         assert!(rust_pairs
             .iter()
             .any(|pair| { pair.open == "\"" && pair.conditions.not_in_string }));
-        assert!(app.document_surrounding_pairs().contains(&('<', '>')));
+        assert!(app
+            .document_surrounding_pairs()
+            .iter()
+            .any(|pair| pair.open == "<" && pair.close == ">"));
 
         let between_braces = rust_brackets_source.find('}').unwrap();
         place_caret(&mut app, between_braces);
@@ -30131,9 +30291,274 @@ fn main() {
             app.document_block_comment_tokens(),
             Some(("<!--".to_string(), "-->".to_string()))
         );
-        assert!(app.document_surrounding_pairs().contains(&('`', '`')));
+        assert!(app
+            .document_surrounding_pairs()
+            .iter()
+            .any(|pair| pair.open == "`" && pair.close == "`"));
 
         drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_character_brackets_drive_matching_selection_and_removal() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-multichar-brackets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let js_source = "const s = `${ {a: [1]} }`;\n";
+        let js_path = root.join("macro.js");
+        std::fs::write(&js_path, js_source).unwrap();
+        let mut app = EditorApp::new(js_path);
+        let ctx = egui::Context::default();
+        let dollar = js_source.find("${").unwrap();
+        let outer_close = js_source.rfind('}').unwrap();
+        let outer_pair = BracketPair {
+            open: dollar,
+            close: outer_close,
+            open_len: 2,
+            close_len: 1,
+        };
+        set_bracket_test_cursor(&mut app, dollar + 1);
+        assert_eq!(app.match_bracket_near_cursor(dollar + 1), Some(outer_pair));
+        let columns = app.bracket_columns_for_line(0);
+        assert!(columns.contains(&dollar));
+        assert!(columns.contains(&(dollar + 1)));
+        assert!(columns.contains(&outer_close));
+
+        let nested = js_source.find("{a:").unwrap();
+        let nested_close = js_source[nested..].find('}').unwrap() + nested;
+        assert_eq!(
+            app.match_bracket_at_offset(nested),
+            Some(BracketPair {
+                open: nested,
+                close: nested_close,
+                open_len: 1,
+                close_len: 1,
+            })
+        );
+
+        // Jump from inside the opening `${` token to the shared `}` close,
+        // then back to the start of the complete two-character opener.
+        set_bracket_test_cursor(&mut app, dollar + 1);
+        app.execute_command("editor.action.jumpToBracket", &ctx);
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(outer_close)
+        );
+        app.execute_command("editor.action.jumpToBracket", &ctx);
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(dollar)
+        );
+
+        set_bracket_test_cursor(&mut app, dollar + 1);
+        app.execute_command("editor.action.selectToBracket", &ctx);
+        assert_eq!(app.selection_offsets(), Some((dollar, outer_close + 1)));
+
+        set_bracket_test_cursor(&mut app, dollar + 1);
+        app.execute_command("editor.action.removeBrackets", &ctx);
+        let expected = format!(
+            "{}{}{}",
+            &js_source[..dollar],
+            &js_source[dollar + 2..outer_close],
+            &js_source[outer_close + 1..]
+        );
+        assert_eq!(app.document.buffer.to_string(), expected);
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), js_source);
+
+        let html_source = "<!-- outer { inner } tail -->\n";
+        let html_path = root.join("comment.html");
+        std::fs::write(&html_path, html_source).unwrap();
+        app.open_path(html_path);
+        let html_close = html_source.find("-->").unwrap();
+        let tail = html_source.find("tail").unwrap();
+        set_bracket_test_cursor(&mut app, tail);
+        assert_eq!(
+            app.find_enclosing_bracket_pair(tail),
+            Some(BracketPair {
+                open: 0,
+                close: html_close,
+                open_len: 4,
+                close_len: 3,
+            })
+        );
+        let columns = app.bracket_columns_for_line(0);
+        for column in [0, 1, 2, 3, html_close, html_close + 1, html_close + 2] {
+            assert!(
+                columns.contains(&column),
+                "missing column {column}: {columns:?}"
+            );
+        }
+        app.execute_command("editor.action.selectToBracket", &ctx);
+        assert_eq!(app.selection_offsets(), Some((0, html_close + 3)));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_character_pairs_type_surround_overtype_and_enter() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-multichar-pairs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let macro_path = root.join("pairs.js");
+        std::fs::write(&macro_path, "const s = ").unwrap();
+        let mut app = EditorApp::new(macro_path);
+        let place_caret = |app: &mut EditorApp, offset: usize| {
+            let point = app.document.buffer.char_to_point(offset);
+            app.document.anchor = point;
+            app.document.cursor = point;
+            app.document.extra_selections.clear();
+            app.document.view.set_cursor(point);
+        };
+        place_caret(&mut app, "const s = ".chars().count());
+        app.type_char('$');
+        app.type_char('{');
+        assert_eq!(app.document.buffer.to_string(), "const s = ${}");
+        let paired = app.document.buffer.len_chars();
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(paired - 1)
+        );
+        app.type_char('}');
+        assert_eq!(app.document.buffer.to_string(), "const s = ${}");
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(paired)
+        );
+
+        let doc_path = root.join("doc.js");
+        std::fs::write(&doc_path, "const x = ").unwrap();
+        app.open_path(doc_path);
+        place_caret(&mut app, "const x = ".chars().count());
+        app.type_char('/');
+        app.type_char('*');
+        app.type_char('*');
+        assert_eq!(app.document.buffer.to_string(), "const x = /** */");
+        let before_close = app.document.buffer.to_string();
+        for (index, ch) in [' ', '*', '/'].into_iter().enumerate() {
+            app.type_char(ch);
+            assert_eq!(app.document.buffer.to_string(), before_close);
+            let expected = "const x = /**".chars().count() + index + 1;
+            assert_eq!(
+                app.document.cursor,
+                app.document.buffer.char_to_point(expected)
+            );
+        }
+        app.type_char('z');
+        assert_eq!(app.document.buffer.to_string(), "const x = /** */z");
+
+        let select_path = root.join("select.js");
+        std::fs::write(&select_path, "$value").unwrap();
+        app.open_path(select_path);
+        app.document.anchor = app.document.buffer.char_to_point(1);
+        app.document.cursor = app.document.buffer.char_to_point(6);
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(app.document.cursor);
+        app.type_char('{');
+        assert_eq!(app.document.buffer.to_string(), "${value}");
+        assert_eq!(app.selection_offsets(), Some((2, 7)));
+
+        let plain_path = root.join("plain.js");
+        std::fs::write(&plain_path, "value").unwrap();
+        app.open_path(plain_path);
+        app.document.anchor = app.document.buffer.char_to_point(0);
+        app.document.cursor = app.document.buffer.char_to_point(5);
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(app.document.cursor);
+        app.type_char('{');
+        assert_eq!(app.document.buffer.to_string(), "{value}");
+        assert_eq!(app.selection_offsets(), Some((1, 6)));
+
+        let dollar_path = root.join("dollar.js");
+        std::fs::write(&dollar_path, "value").unwrap();
+        app.open_path(dollar_path);
+        app.document.anchor = app.document.buffer.char_to_point(0);
+        app.document.cursor = app.document.buffer.char_to_point(5);
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(app.document.cursor);
+        app.type_char('$');
+        assert_eq!(app.document.buffer.to_string(), "$value");
+        assert_eq!(app.selection_offsets(), Some((1, 6)));
+
+        // Configured brackets (without autoClosingPairs) also drive multi-char
+        // auto-closing, per-character closing overtype, surround and Enter.
+        let ext = root.join(".rustcode/extensions/multi-char-brackets");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "multi-char-brackets",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "guillemet-test",
+                  "extensions": [".gg"],
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{"brackets": [["<<", ">>"]], "surroundingPairs": [["<<", ">>"]]}"#,
+        )
+        .unwrap();
+        let gg_path = root.join("sample.gg");
+        std::fs::write(&gg_path, "").unwrap();
+        let mut gg = EditorApp::new(gg_path);
+        gg.type_char('<');
+        gg.type_char('<');
+        assert_eq!(gg.document.buffer.to_string(), "<<>>");
+        assert_eq!(gg.document.cursor, gg.document.buffer.char_to_point(2));
+        gg.type_char('>');
+        assert_eq!(gg.document.buffer.to_string(), "<<>>");
+        gg.type_char('>');
+        assert_eq!(gg.document.buffer.to_string(), "<<>>");
+        assert_eq!(gg.document.cursor, gg.document.buffer.char_to_point(4));
+        gg.type_char('x');
+        assert_eq!(gg.document.buffer.to_string(), "<<>>x");
+
+        let surround_gg = root.join("surround.gg");
+        std::fs::write(&surround_gg, "<value").unwrap();
+        gg.open_path(surround_gg);
+        gg.document.anchor = gg.document.buffer.char_to_point(1);
+        gg.document.cursor = gg.document.buffer.char_to_point(6);
+        gg.document.extra_selections.clear();
+        gg.document.view.set_cursor(gg.document.cursor);
+        gg.type_char('<');
+        assert_eq!(gg.document.buffer.to_string(), "<<value>>");
+        assert_eq!(gg.selection_offsets(), Some((2, 7)));
+
+        let enter_gg = root.join("enter.gg");
+        std::fs::write(&enter_gg, "  <<>>").unwrap();
+        gg.open_path(enter_gg);
+        set_bracket_test_cursor(&mut gg, 4);
+        gg.apply_enter();
+        assert_eq!(gg.document.buffer.to_string(), "  <<\n      \n  >>");
+        assert_eq!(gg.document.cursor, Point::new(1, 6));
+
+        drop(app);
+        drop(gg);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -30182,7 +30607,7 @@ fn main() {
         );
         assert_eq!(
             app.document_bracket_pairs(),
-            vec![('{', '}'), ('[', ']'), ('(', ')')]
+            vec![cp("{", "}"), cp("[", "]"), cp("(", ")")]
         );
         assert_eq!(
             app.document_auto_closing_pairs()

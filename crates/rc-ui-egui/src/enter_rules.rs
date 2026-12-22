@@ -7,13 +7,12 @@
 
 use rc_core::{Edit, TextBuffer, Transaction};
 use rc_ext::{
-    EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
+    CharacterPair, EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
     LanguageConfigurationField,
 };
 
+use crate::brackets::default_bracket_pairs;
 use crate::line_ops::{IndentConfig, LineSelection};
-
-const DEFAULT_ENTER_BRACKETS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
 
 #[derive(Debug, Clone)]
 pub(super) struct EnterPlan {
@@ -62,7 +61,7 @@ pub(super) fn plan_enter(
         {
             config.brackets.as_slice()
         }
-        _ => DEFAULT_ENTER_BRACKETS,
+        _ => default_bracket_pairs(),
     };
     let mut edits = Vec::with_capacity(accepted.len());
     let mut extras = Vec::new();
@@ -223,7 +222,7 @@ fn enter_replacement(
     selection: LineSelection,
     indent: &IndentConfig,
     configuration: Option<&LanguageConfigurationContribution>,
-    brackets: &[(char, char)],
+    brackets: &[CharacterPair],
 ) -> (String, usize) {
     let start_point = buffer.char_to_point(selection.start);
     let end_point = buffer.char_to_point(selection.end);
@@ -261,7 +260,7 @@ fn enter_replacement(
 
 fn resolve_action(
     configuration: Option<&LanguageConfigurationContribution>,
-    brackets: &[(char, char)],
+    brackets: &[CharacterPair],
     previous_line_text: &str,
     before_enter_text: &str,
     after_enter_text: &str,
@@ -327,14 +326,14 @@ fn match_on_enter_rules(
 }
 
 fn bracket_enter_action(
-    brackets: &[(char, char)],
+    brackets: &[CharacterPair],
     before_enter_text: &str,
     after_enter_text: &str,
 ) -> Option<EnterAction> {
     if !before_enter_text.trim().is_empty() && !after_enter_text.trim().is_empty() {
-        for &(open, close) in brackets {
-            if ends_with_open_bracket(before_enter_text, open)
-                && starts_with_close_bracket(after_enter_text, close)
+        for pair in brackets {
+            if ends_with_open_bracket(before_enter_text, &pair.open)
+                && starts_with_close_bracket(after_enter_text, &pair.close)
             {
                 return Some(EnterAction {
                     indent_action: IndentAction::IndentOutdent,
@@ -345,8 +344,8 @@ fn bracket_enter_action(
         }
     }
     if !before_enter_text.trim().is_empty() {
-        for &(open, _) in brackets {
-            if ends_with_open_bracket(before_enter_text, open) {
+        for pair in brackets {
+            if ends_with_open_bracket(before_enter_text, &pair.open) {
                 return Some(EnterAction {
                     indent_action: IndentAction::Indent,
                     append_text: None,
@@ -400,12 +399,15 @@ fn legacy_indent(current_line_text: &str) -> bool {
     trimmed.ends_with('{') || trimmed.ends_with(':') || trimmed.ends_with("=>")
 }
 
-fn ends_with_open_bracket(text: &str, open: char) -> bool {
+fn ends_with_open_bracket(text: &str, open: &str) -> bool {
+    if open.is_empty() {
+        return false;
+    }
     let trimmed = text.trim_end();
     let Some(prefix) = trimmed.strip_suffix(open) else {
         return false;
     };
-    if is_word_char(open) {
+    if open.chars().next().is_some_and(is_word_char) {
         prefix
             .chars()
             .next_back()
@@ -415,12 +417,15 @@ fn ends_with_open_bracket(text: &str, open: char) -> bool {
     }
 }
 
-fn starts_with_close_bracket(text: &str, close: char) -> bool {
+fn starts_with_close_bracket(text: &str, close: &str) -> bool {
+    if close.is_empty() {
+        return false;
+    }
     let trimmed = text.trim_start();
     let Some(rest) = trimmed.strip_prefix(close) else {
         return false;
     };
-    if is_word_char(close) {
+    if close.chars().next_back().is_some_and(is_word_char) {
         rest.chars().next().is_none_or(|ch| !is_word_char(ch))
     } else {
         true
@@ -612,6 +617,21 @@ mod tests {
         let plan = plan_enter(&buffer, &single(caret), &indent(), Some(&cfg));
         assert_eq!(plan.transaction.edits[0].new_text, "\n      \n  ");
         assert_eq!(plan.primary, caret + "\n      ".chars().count());
+
+        let multi = config(r#"{"brackets":[["${","}"],["<!--","-->"]]}"#);
+        let (buffer, caret) = marked("  ${|}");
+        let plan = plan_enter(&buffer, &single(caret), &indent(), Some(&multi));
+        assert_eq!(plan.transaction.edits[0].new_text, "\n      \n  ");
+        assert_eq!(plan.primary, caret + "\n      ".chars().count());
+
+        let (buffer, caret) = marked("  <!--|-->");
+        let plan = plan_enter(&buffer, &single(caret), &indent(), Some(&multi));
+        assert_eq!(plan.transaction.edits[0].new_text, "\n      \n  ");
+        assert_eq!(plan.primary, caret + "\n      ".chars().count());
+
+        let (buffer, caret) = marked("  <!--|");
+        let plan = plan_enter(&buffer, &single(caret), &indent(), Some(&multi));
+        assert_eq!(plan.transaction.edits[0].new_text, "\n      ");
     }
 
     #[test]

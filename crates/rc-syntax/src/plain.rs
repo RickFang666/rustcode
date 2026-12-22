@@ -45,6 +45,122 @@ impl PlainEngine {
     fn is_keyword(&self, word: &str) -> bool {
         self.keywords.contains(&word)
     }
+
+    fn supports_template_interpolation(&self) -> bool {
+        matches!(
+            self.language,
+            "javascript"
+                | "javascriptreact"
+                | "typescript"
+                | "typescriptreact"
+                | "js"
+                | "jsx"
+                | "ts"
+                | "tsx"
+        )
+    }
+}
+
+const MAX_TEMPLATE_NESTING: usize = 64;
+
+/// Scan a JavaScript/TypeScript template literal into string-literal chunks.
+/// `${ ... }` expression ranges are deliberately omitted from the returned
+/// ranges so they are highlighted as code and bracket positions inside them
+/// remain visible to the editor.
+fn scan_template_literal(
+    bytes: &[u8],
+    start: usize,
+    depth: usize,
+) -> Option<(usize, Vec<(usize, usize)>)> {
+    if depth > MAX_TEMPLATE_NESTING || bytes.get(start) != Some(&b'`') {
+        return None;
+    }
+    let len = bytes.len();
+    let mut segments = Vec::new();
+    let mut segment_start = start;
+    let mut i = start + 1;
+    while i < len {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(len),
+            b'`' => {
+                segments.push((segment_start, i + 1));
+                return Some((i + 1, segments));
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if i > segment_start {
+                    segments.push((segment_start, i));
+                }
+                let end = scan_template_expression(bytes, i + 2, depth + 1)?;
+                i = end;
+                segment_start = end;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_template_expression(bytes: &[u8], start: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_TEMPLATE_NESTING {
+        return None;
+    }
+    let len = bytes.len();
+    let mut brace_depth = 1usize;
+    let mut i = start;
+    while i < len {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = skip_quoted_literal(bytes, i);
+            }
+            b'`' => {
+                let (end, _) = scan_template_literal(bytes, i, depth + 1)?;
+                i = end;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                if i + 1 >= len {
+                    return None;
+                }
+                i += 2;
+            }
+            b'{' => {
+                brace_depth = brace_depth.saturating_add(1);
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                if brace_depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_quoted_literal(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = (i + 2).min(bytes.len()),
+            b'\n' => return i,
+            byte if byte == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
 }
 
 impl SyntaxEngine for PlainEngine {
@@ -103,6 +219,27 @@ impl SyntaxEngine for PlainEngine {
                     i,
                     HighlightKind::Comment,
                 );
+                continue;
+            }
+
+            // JS/TS template literals keep `${...}` interpolation regions
+            // unhighlighted as strings so bracket matching and typing see code.
+            if b == b'`' && self.supports_template_interpolation() {
+                if let Some((end, segments)) = scan_template_literal(bytes, i, 0) {
+                    for (start, end) in segments {
+                        push(
+                            &mut doc,
+                            source,
+                            &line_starts,
+                            start,
+                            end,
+                            HighlightKind::String,
+                        );
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
 
@@ -275,5 +412,43 @@ mod tests {
             .find(|h| h.kind == HighlightKind::Keyword)
             .unwrap();
         assert_eq!(kw.start, Point::new(0, 3));
+    }
+
+    #[test]
+    fn js_template_interpolations_remain_code_for_highlighting() {
+        let mut engine = PlainEngine::new("javascript", &[]);
+        let source = "const s = `head ${name + {a: 1}.a} tail`;";
+        let doc = engine.parse(source);
+        let string_ranges: Vec<(u32, u32)> = doc
+            .highlights
+            .iter()
+            .filter(|highlight| highlight.kind == HighlightKind::String)
+            .map(|highlight| (highlight.start.column, highlight.end.column))
+            .collect();
+        let col = |needle: &str| source[..source.find(needle).unwrap()].chars().count() as u32;
+        let string_covers = |column: u32| {
+            string_ranges
+                .iter()
+                .any(|&(start, end)| start <= column && column < end)
+        };
+        let head = col("head");
+        let dollar = col("${");
+        let name = col("name");
+        let brace = col("{a:");
+        let tail = col("tail");
+        assert!(string_covers(head), "{string_ranges:?}");
+        assert!(!string_covers(dollar), "{string_ranges:?}");
+        assert!(!string_covers(name), "{string_ranges:?}");
+        assert!(!string_covers(brace), "{string_ranges:?}");
+        assert!(string_covers(tail), "{string_ranges:?}");
+
+        let nested = "const s = `a ${fn({x: `b ${y}`})} c`;";
+        let doc = engine.parse(nested);
+        let y_col = nested[..nested.find('y').unwrap()].chars().count() as u32;
+        assert!(!doc.highlights.iter().any(|highlight| {
+            highlight.kind == HighlightKind::String
+                && highlight.start.column <= y_col
+                && y_col < highlight.end.column
+        }));
     }
 }

@@ -26,7 +26,7 @@ pub use host::{
 };
 pub use language_config::{
     merge_language_configurations, AutoClosingConditions, AutoClosingPair, BeforeTextPattern,
-    EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
+    CharacterPair, EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
     LanguageConfigurationField, OnEnterRule, RegexPattern,
 };
 pub use manifest::{

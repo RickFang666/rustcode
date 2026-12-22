@@ -73,7 +73,7 @@ const JAVASCRIPT_TYPESCRIPT_CONFIG: &str = r##"{
     "lineComment": "//",
     "blockComment": ["/*", "*/"]
   },
-  "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
+  "brackets": [["${", "}"], ["{", "}"], ["[", "]"], ["(", ")"]],
   "autoClosingPairs": [
     {"open": "${", "close": "}"},
     {"open": "{", "close": "}"},
@@ -85,7 +85,7 @@ const JAVASCRIPT_TYPESCRIPT_CONFIG: &str = r##"{
     {"open": "/**", "close": " */", "notIn": ["string"]}
   ],
   "surroundingPairs": [
-    ["{", "}"], ["[", "]"], ["(", ")"],
+    ["${", "}"], ["$", ""], ["{", "}"], ["[", "]"], ["(", ")"],
     ["'", "'"], ["\"", "\""], ["`", "`"], ["<", ">"]
   ],
   "wordPattern": "(-?\\d*\\.\\d\\w*)|([\\w$]+)",
@@ -186,7 +186,7 @@ const HTML_CONFIG: &str = r##"{
   "comments": {
     "blockComment": ["<!--", "-->"]
   },
-  "brackets": [["{", "}"], ["(", ")"]],
+  "brackets": [["<!--", "-->"], ["{", "}"], ["(", ")"]],
   "autoClosingPairs": [
     {"open": "{", "close": "}"},
     {"open": "[", "close": "]"},
@@ -477,7 +477,7 @@ const XML_CONFIG: &str = r##"{
   "comments": {
     "blockComment": ["<!--", "-->"]
   },
-  "brackets": [["<", ">"], ["{", "}"], ["(", ")"]],
+  "brackets": [["<!--", "-->"], ["<", ">"], ["{", "}"], ["(", ")"]],
   "autoClosingPairs": [
     {"open": "{", "close": "}"},
     {"open": "[", "close": "]"},
@@ -587,6 +587,14 @@ mod tests {
         }));
 
         let javascript = builtin_language_configuration("javascript").unwrap();
+        assert!(javascript
+            .brackets
+            .iter()
+            .any(|pair| pair.open == "${" && pair.close == "}"));
+        assert!(javascript
+            .surrounding_pairs
+            .iter()
+            .any(|pair| pair.open == "$" && pair.close.is_empty()));
         assert!(javascript.word_pattern.is_some());
         assert!(javascript.indentation_rules.is_some());
         assert_eq!(javascript.on_enter_rules.len(), 6);
@@ -600,7 +608,13 @@ mod tests {
             .any(|pair| pair.open == "/**" && pair.close == " */"));
 
         let json = builtin_language_configuration("json").unwrap();
-        assert_eq!(json.brackets, vec![('{', '}'), ('[', ']')]);
+        assert_eq!(
+            json.brackets
+                .iter()
+                .map(|pair| (pair.open.as_str(), pair.close.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("{", "}"), ("[", "]")]
+        );
         assert!(json.indentation_rules.is_some());
 
         let html = builtin_language_configuration("html").unwrap();
@@ -665,7 +679,10 @@ mod tests {
 
         let markdown = builtin_language_configuration("markdown").unwrap();
         assert!(markdown.line_comment.is_none());
-        assert!(markdown.surrounding_pairs.contains(&('`', '`')));
+        assert!(markdown
+            .surrounding_pairs
+            .iter()
+            .any(|pair| pair.open == "`" && pair.close == "`"));
 
         let toml = builtin_language_configuration("toml").unwrap();
         assert_eq!(toml.line_comment.as_deref(), Some("#"));
@@ -673,6 +690,13 @@ mod tests {
         assert!(toml.indentation_rules.is_some());
 
         let xml = builtin_language_configuration("xml").unwrap();
-        assert!(xml.brackets.contains(&('<', '>')));
+        assert!(xml
+            .brackets
+            .iter()
+            .any(|pair| pair.open == "<" && pair.close == ">"));
+        assert!(xml
+            .brackets
+            .iter()
+            .any(|pair| pair.open == "<!--" && pair.close == "-->"));
     }
 }

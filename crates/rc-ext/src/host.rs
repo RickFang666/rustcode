@@ -1129,6 +1129,7 @@ impl ExtensionHost {
 mod tests {
     use super::*;
     use crate::language_config::{AutoClosingConditions, AutoClosingPair};
+    use crate::CharacterPair;
     use std::fs;
 
     fn temp_extension(name: &str) -> PathBuf {
@@ -1716,7 +1717,10 @@ mod tests {
             config.block_comment,
             Some(("/*".to_string(), "*/".to_string()))
         );
-        assert_eq!(config.brackets, vec![('(', ')'), ('<', '>')]);
+        assert_eq!(
+            config.brackets,
+            vec![CharacterPair::new("(", ")"), CharacterPair::new("<", ">")]
+        );
         assert_eq!(
             config.auto_closing_pairs,
             vec![AutoClosingPair {
@@ -1730,7 +1734,7 @@ mod tests {
                 before_text: None,
             }]
         );
-        assert_eq!(config.surrounding_pairs, vec![('[', ']')]);
+        assert_eq!(config.surrounding_pairs, vec![CharacterPair::new("[", "]")]);
         assert!(config
             .word_pattern
             .as_ref()

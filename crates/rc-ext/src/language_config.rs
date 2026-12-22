@@ -1,8 +1,9 @@
 //! Parsing for the safe subset of `contributes.languages.configuration` files.
 //!
-//! The editor currently consumes `comments`, single-character `brackets`,
-//! `autoClosingPairs`, `surroundingPairs`, `indentationRules` and `onEnterRules`.
-//! Other fields accepted by VS Code are ignored without rejecting the file.
+//! The editor currently consumes `comments`, single- or multi-character
+//! `brackets`, `autoClosingPairs`, `surroundingPairs`, `wordPattern`,
+//! `indentationRules` and `onEnterRules`. Other fields accepted by VS Code are
+//! ignored without rejecting the file.
 
 use std::path::Path;
 
@@ -13,13 +14,13 @@ use serde_json::Value;
 pub const MAX_LANGUAGE_CONFIGURATION_FILE_BYTES: u64 = 256 * 1024;
 /// Maximum comment-token length in Unicode scalar values.
 pub const MAX_COMMENT_TOKEN_CHARS: usize = 16;
-/// Maximum single-character bracket pairs retained from one configuration.
+/// Maximum bracket pairs retained from one configuration.
 pub const MAX_BRACKET_PAIRS: usize = 32;
-/// Maximum auto-closing/surrounding pairs retained from one configuration.
+/// Maximum auto-closing or surrounding pairs retained from one configuration.
 pub const MAX_AUTO_PAIRS: usize = 64;
 /// Maximum `beforeText` regex pattern length in Unicode scalar values.
 pub const MAX_BEFORE_TEXT_PATTERN_CHARS: usize = 1_024;
-/// Maximum characters in one `autoClosingPairs` open or close token.
+/// Maximum characters in one auto-closing, bracket or surrounding-pair token.
 pub const MAX_AUTO_PAIR_TOKEN_CHARS: usize = 16;
 /// Maximum `onEnterRules` entries retained from one configuration.
 pub const MAX_ON_ENTER_RULES: usize = 64;
@@ -119,6 +120,37 @@ impl RegexPattern {
     /// language-defined word boundaries).
     pub fn regex(&self) -> &Regex {
         &self.regex
+    }
+}
+
+/// A configured opening/closing token pair (`brackets` or `surroundingPairs`).
+///
+/// Both sides are retained as strings so multi-character pairs such as `${`/`}`
+/// and `<!--`/`-->` can participate in bracket matching and surround editing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacterPair {
+    pub open: String,
+    pub close: String,
+}
+
+impl CharacterPair {
+    pub fn new(open: impl Into<String>, close: impl Into<String>) -> Self {
+        Self {
+            open: open.into(),
+            close: close.into(),
+        }
+    }
+
+    pub fn open_char(&self) -> Option<char> {
+        let mut chars = self.open.chars();
+        let ch = chars.next()?;
+        chars.next().is_none().then_some(ch)
+    }
+
+    pub fn close_char(&self) -> Option<char> {
+        let mut chars = self.close.chars();
+        let ch = chars.next()?;
+        chars.next().is_none().then_some(ch)
     }
 }
 
@@ -230,12 +262,14 @@ pub struct LanguageConfigurationContribution {
     pub line_comment: Option<String>,
     /// `comments.blockComment` as an `(open, close)` token pair.
     pub block_comment: Option<(String, String)>,
-    /// Single-character `brackets` pairs used for matching and navigation.
-    pub brackets: Vec<(char, char)>,
+    /// `brackets` pairs (up to 16 chars per token) used for matching and
+    /// navigation, including multi-character tokens such as `${`/`}`.
+    pub brackets: Vec<CharacterPair>,
     /// `autoClosingPairs` (up to 16 chars per token) used for typing open/close pairs.
     pub auto_closing_pairs: Vec<AutoClosingPair>,
-    /// Single-character `surroundingPairs` used when typing over a selection.
-    pub surrounding_pairs: Vec<(char, char)>,
+    /// `surroundingPairs` (up to 16 chars per token; an empty close is
+    /// allowed for prefix-only pairs such as `["$", ""]`) used for selection wrapping.
+    pub surrounding_pairs: Vec<CharacterPair>,
     /// Optional language-defined word regex (`wordPattern`).
     pub word_pattern: Option<RegexPattern>,
     /// Optional pattern-driven indentation rules.
@@ -417,32 +451,26 @@ fn valid_comment_token(token: &str) -> bool {
         && token.chars().count() <= MAX_COMMENT_TOKEN_CHARS
 }
 
-fn parse_brackets(value: Option<&Value>) -> Vec<(char, char)> {
+fn parse_brackets(value: Option<&Value>) -> Vec<CharacterPair> {
     let mut out = Vec::new();
     let Some(items) = value.and_then(Value::as_array) else {
         return out;
     };
     for item in items {
-        let Some(pair) = item.as_array() else {
+        let Some((open, close)) = parse_character_token_pair(item, false) else {
             continue;
         };
-        if pair.len() != 2 {
-            continue;
-        }
-        let (Some(open), Some(close)) = (
-            pair[0].as_str().and_then(single_char),
-            pair[1].as_str().and_then(single_char),
-        ) else {
-            continue;
-        };
+        // An opening token must be unique and cannot collide with either side
+        // of another pair. Multiple openings may share one closing token (JS
+        // uses both `${` and `{` closing with `}`).
         if open == close
-            || out.iter().any(|(candidate_open, candidate_close)| {
-                *candidate_open == open || *candidate_close == close
+            || out.iter().any(|candidate: &CharacterPair| {
+                candidate.open == open || candidate.close == open || candidate.open == close
             })
         {
             continue;
         }
-        out.push((open, close));
+        out.push(CharacterPair::new(open, close));
         if out.len() >= MAX_BRACKET_PAIRS {
             break;
         }
@@ -635,22 +663,23 @@ fn parse_on_enter_rules(value: Option<&Value>) -> Vec<OnEnterRule> {
     out
 }
 
-fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char)> {
+fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<CharacterPair> {
     let mut out = Vec::new();
     let Some(items) = value.and_then(Value::as_array) else {
         return out;
     };
     for item in items {
-        let Some((open, close)) = parse_character_pair(item) else {
+        // An empty close is valid for surrounding pairs such as JS ["$", ""].
+        let Some((open, close)) = parse_character_token_pair(item, true) else {
             continue;
         };
         if out
             .iter()
-            .any(|(candidate_open, _)| *candidate_open == open)
+            .any(|candidate: &CharacterPair| candidate.open == open)
         {
             continue;
         }
-        out.push((open, close));
+        out.push(CharacterPair::new(open, close));
         if out.len() >= limit {
             break;
         }
@@ -658,35 +687,31 @@ fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char
     out
 }
 
-fn parse_character_pair(item: &Value) -> Option<(char, char)> {
-    if let Some(array) = item.as_array() {
+fn parse_character_token_pair(item: &Value, allow_empty_close: bool) -> Option<(String, String)> {
+    let (open, close) = if let Some(array) = item.as_array() {
         if array.len() != 2 {
             return None;
         }
-        Some((
-            array[0].as_str().and_then(single_char)?,
-            array[1].as_str().and_then(single_char)?,
-        ))
-    } else if let Some(object) = item.as_object() {
-        Some((
-            object
-                .get("open")
-                .and_then(Value::as_str)
-                .and_then(single_char)?,
-            object
-                .get("close")
-                .and_then(Value::as_str)
-                .and_then(single_char)?,
-        ))
+        (array[0].as_str()?, array[1].as_str()?)
     } else {
-        None
-    }
+        let object = item.as_object()?;
+        (
+            object.get("open")?.as_str()?,
+            object.get("close")?.as_str()?,
+        )
+    };
+    Some((
+        character_pair_token(open, false)?,
+        character_pair_token(close, allow_empty_close)?,
+    ))
 }
 
-fn single_char(value: &str) -> Option<char> {
-    let mut chars = value.trim().chars();
-    let ch = chars.next()?;
-    chars.next().is_none().then_some(ch)
+fn character_pair_token(value: &str, allow_empty: bool) -> Option<String> {
+    if value.is_empty() {
+        return allow_empty.then(String::new);
+    }
+    (!value.contains(['\n', '\r']) && value.chars().count() <= MAX_AUTO_PAIR_TOKEN_CHARS)
+        .then(|| value.to_string())
 }
 
 /// Load a language-configuration file relative to an extension directory.
@@ -834,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_comments_and_single_char_brackets_and_ignores_other_fields() {
+    fn parses_comments_and_character_pairs_and_ignores_other_fields() {
         let config = parse_language_configuration(
             r##"{
               "comments": { "lineComment": ";;", "blockComment": ["#|", "|#"] },
@@ -848,7 +873,7 @@ mod tests {
                 ["/*", "*/"],
                 {"open": 1, "close": ")"}
               ],
-              "surroundingPairs": [["(", ")"], {"open": "[", "close": "]"}],
+              "surroundingPairs": [["(", ")"], {"open": "[", "close": "]"}, ["${", "}"], ["$", ""]],
               "wordPattern": {"pattern": "^[a-z_][a-z0-9_]*$", "flags": "i"}
             }"##,
         )
@@ -858,7 +883,15 @@ mod tests {
             config.block_comment,
             Some(("#|".to_string(), "|#".to_string()))
         );
-        assert_eq!(config.brackets, vec![('(', ')'), ('[', ']'), ('<', '>')]);
+        assert_eq!(
+            config.brackets,
+            vec![
+                CharacterPair::new("(", ")"),
+                CharacterPair::new("[", "]"),
+                CharacterPair::new("<", ">"),
+                CharacterPair::new("<<", ">>"),
+            ]
+        );
         assert_eq!(
             config.auto_closing_pairs,
             vec![
@@ -890,7 +923,15 @@ mod tests {
         assert!(!condition.is_match("    let {"));
         let flagged = config.auto_closing_pairs[1].before_text.as_ref().unwrap();
         assert!(flagged.is_match("  IF {"));
-        assert_eq!(config.surrounding_pairs, vec![('(', ')'), ('[', ']')]);
+        assert_eq!(
+            config.surrounding_pairs,
+            vec![
+                CharacterPair::new("(", ")"),
+                CharacterPair::new("[", "]"),
+                CharacterPair::new("${", "}"),
+                CharacterPair::new("$", ""),
+            ]
+        );
         let word_pattern = config.word_pattern.as_ref().expect("wordPattern");
         assert_eq!(word_pattern.pattern(), "^[a-z_][a-z0-9_]*$");
         assert_eq!(word_pattern.flags(), "i");
@@ -905,7 +946,7 @@ mod tests {
         let empty = parse_language_configuration(r#"{"brackets":[["(",")"]]}"#).unwrap();
         assert_eq!(empty.line_comment, None);
         assert_eq!(empty.block_comment, None);
-        assert_eq!(empty.brackets, vec![('(', ')')]);
+        assert_eq!(empty.brackets, vec![CharacterPair::new("(", ")")]);
         assert!(empty.auto_closing_pairs.is_empty());
         assert!(empty.surrounding_pairs.is_empty());
     }
@@ -968,13 +1009,23 @@ mod tests {
         let bad_brackets = parse_language_configuration(
             r#"{"brackets":[
               ["(", ")"], ["(", ")"], ["[", "]"], ["[", "{"],
-              ["<<", ">>"], ["{", ""], ["x"], ["a", "b"], [1, 2]
+              ["${", "}"], ["{", "}"],
+              ["<<", ">>"], ["{", ""], ["x"], ["a", "b"], [1, 2], ["b", "a"],
+              ["12345678901234567", "z"], ["/*", "*/"]
             ]}"#,
         )
         .unwrap();
         assert_eq!(
             bad_brackets.brackets,
-            vec![('(', ')'), ('[', ']'), ('a', 'b')]
+            vec![
+                CharacterPair::new("(", ")"),
+                CharacterPair::new("[", "]"),
+                CharacterPair::new("${", "}"),
+                CharacterPair::new("{", "}"),
+                CharacterPair::new("<<", ">>"),
+                CharacterPair::new("a", "b"),
+                CharacterPair::new("/*", "*/"),
+            ]
         );
 
         let bad_pairs = parse_language_configuration(
@@ -1005,7 +1056,10 @@ mod tests {
                 AutoClosingPair::unconditional("[", "]"),
             ]
         );
-        assert_eq!(bad_pairs.surrounding_pairs, vec![('<', '>')]);
+        assert_eq!(
+            bad_pairs.surrounding_pairs,
+            vec![CharacterPair::new("<", ">")]
+        );
     }
 
     #[test]

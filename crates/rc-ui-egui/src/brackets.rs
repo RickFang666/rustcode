@@ -1,25 +1,214 @@
-//! 语法感知的括号匹配与导航辅助。
+//! Syntax-aware bracket matching and navigation helpers.
 //!
-//! 只扫描未高亮为字符串或注释的括号；默认匹配与 VS Code 一致：`()`、`[]`、
-//! `{}` 三类括号分别独立计数，也支持 `contributes.languages.configuration`
-//! 提供的单字符自定义括号对，支持多行、UTF-8 和多光标。
+//! Brackets covered by string/comment highlight spans are ignored. Default
+//! pairs match VS Code's `()`/`[]`/`{}` behavior; language configurations may
+//! supply single- or multi-character tokens (for example `${`/`}`,
+//! `<!--`/`-->`) with shared closing tokens. All offsets are character offsets.
+
+use std::sync::OnceLock;
 
 use rc_core::{Point, TextBuffer};
+use rc_ext::CharacterPair;
 
-/// Upper bound for one bracket search, so a malformed or huge file can never
-/// turn cursor navigation into an unbounded main-thread scan.
+/// Upper bound for one bracket search, so malformed or huge files never turn
+/// cursor navigation into an unbounded main-thread scan.
 const MAX_BRACKET_SCAN_CHARS: usize = 200_000;
 
-/// 一对匹配括号在字符坐标系中的位置。
+/// A matched bracket pair in character coordinates. Token lengths allow
+/// multi-character brackets such as `${` and `-->` to be highlighted, selected
+/// and removed as complete tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct BracketPair {
     pub open: usize,
     pub close: usize,
+    pub open_len: usize,
+    pub close_len: usize,
 }
 
-/// Default bracket pairs used when no single-character language configuration
-/// overrides are supplied.
-pub(super) const DEFAULT_BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
+impl BracketPair {
+    pub(super) fn open_end(self) -> usize {
+        self.open.saturating_add(self.open_len)
+    }
+
+    pub(super) fn close_end(self) -> usize {
+        self.close.saturating_add(self.close_len)
+    }
+}
+
+static DEFAULT_BRACKET_PAIRS: OnceLock<Vec<CharacterPair>> = OnceLock::new();
+
+/// Default single-character bracket pairs used when a language has no
+/// `brackets` configuration. The static allocation is created once.
+pub(super) fn default_bracket_pairs() -> &'static [CharacterPair] {
+    DEFAULT_BRACKET_PAIRS
+        .get_or_init(|| {
+            vec![
+                CharacterPair::new("(", ")"),
+                CharacterPair::new("[", "]"),
+                CharacterPair::new("{", "}"),
+            ]
+        })
+        .as_slice()
+}
+
+/// Backwards-compatible helper for tests: whether `ch` is part of any
+/// configured bracket token.
+#[cfg(test)]
+pub(super) fn is_bracket_with_pairs(ch: char, pairs: &[CharacterPair]) -> bool {
+    pairs
+        .iter()
+        .any(|pair| pair.open.contains(ch) || pair.close.contains(ch))
+}
+
+fn ignored_at(buffer: &TextBuffer, offset: usize, is_ignored: &impl Fn(Point) -> bool) -> bool {
+    offset < buffer.len_chars() && is_ignored(buffer.char_to_point(offset))
+}
+
+fn token_len(token: &str) -> usize {
+    token.chars().count()
+}
+
+/// Match `token` at a character offset without allocating a substring.
+fn token_matches_at(buffer: &TextBuffer, offset: usize, token: &str) -> bool {
+    let rope = buffer.rope();
+    for (index, expected) in (offset..).zip(token.chars()) {
+        if rope.get_char(index) != Some(expected) {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenKind {
+    /// Specific opening token identified by its pair index.
+    Open(usize),
+    /// A closing token; its text is checked against the expected pair close.
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MatchedToken {
+    start: usize,
+    len: usize,
+    kind: TokenKind,
+}
+
+fn matched_token_at(
+    buffer: &TextBuffer,
+    offset: usize,
+    pairs: &[CharacterPair],
+) -> Option<MatchedToken> {
+    if offset >= buffer.len_chars() {
+        return None;
+    }
+    let mut best: Option<MatchedToken> = None;
+    for (pair_index, pair) in pairs.iter().enumerate() {
+        // Open is checked before close so equal-length ties keep the opening
+        // side first; longer tokens always replace shorter prefix matches.
+        for (is_open, text) in [(true, pair.open.as_str()), (false, pair.close.as_str())] {
+            if text.is_empty() {
+                continue;
+            }
+            let len = token_len(text);
+            if best.is_some_and(|candidate| len <= candidate.len) {
+                continue;
+            }
+            if token_matches_at(buffer, offset, text) {
+                best = Some(MatchedToken {
+                    start: offset,
+                    len,
+                    kind: if is_open {
+                        TokenKind::Open(pair_index)
+                    } else {
+                        TokenKind::Close
+                    },
+                });
+            }
+        }
+    }
+    best
+}
+
+fn token_ignored(
+    buffer: &TextBuffer,
+    token: MatchedToken,
+    is_ignored: &impl Fn(Point) -> bool,
+) -> bool {
+    (token.start..token.start.saturating_add(token.len))
+        .any(|offset| ignored_at(buffer, offset, is_ignored))
+}
+
+/// Find the next non-ignored bracket token starting at or after `from` and
+/// ending at or before `limit`. Ignored multi-character tokens are skipped as
+/// a whole so an inner prefix token (for example `{` inside `${`) is not
+/// reclassified inside a string/comment.
+fn next_token(
+    buffer: &TextBuffer,
+    from: usize,
+    limit: usize,
+    pairs: &[CharacterPair],
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<MatchedToken> {
+    let limit = limit.min(buffer.len_chars());
+    let mut offset = from.min(limit);
+    while offset < limit {
+        if let Some(token) = matched_token_at(buffer, offset, pairs) {
+            let end = token.start.saturating_add(token.len);
+            if end <= limit {
+                if !token_ignored(buffer, token, is_ignored) {
+                    return Some(token);
+                }
+                offset = end;
+                continue;
+            }
+        }
+        offset += 1;
+    }
+    None
+}
+
+const MAX_FAST_BRACKET_PAIRS: usize = 32;
+
+/// Stack-allocated single-character pairs for the hot path. Converting once
+/// per operation avoids re-reading `String` tokens for every scanned character.
+struct SingleCharPairs {
+    len: usize,
+    pairs: [(char, char); MAX_FAST_BRACKET_PAIRS],
+}
+
+impl SingleCharPairs {
+    fn as_slice(&self) -> &[(char, char)] {
+        &self.pairs[..self.len]
+    }
+}
+
+/// Return a character-tuple table only for purely single-character pairs with
+/// unique open and close characters. Multi-character tokens or duplicate
+/// closers fall through to the generic token scanner.
+fn single_char_pairs(pairs: &[CharacterPair]) -> Option<SingleCharPairs> {
+    if pairs.len() > MAX_FAST_BRACKET_PAIRS {
+        return None;
+    }
+    let mut converted = [('\0', '\0'); MAX_FAST_BRACKET_PAIRS];
+    for (index, pair) in pairs.iter().enumerate() {
+        let open = pair.open_char()?;
+        let close = pair.close_char()?;
+        if converted[..index]
+            .iter()
+            .any(|&(existing_open, existing_close)| {
+                existing_open == open || existing_close == close
+            })
+        {
+            return None;
+        }
+        converted[index] = (open, close);
+    }
+    Some(SingleCharPairs {
+        len: pairs.len(),
+        pairs: converted,
+    })
+}
 
 fn closing_for(open: char, pairs: &[(char, char)]) -> Option<char> {
     pairs
@@ -39,25 +228,11 @@ fn pair_index(open: char, pairs: &[(char, char)]) -> Option<usize> {
     pairs.iter().position(|(candidate, _)| *candidate == open)
 }
 
-pub(super) fn is_bracket_with_pairs(ch: char, pairs: &[(char, char)]) -> bool {
+fn is_single_bracket(ch: char, pairs: &[(char, char)]) -> bool {
     closing_for(ch, pairs).is_some() || opening_for(ch, pairs).is_some()
 }
 
-fn ignored_at(buffer: &TextBuffer, offset: usize, is_ignored: &impl Fn(Point) -> bool) -> bool {
-    offset < buffer.len_chars() && is_ignored(buffer.char_to_point(offset))
-}
-
-/// 从指定括号字符位置出发，查找同类括号的配对项。
-#[cfg(test)]
-pub(super) fn match_bracket_at(
-    buffer: &TextBuffer,
-    offset: usize,
-    is_ignored: &impl Fn(Point) -> bool,
-) -> Option<BracketPair> {
-    match_bracket_at_with_pairs(buffer, offset, is_ignored, DEFAULT_BRACKET_PAIRS)
-}
-
-pub(super) fn match_bracket_at_with_pairs(
+fn match_single_char_at(
     buffer: &TextBuffer,
     offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
@@ -89,6 +264,8 @@ pub(super) fn match_bracket_at_with_pairs(
                 return Some(BracketPair {
                     open: offset,
                     close: index,
+                    open_len: 1,
+                    close_len: 1,
                 });
             } else {
                 depth -= 1;
@@ -119,6 +296,8 @@ pub(super) fn match_bracket_at_with_pairs(
             return Some(BracketPair {
                 open: index,
                 close: offset,
+                open_len: 1,
+                close_len: 1,
             });
         } else {
             depth -= 1;
@@ -127,18 +306,154 @@ pub(super) fn match_bracket_at_with_pairs(
     None
 }
 
-/// 光标位于括号字符之前或之后一格时都算位于该括号上，行为对齐 VS Code
-/// 的包含端点位置范围；优先判断光标右侧字符，再判断左侧字符。
-#[cfg(test)]
-pub(super) fn match_bracket_at_cursor(
+fn close_token_matches_pair_at(
     buffer: &TextBuffer,
-    cursor_offset: usize,
-    is_ignored: &impl Fn(Point) -> bool,
-) -> Option<BracketPair> {
-    match_bracket_at_cursor_with_pairs(buffer, cursor_offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+    close_start: usize,
+    close_len: usize,
+    pair: &CharacterPair,
+) -> bool {
+    token_len(&pair.close) == close_len && token_matches_at(buffer, close_start, &pair.close)
 }
 
-pub(super) fn match_bracket_at_cursor_with_pairs(
+/// Scan forward from an opening token. All openings that share the target
+/// closing token contribute to nesting depth; unrelated bracket types do not
+/// interfere, preserving VS Code's per-pair behavior for mismatched nesting.
+fn match_forward_from_open(
+    buffer: &TextBuffer,
+    open_start: usize,
+    open_len: usize,
+    pair_index: usize,
+    pairs: &[CharacterPair],
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    let target_pair = pairs.get(pair_index)?;
+    if target_pair.close.is_empty() {
+        return None;
+    }
+    let close_len = token_len(&target_pair.close);
+    let mut depth = 1usize;
+    let mut cursor = open_start.saturating_add(open_len);
+    let limit = cursor
+        .saturating_add(MAX_BRACKET_SCAN_CHARS)
+        .min(buffer.len_chars());
+    while let Some(token) = next_token(buffer, cursor, limit, pairs, is_ignored) {
+        cursor = token.start.saturating_add(token.len);
+        match token.kind {
+            TokenKind::Open(index) if pairs[index].close.as_str() == target_pair.close.as_str() => {
+                depth = depth.saturating_add(1);
+            }
+            TokenKind::Close
+                if token.len == close_len
+                    && token_matches_at(buffer, token.start, &target_pair.close) =>
+            {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(BracketPair {
+                        open: open_start,
+                        close: token.start,
+                        open_len,
+                        close_len,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Scan bounded text before a closing token to find its nearest unmatched
+/// opening token. Every opening whose pair shares this closing token takes part
+/// in the balance (for example JS `${` and `{` both close with `}`).
+fn match_backward_from_close(
+    buffer: &TextBuffer,
+    close_start: usize,
+    close_len: usize,
+    pairs: &[CharacterPair],
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    let closing_pair_index = pairs
+        .iter()
+        .position(|pair| close_token_matches_pair_at(buffer, close_start, close_len, pair))?;
+    let target_close = pairs[closing_pair_index].close.as_str();
+    let window_start = close_start.saturating_sub(MAX_BRACKET_SCAN_CHARS);
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    let mut cursor = window_start;
+    while let Some(token) = next_token(buffer, cursor, close_start, pairs, is_ignored) {
+        cursor = token.start.saturating_add(token.len);
+        match token.kind {
+            TokenKind::Open(index) if pairs[index].close.as_str() == target_close => {
+                stack.push((token.start, index, token.len));
+            }
+            TokenKind::Close
+                if token.len == close_len
+                    && token_matches_at(buffer, token.start, target_close) =>
+            {
+                stack.pop();
+            }
+            _ => {}
+        }
+    }
+    let (open, _, open_len) = stack.pop()?;
+    Some(BracketPair {
+        open,
+        close: close_start,
+        open_len,
+        close_len,
+    })
+}
+
+fn match_matched_token(
+    buffer: &TextBuffer,
+    token: MatchedToken,
+    pairs: &[CharacterPair],
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    match token.kind {
+        TokenKind::Open(pair_index) => match_forward_from_open(
+            buffer,
+            token.start,
+            token.len,
+            pair_index,
+            pairs,
+            is_ignored,
+        ),
+        TokenKind::Close => {
+            match_backward_from_close(buffer, token.start, token.len, pairs, is_ignored)
+        }
+    }
+}
+
+/// From a specific bracket-token start, find its matching partner.
+#[cfg(test)]
+pub(super) fn match_bracket_at(
+    buffer: &TextBuffer,
+    offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    match_bracket_at_with_pairs(buffer, offset, is_ignored, default_bracket_pairs())
+}
+
+pub(super) fn match_bracket_at_with_pairs(
+    buffer: &TextBuffer,
+    offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[CharacterPair],
+) -> Option<BracketPair> {
+    if offset >= buffer.len_chars() || pairs.is_empty() || ignored_at(buffer, offset, is_ignored) {
+        return None;
+    }
+    if let Some(fast) = single_char_pairs(pairs) {
+        return match_single_char_at(buffer, offset, is_ignored, fast.as_slice());
+    }
+    let token = matched_token_at(buffer, offset, pairs)?;
+    if token_ignored(buffer, token, is_ignored) {
+        return None;
+    }
+    match_matched_token(buffer, token, pairs, is_ignored)
+}
+
+fn match_single_char_at_cursor(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
@@ -160,31 +475,84 @@ pub(super) fn match_bracket_at_cursor_with_pairs(
         let Some(ch) = buffer.rope().get_char(offset) else {
             continue;
         };
-        if !is_bracket_with_pairs(ch, pairs) {
+        if !is_single_bracket(ch, pairs) {
             continue;
         }
-        if let Some(pair) = match_bracket_at_with_pairs(buffer, offset, is_ignored, pairs) {
+        if let Some(pair) = match_single_char_at(buffer, offset, is_ignored, pairs) {
             return Some(pair);
         }
     }
     None
 }
 
-/// 查找严格包围光标的最近一对括号。
-///
-/// 参考 VS Code 的线性回退算法：先向左有界扫描，分别记录三类括号最近的
-/// 未闭合开括号；再按“开括号离光标最近优先”向右为它们寻找闭合括号。
-/// 典型情况下只扫描附近几行，最坏扫描量也有固定上限。
+/// Cursor positions on either side of (or inside) a bracket token count as
+/// touching it; the right-hand token is preferred when two candidates touch.
 #[cfg(test)]
-pub(super) fn find_enclosing_brackets(
+pub(super) fn match_bracket_at_cursor(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
 ) -> Option<BracketPair> {
-    find_enclosing_brackets_with_pairs(buffer, cursor_offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+    match_bracket_at_cursor_with_pairs(buffer, cursor_offset, is_ignored, default_bracket_pairs())
 }
 
-pub(super) fn find_enclosing_brackets_with_pairs(
+pub(super) fn match_bracket_at_cursor_with_pairs(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[CharacterPair],
+) -> Option<BracketPair> {
+    if pairs.is_empty() {
+        return None;
+    }
+    if let Some(fast) = single_char_pairs(pairs) {
+        return match_single_char_at_cursor(buffer, cursor_offset, is_ignored, fast.as_slice());
+    }
+    let len = buffer.len_chars();
+    let cursor_offset = cursor_offset.min(len);
+    let max_token_len = pairs
+        .iter()
+        .map(|pair| token_len(&pair.open).max(token_len(&pair.close)))
+        .max()
+        .unwrap_or(0);
+    if max_token_len == 0 {
+        return None;
+    }
+    let min_start = cursor_offset.saturating_sub(max_token_len);
+    let mut best_len = 0usize;
+    for start in min_start..=cursor_offset {
+        let Some(token) = matched_token_at(buffer, start, pairs) else {
+            continue;
+        };
+        if cursor_offset <= token.start.saturating_add(token.len)
+            && !token_ignored(buffer, token, is_ignored)
+        {
+            best_len = best_len.max(token.len);
+        }
+    }
+    if best_len == 0 {
+        return None;
+    }
+    // Prefer the right-most token of the longest covering length (for example
+    // the right `)` in `|)` when the previous character is `(`).
+    for start in (min_start..=cursor_offset).rev() {
+        let Some(token) = matched_token_at(buffer, start, pairs) else {
+            continue;
+        };
+        if token.len != best_len
+            || cursor_offset > token.start.saturating_add(token.len)
+            || token_ignored(buffer, token, is_ignored)
+        {
+            continue;
+        }
+        if let Some(pair) = match_matched_token(buffer, token, pairs, is_ignored) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn find_single_char_enclosing(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
@@ -209,7 +577,7 @@ pub(super) fn find_enclosing_brackets_with_pairs(
         let Some(offset) = cursor_offset.checked_sub(step + 1) else {
             break;
         };
-        if !is_bracket_with_pairs(ch, pairs) || ignored_at(buffer, offset, is_ignored) {
+        if !is_single_bracket(ch, pairs) || ignored_at(buffer, offset, is_ignored) {
             continue;
         }
         if let Some(open) = opening_for(ch, pairs) {
@@ -236,20 +604,101 @@ pub(super) fn find_enclosing_brackets_with_pairs(
     candidates.sort_unstable_by(|left, right| right.cmp(left));
     candidates
         .into_iter()
-        .find_map(|open| match_bracket_at_with_pairs(buffer, open, is_ignored, pairs))
+        .find_map(|open| match_single_char_at(buffer, open, is_ignored, pairs))
 }
 
-/// 从光标处向右查找第一个未被字符串/注释高亮覆盖的括号字符。
-#[cfg(test)]
-pub(super) fn find_next_bracket(
+fn find_generic_enclosing(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
-) -> Option<usize> {
-    find_next_bracket_with_pairs(buffer, cursor_offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+    pairs: &[CharacterPair],
+) -> Option<BracketPair> {
+    let mut group_ids = vec![usize::MAX; pairs.len()];
+    let mut group_reps: Vec<usize> = Vec::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        if pair.close.is_empty() {
+            continue;
+        }
+        let group = group_reps
+            .iter()
+            .position(|&representative| pairs[representative].close.as_str() == pair.close.as_str())
+            .unwrap_or_else(|| {
+                group_reps.push(index);
+                group_reps.len() - 1
+            });
+        group_ids[index] = group;
+    }
+    if group_reps.is_empty() {
+        return None;
+    }
+    let len = buffer.len_chars();
+    let cursor_offset = cursor_offset.min(len);
+    let window_start = cursor_offset.saturating_sub(MAX_BRACKET_SCAN_CHARS);
+    let mut stacks: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); group_reps.len()];
+    let mut cursor = window_start;
+    while let Some(token) = next_token(buffer, cursor, cursor_offset, pairs, is_ignored) {
+        cursor = token.start.saturating_add(token.len);
+        match token.kind {
+            TokenKind::Open(index) => {
+                let group = group_ids[index];
+                if group != usize::MAX {
+                    stacks[group].push((token.start, index, token.len));
+                }
+            }
+            TokenKind::Close => {
+                if let Some(group) = group_reps.iter().position(|&representative| {
+                    close_token_matches_pair_at(
+                        buffer,
+                        token.start,
+                        token.len,
+                        &pairs[representative],
+                    )
+                }) {
+                    stacks[group].pop();
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<(usize, usize, usize)> = stacks
+        .into_iter()
+        .filter_map(|stack| stack.last().copied())
+        .collect();
+    candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.0));
+    candidates
+        .into_iter()
+        .find_map(|(open, pair_index, open_len)| {
+            let pair =
+                match_forward_from_open(buffer, open, open_len, pair_index, pairs, is_ignored)?;
+            (pair.close >= cursor_offset).then_some(pair)
+        })
 }
 
-pub(super) fn find_next_bracket_with_pairs(
+/// Find the nearest bracket pair strictly enclosing the cursor.
+#[cfg(test)]
+pub(super) fn find_enclosing_brackets(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    find_enclosing_brackets_with_pairs(buffer, cursor_offset, is_ignored, default_bracket_pairs())
+}
+
+pub(super) fn find_enclosing_brackets_with_pairs(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[CharacterPair],
+) -> Option<BracketPair> {
+    if pairs.is_empty() {
+        return None;
+    }
+    if let Some(fast) = single_char_pairs(pairs) {
+        return find_single_char_enclosing(buffer, cursor_offset, is_ignored, fast.as_slice());
+    }
+    find_generic_enclosing(buffer, cursor_offset, is_ignored, pairs)
+}
+
+fn find_single_next(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
@@ -262,7 +711,7 @@ pub(super) fn find_next_bracket_with_pairs(
         .take(MAX_BRACKET_SCAN_CHARS)
         .enumerate()
     {
-        if !is_bracket_with_pairs(ch, pairs) {
+        if !is_single_bracket(ch, pairs) {
             continue;
         }
         let offset = cursor_offset + step;
@@ -273,9 +722,43 @@ pub(super) fn find_next_bracket_with_pairs(
     None
 }
 
-/// 判断折叠光标是否落在括号占用的闭区间 `[offset, offset + 1]` 内。
-pub(super) fn cursor_touches_bracket(cursor_offset: usize, bracket_offset: usize) -> bool {
-    cursor_offset == bracket_offset || cursor_offset == bracket_offset.saturating_add(1)
+/// Find the start of the first non-ignored bracket token at/after the cursor.
+#[cfg(test)]
+pub(super) fn find_next_bracket(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+) -> Option<usize> {
+    find_next_bracket_with_pairs(buffer, cursor_offset, is_ignored, default_bracket_pairs())
+}
+
+pub(super) fn find_next_bracket_with_pairs(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[CharacterPair],
+) -> Option<usize> {
+    if pairs.is_empty() {
+        return None;
+    }
+    if let Some(fast) = single_char_pairs(pairs) {
+        return find_single_next(buffer, cursor_offset, is_ignored, fast.as_slice());
+    }
+    let cursor_offset = cursor_offset.min(buffer.len_chars());
+    let limit = cursor_offset
+        .saturating_add(MAX_BRACKET_SCAN_CHARS)
+        .min(buffer.len_chars());
+    next_token(buffer, cursor_offset, limit, pairs, is_ignored).map(|token| token.start)
+}
+
+/// Whether a cursor offset touches a bracket token occupying `[offset,
+/// offset + token_len]` in character-boundary coordinates.
+pub(super) fn cursor_touches_bracket(
+    cursor_offset: usize,
+    bracket_offset: usize,
+    token_len: usize,
+) -> bool {
+    cursor_offset >= bracket_offset && cursor_offset <= bracket_offset.saturating_add(token_len)
 }
 
 #[cfg(test)]
@@ -286,17 +769,30 @@ mod tests {
         false
     }
 
+    fn one(open: usize, close: usize) -> BracketPair {
+        BracketPair {
+            open,
+            close,
+            open_len: 1,
+            close_len: 1,
+        }
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<CharacterPair> {
+        items
+            .iter()
+            .map(|&(open, close)| CharacterPair::new(open, close))
+            .collect()
+    }
+
     #[test]
     fn matches_nested_and_multiline_brackets() {
         let buffer = TextBuffer::from_str("fn a() {\n    let x = [(1 + 2)];\n}\n");
         let outer = match_bracket_at(&buffer, 7, &never_ignored).unwrap();
-        assert_eq!(outer, BracketPair { open: 7, close: 32 });
+        assert_eq!(outer, one(7, 32));
         assert_eq!(
             match_bracket_at(&buffer, 21, &never_ignored),
-            Some(BracketPair {
-                open: 21,
-                close: 29
-            })
+            Some(one(21, 29))
         );
     }
 
@@ -305,15 +801,15 @@ mod tests {
         let buffer = TextBuffer::from_str("()");
         assert_eq!(
             match_bracket_at_cursor(&buffer, 0, &never_ignored),
-            Some(BracketPair { open: 0, close: 1 })
+            Some(one(0, 1))
         );
         assert_eq!(
             match_bracket_at_cursor(&buffer, 1, &never_ignored),
-            Some(BracketPair { open: 0, close: 1 })
+            Some(one(0, 1))
         );
         assert_eq!(
             match_bracket_at_cursor(&buffer, 2, &never_ignored),
-            Some(BracketPair { open: 0, close: 1 })
+            Some(one(0, 1))
         );
     }
 
@@ -321,10 +817,7 @@ mod tests {
     fn ignored_ranges_do_not_balance_outer_brackets() {
         let buffer = TextBuffer::from_str("(( ignored ))\n");
         let ignored = |point: Point| point.line == 0 && (1..=11).contains(&point.column);
-        assert_eq!(
-            match_bracket_at(&buffer, 0, &ignored),
-            Some(BracketPair { open: 0, close: 12 })
-        );
+        assert_eq!(match_bracket_at(&buffer, 0, &ignored), Some(one(0, 12)));
         assert_eq!(match_bracket_at(&buffer, 1, &ignored), None);
         assert_eq!(find_next_bracket(&buffer, 2, &ignored), Some(12));
     }
@@ -335,18 +828,12 @@ mod tests {
         let cursor = 25;
         assert_eq!(
             find_enclosing_brackets(&buffer, cursor, &never_ignored),
-            Some(BracketPair {
-                open: 24,
-                close: 28
-            })
+            Some(one(24, 28))
         );
         let cursor = 19;
         assert_eq!(
             find_enclosing_brackets(&buffer, cursor, &never_ignored),
-            Some(BracketPair {
-                open: 16,
-                close: 30
-            })
+            Some(one(16, 30))
         );
     }
 
@@ -356,43 +843,142 @@ mod tests {
         assert_eq!(find_next_bracket(&buffer, 0, &never_ignored), Some(3));
         assert_eq!(
             match_bracket_at(&buffer, 3, &never_ignored),
-            Some(BracketPair { open: 3, close: 9 })
+            Some(one(3, 9))
         );
     }
+
     #[test]
     fn custom_single_character_pairs_match_and_find_enclosing() {
-        let pairs = [('«', '»'), ('‹', '›')];
+        let configured = pairs(&[("«", "»"), ("‹", "›")]);
         let buffer = TextBuffer::from_str("«outer ‹inner› tail»");
         let inner_open = "«outer ".chars().count();
         let inner_close = inner_open + "‹inner›".chars().count() - 1;
         let outer_close = buffer.len_chars() - 1;
-        assert!(is_bracket_with_pairs('«', &pairs));
-        assert!(!is_bracket_with_pairs('(', &pairs));
+        assert!(is_bracket_with_pairs('«', &configured));
+        assert!(!is_bracket_with_pairs('(', &configured));
         assert_eq!(match_bracket_at(&buffer, 0, &never_ignored), None);
         assert_eq!(
-            match_bracket_at_with_pairs(&buffer, 0, &never_ignored, &pairs),
+            match_bracket_at_with_pairs(&buffer, 0, &never_ignored, &configured),
+            Some(one(0, outer_close))
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, inner_open, &never_ignored, &configured),
+            Some(one(inner_open, inner_close))
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(
+                &buffer,
+                inner_open + 2,
+                &never_ignored,
+                &configured
+            ),
+            Some(one(inner_open, inner_close))
+        );
+        assert_eq!(
+            find_next_bracket_with_pairs(&buffer, 1, &never_ignored, &configured),
+            Some(inner_open)
+        );
+    }
+
+    #[test]
+    fn multi_character_pairs_match_shared_closers_and_span_lengths() {
+        let configured = pairs(&[("${", "}"), ("{", "}"), ("[", "]"), ("(", ")")]);
+        let source = "const s = `${ {a: [1]} }`;";
+        let buffer = TextBuffer::from_str(source);
+        let dollar_open = source.find("${").unwrap();
+        let last_close = source.rfind('}').unwrap();
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, dollar_open, &never_ignored, &configured),
+            Some(BracketPair {
+                open: dollar_open,
+                close: last_close,
+                open_len: 2,
+                close_len: 1,
+            })
+        );
+        assert_eq!(
+            match_bracket_at_cursor_with_pairs(
+                &buffer,
+                dollar_open + 1,
+                &never_ignored,
+                &configured
+            ),
+            Some(BracketPair {
+                open: dollar_open,
+                close: last_close,
+                open_len: 2,
+                close_len: 1,
+            })
+        );
+        let nested_open = source.find("{a:").unwrap();
+        let nested_close = source[nested_open..].find('}').unwrap() + nested_open;
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, nested_open, &never_ignored, &configured),
+            Some(BracketPair {
+                open: nested_open,
+                close: nested_close,
+                open_len: 1,
+                close_len: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn multi_character_comment_tokens_enclosed_markup_and_find_enclosing() {
+        let configured = pairs(&[("<!--", "-->"), ("{", "}")]);
+        let source = "<!-- outer { inner } tail -->";
+        let buffer = TextBuffer::from_str(source);
+        let inner_open = source.find('{').unwrap();
+        let inner_close = source.find('}').unwrap();
+        let outer_close = source.find("-->").unwrap();
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 0, &never_ignored, &configured),
             Some(BracketPair {
                 open: 0,
                 close: outer_close,
+                open_len: 4,
+                close_len: 3,
             })
         );
         assert_eq!(
-            match_bracket_at_with_pairs(&buffer, inner_open, &never_ignored, &pairs),
+            find_enclosing_brackets_with_pairs(
+                &buffer,
+                inner_open + 2,
+                &never_ignored,
+                &configured
+            ),
             Some(BracketPair {
                 open: inner_open,
                 close: inner_close,
+                open_len: 1,
+                close_len: 1,
             })
         );
         assert_eq!(
-            find_enclosing_brackets_with_pairs(&buffer, inner_open + 2, &never_ignored, &pairs),
+            find_enclosing_brackets_with_pairs(
+                &buffer,
+                outer_close - 1,
+                &never_ignored,
+                &configured
+            ),
             Some(BracketPair {
-                open: inner_open,
-                close: inner_close,
+                open: 0,
+                close: outer_close,
+                open_len: 4,
+                close_len: 3,
             })
         );
+        assert!(cursor_touches_bracket(2, 0, 4));
+        assert!(cursor_touches_bracket(4, 0, 4));
+        assert!(!cursor_touches_bracket(5, 0, 4));
         assert_eq!(
-            find_next_bracket_with_pairs(&buffer, 1, &never_ignored, &pairs),
-            Some(inner_open)
+            match_bracket_at_cursor_with_pairs(&buffer, 4, &never_ignored, &configured),
+            Some(BracketPair {
+                open: 0,
+                close: outer_close,
+                open_len: 4,
+                close_len: 3,
+            })
         );
     }
 }
