@@ -21,6 +21,8 @@ const MAX_DOCUMENT_HIGHLIGHTS: usize = 2_048;
 const MAX_SELECTION_RANGE_POSITIONS: usize = 256;
 const MAX_SELECTION_RANGE_DEPTH: usize = 64;
 const MAX_DOCUMENT_LINKS: usize = 4_096;
+const MAX_CALL_HIERARCHY_ITEMS: usize = 128;
+const MAX_CALL_HIERARCHY_CALLS: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextDocumentSyncMode {
@@ -201,6 +203,25 @@ pub struct LspDocumentLink {
     pub(crate) raw: Value,
 }
 
+/// One `textDocument/prepareCallHierarchy` / call direction endpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspCallHierarchyItem {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub detail: Option<String>,
+    pub path: PathBuf,
+    pub range: LspPositionRange,
+    pub selection_range: LspPositionRange,
+    pub(crate) raw: Value,
+}
+
+/// One incoming or outgoing call edge with the server-supplied call ranges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LspCallHierarchyCall {
+    pub item: LspCallHierarchyItem,
+    pub from_ranges: Vec<LspPositionRange>,
+}
+
 /// A hierarchical `textDocument/documentSymbol` result item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspDocumentSymbol {
@@ -343,6 +364,20 @@ pub enum LspAction {
         target: Option<String>,
         error: Option<String>,
     },
+    /// Prepared call-hierarchy roots at the requested document position.
+    ShowCallHierarchy {
+        path: PathBuf,
+        items: Vec<LspCallHierarchyItem>,
+        error: Option<String>,
+    },
+    /// Incoming or outgoing calls for one selected call-hierarchy root/item.
+    ShowCallHierarchyCalls {
+        path: PathBuf,
+        incoming: bool,
+        source: LspCallHierarchyItem,
+        calls: Vec<LspCallHierarchyCall>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,6 +387,8 @@ enum RequestFamily {
     DocumentLinks,
     DocumentLinkResolve,
     SelectionRanges,
+    CallHierarchy,
+    CallHierarchyCalls,
     Completion,
     CompletionResolve,
     DocumentSymbols,
@@ -376,6 +413,13 @@ enum PendingKind {
     DocumentLinks,
     DocumentLinkResolve {
         index: usize,
+    },
+    PrepareCallHierarchy,
+    CallHierarchyIncoming {
+        source: LspCallHierarchyItem,
+    },
+    CallHierarchyOutgoing {
+        source: LspCallHierarchyItem,
     },
     SelectionRanges {
         positions: Vec<(u32, u32)>,
@@ -426,6 +470,9 @@ impl PendingKind {
             PendingKind::DocumentLinks => RequestFamily::DocumentLinks,
             PendingKind::DocumentLinkResolve { .. } => RequestFamily::DocumentLinkResolve,
             PendingKind::SelectionRanges { .. } => RequestFamily::SelectionRanges,
+            PendingKind::PrepareCallHierarchy => RequestFamily::CallHierarchy,
+            PendingKind::CallHierarchyIncoming { .. }
+            | PendingKind::CallHierarchyOutgoing { .. } => RequestFamily::CallHierarchyCalls,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
             PendingKind::DocumentSymbols => RequestFamily::DocumentSymbols,
@@ -488,6 +535,7 @@ pub struct LspManager {
     document_link_resolve_provider: bool,
     document_links: HashMap<PathBuf, Vec<LspDocumentLink>>,
     selection_range_provider: bool,
+    call_hierarchy_provider: bool,
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
     completion_resolve_provider: bool,
@@ -568,6 +616,7 @@ impl LspManager {
             document_link_resolve_provider: false,
             document_links: HashMap::new(),
             selection_range_provider: false,
+            call_hierarchy_provider: false,
             completions: None,
             signature_help: None,
             completion_resolve_provider: false,
@@ -794,6 +843,7 @@ impl LspManager {
         self.document_link_resolve_provider = false;
         self.document_links.clear();
         self.selection_range_provider = false;
+        self.call_hierarchy_provider = false;
         self.document_symbol_provider = false;
         self.document_symbols.clear();
         self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
@@ -885,6 +935,67 @@ impl LspManager {
 
     pub fn supports_selection_ranges(&self) -> bool {
         self.ready && self.selection_range_provider
+    }
+
+    pub fn supports_call_hierarchy(&self) -> bool {
+        self.ready && self.call_hierarchy_provider
+    }
+
+    pub fn cancel_call_hierarchy(&mut self) {
+        self.cancel_family(RequestFamily::CallHierarchy);
+        self.cancel_family(RequestFamily::CallHierarchyCalls);
+    }
+
+    pub fn request_prepare_call_hierarchy(
+        &mut self,
+        path: &Path,
+        line: u32,
+        utf16_character: u32,
+    ) -> bool {
+        if !self.supports_call_hierarchy() || self.service.is_none() {
+            return false;
+        }
+        self.send_request(
+            "textDocument/prepareCallHierarchy",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+            }),
+            path,
+            PendingKind::PrepareCallHierarchy,
+        )
+    }
+
+    pub fn request_call_hierarchy_calls(
+        &mut self,
+        document_path: &Path,
+        source: &LspCallHierarchyItem,
+        incoming: bool,
+    ) -> bool {
+        if !self.supports_call_hierarchy() || self.service.is_none() {
+            return false;
+        }
+        let (method, kind) = if incoming {
+            (
+                "callHierarchy/incomingCalls",
+                PendingKind::CallHierarchyIncoming {
+                    source: source.clone(),
+                },
+            )
+        } else {
+            (
+                "callHierarchy/outgoingCalls",
+                PendingKind::CallHierarchyOutgoing {
+                    source: source.clone(),
+                },
+            )
+        };
+        self.send_request(
+            method,
+            json!({ "item": source.raw.clone() }),
+            document_path,
+            kind,
+        )
     }
 
     /// Request one or more selection-range chains (UTF-16 positions).
@@ -2006,6 +2117,9 @@ impl LspManager {
                 self.selection_range_provider = capabilities
                     .get("selectionRangeProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.call_hierarchy_provider = capabilities
+                    .get("callHierarchyProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.document_symbol_provider = capabilities
                     .get("documentSymbolProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
@@ -2208,6 +2322,41 @@ impl LspManager {
                     error: Some(error),
                 }),
             },
+            PendingKind::PrepareCallHierarchy => {
+                let (items, error) = match result {
+                    Ok(value) => (parse_call_hierarchy_items(&value), None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                Some(LspAction::ShowCallHierarchy { path, items, error })
+            }
+            PendingKind::CallHierarchyIncoming { source } => {
+                let incoming = true;
+                let (calls, error) = match result {
+                    Ok(value) => (parse_call_hierarchy_calls(&value, incoming), None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                Some(LspAction::ShowCallHierarchyCalls {
+                    path,
+                    incoming,
+                    source,
+                    calls,
+                    error,
+                })
+            }
+            PendingKind::CallHierarchyOutgoing { source } => {
+                let incoming = false;
+                let (calls, error) = match result {
+                    Ok(value) => (parse_call_hierarchy_calls(&value, incoming), None),
+                    Err(error) => (Vec::new(), Some(error)),
+                };
+                Some(LspAction::ShowCallHierarchyCalls {
+                    path,
+                    incoming,
+                    source,
+                    calls,
+                    error,
+                })
+            }
             PendingKind::SelectionRanges { positions } => {
                 let (chains, error) = match result {
                     Err(error) => (vec![Vec::new(); positions.len()], Some(error)),
@@ -3315,6 +3464,93 @@ fn parse_diagnostic(value: &Value) -> Option<Diagnostic> {
     })
 }
 
+fn parse_call_hierarchy_item(value: &Value) -> Option<LspCallHierarchyItem> {
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?
+        .to_string();
+    let uri = value.get("uri").and_then(Value::as_str)?;
+    let path = uri_to_path(uri)?;
+    let range = parse_lsp_position_range(value.get("range")?)?;
+    let selection_range = value
+        .get("selectionRange")
+        .and_then(parse_lsp_position_range)
+        .unwrap_or(range);
+    let detail = value
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|detail| !detail.trim().is_empty())
+        .map(str::to_string);
+    Some(LspCallHierarchyItem {
+        name,
+        kind: parse_lsp_symbol_kind(value),
+        detail,
+        path,
+        range,
+        selection_range,
+        raw: value.clone(),
+    })
+}
+
+fn parse_call_hierarchy_items(value: &Value) -> Vec<LspCallHierarchyItem> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut parsed = Vec::new();
+    for item in items {
+        let Some(item) = parse_call_hierarchy_item(item) else {
+            continue;
+        };
+        let key = (
+            item.path.clone(),
+            item.selection_range.start_line,
+            item.selection_range.start_character,
+            item.selection_range.end_line,
+            item.selection_range.end_character,
+            item.name.clone(),
+        );
+        if seen.insert(key) {
+            parsed.push(item);
+            if parsed.len() >= MAX_CALL_HIERARCHY_ITEMS {
+                break;
+            }
+        }
+    }
+    parsed
+}
+
+fn parse_call_hierarchy_calls(value: &Value, incoming: bool) -> Vec<LspCallHierarchyCall> {
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    let side = if incoming { "from" } else { "to" };
+    let mut calls = Vec::new();
+    for entry in entries {
+        let Some(item) = entry.get(side).and_then(parse_call_hierarchy_item) else {
+            continue;
+        };
+        let from_ranges = entry
+            .get("fromRanges")
+            .and_then(Value::as_array)
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .filter_map(parse_lsp_position_range)
+                    .take(64)
+                    .collect()
+            })
+            .unwrap_or_default();
+        calls.push(LspCallHierarchyCall { item, from_ranges });
+        if calls.len() >= MAX_CALL_HIERARCHY_CALLS {
+            break;
+        }
+    }
+    calls
+}
+
 fn parse_document_link(item: &Value) -> Option<LspDocumentLink> {
     let range = parse_lsp_position_range(item.get("range")?)?;
     let target = match item.get("target") {
@@ -4134,6 +4370,77 @@ mod tests {
     }
 
     #[test]
+    fn parses_call_hierarchy_items_and_directional_calls() {
+        let root = json!({
+            "name": "configured",
+            "kind": 12,
+            "detail": "def configured",
+            "uri": "file:///work/demo.py",
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 20}},
+            "selectionRange": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 13}},
+            "data": {"id": "root"}
+        });
+        let helper = json!({
+            "name": "helper",
+            "kind": 6,
+            "uri": "file:///work/helper.py",
+            "range": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 10}},
+            "selectionRange": {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 6}},
+            "data": {"id": "helper"}
+        });
+        let items = parse_call_hierarchy_items(&json!([
+            root.clone(),
+            root.clone(),
+            {
+                "name": "invalid",
+                "uri": "file:///work/bad.py",
+                "range": {"start": {"line": 2, "character": 0}, "end": {"line": 1, "character": 0}},
+                "selectionRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 2}}
+            },
+            helper.clone()
+        ]));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "configured");
+        assert_eq!(items[0].kind, SymbolKind::Function);
+        assert_eq!(items[0].detail.as_deref(), Some("def configured"));
+        assert_eq!(items[0].path, PathBuf::from("/work/demo.py"));
+        assert_eq!(items[0].raw.pointer("/data/id"), Some(&json!("root")));
+
+        let outgoing = parse_call_hierarchy_calls(
+            &json!([
+                {
+                    "to": helper,
+                    "fromRanges": [
+                        {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 15}},
+                        {"start": {"line": 9, "character": 8}, "end": {"line": 9, "character": 2}}
+                    ]
+                },
+                {"to": {"name": "broken", "uri": "relative.py"}}
+            ]),
+            false,
+        );
+        assert_eq!(outgoing.len(), 1);
+        assert_eq!(outgoing[0].item.name, "helper");
+        assert_eq!(outgoing[0].from_ranges.len(), 1);
+        assert_eq!(outgoing[0].from_ranges[0].start_character, 7);
+
+        let incoming = parse_call_hierarchy_calls(
+            &json!([
+                {
+                    "from": root,
+                    "fromRanges": [
+                        {"start": {"line": 4, "character": 2}, "end": {"line": 4, "character": 12}}
+                    ]
+                }
+            ]),
+            true,
+        );
+        assert_eq!(incoming.len(), 1);
+        assert_eq!(incoming[0].item.name, "configured");
+        assert_eq!(incoming[0].from_ranges[0].start_line, 4);
+    }
+
+    #[test]
     fn parses_signature_help_ranges_documentation_and_active_indices() {
         let value = json!({
             "signatures": [
@@ -4794,6 +5101,111 @@ mod tests {
         assert!(!manager.supports_document_links());
         assert!(!manager.supports_document_link_resolve());
         assert!(manager.document_links_for(&document).is_none());
+    }
+
+    #[test]
+    fn manager_handles_call_hierarchy_capability_prepare_and_calls() {
+        let document = PathBuf::from("call-hierarchy-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "callHierarchyProvider": true
+        }))));
+        assert!(manager.supports_call_hierarchy());
+        manager.versions.insert(document.clone(), 4);
+        manager.pending.insert(
+            111,
+            PendingRequest {
+                kind: PendingKind::PrepareCallHierarchy,
+                path: document.clone(),
+                version: 4,
+            },
+        );
+        let action = manager
+            .handle_event(ServiceEvent::Response {
+                id: 111,
+                result: Ok(json!([{
+                    "name": "root",
+                    "kind": 12,
+                    "uri": "file:///work/root.rs",
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 3, "character": 1}},
+                    "selectionRange": {"start": {"line": 0, "character": 3}, "end": {"line": 0, "character": 7}},
+                    "data": {"id": "root"}
+                }])),
+            })
+            .expect("prepare call hierarchy action");
+        let LspAction::ShowCallHierarchy { path, items, error } = action else {
+            panic!("expected ShowCallHierarchy");
+        };
+        assert_eq!(path, document);
+        assert!(error.is_none());
+        assert_eq!(items.len(), 1);
+        let source = items[0].clone();
+        assert_eq!(source.name, "root");
+
+        manager.pending.insert(
+            112,
+            PendingRequest {
+                kind: PendingKind::CallHierarchyOutgoing {
+                    source: source.clone(),
+                },
+                path: document.clone(),
+                version: 4,
+            },
+        );
+        let action = manager
+            .handle_event(ServiceEvent::Response {
+                id: 112,
+                result: Ok(json!([{
+                    "to": {
+                        "name": "callee",
+                        "kind": 12,
+                        "uri": "file:///work/callee.rs",
+                        "range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 8}},
+                        "selectionRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 6}}
+                    },
+                    "fromRanges": [
+                        {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 10}}
+                    ]
+                }]))
+            })
+            .expect("outgoing call action");
+        let LspAction::ShowCallHierarchyCalls {
+            incoming,
+            source: action_source,
+            calls,
+            error,
+            ..
+        } = action
+        else {
+            panic!("expected ShowCallHierarchyCalls");
+        };
+        assert!(!incoming);
+        assert_eq!(action_source, source);
+        assert!(error.is_none());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].item.name, "callee");
+        assert_eq!(calls[0].from_ranges[0].start_character, 4);
+
+        let stale_before = manager.stale_responses_dropped();
+        manager.pending.insert(
+            113,
+            PendingRequest {
+                kind: PendingKind::CallHierarchyIncoming { source },
+                path: document,
+                version: 3,
+            },
+        );
+        assert!(manager
+            .handle_event(ServiceEvent::Response {
+                id: 113,
+                result: Ok(json!([]))
+            })
+            .is_none());
+        assert!(manager.stale_responses_dropped() > stale_before);
+
+        manager.handle_event(ServiceEvent::Initialized(Err("failed".into())));
+        assert!(!manager.supports_call_hierarchy());
     }
 
     #[test]

@@ -155,6 +155,7 @@ fn run_fake_server() {
                                 "documentHighlightProvider": true,
                                 "selectionRangeProvider": true,
                                 "documentLinkProvider": { "resolveProvider": true },
+                                "callHierarchyProvider": true,
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -249,6 +250,107 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write documentHighlight response");
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let uri = message
+                    .pointer("/params/textDocument/uri")
+                    .cloned()
+                    .expect("prepareCallHierarchy uri");
+                assert_eq!(
+                    message
+                        .pointer("/params/position/line")
+                        .and_then(Value::as_u64),
+                    Some(0)
+                );
+                assert_eq!(
+                    message
+                        .pointer("/params/position/character")
+                        .and_then(Value::as_u64),
+                    Some(7)
+                );
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [{
+                            "name": "configured",
+                            "kind": 12,
+                            "detail": "def configured",
+                            "uri": uri,
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 18}},
+                            "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}},
+                            "data": {"id": "root"}
+                        }]
+                    }),
+                )
+                .expect("write prepareCallHierarchy response");
+            }
+            "callHierarchy/outgoingCalls" => {
+                assert_eq!(
+                    message
+                        .pointer("/params/item/data/id")
+                        .and_then(Value::as_str),
+                    Some("root")
+                );
+                let uri = message
+                    .pointer("/params/item/uri")
+                    .cloned()
+                    .expect("call hierarchy item uri");
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [{
+                            "to": {
+                                "name": "formatted_helper",
+                                "kind": 12,
+                                "uri": uri,
+                                "range": {"start": {"line": 0, "character": 12}, "end": {"line": 0, "character": 18}},
+                                "selectionRange": {"start": {"line": 0, "character": 12}, "end": {"line": 0, "character": 18}},
+                                "data": {"id": "callee"}
+                            },
+                            "fromRanges": [
+                                {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 10}}
+                            ]
+                        }]
+                    }),
+                )
+                .expect("write outgoingCalls response");
+            }
+            "callHierarchy/incomingCalls" => {
+                assert_eq!(
+                    message
+                        .pointer("/params/item/data/id")
+                        .and_then(Value::as_str),
+                    Some("root")
+                );
+                let uri = message
+                    .pointer("/params/item/uri")
+                    .cloned()
+                    .expect("call hierarchy item uri");
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [{
+                            "from": {
+                                "name": "caller_helper",
+                                "kind": 12,
+                                "uri": uri,
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                                "selectionRange": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 6}},
+                                "data": {"id": "caller"}
+                            },
+                            "fromRanges": [
+                                {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 12}}
+                            ]
+                        }]
+                    }),
+                )
+                .expect("write incomingCalls response");
             }
             "textDocument/documentLink" => {
                 write_message(
@@ -762,6 +864,73 @@ fn main() {
     assert_eq!(link.tooltip.as_deref(), Some("Resolved document link"));
     assert_eq!((link.range.start_line, link.range.end_line), (0, 0));
 
+    assert!(manager.supports_call_hierarchy());
+    assert!(manager.request_prepare_call_hierarchy(&sample, 0, 7));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let prepared_action = loop {
+        if let Some(action @ LspAction::ShowCallHierarchy { .. }) =
+            manager.recv_timeout(Duration::from_millis(200))
+        {
+            break action;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "configured server prepareCallHierarchy timed out: {}",
+            manager.status
+        );
+    };
+    let LspAction::ShowCallHierarchy { items, error, .. } = prepared_action else {
+        unreachable!();
+    };
+    assert!(error.is_none());
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "configured");
+    let call_root = items[0].clone();
+    assert!(manager.request_call_hierarchy_calls(&sample, &call_root, false));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let outgoing_action = loop {
+        if let Some(
+            action @ LspAction::ShowCallHierarchyCalls {
+                incoming: false, ..
+            },
+        ) = manager.recv_timeout(Duration::from_millis(200))
+        {
+            break action;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "configured server outgoingCalls timed out: {}",
+            manager.status
+        );
+    };
+    let LspAction::ShowCallHierarchyCalls { calls, error, .. } = outgoing_action else {
+        unreachable!();
+    };
+    assert!(error.is_none());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].item.name, "formatted_helper");
+    assert_eq!(calls[0].from_ranges.len(), 1);
+    assert!(manager.request_call_hierarchy_calls(&sample, &call_root, true));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let incoming_action = loop {
+        if let Some(action @ LspAction::ShowCallHierarchyCalls { incoming: true, .. }) =
+            manager.recv_timeout(Duration::from_millis(200))
+        {
+            break action;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "configured server incomingCalls timed out: {}",
+            manager.status
+        );
+    };
+    let LspAction::ShowCallHierarchyCalls { calls, error, .. } = incoming_action else {
+        unreachable!();
+    };
+    assert!(error.is_none());
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].item.name, "caller_helper");
+
     assert!(manager.supports_selection_ranges());
     let requested_positions = vec![(0, 7), (1, 2)];
     assert!(manager.request_selection_ranges(&sample, &requested_positions));
@@ -974,7 +1143,7 @@ fn main() {
         .is_some_and(|state| { state.items.iter().any(|item| item.label == "local-snippet") }));
 
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, lazily resolved documentLink entries, returned multi-position selectionRange chains, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, lazily resolved documentLink entries, prepared callHierarchy and resolved incoming/outgoing calls, returned multi-position selectionRange chains, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

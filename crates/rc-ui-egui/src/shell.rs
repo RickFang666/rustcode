@@ -6212,6 +6212,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut stash_pop_action: Option<usize> = None;
     let mut stash_apply_action: Option<usize> = None;
     let mut stash_drop_action: Option<usize> = None;
+    let mut call_hierarchy_root_action: Option<usize> = None;
+    let mut call_hierarchy_call_action: Option<usize> = None;
+    let mut call_hierarchy_direction_action: Option<bool> = None;
     egui::Area::new(egui::Id::new("vscode-command-center"))
         .order(Order::Foreground)
         .anchor(Align2::CENTER_TOP, [0.0, 36.0])
@@ -6243,6 +6246,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::Stashes => "搜索储藏（Enter 弹出 · Ctrl+Enter 应用 · Delete 删除）",
                                 PaletteMode::RecentWorkspaces => "搜索最近打开的工作区",
                                 PaletteMode::Snippets => "按名称搜索代码片段",
+                                PaletteMode::CallHierarchy => {
+                                    "搜索调用层次结构项（←/→ 切换传入/传出）"
+                                }
                             }),
                     );
                     response.request_focus();
@@ -6925,6 +6931,186 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 });
                             }
                         }
+                        PaletteMode::CallHierarchy => {
+                            if let Some(root) = app.call_hierarchy_root.as_ref() {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} {}",
+                                            icon_glyph(root.kind.codicon()),
+                                            root.name
+                                        ))
+                                        .size(12.5)
+                                        .color(fg_bright()),
+                                    );
+                                    if let Some(detail) = &root.detail {
+                                        ui.label(
+                                            RichText::new(detail)
+                                                .size(11.0)
+                                                .color(fg_muted()),
+                                        );
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .selectable_label(
+                                                    !app.call_hierarchy_incoming,
+                                                    "传出调用",
+                                                )
+                                                .clicked()
+                                            {
+                                                call_hierarchy_direction_action = Some(false);
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    app.call_hierarchy_incoming,
+                                                    "传入调用",
+                                                )
+                                                .clicked()
+                                            {
+                                                call_hierarchy_direction_action = Some(true);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                            }
+                            let indices = app.call_hierarchy_indices();
+                            let current =
+                                app.palette_selected.min(indices.len().saturating_sub(1));
+                            if app.call_hierarchy_loading && indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("正在查询调用层次结构…")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    let message = app
+                                        .call_hierarchy_error
+                                        .as_deref()
+                                        .unwrap_or("没有匹配的调用层次结构项");
+                                    ui.label(
+                                        RichText::new(message).size(12.0).color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                let selecting_root = app.call_hierarchy_root.is_none();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-call-hierarchy-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &item_index) in indices.iter().enumerate() {
+                                            let (item, call_ranges) = if selecting_root {
+                                                (
+                                                    &app.call_hierarchy_prepared[item_index],
+                                                    &[][..],
+                                                )
+                                            } else {
+                                                let call = &app.call_hierarchy_calls[item_index];
+                                                (&call.item, call.from_ranges.as_slice())
+                                            };
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 30.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph(item.kind.codicon()),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                &item.name,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            if let Some(detail) = &item.detail {
+                                                ui.painter().text(
+                                                    egui::pos2(rect.left() + 190.0, rect.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    super::truncate_chars(detail, 32),
+                                                    FontId::proportional(10.5),
+                                                    fg_muted(),
+                                                );
+                                            }
+                                            let location = format!(
+                                                "{}:{}",
+                                                relative_display(&item.path, &app.workspace_root),
+                                                item.selection_range.start_line + 1
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                super::truncate_chars(&location, 52),
+                                                FontId::proportional(10.5),
+                                                fg_muted(),
+                                            );
+                                            let range_summary = if call_ranges.is_empty() {
+                                                String::new()
+                                            } else {
+                                                let positions = call_ranges
+                                                    .iter()
+                                                    .take(4)
+                                                    .map(|range| format!("{}:{}", range.start_line + 1, range.start_character + 1))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ");
+                                                format!("\n调用位置: {positions}")
+                                            };
+                                            let tooltip = format!(
+                                                "{}{}\n{}{}",
+                                                item.name,
+                                                item.detail
+                                                    .as_deref()
+                                                    .map(|detail| format!(" — {detail}"))
+                                                    .unwrap_or_default(),
+                                                location,
+                                                range_summary
+                                            );
+                                            if response.on_hover_text(tooltip).clicked() {
+                                                if selecting_root {
+                                                    call_hierarchy_root_action = Some(item_index);
+                                                } else {
+                                                    call_hierarchy_call_action = Some(item_index);
+                                                }
+                                            }
+                                        }
+                                    });
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.add_space(10.0);
+                                let hint = if app.call_hierarchy_root.is_some() {
+                                    "Enter 跳转 · ←/→ 或按钮切换传入/传出 · Esc 关闭"
+                                } else {
+                                    "Enter 选择调用层次结构根项 · Esc 关闭"
+                                };
+                                ui.label(RichText::new(hint).size(10.5).color(fg_muted()));
+                            });
+                        }
                         PaletteMode::GoToLine => {
                             ui.add_space(8.0);
                             let valid = parse_goto_line(
@@ -7176,7 +7362,20 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                 });
         });
-    if let Some(id) = command_action {
+    if let Some(incoming) = call_hierarchy_direction_action {
+        app.show_call_hierarchy_direction(incoming);
+    } else if let Some(index) = call_hierarchy_root_action {
+        app.select_call_hierarchy_root(index);
+    } else if let Some(index) = call_hierarchy_call_action {
+        if let Some(position) = app
+            .call_hierarchy_indices()
+            .iter()
+            .position(|&item_index| item_index == index)
+        {
+            app.palette_selected = position;
+        }
+        app.activate_call_hierarchy_selection();
+    } else if let Some(id) = command_action {
         app.palette_open = false;
         app.execute_command(&id, ctx);
     } else if let Some(index) = symbol_action {

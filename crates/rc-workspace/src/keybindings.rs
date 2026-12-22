@@ -151,6 +151,11 @@ impl Keymap {
                 "editor.action.goToReferences",
                 Some("editorTextFocus"),
             ),
+            (
+                "shift+alt+h",
+                "editor.showCallHierarchy",
+                Some("editorTextFocus"),
+            ),
             ("f2", "editor.action.rename", Some("editorTextFocus")),
             ("ctrl+.", "editor.action.quickFix", Some("editorTextFocus")),
             (
@@ -949,6 +954,10 @@ mod tests {
         assert_eq!(
             map.resolve_best("f2", &editor).unwrap().command,
             "editor.action.rename"
+        );
+        assert_eq!(
+            map.resolve_best("shift+alt+h", &editor).unwrap().command,
+            "editor.showCallHierarchy"
         );
         assert_eq!(
             map.resolve_best("ctrl+.", &editor).unwrap().command,

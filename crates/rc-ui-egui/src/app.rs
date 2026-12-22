@@ -884,9 +884,9 @@ use crate::folding::FoldRange;
 use crate::line_ops::{plan_line_op, IndentConfig, LineOp, LineOpPlan, LineSelection};
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, CompletionItem,
-    Diagnostic, DocumentHighlight, DocumentHighlightKind, LspAction, LspDocumentLink,
-    LspDocumentSymbol, LspLocation, LspManager, LspPositionRange, LspTextEdit, SemanticToken,
-    SemanticTokensLegend,
+    Diagnostic, DocumentHighlight, DocumentHighlightKind, LspAction, LspCallHierarchyCall,
+    LspCallHierarchyItem, LspDocumentLink, LspDocumentSymbol, LspLocation, LspManager,
+    LspPositionRange, LspTextEdit, SemanticToken, SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -939,6 +939,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.action.formatSelection", "格式化选区"),
     ("editor.action.format", "格式化选区或文档"),
     ("editor.action.goToReferences", "查找所有引用"),
+    ("editor.showCallHierarchy", "查看调用层次结构 (Shift+Alt+H)"),
+    ("editor.showIncomingCalls", "显示传入调用"),
+    ("editor.showOutgoingCalls", "显示传出调用"),
     ("editor.action.rename", "重命名符号"),
     ("editor.action.quickFix", "快速修复 / 代码动作"),
     (
@@ -1166,6 +1169,7 @@ enum PaletteMode {
     Stashes,
     RecentWorkspaces,
     Snippets,
+    CallHierarchy,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -1534,6 +1538,15 @@ pub struct EditorApp {
     pub(super) palette_recent_workspaces: Vec<crate::recent::RecentWorkspace>,
     pub(super) palette_snippets: Vec<DocumentSnippet>,
     pub(super) workspace_symbols: WorkspaceSymbolsState,
+    /// Call-hierarchy roots returned by `textDocument/prepareCallHierarchy`.
+    pub(super) call_hierarchy_prepared: Vec<LspCallHierarchyItem>,
+    /// Selected call-hierarchy root (None while choosing among multiple roots).
+    pub(super) call_hierarchy_root: Option<LspCallHierarchyItem>,
+    /// Incoming/outgoing call results for `call_hierarchy_root`.
+    pub(super) call_hierarchy_calls: Vec<LspCallHierarchyCall>,
+    pub(super) call_hierarchy_incoming: bool,
+    pub(super) call_hierarchy_loading: bool,
+    pub(super) call_hierarchy_error: Option<String>,
     pub(super) outline_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) outline_collapsed: HashSet<usize>,
     pub(super) outline_open: bool,
@@ -2242,6 +2255,12 @@ impl EditorApp {
             palette_snippets: Vec::new(),
             palette_recent_workspaces: Vec::new(),
             workspace_symbols: WorkspaceSymbolsState::default(),
+            call_hierarchy_prepared: Vec::new(),
+            call_hierarchy_root: None,
+            call_hierarchy_calls: Vec::new(),
+            call_hierarchy_incoming: false,
+            call_hierarchy_loading: false,
+            call_hierarchy_error: None,
             outline_symbols,
             outline_collapsed: HashSet::new(),
             outline_open: true,
@@ -10210,6 +10229,10 @@ impl EditorApp {
             self.workspace_symbols.cancel();
             self.lsp.cancel_workspace_symbols();
         }
+        if self.palette_mode == PaletteMode::CallHierarchy && mode != PaletteMode::CallHierarchy {
+            self.lsp.cancel_call_hierarchy();
+            self.call_hierarchy_loading = false;
+        }
         self.find.close();
         self.palette_mode = mode;
         self.palette_open = true;
@@ -11356,6 +11379,219 @@ impl EditorApp {
         self.status = format!("{} 处引用", self.palette_locations.len());
     }
 
+    fn show_call_hierarchy(&mut self) {
+        if self.palette_open
+            && self.palette_mode == PaletteMode::CallHierarchy
+            && self.call_hierarchy_root.is_some()
+        {
+            let incoming = !self.call_hierarchy_incoming;
+            self.show_call_hierarchy_direction(incoming);
+            return;
+        }
+        self.request_call_hierarchy();
+    }
+
+    fn request_call_hierarchy(&mut self) {
+        self.lsp.cancel_call_hierarchy();
+        if self.lsp_sync_due.take().is_some() {
+            self.sync_lsp_document();
+        }
+        if !self.lsp.supports_call_hierarchy() {
+            self.status = "当前语言服务器不支持调用层次结构".into();
+            return;
+        }
+        let path = self.document.path.clone();
+        let (line, character) = self.lsp_character();
+        if self
+            .lsp
+            .request_prepare_call_hierarchy(&path, line, character)
+        {
+            self.open_palette(PaletteMode::CallHierarchy);
+            self.call_hierarchy_prepared.clear();
+            self.call_hierarchy_root = None;
+            self.call_hierarchy_calls.clear();
+            self.call_hierarchy_incoming = false;
+            self.call_hierarchy_loading = true;
+            self.call_hierarchy_error = None;
+            self.status = "正在准备调用层次结构…".into();
+        } else {
+            self.status = "LSP 尚未就绪，无法准备调用层次结构".into();
+        }
+    }
+
+    pub(super) fn show_call_hierarchy_direction(&mut self, incoming: bool) {
+        let Some(root) = self.call_hierarchy_root.clone() else {
+            if incoming {
+                self.status = "请先选择调用层次结构根项".into();
+            } else {
+                self.request_call_hierarchy();
+            }
+            return;
+        };
+        self.palette_mode = PaletteMode::CallHierarchy;
+        self.palette_open = true;
+        self.palette_selected = 0;
+        self.call_hierarchy_incoming = incoming;
+        self.call_hierarchy_calls.clear();
+        self.call_hierarchy_error = None;
+        self.call_hierarchy_loading = true;
+        let path = self.document.path.clone();
+        if self
+            .lsp
+            .request_call_hierarchy_calls(&path, &root, incoming)
+        {
+            self.status = if incoming {
+                "正在查询传入调用…".into()
+            } else {
+                "正在查询传出调用…".into()
+            };
+        } else {
+            self.call_hierarchy_loading = false;
+            self.call_hierarchy_error = Some("语言服务器未能查询调用层次结构".into());
+            self.status = "调用层次结构查询失败".into();
+        }
+    }
+
+    fn handle_call_hierarchy_prepared(
+        &mut self,
+        path: PathBuf,
+        mut items: Vec<LspCallHierarchyItem>,
+        error: Option<String>,
+    ) {
+        if !same_file_path(&self.document.path, &path) {
+            return;
+        }
+        self.open_palette(PaletteMode::CallHierarchy);
+        self.call_hierarchy_loading = false;
+        self.call_hierarchy_root = None;
+        self.call_hierarchy_calls.clear();
+        self.call_hierarchy_incoming = false;
+        self.call_hierarchy_error = error;
+        if items.len() == 1 {
+            let root = items.remove(0);
+            self.call_hierarchy_prepared.clear();
+            self.call_hierarchy_root = Some(root);
+            self.show_call_hierarchy_direction(false);
+        } else if items.is_empty() {
+            self.call_hierarchy_prepared.clear();
+            if self.call_hierarchy_error.is_none() {
+                self.call_hierarchy_error = Some("未找到调用层次结构项".into());
+            }
+            self.status = "未找到调用层次结构项".into();
+        } else {
+            let count = items.len();
+            self.call_hierarchy_prepared = items;
+            self.status = format!("找到 {count} 个调用层次结构根项，请选择");
+        }
+    }
+
+    fn handle_call_hierarchy_calls(
+        &mut self,
+        path: PathBuf,
+        incoming: bool,
+        source: LspCallHierarchyItem,
+        calls: Vec<LspCallHierarchyCall>,
+        error: Option<String>,
+    ) {
+        if !same_file_path(&self.document.path, &path) {
+            return;
+        }
+        if !self
+            .call_hierarchy_root
+            .as_ref()
+            .is_some_and(|root| same_call_hierarchy_item(root, &source))
+            || self.call_hierarchy_incoming != incoming
+        {
+            return;
+        }
+        self.call_hierarchy_loading = false;
+        self.call_hierarchy_error = error;
+        self.call_hierarchy_calls = calls;
+        self.palette_selected = 0;
+        self.palette_mode = PaletteMode::CallHierarchy;
+        self.palette_open = true;
+        self.status = if self.call_hierarchy_calls.is_empty() {
+            if self.call_hierarchy_error.is_some() {
+                "调用层次结构查询失败".into()
+            } else if incoming {
+                "没有传入调用".into()
+            } else {
+                "没有传出调用".into()
+            }
+        } else if incoming {
+            format!("找到 {} 个传入调用", self.call_hierarchy_calls.len())
+        } else {
+            format!("找到 {} 个传出调用", self.call_hierarchy_calls.len())
+        };
+    }
+
+    pub(super) fn call_hierarchy_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        let matches = |item: &LspCallHierarchyItem| {
+            if query.is_empty() {
+                return true;
+            }
+            item.name.to_lowercase().contains(&query)
+                || item
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.to_lowercase().contains(&query))
+                || item.path.to_string_lossy().to_lowercase().contains(&query)
+        };
+        if self.call_hierarchy_root.is_none() {
+            self.call_hierarchy_prepared
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| matches(item))
+                .map(|(index, _)| index)
+                .collect()
+        } else {
+            self.call_hierarchy_calls
+                .iter()
+                .enumerate()
+                .filter(|(_, call)| matches(&call.item))
+                .map(|(index, _)| index)
+                .collect()
+        }
+    }
+
+    pub(super) fn select_call_hierarchy_root(&mut self, index: usize) {
+        let Some(root) = self.call_hierarchy_prepared.get(index).cloned() else {
+            return;
+        };
+        self.call_hierarchy_prepared.clear();
+        self.call_hierarchy_root = Some(root);
+        self.call_hierarchy_calls.clear();
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.show_call_hierarchy_direction(false);
+    }
+
+    pub(super) fn activate_call_hierarchy_selection(&mut self) {
+        let indices = self.call_hierarchy_indices();
+        if indices.is_empty() {
+            return;
+        }
+        let selected = self.palette_selected.min(indices.len().saturating_sub(1));
+        let index = indices[selected];
+        if self.call_hierarchy_root.is_none() {
+            self.select_call_hierarchy_root(index);
+            return;
+        }
+        let Some(call) = self.call_hierarchy_calls.get(index).cloned() else {
+            return;
+        };
+        let item = call.item;
+        self.palette_open = false;
+        self.call_hierarchy_loading = false;
+        self.goto_location(
+            item.path,
+            item.selection_range.start_line,
+            item.selection_range.start_character,
+            "已转到调用项",
+        );
+    }
+
     fn open_code_action_palette(&mut self, actions: Vec<CodeActionItem>) {
         if actions.is_empty() {
             self.status = "该位置没有代码动作".into();
@@ -11658,6 +11894,16 @@ impl EditorApp {
                 target,
                 error,
             } => self.handle_document_link_resolved(path, index, target, error),
+            LspAction::ShowCallHierarchy { path, items, error } => {
+                self.handle_call_hierarchy_prepared(path, items, error);
+            }
+            LspAction::ShowCallHierarchyCalls {
+                path,
+                incoming,
+                source,
+                calls,
+                error,
+            } => self.handle_call_hierarchy_calls(path, incoming, source, calls, error),
             LspAction::WorkspaceSymbolResolved {
                 query,
                 index,
@@ -13852,6 +14098,9 @@ impl EditorApp {
             "editor.action.formatSelection" => self.request_range_formatting(),
             "editor.action.format" => self.request_format_or_selection(),
             "editor.action.goToReferences" => self.request_references(),
+            "editor.showCallHierarchy" => self.show_call_hierarchy(),
+            "editor.showIncomingCalls" => self.show_call_hierarchy_direction(true),
+            "editor.showOutgoingCalls" => self.show_call_hierarchy_direction(false),
             "editor.action.triggerParameterHints" => self.request_signature_help_now(),
             "editor.action.rename" => self.begin_rename(),
             "editor.action.quickFix" => self.request_code_actions(),
@@ -14069,6 +14318,20 @@ impl EditorApp {
                             continue;
                         }
                     }
+                    if self.palette_mode == PaletteMode::CallHierarchy {
+                        if *key == egui::Key::H && modifiers.shift && modifiers.alt {
+                            self.show_call_hierarchy();
+                            continue;
+                        }
+                        if *key == egui::Key::ArrowLeft && self.call_hierarchy_root.is_some() {
+                            self.show_call_hierarchy_direction(true);
+                            continue;
+                        }
+                        if *key == egui::Key::ArrowRight && self.call_hierarchy_root.is_some() {
+                            self.show_call_hierarchy_direction(false);
+                            continue;
+                        }
+                    }
                     if modifiers.ctrl || modifiers.command {
                         if *key == egui::Key::P {
                             let mode = if modifiers.shift {
@@ -14086,10 +14349,22 @@ impl EditorApp {
                                 self.workspace_symbols.cancel();
                                 self.lsp.cancel_workspace_symbols();
                             }
+                            if self.palette_mode == PaletteMode::CallHierarchy {
+                                self.lsp.cancel_call_hierarchy();
+                                self.call_hierarchy_loading = false;
+                            }
                             self.palette_open = false;
                         }
                         egui::Key::ArrowDown => {
-                            self.palette_selected = self.palette_selected.saturating_add(1);
+                            if self.palette_mode == PaletteMode::CallHierarchy {
+                                let count = self.call_hierarchy_indices().len();
+                                self.palette_selected = self
+                                    .palette_selected
+                                    .saturating_add(1)
+                                    .min(count.saturating_sub(1));
+                            } else {
+                                self.palette_selected = self.palette_selected.saturating_add(1);
+                            }
                         }
                         egui::Key::ArrowUp => {
                             self.palette_selected = self.palette_selected.saturating_sub(1);
@@ -14185,6 +14460,7 @@ impl EditorApp {
                                     self.activate_palette_snippet(index);
                                 }
                             }
+                            PaletteMode::CallHierarchy => self.activate_call_hierarchy_selection(),
                         },
                         _ => {}
                     }
@@ -16604,6 +16880,12 @@ fn parse_goto_line(input: &str, line_count: usize) -> Option<(usize, usize)> {
         return None;
     }
     Some((line, column))
+}
+
+fn same_call_hierarchy_item(left: &LspCallHierarchyItem, right: &LspCallHierarchyItem) -> bool {
+    same_file_path(&left.path, &right.path)
+        && left.name == right.name
+        && left.selection_range == right.selection_range
 }
 
 fn same_file_path(a: &Path, b: &Path) -> bool {
@@ -34984,5 +35266,120 @@ fn main() {
             terminal_key_sequence(Key::PageUp, true),
             Some(b"\x1b[5~".as_slice())
         );
+    }
+    #[test]
+    fn call_hierarchy_palette_selects_roots_switches_directions_filters_and_navigates() {
+        let source = "fn main() {\n    helper();\n}\n";
+        let (mut app, root) = new_bracket_test_app("call-hierarchy", "rs", source);
+        let path = app.document.path.clone();
+        let make_item =
+            |name: &str, line: u32, start: u32, end: u32, id: &str| LspCallHierarchyItem {
+                name: name.into(),
+                kind: rc_syntax::SymbolKind::Function,
+                detail: Some(format!("fn {name}()")),
+                path: path.clone(),
+                range: LspPositionRange {
+                    start_line: line,
+                    start_character: 0,
+                    end_line: line,
+                    end_character: 20,
+                },
+                selection_range: LspPositionRange {
+                    start_line: line,
+                    start_character: start,
+                    end_line: line,
+                    end_character: end,
+                },
+                raw: serde_json::json!({ "data": { "id": id } }),
+            };
+        let main_item = make_item("main", 0, 3, 7, "main");
+        let helper_item = make_item("helper", 1, 4, 10, "helper");
+        app.handle_lsp_action(LspAction::ShowCallHierarchy {
+            path: path.clone(),
+            items: vec![main_item.clone(), helper_item.clone()],
+            error: None,
+        });
+        assert!(app.palette_open);
+        assert_eq!(app.palette_mode, PaletteMode::CallHierarchy);
+        assert!(app.call_hierarchy_root.is_none());
+        assert_eq!(app.call_hierarchy_prepared.len(), 2);
+        app.palette_query = "help".into();
+        assert_eq!(app.call_hierarchy_indices(), vec![1]);
+        app.palette_query.clear();
+
+        app.select_call_hierarchy_root(0);
+        assert_eq!(
+            app.call_hierarchy_root
+                .as_ref()
+                .map(|item| item.name.as_str()),
+            Some("main")
+        );
+        assert!(!app.call_hierarchy_loading);
+        assert!(app.call_hierarchy_error.is_some());
+        app.handle_lsp_action(LspAction::ShowCallHierarchyCalls {
+            path: path.clone(),
+            incoming: false,
+            source: main_item.clone(),
+            calls: vec![LspCallHierarchyCall {
+                item: helper_item.clone(),
+                from_ranges: vec![LspPositionRange {
+                    start_line: 1,
+                    start_character: 4,
+                    end_line: 1,
+                    end_character: 10,
+                }],
+            }],
+            error: None,
+        });
+        assert!(!app.call_hierarchy_incoming);
+        assert_eq!(app.call_hierarchy_calls.len(), 1);
+        assert!(!app.call_hierarchy_loading);
+        assert!(app.call_hierarchy_error.is_none());
+        app.palette_query = "helper".into();
+        assert_eq!(app.call_hierarchy_indices(), vec![0]);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(input, |ui| {
+            super::shell::render_workbench(&mut app, ui);
+        });
+        rendered.textures_delta.clear();
+        assert!(!rendered.shapes.is_empty());
+
+        app.activate_call_hierarchy_selection();
+        assert!(!app.palette_open);
+        assert_eq!(app.document.cursor, Point::new(1, 4));
+
+        app.palette_open = true;
+        app.palette_mode = PaletteMode::CallHierarchy;
+        app.call_hierarchy_root = Some(main_item.clone());
+        app.call_hierarchy_incoming = true;
+        app.palette_query.clear();
+        app.handle_lsp_action(LspAction::ShowCallHierarchyCalls {
+            path,
+            incoming: true,
+            source: main_item,
+            calls: vec![LspCallHierarchyCall {
+                item: helper_item,
+                from_ranges: vec![LspPositionRange {
+                    start_line: 1,
+                    start_character: 4,
+                    end_line: 1,
+                    end_character: 10,
+                }],
+            }],
+            error: None,
+        });
+        assert!(app.call_hierarchy_incoming);
+        assert_eq!(app.call_hierarchy_calls.len(), 1);
+        assert_eq!(app.call_hierarchy_calls[0].item.name, "helper");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
