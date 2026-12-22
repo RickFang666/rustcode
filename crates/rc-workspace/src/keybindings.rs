@@ -180,6 +180,11 @@ impl Keymap {
             ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
             ("ctrl+/", "edit.toggleComment", Some("editorTextFocus")),
             (
+                "shift+alt+a",
+                "editor.action.blockComment",
+                Some("editorTextFocus"),
+            ),
+            (
                 "alt+up",
                 "editor.action.moveLinesUpAction",
                 Some("editorTextFocus"),
@@ -915,6 +920,10 @@ mod tests {
     fn default_keymap_includes_vscode_language_and_task_shortcuts() {
         let map = Keymap::default_keymap();
         let editor = ConditionContext::new().with("editorTextFocus", true);
+        assert_eq!(
+            map.resolve_best("shift+alt+a", &editor).unwrap().command,
+            "editor.action.blockComment"
+        );
         assert_eq!(
             map.resolve_best("shift+alt+r", &editor).unwrap().command,
             "workbench.files.action.showActiveFileInExplorer"

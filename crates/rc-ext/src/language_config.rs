@@ -1,7 +1,8 @@
 //! Parsing for the safe subset of `contributes.languages.configuration` files.
 //!
-//! Only the line-comment prefix is currently consumed by the editor. Other
-//! fields accepted by VS Code are ignored without rejecting the file.
+//! The editor currently consumes `comments.lineComment`, `comments.blockComment`
+//! and single-character `brackets`. Other fields accepted by VS Code are ignored
+//! without rejecting the file.
 
 use std::path::Path;
 
@@ -9,14 +10,20 @@ use serde_json::Value;
 
 /// Maximum language-configuration JSON size accepted from an extension.
 pub const MAX_LANGUAGE_CONFIGURATION_FILE_BYTES: u64 = 256 * 1024;
-/// Maximum line-comment prefix length in Unicode scalar values.
-pub const MAX_LINE_COMMENT_CHARS: usize = 16;
+/// Maximum comment-token length in Unicode scalar values.
+pub const MAX_COMMENT_TOKEN_CHARS: usize = 16;
+/// Maximum single-character bracket pairs retained from one configuration.
+pub const MAX_BRACKET_PAIRS: usize = 32;
 
 /// The subset of a language configuration consumed by the workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageConfigurationContribution {
     /// `comments.lineComment`, copied verbatim (including intentional spacing).
     pub line_comment: Option<String>,
+    /// `comments.blockComment` as an `(open, close)` token pair.
+    pub block_comment: Option<(String, String)>,
+    /// Single-character `brackets` pairs used for matching and navigation.
+    pub brackets: Vec<(char, char)>,
 }
 
 /// Parse one language-configuration JSON document. Returns `None` only when the
@@ -25,18 +32,75 @@ pub struct LanguageConfigurationContribution {
 pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationContribution> {
     let value = serde_json::from_str::<Value>(json).ok()?;
     let root = value.as_object()?;
-    let line_comment = root
-        .get("comments")
-        .and_then(Value::as_object)
+    let comments = root.get("comments").and_then(Value::as_object);
+    let line_comment = comments
         .and_then(|comments| comments.get("lineComment"))
         .and_then(Value::as_str)
-        .filter(|prefix| {
-            !prefix.trim().is_empty()
-                && !prefix.contains(['\n', '\r'])
-                && prefix.chars().count() <= MAX_LINE_COMMENT_CHARS
-        })
+        .filter(|prefix| valid_comment_token(prefix))
         .map(str::to_string);
-    Some(LanguageConfigurationContribution { line_comment })
+    let block_comment = comments
+        .and_then(|comments| comments.get("blockComment"))
+        .and_then(Value::as_array)
+        .and_then(|tokens| {
+            if tokens.len() != 2 {
+                return None;
+            }
+            let open = tokens[0].as_str()?;
+            let close = tokens[1].as_str()?;
+            (valid_comment_token(open) && valid_comment_token(close))
+                .then(|| (open.to_string(), close.to_string()))
+        });
+    let brackets = parse_brackets(root.get("brackets"));
+    Some(LanguageConfigurationContribution {
+        line_comment,
+        block_comment,
+        brackets,
+    })
+}
+
+fn valid_comment_token(token: &str) -> bool {
+    !token.trim().is_empty()
+        && !token.contains(['\n', '\r'])
+        && token.chars().count() <= MAX_COMMENT_TOKEN_CHARS
+}
+
+fn parse_brackets(value: Option<&Value>) -> Vec<(char, char)> {
+    let mut out = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let Some(pair) = item.as_array() else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let (Some(open), Some(close)) = (
+            pair[0].as_str().and_then(single_char),
+            pair[1].as_str().and_then(single_char),
+        ) else {
+            continue;
+        };
+        if open == close
+            || out.iter().any(|(candidate_open, candidate_close)| {
+                *candidate_open == open || *candidate_close == close
+            })
+        {
+            continue;
+        }
+        out.push((open, close));
+        if out.len() >= MAX_BRACKET_PAIRS {
+            break;
+        }
+    }
+    out
+}
+
+fn single_char(value: &str) -> Option<char> {
+    let mut chars = value.trim().chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 /// Load a language-configuration file relative to an extension directory.
@@ -67,22 +131,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_line_comment_and_tolerates_other_fields() {
+    fn parses_comments_and_single_char_brackets_and_ignores_other_fields() {
         let config = parse_language_configuration(
             r##"{
               "comments": { "lineComment": ";;", "blockComment": ["#|", "|#"] },
-              "brackets": [["(", ")"]],
+              "brackets": [["(", ")"], ["[", "]"], ["<", ">"], ["<", ">"], ["<<", ">>"]],
               "autoClosingPairs": [{"open": "(", "close": ")"}]
             }"##,
         )
         .expect("valid config");
         assert_eq!(config.line_comment.as_deref(), Some(";;"));
+        assert_eq!(
+            config.block_comment,
+            Some(("#|".to_string(), "|#".to_string()))
+        );
+        assert_eq!(config.brackets, vec![('(', ')'), ('[', ']'), ('<', '>')]);
 
         let spaced = parse_language_configuration(r#"{"comments":{"lineComment":"// "}}"#).unwrap();
         assert_eq!(spaced.line_comment.as_deref(), Some("// "));
+        assert_eq!(spaced.block_comment, None);
+        assert!(spaced.brackets.is_empty());
 
         let empty = parse_language_configuration(r#"{"brackets":[["(",")"]]}"#).unwrap();
         assert_eq!(empty.line_comment, None);
+        assert_eq!(empty.block_comment, None);
+        assert_eq!(empty.brackets, vec![('(', ')')]);
     }
 
     #[test]
@@ -107,11 +180,49 @@ mod tests {
                 .line_comment,
             None
         );
-        let too_long = "x".repeat(MAX_LINE_COMMENT_CHARS + 1);
+        let too_long = "x".repeat(MAX_COMMENT_TOKEN_CHARS + 1);
         let json = serde_json::json!({"comments": {"lineComment": too_long}}).to_string();
         assert_eq!(
             parse_language_configuration(&json).unwrap().line_comment,
             None
+        );
+
+        for bad_comment in [
+            r#"{"comments":{"blockComment":"/* */"}}"#,
+            r#"{"comments":{"blockComment":["/*"]}}"#,
+            r#"{"comments":{"blockComment":["/*","*/","extra"]}}"#,
+            r#"{"comments":{"blockComment":["  ","*/"]}}"#,
+            r#"{"comments":{"blockComment":["/*\n","*/"]}}"#,
+        ] {
+            assert_eq!(
+                parse_language_configuration(bad_comment)
+                    .unwrap()
+                    .block_comment,
+                None,
+                "{bad_comment}"
+            );
+        }
+        let long_block = serde_json::json!({
+            "comments": {"blockComment": ["/*", "x".repeat(MAX_COMMENT_TOKEN_CHARS + 1) + "*/"]}
+        })
+        .to_string();
+        assert_eq!(
+            parse_language_configuration(&long_block)
+                .unwrap()
+                .block_comment,
+            None
+        );
+
+        let bad_brackets = parse_language_configuration(
+            r#"{"brackets":[
+              ["(", ")"], ["(", ")"], ["[", "]"], ["[", "{"],
+              ["<<", ">>"], ["{", ""], ["x"], ["a", "b"], [1, 2]
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bad_brackets.brackets,
+            vec![('(', ')'), ('[', ']'), ('a', 'b')]
         );
     }
 

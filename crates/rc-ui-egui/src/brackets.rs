@@ -1,7 +1,8 @@
 //! 语法感知的括号匹配与导航辅助。
 //!
-//! 只扫描未高亮为字符串或注释的括号；匹配与 VS Code 的默认行为一致：
-//! `()`, `[]`, `{}` 三类括号分别独立计数，支持多行、UTF-8 和多光标。
+//! 只扫描未高亮为字符串或注释的括号；默认匹配与 VS Code 一致：`()`、`[]`、
+//! `{}` 三类括号分别独立计数，也支持 `contributes.languages.configuration`
+//! 提供的单字符自定义括号对，支持多行、UTF-8 和多光标。
 
 use rc_core::{Point, TextBuffer};
 
@@ -16,26 +17,30 @@ pub(super) struct BracketPair {
     pub close: usize,
 }
 
-fn closing_for(open: char) -> Option<char> {
-    match open {
-        '(' => Some(')'),
-        '[' => Some(']'),
-        '{' => Some('}'),
-        _ => None,
-    }
+/// Default bracket pairs used when no single-character language configuration
+/// overrides are supplied.
+pub(super) const DEFAULT_BRACKET_PAIRS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
+
+fn closing_for(open: char, pairs: &[(char, char)]) -> Option<char> {
+    pairs
+        .iter()
+        .find(|(candidate, _)| *candidate == open)
+        .map(|(_, close)| *close)
 }
 
-fn opening_for(close: char) -> Option<char> {
-    match close {
-        ')' => Some('('),
-        ']' => Some('['),
-        '}' => Some('{'),
-        _ => None,
-    }
+fn opening_for(close: char, pairs: &[(char, char)]) -> Option<char> {
+    pairs
+        .iter()
+        .find(|(_, candidate)| *candidate == close)
+        .map(|(open, _)| *open)
 }
 
-pub(super) fn is_bracket(ch: char) -> bool {
-    closing_for(ch).is_some() || opening_for(ch).is_some()
+fn pair_index(open: char, pairs: &[(char, char)]) -> Option<usize> {
+    pairs.iter().position(|(candidate, _)| *candidate == open)
+}
+
+pub(super) fn is_bracket_with_pairs(ch: char, pairs: &[(char, char)]) -> bool {
+    closing_for(ch, pairs).is_some() || opening_for(ch, pairs).is_some()
 }
 
 fn ignored_at(buffer: &TextBuffer, offset: usize, is_ignored: &impl Fn(Point) -> bool) -> bool {
@@ -43,17 +48,27 @@ fn ignored_at(buffer: &TextBuffer, offset: usize, is_ignored: &impl Fn(Point) ->
 }
 
 /// 从指定括号字符位置出发，查找同类括号的配对项。
+#[cfg(test)]
 pub(super) fn match_bracket_at(
     buffer: &TextBuffer,
     offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    match_bracket_at_with_pairs(buffer, offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+}
+
+pub(super) fn match_bracket_at_with_pairs(
+    buffer: &TextBuffer,
+    offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[(char, char)],
 ) -> Option<BracketPair> {
     if offset >= buffer.len_chars() || ignored_at(buffer, offset, is_ignored) {
         return None;
     }
     let ch = buffer.rope().get_char(offset)?;
 
-    if let Some(close) = closing_for(ch) {
+    if let Some(close) = closing_for(ch, pairs) {
         let mut depth = 0usize;
         for (step, candidate) in buffer
             .rope()
@@ -82,7 +97,7 @@ pub(super) fn match_bracket_at(
         return None;
     }
 
-    let open = opening_for(ch)?;
+    let open = opening_for(ch, pairs)?;
     let mut depth = 0usize;
     for (step, candidate) in buffer
         .rope()
@@ -114,10 +129,20 @@ pub(super) fn match_bracket_at(
 
 /// 光标位于括号字符之前或之后一格时都算位于该括号上，行为对齐 VS Code
 /// 的包含端点位置范围；优先判断光标右侧字符，再判断左侧字符。
+#[cfg(test)]
 pub(super) fn match_bracket_at_cursor(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
+) -> Option<BracketPair> {
+    match_bracket_at_cursor_with_pairs(buffer, cursor_offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+}
+
+pub(super) fn match_bracket_at_cursor_with_pairs(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[(char, char)],
 ) -> Option<BracketPair> {
     let len = buffer.len_chars();
     let cursor_offset = cursor_offset.min(len);
@@ -135,10 +160,10 @@ pub(super) fn match_bracket_at_cursor(
         let Some(ch) = buffer.rope().get_char(offset) else {
             continue;
         };
-        if !is_bracket(ch) {
+        if !is_bracket_with_pairs(ch, pairs) {
             continue;
         }
-        if let Some(pair) = match_bracket_at(buffer, offset, is_ignored) {
+        if let Some(pair) = match_bracket_at_with_pairs(buffer, offset, is_ignored, pairs) {
             return Some(pair);
         }
     }
@@ -150,23 +175,28 @@ pub(super) fn match_bracket_at_cursor(
 /// 参考 VS Code 的线性回退算法：先向左有界扫描，分别记录三类括号最近的
 /// 未闭合开括号；再按“开括号离光标最近优先”向右为它们寻找闭合括号。
 /// 典型情况下只扫描附近几行，最坏扫描量也有固定上限。
+#[cfg(test)]
 pub(super) fn find_enclosing_brackets(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
 ) -> Option<BracketPair> {
-    fn pair_index(open: char) -> usize {
-        match open {
-            '(' => 0,
-            '[' => 1,
-            _ => 2,
-        }
-    }
+    find_enclosing_brackets_with_pairs(buffer, cursor_offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+}
 
+pub(super) fn find_enclosing_brackets_with_pairs(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[(char, char)],
+) -> Option<BracketPair> {
+    if pairs.is_empty() {
+        return None;
+    }
     let len = buffer.len_chars();
     let cursor_offset = cursor_offset.min(len);
-    let mut closes = [0usize; 3];
-    let mut openers: [Option<usize>; 3] = [None; 3];
+    let mut closes = vec![0usize; pairs.len()];
+    let mut openers: Vec<Option<usize>> = vec![None; pairs.len()];
     let mut found = 0usize;
 
     for (step, ch) in buffer
@@ -179,19 +209,23 @@ pub(super) fn find_enclosing_brackets(
         let Some(offset) = cursor_offset.checked_sub(step + 1) else {
             break;
         };
-        if !is_bracket(ch) || ignored_at(buffer, offset, is_ignored) {
+        if !is_bracket_with_pairs(ch, pairs) || ignored_at(buffer, offset, is_ignored) {
             continue;
         }
-        if let Some(open) = opening_for(ch) {
-            closes[pair_index(open)] = closes[pair_index(open)].saturating_add(1);
-        } else if closing_for(ch).is_some() {
-            let index = pair_index(ch);
+        if let Some(open) = opening_for(ch, pairs) {
+            if let Some(index) = pair_index(open, pairs) {
+                closes[index] = closes[index].saturating_add(1);
+            }
+        } else if closing_for(ch, pairs).is_some() {
+            let Some(index) = pair_index(ch, pairs) else {
+                continue;
+            };
             if closes[index] > 0 {
                 closes[index] -= 1;
             } else if openers[index].is_none() {
                 openers[index] = Some(offset);
                 found += 1;
-                if found == openers.len() {
+                if found == pairs.len() {
                     break;
                 }
             }
@@ -202,14 +236,24 @@ pub(super) fn find_enclosing_brackets(
     candidates.sort_unstable_by(|left, right| right.cmp(left));
     candidates
         .into_iter()
-        .find_map(|open| match_bracket_at(buffer, open, is_ignored))
+        .find_map(|open| match_bracket_at_with_pairs(buffer, open, is_ignored, pairs))
 }
 
 /// 从光标处向右查找第一个未被字符串/注释高亮覆盖的括号字符。
+#[cfg(test)]
 pub(super) fn find_next_bracket(
     buffer: &TextBuffer,
     cursor_offset: usize,
     is_ignored: &impl Fn(Point) -> bool,
+) -> Option<usize> {
+    find_next_bracket_with_pairs(buffer, cursor_offset, is_ignored, DEFAULT_BRACKET_PAIRS)
+}
+
+pub(super) fn find_next_bracket_with_pairs(
+    buffer: &TextBuffer,
+    cursor_offset: usize,
+    is_ignored: &impl Fn(Point) -> bool,
+    pairs: &[(char, char)],
 ) -> Option<usize> {
     let cursor_offset = cursor_offset.min(buffer.len_chars());
     for (step, ch) in buffer
@@ -218,7 +262,7 @@ pub(super) fn find_next_bracket(
         .take(MAX_BRACKET_SCAN_CHARS)
         .enumerate()
     {
-        if !is_bracket(ch) {
+        if !is_bracket_with_pairs(ch, pairs) {
             continue;
         }
         let offset = cursor_offset + step;
@@ -313,6 +357,42 @@ mod tests {
         assert_eq!(
             match_bracket_at(&buffer, 3, &never_ignored),
             Some(BracketPair { open: 3, close: 9 })
+        );
+    }
+    #[test]
+    fn custom_single_character_pairs_match_and_find_enclosing() {
+        let pairs = [('«', '»'), ('‹', '›')];
+        let buffer = TextBuffer::from_str("«outer ‹inner› tail»");
+        let inner_open = "«outer ".chars().count();
+        let inner_close = inner_open + "‹inner›".chars().count() - 1;
+        let outer_close = buffer.len_chars() - 1;
+        assert!(is_bracket_with_pairs('«', &pairs));
+        assert!(!is_bracket_with_pairs('(', &pairs));
+        assert_eq!(match_bracket_at(&buffer, 0, &never_ignored), None);
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, 0, &never_ignored, &pairs),
+            Some(BracketPair {
+                open: 0,
+                close: outer_close,
+            })
+        );
+        assert_eq!(
+            match_bracket_at_with_pairs(&buffer, inner_open, &never_ignored, &pairs),
+            Some(BracketPair {
+                open: inner_open,
+                close: inner_close,
+            })
+        );
+        assert_eq!(
+            find_enclosing_brackets_with_pairs(&buffer, inner_open + 2, &never_ignored, &pairs),
+            Some(BracketPair {
+                open: inner_open,
+                close: inner_close,
+            })
+        );
+        assert_eq!(
+            find_next_bracket_with_pairs(&buffer, 1, &never_ignored, &pairs),
+            Some(inner_open)
         );
     }
 }

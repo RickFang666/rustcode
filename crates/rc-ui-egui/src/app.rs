@@ -780,8 +780,9 @@ use rc_workspace::{
 
 use crate::blame::GitBlameState;
 use crate::brackets::{
-    cursor_touches_bracket, find_enclosing_brackets, find_next_bracket, match_bracket_at,
-    match_bracket_at_cursor, BracketPair,
+    cursor_touches_bracket, find_enclosing_brackets_with_pairs, find_next_bracket_with_pairs,
+    match_bracket_at_cursor_with_pairs, match_bracket_at_with_pairs, BracketPair,
+    DEFAULT_BRACKET_PAIRS,
 };
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
@@ -996,6 +997,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("editor.foldAll", "全部折叠 (Ctrl+K Ctrl+0)"),
     ("editor.unfoldAll", "全部展开 (Ctrl+K Ctrl+J)"),
     ("edit.toggleComment", "切换行注释"),
+    ("editor.action.blockComment", "切换块注释"),
     (
         "editor.action.jumpToBracket",
         "转到匹配括号 (Ctrl+Shift+\\)",
@@ -2375,32 +2377,62 @@ impl EditorApp {
         }
     }
 
+    fn document_bracket_pairs(&self) -> Vec<(char, char)> {
+        if let Some(language) = self.document_language_id() {
+            if let Some(pairs) = self
+                .extensions
+                .language_configuration(&language)
+                .map(|config| config.brackets)
+                .filter(|pairs| !pairs.is_empty())
+            {
+                return pairs;
+            }
+        }
+        DEFAULT_BRACKET_PAIRS.to_vec()
+    }
+
     fn match_bracket_near_cursor(&self, offset: usize) -> Option<BracketPair> {
         let view = &self.document.view;
-        match_bracket_at_cursor(&self.document.buffer, offset, &|point| {
-            bracket_position_ignored(view, point)
-        })
+        let pairs = self.document_bracket_pairs();
+        match_bracket_at_cursor_with_pairs(
+            &self.document.buffer,
+            offset,
+            &|point| bracket_position_ignored(view, point),
+            &pairs,
+        )
     }
 
     fn match_bracket_at_offset(&self, offset: usize) -> Option<BracketPair> {
         let view = &self.document.view;
-        match_bracket_at(&self.document.buffer, offset, &|point| {
-            bracket_position_ignored(view, point)
-        })
+        let pairs = self.document_bracket_pairs();
+        match_bracket_at_with_pairs(
+            &self.document.buffer,
+            offset,
+            &|point| bracket_position_ignored(view, point),
+            &pairs,
+        )
     }
 
     fn find_enclosing_bracket_pair(&self, offset: usize) -> Option<BracketPair> {
         let view = &self.document.view;
-        find_enclosing_brackets(&self.document.buffer, offset, &|point| {
-            bracket_position_ignored(view, point)
-        })
+        let pairs = self.document_bracket_pairs();
+        find_enclosing_brackets_with_pairs(
+            &self.document.buffer,
+            offset,
+            &|point| bracket_position_ignored(view, point),
+            &pairs,
+        )
     }
 
     fn find_next_bracket_offset(&self, offset: usize) -> Option<usize> {
         let view = &self.document.view;
-        find_next_bracket(&self.document.buffer, offset, &|point| {
-            bracket_position_ignored(view, point)
-        })
+        let pairs = self.document_bracket_pairs();
+        find_next_bracket_with_pairs(
+            &self.document.buffer,
+            offset,
+            &|point| bracket_position_ignored(view, point),
+            &pairs,
+        )
     }
 
     /// Return columns of matched bracket characters on one rendered line.
@@ -4782,6 +4814,54 @@ impl EditorApp {
             }
         }
         comment_prefix_for_path(&self.document.path).map(str::to_string)
+    }
+
+    /// 当前文档的块注释起止标记：优先使用扩展语言配置，再回退内置语言。
+    fn document_block_comment_tokens(&self) -> Option<(String, String)> {
+        let language = self.document_language_id();
+        if let Some(language) = language.as_deref() {
+            if let Some(tokens) = self
+                .extensions
+                .language_configuration(language)
+                .and_then(|config| config.block_comment)
+            {
+                return Some(tokens);
+            }
+            if let Some((open, close)) = builtin_block_comment_tokens(language) {
+                return Some((open.to_string(), close.to_string()));
+            }
+        }
+        None
+    }
+
+    fn toggle_block_comment(&mut self) {
+        self.snippet_session = None;
+        let Some((open, close)) = self.document_block_comment_tokens() else {
+            self.status = "当前语言没有块注释语法".into();
+            return;
+        };
+        let (range_start, range_end) = self.selection_offsets().unwrap_or_else(|| {
+            let offset = self.document.buffer.point_to_char(self.document.cursor);
+            (offset, offset)
+        });
+        let (transaction, new_range) =
+            self.document
+                .buffer
+                .toggle_block_comment(range_start..range_end, &open, &close);
+        if transaction.is_empty() {
+            return;
+        }
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        self.document.extra_selections.clear();
+        let anchor = self.document.buffer.char_to_point(new_range.start);
+        let cursor = self.document.buffer.char_to_point(new_range.end);
+        self.document.anchor = anchor;
+        self.document.cursor = cursor;
+        self.document.view.set_cursor(cursor);
+        self.ensure_cursor_visible = true;
+        self.status = "切换块注释".into();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     /// 状态栏语言显示名：扩展贡献使用首个 alias，内置语言沿用既有标签。
@@ -12491,6 +12571,7 @@ impl EditorApp {
                 self.activate_workspace_extensions();
                 let _ = self.reload_workspace_tasks();
                 self.snippet_catalog.invalidate();
+                self.bracket_cache = BracketHighlightCache::default();
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
                 let mut message = if self.extension_load_failures.is_empty() {
@@ -12595,6 +12676,7 @@ impl EditorApp {
                 self.status = "切换行注释".into();
                 self.refresh_view_with_transaction(&tx);
             }
+            "editor.action.blockComment" => self.toggle_block_comment(),
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
             "cursorColumnSelectUp" => self.run_column_selection_command(-1, 0),
             "cursorColumnSelectDown" => self.run_column_selection_command(1, 0),
@@ -14291,6 +14373,16 @@ fn detect_document_language(
     extensions
         .language_id_for_first_line(first_line)
         .or_else(|| rc_syntax::language_for_first_line(first_line).map(str::to_string))
+}
+
+/// Built-in block-comment tokens by canonical language id.
+fn builtin_block_comment_tokens(language: &str) -> Option<(&'static str, &'static str)> {
+    match language {
+        "rust" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "c"
+        | "cpp" | "java" | "go" | "css" | "json" | "jsonc" => Some(("/*", "*/")),
+        "html" => Some(("<!--", "-->")),
+        _ => None,
+    }
 }
 
 /// Built-in line-comment prefix by canonical language id.
@@ -29405,11 +29497,11 @@ fn main() {
         .unwrap();
         std::fs::write(
             ext.join("language-configuration.json"),
-            r#"{"comments":{"lineComment":";;"},"brackets":[["(",")"]]}"#,
+            r##"{"comments":{"lineComment":";;","blockComment":["#|","|#"]},"brackets":[["(",")"],["<",">"]]}"##,
         )
         .unwrap();
         let script = root.join("script");
-        let original_script = "#!/usr/bin/env lispy\n(print 1)\n";
+        let original_script = "#!/usr/bin/env lispy\n(print 1)\n(print <1>)\n";
         std::fs::write(&script, original_script).unwrap();
         let archive = root.join("bundle.tar.gz");
         std::fs::write(&archive, "").unwrap();
@@ -29427,10 +29519,38 @@ fn main() {
         app.execute_command("edit.toggleComment", &ctx);
         assert_eq!(
             app.document.buffer.to_string(),
-            ";; #!/usr/bin/env lispy\n(print 1)\n"
+            ";; #!/usr/bin/env lispy\n(print 1)\n(print <1>)\n"
         );
         app.execute_command("edit.toggleComment", &ctx);
         assert_eq!(app.document.buffer.to_string(), original_script);
+
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("#|".to_string(), "|#".to_string()))
+        );
+        assert_eq!(app.document_bracket_pairs(), vec![('(', ')'), ('<', '>')]);
+        let angle = original_script.find('<').unwrap();
+        assert_eq!(
+            app.match_bracket_at_offset(angle),
+            Some(BracketPair {
+                open: angle,
+                close: angle + 2,
+            })
+        );
+        let line_one = app.document.buffer.line_to_char(1);
+        app.document.anchor = app.document.buffer.char_to_point(line_one);
+        app.document.cursor = app.document.buffer.char_to_point(line_one + 9);
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(app.document.cursor);
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "#!/usr/bin/env lispy\n#| (print 1) |#\n(print <1>)\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((line_one + 3, line_one + 12)));
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), original_script);
+        assert_eq!(app.selection_offsets(), Some((line_one, line_one + 9)));
 
         app.open_path(archive);
         assert_eq!(app.document_language_id().as_deref(), Some("archive"));
@@ -29440,11 +29560,20 @@ fn main() {
         assert_eq!(app.document_language_id().as_deref(), Some("python"));
         assert_eq!(app.document_language_display_name(), "Python");
         assert_eq!(app.document_comment_prefix().as_deref(), Some("#"));
+        assert_eq!(app.document_block_comment_tokens(), None);
+        assert_eq!(
+            app.document_bracket_pairs(),
+            vec![('(', ')'), ('[', ']'), ('{', '}')]
+        );
 
         app.open_path(node);
         assert_eq!(app.document_language_id().as_deref(), Some("javascript"));
         assert_eq!(app.document_language_display_name(), "JavaScript");
         assert_eq!(app.document_comment_prefix().as_deref(), Some("//"));
+        assert_eq!(
+            app.document_block_comment_tokens(),
+            Some(("/*".to_string(), "*/".to_string()))
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

@@ -226,6 +226,157 @@ impl TextBuffer {
         self.apply(&tx);
         tx
     }
+
+    /// Toggle a block comment around a non-empty selection or at an empty
+    /// caret. Returns the transaction plus the post-edit selection/caret range.
+    /// Non-empty ranges inspect tokens immediately outside the selection;
+    /// empty carets inspect the current line and fall back to inserting
+    /// `open + "  " + close` with the caret between the two spaces.
+    pub fn toggle_block_comment(
+        &mut self,
+        range: Range<usize>,
+        open: &str,
+        close: &str,
+    ) -> (Transaction, Range<usize>) {
+        let len = self.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        let open_len = open.chars().count();
+        let close_len = close.chars().count();
+        if open_len == 0 || close_len == 0 {
+            return (Transaction::new(), start..end);
+        }
+
+        if start < end {
+            let prefix_len = if start > open_len
+                && self.text_range(start - open_len - 1..start) == format!("{open} ")
+            {
+                Some(open_len + 1)
+            } else if start >= open_len && self.text_range(start - open_len..start) == open {
+                Some(open_len)
+            } else {
+                None
+            };
+            let suffix_len = if end + close_len < len
+                && self.text_range(end..end + close_len + 1) == format!(" {close}")
+            {
+                Some(close_len + 1)
+            } else if end + close_len <= len && self.text_range(end..end + close_len) == close {
+                Some(close_len)
+            } else {
+                None
+            };
+            if let (Some(prefix_len), Some(suffix_len)) = (prefix_len, suffix_len) {
+                let edits = vec![
+                    Edit::delete(
+                        start - prefix_len,
+                        start,
+                        self.text_range(start - prefix_len..start),
+                    ),
+                    Edit::delete(
+                        end,
+                        end + suffix_len,
+                        self.text_range(end..end + suffix_len),
+                    ),
+                ];
+                let transaction = Transaction::from_edits(edits);
+                self.apply(&transaction);
+                return (transaction, (start - prefix_len)..(end - prefix_len));
+            }
+            let prefix = format!("{open} ");
+            let suffix = format!(" {close}");
+            let prefix_len = prefix.chars().count();
+            let transaction = Transaction::from_edits(vec![
+                Edit::insert(start, prefix),
+                Edit::insert(end, suffix),
+            ]);
+            self.apply(&transaction);
+            return (transaction, (start + prefix_len)..(end + prefix_len));
+        }
+
+        let line_index = self.char_to_line(start);
+        let line_start = self.line_to_char(line_index);
+        let line_text = self.line_text(line_index);
+        let line_chars: Vec<char> = line_text.chars().collect();
+        let cursor_column = start.saturating_sub(line_start).min(line_chars.len());
+        let before: String = line_chars[..cursor_column].iter().collect();
+        let after: String = line_chars[cursor_column..].iter().collect();
+        if let (Some(open_column), Some(close_relative)) = (
+            find_last_chars(&before, open),
+            find_first_chars(&after, close),
+        ) {
+            let close_column = cursor_column + close_relative;
+            let follows_open_space = open_column + open_len < cursor_column
+                && line_chars.get(open_column + open_len) == Some(&' ');
+            let precedes_close_space = close_column > open_column + open_len
+                && line_chars.get(close_column.saturating_sub(1)) == Some(&' ');
+            let prefix_end = open_column + open_len + usize::from(follows_open_space);
+            let suffix_start = close_column - usize::from(precedes_close_space);
+            let suffix_end = close_column + close_len;
+            let inner_len = suffix_start.saturating_sub(prefix_end);
+            let mapped = open_column + cursor_column.saturating_sub(prefix_end).min(inner_len);
+            let absolute_start = line_start + open_column;
+            let absolute_prefix_end = line_start + prefix_end;
+            let absolute_suffix_start = line_start + suffix_start;
+            let absolute_suffix_end = line_start + suffix_end;
+            let transaction = if prefix_end <= suffix_start {
+                Transaction::from_edits(vec![
+                    Edit::delete(
+                        absolute_start,
+                        absolute_prefix_end,
+                        self.text_range(absolute_start..absolute_prefix_end),
+                    ),
+                    Edit::delete(
+                        absolute_suffix_start,
+                        absolute_suffix_end,
+                        self.text_range(absolute_suffix_start..absolute_suffix_end),
+                    ),
+                ])
+            } else {
+                Transaction::from_edits(vec![Edit::delete(
+                    absolute_start,
+                    absolute_suffix_end,
+                    self.text_range(absolute_start..absolute_suffix_end),
+                )])
+            };
+            self.apply(&transaction);
+            let caret = line_start + mapped;
+            return (transaction, caret..caret);
+        }
+
+        let wrapper = format!("{open}  {close}");
+        let transaction = Transaction::insert(start, wrapper);
+        self.apply(&transaction);
+        let caret = start + open_len + 1;
+        (transaction, caret..caret)
+    }
+}
+
+fn find_last_chars(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut found = None;
+    let mut search_from = 0usize;
+    while let Some(relative) = haystack[search_from..].find(needle) {
+        let byte_index = search_from + relative;
+        found = Some(haystack[..byte_index].chars().count());
+        let advance = haystack[byte_index..].chars().next()?.len_utf8();
+        search_from = byte_index + advance;
+        if search_from >= haystack.len() {
+            break;
+        }
+    }
+    found
+}
+
+fn find_first_chars(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    haystack
+        .find(needle)
+        .map(|byte_index| haystack[..byte_index].chars().count())
 }
 
 #[cfg(test)]
@@ -355,6 +506,43 @@ mod tests {
         assert_eq!(buf.line_text(1), "");
         assert_eq!(buf.line_text(2), "# b");
     }
+    #[test]
+    fn toggles_block_comments_for_selection_and_caret() {
+        let mut buf = TextBuffer::from_str("let value = 1;\n");
+        let (_, selection) = buf.toggle_block_comment(4..9, "/*", "*/");
+        assert_eq!(buf.to_string(), "let /* value */ = 1;\n");
+        assert_eq!(selection, 7..12);
+        let (_, selection) = buf.toggle_block_comment(selection.clone(), "/*", "*/");
+        assert_eq!(buf.to_string(), "let value = 1;\n");
+        assert_eq!(selection, 4..9);
+
+        let mut dense = TextBuffer::from_str("a /*b*/ c\n");
+        let (_, selection) = dense.toggle_block_comment(4..5, "/*", "*/");
+        assert_eq!(dense.to_string(), "a b c\n");
+        assert_eq!(selection, 2..3);
+
+        let mut empty = TextBuffer::from_str("code here\n");
+        let (_, caret) = empty.toggle_block_comment(0..0, "/*", "*/");
+        assert_eq!(empty.to_string(), "/*  */code here\n");
+        assert_eq!(caret, 3..3);
+        let (_, caret) = empty.toggle_block_comment(caret, "/*", "*/");
+        assert_eq!(empty.to_string(), "code here\n");
+        assert_eq!(caret, 0..0);
+
+        let mut inside = TextBuffer::from_str("/* foo */\n");
+        let (_, caret) = inside.toggle_block_comment(5..5, "/*", "*/");
+        assert_eq!(inside.to_string(), "foo\n");
+        assert_eq!(caret, 2..2);
+
+        let mut html = TextBuffer::from_str("hello\n");
+        let (_, wrapped) = html.toggle_block_comment(0..5, "<!--", "-->");
+        assert_eq!(html.to_string(), "<!-- hello -->\n");
+        assert_eq!(wrapped, 5..10);
+        let (_, unwrapped) = html.toggle_block_comment(wrapped, "<!--", "-->");
+        assert_eq!(html.to_string(), "hello\n");
+        assert_eq!(unwrapped, 0..5);
+    }
+
     #[test]
     fn regex_search_reports_invalid_patterns_and_returns_capture_ready_ranges() {
         let buf = TextBuffer::from_str("x-12 and y-345 and z\n");

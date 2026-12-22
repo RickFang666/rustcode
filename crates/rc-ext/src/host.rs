@@ -1491,7 +1491,7 @@ mod tests {
         .unwrap();
         fs::write(
             first.join("shell-config.json"),
-            r#"{"comments":{"lineComment":";;"}}"#,
+            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]]}"##,
         )
         .unwrap();
         fs::write(
@@ -1550,6 +1550,11 @@ mod tests {
             .language_configuration("shell-script")
             .expect("line comment configuration");
         assert_eq!(config.line_comment.as_deref(), Some(";;"));
+        assert_eq!(
+            config.block_comment,
+            Some(("/*".to_string(), "*/".to_string()))
+        );
+        assert_eq!(config.brackets, vec![('(', ')'), ('<', '>')]);
         assert!(host.language_configuration("archive").is_none());
         assert!(host.language_configuration("bad-config").is_none());
         assert!(host.language_configuration("  ").is_none());
