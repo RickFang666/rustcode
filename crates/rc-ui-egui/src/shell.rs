@@ -35,8 +35,8 @@ enum ExplorerContextAction {
     CopyRelativePath(PathBuf),
     Rename(PathBuf),
     Delete(Vec<PathBuf>),
-    NewFile,
-    NewFolder,
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
     RevealActiveFile,
 }
 
@@ -2368,24 +2368,11 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     let mut context_selection: Option<PathBuf> = None;
     let mut context_actions: Vec<ExplorerContextAction> = Vec::new();
     let mut row_rects: Vec<(PathBuf, bool, egui::Rect)> = Vec::new();
-    let mut root_row_rect = egui::Rect::NOTHING;
-    let render_entries: Vec<(PathBuf, String, usize, bool, bool)> = app
-        .explorer
-        .entries()
+    let render_rows = app.explorer.rows();
+    let visible_paths: Vec<PathBuf> = render_rows
         .iter()
-        .map(|entry| {
-            (
-                entry.path.clone(),
-                entry.name.clone(),
-                entry.depth,
-                entry.is_dir,
-                entry.expanded,
-            )
-        })
-        .collect();
-    let visible_paths: Vec<PathBuf> = render_entries
-        .iter()
-        .map(|(path, _, _, _, _)| path.clone())
+        .filter(|row| !row.is_root)
+        .map(|row| row.path.clone())
         .collect();
     let selected_before = app.explorer_selection.clone();
     let selected_paths_before = selected_before.paths_in_order(&visible_paths);
@@ -2455,81 +2442,6 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                 }
             });
             ui.add_space(2.0);
-            let root_name = app
-                .workspace_root
-                .file_name()
-                .map(|n| n.to_string_lossy().to_uppercase())
-                .unwrap_or_else(|| "WORKSPACE".into());
-            let (row_rect, root_response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), H_ROW), Sense::click());
-            root_row_rect = row_rect;
-            #[cfg(test)]
-            {
-                app.last_explorer_root_rect = Some(row_rect);
-            }
-            let pointer_pos = ui.input(|input| input.pointer.interact_pos());
-            let root_drop_target = app.explorer_drag_paths.as_ref().is_some_and(|dragged| {
-                pointer_pos.is_some_and(|pointer| row_rect.contains(pointer))
-                    && crate::explorer::can_drop_explorer_paths(
-                        dragged,
-                        &app.workspace_root,
-                        &app.workspace_root,
-                    )
-            });
-            if root_drop_target {
-                ui.painter()
-                    .rect_filled(row_rect, CornerRadius::ZERO, bg_selected());
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(row_rect.min, vec2(2.0, row_rect.height())),
-                    CornerRadius::ZERO,
-                    accent_light(),
-                );
-            }
-            ui.painter().text(
-                egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
-                Align2::LEFT_CENTER,
-                icon_glyph("chevron-down"),
-                icon_font(14.0),
-                fg_muted(),
-            );
-            ui.painter().text(
-                egui::pos2(row_rect.left() + 26.0, row_rect.center().y),
-                Align2::LEFT_CENTER,
-                root_name,
-                FontId::proportional(12.0),
-                fg_primary(),
-            );
-            root_response.context_menu(|ui| {
-                ui.set_min_width(218.0);
-                if ui.button("新建文件").clicked() {
-                    context_actions.push(ExplorerContextAction::NewFile);
-                    ui.close();
-                }
-                if ui.button("新建文件夹").clicked() {
-                    context_actions.push(ExplorerContextAction::NewFolder);
-                    ui.close();
-                }
-                if ui
-                    .add_enabled(
-                        app.explorer_clipboard.is_some(),
-                        egui::Button::new("粘贴 (Ctrl+V)"),
-                    )
-                    .clicked()
-                {
-                    context_actions.push(ExplorerContextAction::Paste);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("在资源管理器中显示活动文件").clicked() {
-                    context_actions.push(ExplorerContextAction::RevealActiveFile);
-                    ui.close();
-                }
-                if ui.button("复制工作区路径").clicked() {
-                    context_actions
-                        .push(ExplorerContextAction::CopyPath(app.workspace_root.clone()));
-                    ui.close();
-                }
-            });
             let outline_height = if app.outline_open { 218.0 } else { 30.0 };
             let tree_height = (ui.available_height() - outline_height).max(100.0);
             let tree_rect =
@@ -2541,23 +2453,43 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for (path, name, depth, is_dir, expanded) in &render_entries {
+                    for row in &render_rows {
+                        let sense = if row.is_root {
+                            Sense::click()
+                        } else {
+                            Sense::click_and_drag()
+                        };
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(ui.available_width().max(260.0), H_ROW),
-                            Sense::click_and_drag(),
+                            sense,
                         );
-                        row_rects.push((path.clone(), *is_dir, rect));
-                        let selected = app.explorer_selection.contains(path)
-                            || (app.explorer_selection.is_empty() && app.document.path == *path);
+                        row_rects.push((row.path.clone(), row.is_dir, rect));
+                        if row.is_root && row.path == app.workspace_root {
+                            #[cfg(test)]
+                            {
+                                app.last_explorer_root_rect = Some(rect);
+                            }
+                        }
+                        if app.pending_explorer_reveal.as_ref() == Some(&row.path) {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
+                        #[cfg(test)]
+                        if !row.is_root {
+                            entry_rects.push((row.path.clone(), rect));
+                        }
+
                         let pointer_pos = ui.input(|input| input.pointer.interact_pos());
+                        let target_root = app
+                            .workspace_root_for_path(&row.path)
+                            .unwrap_or(&app.workspace_root);
                         let drop_target_here =
                             app.explorer_drag_paths.as_ref().is_some_and(|dragged| {
-                                *is_dir
+                                row.is_dir
                                     && pointer_pos.is_some_and(|pointer| rect.contains(pointer))
                                     && crate::explorer::can_drop_explorer_paths(
                                         dragged,
-                                        path,
-                                        &app.workspace_root,
+                                        &row.path,
+                                        target_root,
                                     )
                             });
                         if drop_target_here {
@@ -2568,21 +2500,81 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                 CornerRadius::ZERO,
                                 accent_light(),
                             );
-                        } else if selected {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::ZERO, bg_selected());
+                        } else if !row.is_root {
+                            let selected = app.explorer_selection.contains(&row.path)
+                                || (app.explorer_selection.is_empty()
+                                    && app.document.path == row.path);
+                            if selected {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::ZERO, bg_selected());
+                            } else if response.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::ZERO, bg_hover());
+                            }
                         } else if response.hovered() {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::ZERO, bg_hover());
                         }
-                        if app.pending_explorer_reveal.as_ref() == Some(path) {
-                            ui.scroll_to_rect(rect, Some(Align::Center));
+
+                        let x = rect.left() + 10.0 + row.depth as f32 * 12.0;
+                        if row.is_root {
+                            ui.painter().text(
+                                egui::pos2(x, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                icon_glyph("chevron-down"),
+                                icon_font(14.0),
+                                fg_muted(),
+                            );
+                            ui.painter().text(
+                                egui::pos2(x + 20.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                row.name.to_uppercase(),
+                                FontId::proportional(12.0),
+                                fg_primary(),
+                            );
+                            if response.secondary_clicked() {
+                                context_selection = Some(row.path.clone());
+                            }
+                            let root_path = row.path.clone();
+                            let paste_available = app.explorer_clipboard.is_some();
+                            response.context_menu(|ui| {
+                                ui.set_min_width(218.0);
+                                if ui.button("新建文件").clicked() {
+                                    context_actions
+                                        .push(ExplorerContextAction::NewFile(root_path.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("新建文件夹").clicked() {
+                                    context_actions
+                                        .push(ExplorerContextAction::NewFolder(root_path.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        paste_available,
+                                        egui::Button::new("粘贴 (Ctrl+V)"),
+                                    )
+                                    .clicked()
+                                {
+                                    context_actions.push(ExplorerContextAction::Paste);
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("在资源管理器中显示活动文件").clicked() {
+                                    context_actions.push(ExplorerContextAction::RevealActiveFile);
+                                    ui.close();
+                                }
+                                if ui.button("复制工作区路径").clicked() {
+                                    context_actions
+                                        .push(ExplorerContextAction::CopyPath(root_path.clone()));
+                                    ui.close();
+                                }
+                            });
+                            continue;
                         }
-                        #[cfg(test)]
-                        entry_rects.push((path.clone(), rect));
-                        let x = rect.left() + 10.0 + *depth as f32 * 12.0;
-                        if *is_dir {
-                            let marker = if *expanded {
+
+                        if row.is_dir {
+                            let marker = if row.expanded {
                                 "chevron-down"
                             } else {
                                 "chevron-right"
@@ -2595,8 +2587,8 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                 fg_muted(),
                             );
                         }
-                        let icon = if *is_dir {
-                            if *expanded {
+                        let icon = if row.is_dir {
+                            if row.expanded {
                                 "folder-opened"
                             } else {
                                 "folder"
@@ -2609,39 +2601,44 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                             Align2::LEFT_CENTER,
                             icon_glyph(icon),
                             icon_font(14.0),
-                            if *is_dir { accent_light() } else { fg_muted() },
+                            if row.is_dir {
+                                accent_light()
+                            } else {
+                                fg_muted()
+                            },
                         );
-                        let text_color = if selected { fg_bright() } else { fg_primary() };
+                        let selected = app.explorer_selection.contains(&row.path)
+                            || (app.explorer_selection.is_empty() && app.document.path == row.path);
                         ui.painter().text(
                             egui::pos2(x + 36.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            name,
+                            &row.name,
                             FontId::proportional(13.0),
-                            text_color,
+                            if selected { fg_bright() } else { fg_primary() },
                         );
                         let response = if app.explorer_drag_paths.is_some() {
                             response
                         } else {
-                            response.on_hover_text(relative_display(path, &app.workspace_root))
+                            response.on_hover_text(app.workspace_relative_path(&row.path))
                         };
                         if response.secondary_clicked() {
-                            context_selection = Some(path.clone());
+                            context_selection = Some(row.path.clone());
                         }
                         if response.drag_started() {
-                            drag_start = Some(path.clone());
+                            drag_start = Some(row.path.clone());
                         }
                         let dragging = app.explorer_drag_paths.is_some() || drag_start.is_some();
                         let modifiers = ui.input(|input| input.modifiers);
                         if !dragging && response.double_clicked() {
-                            row_actions.push((path.clone(), true, modifiers));
+                            row_actions.push((row.path.clone(), true, modifiers));
                         } else if !dragging && response.clicked() {
-                            row_actions.push((path.clone(), false, modifiers));
+                            row_actions.push((row.path.clone(), false, modifiers));
                         }
                         if !dragging {
-                            let action_paths = if app.explorer_selection.contains(path) {
+                            let action_paths = if app.explorer_selection.contains(&row.path) {
                                 app.explorer_selection.paths_in_order(&visible_paths)
                             } else {
-                                vec![path.clone()]
+                                vec![row.path.clone()]
                             };
                             let can_rename = action_paths.len() == 1;
                             let can_delete = !action_paths.is_empty();
@@ -2651,6 +2648,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                             } else {
                                 "删除 (Delete)".to_string()
                             };
+                            let path = row.path.clone();
                             response.context_menu(|ui| {
                                 ui.set_min_width(218.0);
                                 if ui
@@ -2823,13 +2821,11 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             ExplorerContextAction::Delete(paths) => {
                 app.begin_file_prompt(FilePromptKind::Delete(paths));
             }
-            ExplorerContextAction::NewFile => {
-                let root = app.workspace_root.clone();
+            ExplorerContextAction::NewFile(root) => {
                 app.explorer_selection.select_single(&root);
                 app.begin_file_prompt(FilePromptKind::NewFile);
             }
-            ExplorerContextAction::NewFolder => {
-                let root = app.workspace_root.clone();
+            ExplorerContextAction::NewFolder(root) => {
                 app.explorer_selection.select_single(&root);
                 app.begin_file_prompt(FilePromptKind::NewFolder);
             }
@@ -2857,20 +2853,15 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     let mut drop_target: Option<PathBuf> = None;
     if let Some(dragged) = app.explorer_drag_paths.as_ref() {
         if let Some(pointer) = pointer_pos {
-            if root_row_rect.contains(pointer)
-                && crate::explorer::can_drop_explorer_paths(
-                    dragged,
-                    &app.workspace_root,
-                    &app.workspace_root,
-                )
-            {
-                drop_target = Some(app.workspace_root.clone());
-            } else if let Some((path, _, _)) = row_rects
+            if let Some((path, _, _)) = row_rects
                 .iter()
                 .rev()
                 .find(|(_, is_dir, rect)| *is_dir && rect.contains(pointer))
             {
-                if crate::explorer::can_drop_explorer_paths(dragged, path, &app.workspace_root) {
+                let target_root = app
+                    .workspace_root_for_path(path)
+                    .unwrap_or(&app.workspace_root);
+                if crate::explorer::can_drop_explorer_paths(dragged, path, target_root) {
                     drop_target = Some(path.clone());
                 }
             }
@@ -2905,7 +2896,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                     dragged[0]
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| relative_display(&dragged[0], &app.workspace_root))
+                        .unwrap_or_else(|| app.workspace_relative_path(&dragged[0]))
                 )
             } else {
                 format!("{verb} {} 项", dragged.len())
@@ -2929,10 +2920,10 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
 
     let had_row_action = !row_actions.is_empty();
     for (path, double_click, modifiers) in row_actions {
-        let is_dir = render_entries
+        let is_dir = render_rows
             .iter()
-            .find(|(entry_path, _, _, _, _)| entry_path == &path)
-            .is_some_and(|(_, _, _, is_dir, _)| *is_dir);
+            .find(|row| row.path == path)
+            .is_some_and(|row| row.is_dir);
         let command = modifiers.ctrl || modifiers.command;
         if modifiers.shift || command {
             let mode = if modifiers.shift {
@@ -3064,7 +3055,6 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
     let mut hit_clicked: Option<usize> = None;
     let mut replace_all = false;
     let mut close_search = false;
-    let root = app.workspace_root.clone();
 
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
@@ -3226,7 +3216,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                     for (index, hit) in app.workspace_search.results.iter().enumerate() {
                         if last_path != Some(hit.path.as_path()) {
                             last_path = Some(hit.path.as_path());
-                            let display = relative_display(&hit.path, &root);
+                            let display = app.workspace_relative_path(&hit.path);
                             let (header_rect, _) = ui.allocate_exact_size(
                                 vec2(ui.available_width().max(280.0), 26.0),
                                 Sense::hover(),
@@ -3296,7 +3286,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
         _ctx.memory_mut(|m| m.request_focus(editor_id()));
     }
     if start_search {
-        app.workspace_search.start(&root);
+        app.workspace_search.start_roots(&app.workspace_roots);
         _ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
     if let Some(index) = hit_clicked {

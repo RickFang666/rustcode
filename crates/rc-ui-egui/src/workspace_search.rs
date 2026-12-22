@@ -69,16 +69,22 @@ impl WorkspaceSearchState {
 
     /// 启动后台搜索；旧请求结果会因 generation 不匹配被丢弃。
     pub fn start(&mut self, root: &Path) {
+        self.start_roots(&[root.to_path_buf()]);
+    }
+
+    /// Search one or more workspace roots in background, merging hits in root
+    /// order and applying the same generation/cancellation semantics.
+    pub fn start_roots(&mut self, roots: &[PathBuf]) {
         self.generation += 1;
         self.error = None;
         self.truncated = false;
-        if self.query.trim().is_empty() {
+        if self.query.trim().is_empty() || roots.is_empty() {
             self.results.clear();
             self.searching = false;
             return;
         }
         let generation = self.generation;
-        let root = root.to_path_buf();
+        let roots = roots.to_vec();
         let query = self.query.clone();
         let sender = self.sender.clone();
         let max_results = self.max_results;
@@ -90,7 +96,27 @@ impl WorkspaceSearchState {
         };
         self.searching = true;
         std::thread::spawn(move || {
-            let result = search(&root, &query, &options).map_err(|error| error.to_string());
+            let mut combined = Vec::new();
+            let mut failure = None;
+            for root in roots {
+                match search(&root, &query, &options) {
+                    Ok(mut hits) => {
+                        combined.append(&mut hits);
+                        if combined.len() > max_results {
+                            combined.truncate(max_results + 1);
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        failure = Some(error.to_string());
+                        break;
+                    }
+                }
+            }
+            let result = match failure {
+                Some(error) => Err(error),
+                None => Ok(combined),
+            };
             let _ = sender.send(SearchResponse { generation, result });
         });
     }
@@ -144,6 +170,30 @@ impl WorkspaceSearchState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_search_combines_multiple_roots() {
+        let base = std::env::temp_dir().join(format!("rc-ws-search-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("one")).unwrap();
+        std::fs::create_dir_all(base.join("two")).unwrap();
+        std::fs::write(base.join("one/a.txt"), "needle one\n").unwrap();
+        std::fs::write(base.join("two/b.txt"), "needle two\n").unwrap();
+        let mut state = WorkspaceSearchState {
+            query: "needle".into(),
+            ..Default::default()
+        };
+        state.start_roots(&[base.join("one"), base.join("two")]);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(!state.searching);
+        assert!(state.error.is_none());
+        let mut paths: Vec<_> = state.results.iter().map(|hit| hit.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().any(|path| path.ends_with("one/a.txt")));
+        assert!(paths.iter().any(|path| path.ends_with("two/b.txt")));
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn background_search_can_be_polled() {

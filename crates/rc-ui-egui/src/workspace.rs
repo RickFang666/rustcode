@@ -1,6 +1,109 @@
 //! 工作区发现与 Quick Open 过滤（与窗口后端无关）。
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+/// One folder entry from a VS Code-compatible `.code-workspace` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFolder {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Parsed `.code-workspace` folder list. Paths are resolved relative to the
+/// workspace file, canonicalized when they exist and deduplicated in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDefinition {
+    pub folders: Vec<WorkspaceFolder>,
+}
+
+pub fn is_code_workspace_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("code-workspace"))
+}
+
+impl WorkspaceDefinition {
+    pub fn load(workspace_file: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(workspace_file)
+            .map_err(|error| format!("无法读取工作区文件 {}: {error}", workspace_file.display()))?;
+        Self::parse(&text, workspace_file)
+    }
+
+    pub fn parse(text: &str, workspace_file: &Path) -> Result<Self, String> {
+        let value = rc_workspace::jsonc::parse(text)
+            .map_err(|error| format!("工作区 JSONC 无效: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| "工作区文件根必须是对象".to_string())?;
+        let folders = object
+            .get("folders")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "工作区文件缺少 folders 数组".to_string())?;
+        if folders.is_empty() {
+            return Err("工作区文件的 folders 数组不能为空".into());
+        }
+        let workspace_file = absolutize_path(workspace_file);
+        let base = workspace_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut seen = BTreeSet::new();
+        let mut parsed = Vec::new();
+        for (index, folder) in folders.iter().enumerate() {
+            let folder = folder
+                .as_object()
+                .ok_or_else(|| format!("folders[{index}] 必须是对象"))?;
+            let raw_path = folder
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| format!("folders[{index}].path 必须是非空字符串"))?;
+            let raw = Path::new(raw_path);
+            let joined = if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                base.join(raw)
+            };
+            let absolute =
+                std::fs::canonicalize(&joined).unwrap_or_else(|_| absolutize_path(&joined));
+            if !seen.insert(absolute.clone()) {
+                continue;
+            }
+            let name = folder
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    absolute
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| absolute.to_string_lossy().into_owned());
+            parsed.push(WorkspaceFolder {
+                name,
+                path: absolute,
+            });
+        }
+        if parsed.is_empty() {
+            return Err("工作区文件没有可用文件夹".into());
+        }
+        Ok(Self { folders: parsed })
+    }
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
 
 /// 从打开的文件或目录向上查找 git 根目录；找不到时返回起始目录。
 pub fn discover_workspace_root(initial: &Path) -> PathBuf {
@@ -106,5 +209,56 @@ mod tests {
         let hits = filter_files("mrs", &files, root);
         assert_eq!(hits[0], root.join("src/main.rs"));
         assert!(filter_files("zzz", &files, root).is_empty());
+    }
+    #[test]
+    fn workspace_definition_parses_jsonc_relative_paths_names_and_dedupes() {
+        let root = std::env::temp_dir().join(format!("rc-workspace-def-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("project-a")).unwrap();
+        std::fs::create_dir_all(root.join("project-b")).unwrap();
+        let workspace_file = root.join("config/demo.code-workspace");
+        let text = r#"{
+            // shared multi-root workspace
+            "folders": [
+                { "path": "../project-a" },
+                { "path": "../project-b", "name": "Backend" },
+                { "path": "../project-a" },
+            ],
+        }"#;
+        let definition = WorkspaceDefinition::parse(text, &workspace_file).unwrap();
+        assert_eq!(definition.folders.len(), 2);
+        assert_eq!(definition.folders[0].name, "project-a");
+        assert_eq!(
+            definition.folders[0].path,
+            std::fs::canonicalize(root.join("project-a")).unwrap()
+        );
+        assert_eq!(definition.folders[1].name, "Backend");
+        assert_eq!(
+            definition.folders[1].path,
+            std::fs::canonicalize(root.join("project-b")).unwrap()
+        );
+        assert!(is_code_workspace_file(&workspace_file));
+        assert!(!is_code_workspace_file(Path::new("main.rs")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_definition_reports_missing_or_malformed_folders() {
+        let file = Path::new("/tmp/demo.code-workspace");
+        assert!(WorkspaceDefinition::parse("{}", file)
+            .unwrap_err()
+            .contains("folders"));
+        assert!(WorkspaceDefinition::parse(r#"{"folders":[]}"#, file)
+            .unwrap_err()
+            .contains("不能为空"));
+        assert!(
+            WorkspaceDefinition::parse(r#"{"folders":[{"name":"x"}]}"#, file)
+                .unwrap_err()
+                .contains("folders[0].path")
+        );
+        assert!(WorkspaceDefinition::parse("{ bad", file)
+            .unwrap_err()
+            .contains("JSONC"));
     }
 }

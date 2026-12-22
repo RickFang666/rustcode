@@ -165,6 +165,105 @@ impl FileTree {
     }
 }
 
+/// A renderable row from one or more workspace roots. Root headers are
+/// represented explicitly so a multi-root workspace remains a single tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorerRow {
+    pub path: PathBuf,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub expanded: bool,
+    pub is_root: bool,
+}
+
+/// One or more workspace folders with independent lazy file trees.
+#[derive(Debug)]
+pub struct WorkspaceFileTree {
+    roots: Vec<(String, FileTree)>,
+}
+
+impl WorkspaceFileTree {
+    pub fn new(root_folders: &[(String, PathBuf)]) -> Self {
+        let roots = root_folders
+            .iter()
+            .map(|(name, path)| (name.clone(), FileTree::new(path.clone())))
+            .collect();
+        Self { roots }
+    }
+
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub fn refresh(&mut self) {
+        for (_, tree) in &mut self.roots {
+            tree.refresh();
+        }
+    }
+
+    pub fn expand(&mut self, path: &Path) {
+        if let Some((_, tree)) = self.tree_for_path_mut(path) {
+            tree.expand(path);
+        }
+    }
+
+    pub fn toggle(&mut self, path: &Path) {
+        if let Some((_, tree)) = self.tree_for_path_mut(path) {
+            tree.toggle(path);
+        }
+    }
+
+    pub fn reveal(&mut self, path: &Path) -> bool {
+        let Some((_, tree)) = self.tree_for_path_mut(path) else {
+            return false;
+        };
+        tree.reveal(path)
+    }
+
+    /// Flatten all non-header entries for callers that only need paths.
+    pub fn entries(&self) -> Vec<FileEntry> {
+        let mut entries = Vec::new();
+        for (_, tree) in &self.roots {
+            entries.extend(tree.entries().iter().cloned().map(|mut entry| {
+                entry.depth += 1;
+                entry
+            }));
+        }
+        entries
+    }
+
+    pub fn rows(&self) -> Vec<ExplorerRow> {
+        let mut rows = Vec::new();
+        for (name, tree) in &self.roots {
+            rows.push(ExplorerRow {
+                path: tree.root().to_path_buf(),
+                name: name.clone(),
+                depth: 0,
+                is_dir: true,
+                expanded: true,
+                is_root: true,
+            });
+            rows.extend(tree.entries().iter().map(|entry| ExplorerRow {
+                path: entry.path.clone(),
+                name: entry.name.clone(),
+                depth: entry.depth + 1,
+                is_dir: entry.is_dir,
+                expanded: entry.expanded,
+                is_root: false,
+            }));
+        }
+        rows
+    }
+
+    fn tree_for_path_mut(&mut self, path: &Path) -> Option<&mut (String, FileTree)> {
+        self.roots
+            .iter_mut()
+            .filter(|(_, tree)| path.starts_with(tree.root()))
+            .max_by_key(|(_, tree)| tree.root().components().count())
+    }
+}
+
 /// Pointer/keyboard selection mode for an Explorer row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplorerSelectMode {
@@ -328,6 +427,12 @@ pub fn can_drop_explorer_paths(
         return false;
     }
     let dragged = normalize_move_paths(dragged);
+    if !dragged
+        .iter()
+        .all(|source| source.starts_with(workspace_root))
+    {
+        return false;
+    }
     let mut movable = false;
     for source in &dragged {
         if target_dir == source || target_dir.starts_with(source) {
@@ -503,6 +608,41 @@ mod tests {
                 "README.md"
             ]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn workspace_file_tree_renders_root_headers_and_reveals_across_roots() {
+        let root = std::env::temp_dir().join(format!("rc-multi-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("one/src")).unwrap();
+        fs::create_dir_all(root.join("two/nested")).unwrap();
+        fs::write(root.join("one/src/a.rs"), "a").unwrap();
+        fs::write(root.join("two/nested/b.rs"), "b").unwrap();
+        let one = fs::canonicalize(root.join("one")).unwrap();
+        let two = fs::canonicalize(root.join("two")).unwrap();
+        let mut tree = WorkspaceFileTree::new(&[
+            ("Frontend".into(), one.clone()),
+            ("Backend".into(), two.clone()),
+        ]);
+        let rows = tree.rows();
+        assert_eq!(
+            rows.len(),
+            4,
+            "two root headers plus one visible child each"
+        );
+        assert!(rows[0].is_root && rows[0].name == "Frontend");
+        assert!(rows[0].is_dir && rows[0].depth == 0);
+        assert!(!rows[1].is_root && rows[1].depth == 1);
+        assert!(rows[2].is_root && rows[2].path == two);
+        let nested = two.join("nested/b.rs");
+        assert!(tree.reveal(&nested));
+        assert!(tree.reveal(&one.join("src/a.rs")));
+        assert!(tree.rows().iter().any(|row| row.path == nested));
+        let entries = tree.entries();
+        assert!(entries
+            .iter()
+            .any(|entry| entry.path == one.join("src/a.rs")));
+        assert!(entries.iter().any(|entry| entry.path == nested));
         let _ = fs::remove_dir_all(root);
     }
 }

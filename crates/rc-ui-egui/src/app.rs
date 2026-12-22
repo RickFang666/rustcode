@@ -782,7 +782,7 @@ use crate::brackets::{
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
-use crate::explorer::{ExplorerSelection, FileTree};
+use crate::explorer::{ExplorerSelection, WorkspaceFileTree};
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
 use crate::folding::FoldRange;
@@ -799,7 +799,10 @@ use crate::terminals::{
     open_external_url_with_policy, terminal_cwd, terminal_external_uri_scheme, TerminalLinkPolicy,
     TerminalManager,
 };
-use crate::workspace::{discover_workspace_root, filter_files, relative_display};
+use crate::workspace::{
+    discover_workspace_root, filter_files, is_code_workspace_file, relative_display,
+    WorkspaceDefinition,
+};
 use crate::workspace_search::WorkspaceSearchState;
 use crate::workspace_symbols::{
     filtered_indices as filtered_workspace_symbol_indices, WorkspaceSymbolEntry,
@@ -1278,8 +1281,12 @@ pub struct EditorApp {
     #[cfg(test)]
     pub(super) last_editor_content_rect: Option<egui::Rect>,
     workspace_root: PathBuf,
+    /// All folder roots of the active workspace (single-root or
+    /// `.code-workspace` multi-root); the first folder remains the primary
+    /// root for document-centric services such as Git and tasks.
+    workspace_roots: Vec<PathBuf>,
     workspace_files: Vec<PathBuf>,
-    explorer: FileTree,
+    explorer: WorkspaceFileTree,
     explorer_open: bool,
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
@@ -1496,7 +1503,89 @@ fn clean_path_for_clipboard(path: &Path) -> String {
     raw.strip_prefix("\\\\?\\").unwrap_or(&raw).to_string()
 }
 
+fn discover_workspace_folders(
+    path: &Path,
+    fallback_root: &Path,
+) -> (Vec<(String, PathBuf)>, Vec<String>) {
+    let fallback = || {
+        let name = fallback_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "WORKSPACE".into());
+        vec![(name, fallback_root.to_path_buf())]
+    };
+    if !is_code_workspace_file(path) {
+        return (fallback(), Vec::new());
+    }
+    match WorkspaceDefinition::load(path) {
+        Ok(definition) => {
+            let mut folders = Vec::new();
+            let mut warnings = Vec::new();
+            for folder in definition.folders {
+                if folder.path.is_dir() {
+                    folders.push((folder.name, folder.path));
+                } else {
+                    warnings.push(format!("工作区文件夹不存在: {}", folder.path.display()));
+                }
+            }
+            if folders.is_empty() {
+                warnings.push("工作区文件没有可用文件夹，已回退到父目录".into());
+                (fallback(), warnings)
+            } else {
+                (folders, warnings)
+            }
+        }
+        Err(error) => {
+            let mut folders = fallback();
+            let warnings = vec![format!("工作区文件解析失败: {error}")];
+            if let Some(parent) = path.parent() {
+                folders = vec![(
+                    parent
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "WORKSPACE".into()),
+                    parent.to_path_buf(),
+                )];
+            }
+            (folders, warnings)
+        }
+    }
+}
+
+fn workspace_root_for<'a>(roots: &'a [PathBuf], fallback: &'a Path, path: &Path) -> &'a Path {
+    roots
+        .iter()
+        .filter(|root| path.starts_with(root))
+        .max_by_key(|root| root.components().count())
+        .map(PathBuf::as_path)
+        .unwrap_or(fallback)
+}
+
+fn list_workspace_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for root in roots {
+        files.extend(list_files(root, &SearchOptions::default()).unwrap_or_default());
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
 impl EditorApp {
+    fn workspace_root_for_path(&self, path: &Path) -> Option<&Path> {
+        self.workspace_roots
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .max_by_key(|root| root.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    fn workspace_relative_path(&self, path: &Path) -> String {
+        self.workspace_root_for_path(path)
+            .map(|root| relative_display(path, root))
+            .unwrap_or_else(|| clean_path_for_clipboard(path))
+    }
+
     /// 打开文件（不存在时创建空缓冲）。
     pub fn new(path: PathBuf) -> Self {
         let path = absolutize(path);
@@ -1568,20 +1657,30 @@ impl EditorApp {
 
     fn new_loaded(
         path: PathBuf,
-        workspace_root: PathBuf,
+        fallback_root: PathBuf,
         lsp_registry: LanguageServerRegistry,
         lsp_config_error: Option<String>,
     ) -> Self {
+        let (workspace_folders, workspace_warnings) =
+            discover_workspace_folders(&path, &fallback_root);
+        let workspace_roots: Vec<PathBuf> = workspace_folders
+            .iter()
+            .map(|(_, path)| path.clone())
+            .collect();
+        let workspace_root = workspace_roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| fallback_root.clone());
         let (document, status) = DocumentState::open(path);
-        let workspace_files =
-            list_files(&workspace_root, &SearchOptions::default()).unwrap_or_default();
-        let explorer = FileTree::new(workspace_root.clone());
+        let workspace_files = list_workspace_files(&workspace_roots);
+        let explorer = WorkspaceFileTree::new(&workspace_folders);
         let mut git = GitState::default();
         git.set_workspace(workspace_root.clone());
-        let lsp_selection = resolve_lsp_selection(&workspace_root, &document.path, &lsp_registry);
+        let document_root = workspace_root_for(&workspace_roots, &workspace_root, &document.path);
+        let lsp_selection = resolve_lsp_selection(document_root, &document.path, &lsp_registry);
         let lsp = lsp_selection
             .as_ref()
-            .map(|selection| start_lsp_manager(&workspace_root, &document.path, selection))
+            .map(|selection| start_lsp_manager(document_root, &document.path, selection))
             .unwrap_or_else(|| LspManager::disabled("当前文档没有已配置的语言服务器"));
         let lsp_active_key = lsp_selection
             .as_ref()
@@ -1596,10 +1695,13 @@ impl EditorApp {
         let (problem_matcher_registry, matcher_failures) =
             load_workspace_problem_matchers(&extensions);
         extension_load_failures.extend(matcher_failures);
-        let status = if extension_load_failures.is_empty() && lsp_config_error.is_none() {
+        let status = if extension_load_failures.is_empty()
+            && lsp_config_error.is_none()
+            && workspace_warnings.is_empty()
+        {
             status
         } else {
-            let mut warnings = Vec::new();
+            let mut warnings = workspace_warnings;
             if let Some(error) = lsp_config_error {
                 warnings.push(format!("语言服务器配置错误: {error}"));
             }
@@ -1649,6 +1751,7 @@ impl EditorApp {
             #[cfg(test)]
             last_editor_content_rect: None,
             workspace_root: workspace_root.clone(),
+            workspace_roots,
             workspace_files,
             explorer,
             explorer_open: true,
@@ -4212,7 +4315,7 @@ impl EditorApp {
                 self.status = "请先在资源管理器中选择文件或文件夹".into();
                 return;
             }
-            FilePromptKind::Rename(path) if !path.starts_with(&self.workspace_root) => {
+            FilePromptKind::Rename(path) if self.workspace_root_for_path(path).is_none() => {
                 self.status = "重命名目标不在当前工作区内".into();
                 return;
             }
@@ -4237,15 +4340,15 @@ impl EditorApp {
         if input.is_absolute() {
             return input.to_path_buf();
         }
+        let root = self
+            .explorer_selection
+            .active()
+            .and_then(|selected| self.workspace_root_for_path(selected))
+            .unwrap_or(&self.workspace_root);
         let mut base = self
             .explorer_selection
             .active()
-            .and_then(|selected| {
-                selected
-                    .strip_prefix(&self.workspace_root)
-                    .ok()
-                    .map(Path::to_path_buf)
-            })
+            .and_then(|selected| selected.strip_prefix(root).ok().map(Path::to_path_buf))
             .unwrap_or_default();
         if !base.as_os_str().is_empty() && !base.is_dir() {
             base.pop();
@@ -4258,8 +4361,7 @@ impl EditorApp {
     pub(super) fn refresh_explorer_after_fs_change(&mut self) {
         self.explorer_selection.prune_missing();
         self.explorer.refresh();
-        self.workspace_files =
-            list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        self.workspace_files = list_workspace_files(&self.workspace_roots);
         self.git.refresh();
         self.sync_file_monitor_with_open_tabs();
     }
@@ -4309,11 +4411,18 @@ impl EditorApp {
         }
         let target_dir =
             std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-        if !target_dir.starts_with(&self.workspace_root) || !target_dir.is_dir() {
-            self.status = "移动目标必须是当前工作区内的文件夹".into();
+        let Some(root) = self
+            .workspace_root_for_path(&target_dir)
+            .map(Path::to_path_buf)
+        else {
+            self.status = "移动目标必须是当前工作区内的工作区文件夹".into();
+            return false;
+        };
+        if !target_dir.is_dir() {
+            self.status = "移动目标必须是文件夹".into();
             return false;
         }
-        let Ok(target_relative) = target_dir.strip_prefix(&self.workspace_root) else {
+        let Ok(target_relative) = target_dir.strip_prefix(&root) else {
             self.status = "移动目标不在当前工作区内".into();
             return false;
         };
@@ -4333,8 +4442,8 @@ impl EditorApp {
                 self.status = "无法确定源文件名".into();
                 return false;
             };
-            let Ok(from_relative) = source.strip_prefix(&self.workspace_root) else {
-                self.status = "源路径不在当前工作区内".into();
+            let Ok(from_relative) = source.strip_prefix(&root) else {
+                self.status = "暂不支持跨工作区根移动；请选择同一文件夹内的目标".into();
                 return false;
             };
             requests.push((from_relative.to_path_buf(), target_relative.join(file_name)));
@@ -4346,7 +4455,7 @@ impl EditorApp {
             self.explorer_drop_target = None;
             return false;
         }
-        let Ok(operations) = FileOperations::new(&self.workspace_root) else {
+        let Ok(operations) = FileOperations::new(&root) else {
             self.status = "无法打开工作区文件操作".into();
             return false;
         };
@@ -4357,7 +4466,7 @@ impl EditorApp {
                 let mapping: Vec<(PathBuf, PathBuf)> =
                     old_paths.into_iter().zip(destinations).collect();
                 let moved_count = mapping.len();
-                if target_dir != self.workspace_root {
+                if target_dir != root {
                     self.explorer.expand(&target_dir);
                 }
                 self.remap_open_paths_after_move(&mapping);
@@ -4399,11 +4508,11 @@ impl EditorApp {
 
     fn explorer_paste_target_dir(&self) -> PathBuf {
         if let Some(active) = self.explorer_selection.active() {
-            if active.is_dir() && active.starts_with(&self.workspace_root) {
+            if active.is_dir() && self.workspace_root_for_path(active).is_some() {
                 return active.to_path_buf();
             }
             if let Some(parent) = active.parent() {
-                if parent.starts_with(&self.workspace_root) {
+                if self.workspace_root_for_path(parent).is_some() {
                     return parent.to_path_buf();
                 }
             }
@@ -4415,8 +4524,8 @@ impl EditorApp {
         let paths: Vec<PathBuf> = crate::explorer::normalize_move_paths(paths)
             .into_iter()
             .filter(|path| {
-                path != &self.workspace_root
-                    && path.starts_with(&self.workspace_root)
+                self.workspace_root_for_path(path)
+                    .is_some_and(|root| path != root)
                     && path.exists()
             })
             .collect();
@@ -4456,15 +4565,26 @@ impl EditorApp {
         }
         let target_dir =
             std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
-        if !target_dir.starts_with(&self.workspace_root) || !target_dir.is_dir() {
-            self.status = "复制目标必须是当前工作区内的文件夹".into();
+        let Some(root) = self
+            .workspace_root_for_path(&target_dir)
+            .map(Path::to_path_buf)
+        else {
+            self.status = "复制目标必须是当前工作区内的工作区文件夹".into();
+            return false;
+        };
+        if !target_dir.is_dir() {
+            self.status = "复制目标必须是文件夹".into();
             return false;
         }
         let mut requests: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut reserved_destinations: BTreeSet<PathBuf> = BTreeSet::new();
         for source in &paths {
-            let Ok(from_rel) = source.strip_prefix(&self.workspace_root) else {
-                self.status = "源路径不在当前工作区内".into();
+            if self.workspace_root_for_path(source) != Some(root.as_path()) {
+                self.status = "暂不支持跨工作区根复制；请粘贴到源文件所在的工作区根".into();
+                return false;
+            }
+            let Ok(from_rel) = source.strip_prefix(&root) else {
+                self.status = "源路径不在目标工作区根内".into();
                 return false;
             };
             let Some(name) = source.file_name() else {
@@ -4474,20 +4594,20 @@ impl EditorApp {
             let destination =
                 unique_copy_path(&target_dir, name, source.is_dir(), &reserved_destinations);
             reserved_destinations.insert(destination.clone());
-            let Ok(to_rel) = destination.strip_prefix(&self.workspace_root) else {
+            let Ok(to_rel) = destination.strip_prefix(&root) else {
                 self.status = "复制目标不在当前工作区内".into();
                 return false;
             };
             requests.push((from_rel.to_path_buf(), to_rel.to_path_buf()));
         }
-        let Ok(operations) = FileOperations::new(&self.workspace_root) else {
+        let Ok(operations) = FileOperations::new(&root) else {
             self.status = "无法打开工作区文件操作".into();
             return false;
         };
         match operations.copy_many(&requests) {
             Ok(destinations) => {
                 let count = destinations.len();
-                if target_dir != self.workspace_root {
+                if target_dir != root {
                     self.explorer.expand(&target_dir);
                 }
                 self.explorer_selection.clear();
@@ -4573,7 +4693,35 @@ impl EditorApp {
         if !confirm {
             return;
         }
-        let Ok(ops) = FileOperations::new(&self.workspace_root) else {
+        let ops_root = match &prompt.kind {
+            FilePromptKind::Rename(path) => {
+                self.workspace_root_for_path(path).map(Path::to_path_buf)
+            }
+            FilePromptKind::Delete(paths) => paths
+                .first()
+                .and_then(|path| self.workspace_root_for_path(path))
+                .map(Path::to_path_buf),
+            FilePromptKind::NewFile | FilePromptKind::NewFolder => self
+                .explorer_selection
+                .active()
+                .and_then(|path| self.workspace_root_for_path(path))
+                .map(Path::to_path_buf)
+                .or_else(|| self.workspace_roots.first().cloned()),
+        };
+        let Some(ops_root) = ops_root else {
+            self.status = "文件操作目标不在任何工作区根内".into();
+            return;
+        };
+        if let FilePromptKind::Delete(paths) = &prompt.kind {
+            if paths
+                .iter()
+                .any(|path| self.workspace_root_for_path(path) != Some(ops_root.as_path()))
+            {
+                self.status = "批量删除暂不支持跨工作区根；请按根分别操作".into();
+                return;
+            }
+        }
+        let Ok(ops) = FileOperations::new(&ops_root) else {
             self.status = "无法打开工作区文件操作".into();
             return;
         };
@@ -4604,10 +4752,7 @@ impl EditorApp {
                     self.status = "重命名只接受文件名，不接受路径分隔符".into();
                     return;
                 }
-                let from = path
-                    .strip_prefix(&self.workspace_root)
-                    .unwrap_or(&path)
-                    .to_path_buf();
+                let from = path.strip_prefix(&ops_root).unwrap_or(&path).to_path_buf();
                 let mut to = from.clone();
                 to.set_file_name(name);
                 ops.rename(&from, &to).map(Some).map_err(|e| e.to_string())
@@ -4616,7 +4761,7 @@ impl EditorApp {
                 let mut deleted = 0usize;
                 let mut failure = None;
                 for path in &paths {
-                    let relative = path.strip_prefix(&self.workspace_root).unwrap_or(path);
+                    let relative = path.strip_prefix(&ops_root).unwrap_or(path);
                     match ops.delete_recursive(relative) {
                         Ok(()) => deleted += 1,
                         Err(error) => {
@@ -4628,7 +4773,7 @@ impl EditorApp {
                 match failure {
                     Some((path, error)) => Err(format!(
                         "已删除 {deleted} 项；{}: {error}",
-                        relative_display(&path, &self.workspace_root)
+                        relative_display(&path, &ops_root)
                     )),
                     None => Ok(None),
                 }
@@ -7141,8 +7286,7 @@ impl EditorApp {
         self.sync_file_monitor_with_open_tabs();
         self.sync_lsp_document();
         self.explorer.refresh();
-        self.workspace_files =
-            list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        self.workspace_files = list_workspace_files(&self.workspace_roots);
     }
 
     pub(super) fn run_git_remote_action(&mut self, action: rc_git::GitRemoteAction) {
@@ -7376,10 +7520,10 @@ impl EditorApp {
             self.explorer_keyboard_active = true;
             self.status = format!(
                 "已在资源管理器中显示 {}",
-                relative_display(&path, &self.workspace_root)
+                self.workspace_relative_path(&path)
             );
             true
-        } else if !path.starts_with(&self.workspace_root) {
+        } else if self.workspace_root_for_path(&path).is_none() {
             self.status = "活动文件不在当前工作区内，无法在资源管理器中显示".into();
             false
         } else {
@@ -7406,7 +7550,7 @@ impl EditorApp {
     /// clipboard using a clean path without the Windows verbatim prefix.
     pub(super) fn copy_explorer_path(&mut self, path: &Path, relative: bool, ctx: &egui::Context) {
         let text = if relative {
-            let value = relative_display(path, &self.workspace_root);
+            let value = self.workspace_relative_path(path);
             if value.is_empty() {
                 ".".to_string()
             } else {
@@ -7454,11 +7598,10 @@ impl EditorApp {
                 }
                 self.sync_file_monitor_with_open_tabs();
                 self.explorer.refresh();
-                self.workspace_files =
-                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.workspace_files = list_workspace_files(&self.workspace_roots);
                 self.workspace_search.error = None;
                 self.status = format!("已在 {} 个文件中替换 {} 处", changed.len(), replaced);
-                self.workspace_search.start(&self.workspace_root);
+                self.workspace_search.start_roots(&self.workspace_roots);
             }
             Err(error) => self.workspace_search.error = Some(error),
         }
@@ -7869,8 +8012,7 @@ impl EditorApp {
                 self.sync_file_monitor_with_open_tabs();
                 self.sync_lsp_document();
                 self.explorer.refresh();
-                self.workspace_files =
-                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.workspace_files = list_workspace_files(&self.workspace_roots);
                 self.git.refresh();
                 self.status = format!("已切换到分支 {}", branch.name);
             }
@@ -7884,8 +8026,7 @@ impl EditorApp {
     fn open_workspace_symbol_palette(&mut self) {
         self.find.close();
         self.lsp.cancel_workspace_symbols();
-        self.workspace_files =
-            list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        self.workspace_files = list_workspace_files(&self.workspace_roots);
         self.workspace_symbols.start(self.workspace_files.clone());
         self.palette_mode = PaletteMode::WorkspaceSymbols;
         self.palette_open = true;
@@ -7986,8 +8127,7 @@ impl EditorApp {
         self.palette_selected = 0;
         self.palette_task_scope = None;
         if mode == PaletteMode::Files {
-            self.workspace_files =
-                list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+            self.workspace_files = list_workspace_files(&self.workspace_roots);
         } else if mode == PaletteMode::Tasks {
             let _ = self.reload_workspace_tasks();
         }
@@ -8004,11 +8144,13 @@ impl EditorApp {
     /// Switch to the configured server for the active document and reuse
     /// already-initialized managers when returning to a previous language.
     fn ensure_lsp_for_document(&mut self) {
-        let selection = resolve_lsp_selection(
+        let document_root = workspace_root_for(
+            &self.workspace_roots,
             &self.workspace_root,
             &self.document.path,
-            &self.lsp_registry,
         );
+        let selection =
+            resolve_lsp_selection(document_root, &self.document.path, &self.lsp_registry);
         let new_key = selection
             .as_ref()
             .map(|selection| selection.cache_key.clone());
@@ -8026,7 +8168,7 @@ impl EditorApp {
             if let Some(existing) = self.lsp_inactive.remove(&selection.cache_key) {
                 existing
             } else {
-                start_lsp_manager(&self.workspace_root, &self.document.path, &selection)
+                start_lsp_manager(document_root, &self.document.path, &selection)
             }
         } else {
             LspManager::disabled("当前文档没有已配置的语言服务器")
@@ -9679,7 +9821,9 @@ impl EditorApp {
             self.tabs.open(absolute, &mut self.document)
         };
         self.explorer_selection.select_single(&selection_path);
-        if self.explorer_auto_reveal_enabled() && selection_path.starts_with(&self.workspace_root) {
+        if self.explorer_auto_reveal_enabled()
+            && self.workspace_root_for_path(&selection_path).is_some()
+        {
             let visible = self
                 .explorer
                 .entries()
@@ -10524,8 +10668,7 @@ impl EditorApp {
                 self.extension_load_failures = failures;
                 let _ = self.reload_workspace_tasks();
                 self.explorer.refresh();
-                self.workspace_files =
-                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+                self.workspace_files = list_workspace_files(&self.workspace_roots);
                 let mut message = if self.extension_load_failures.is_empty() {
                     "已重新加载设置、快捷键、扩展与 LSP 配置".to_string()
                 } else {
@@ -25560,6 +25703,134 @@ fn main() {
         assert_eq!(app.document.buffer.to_string(), original);
 
         drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn multi_root_code_workspace_loads_roots_search_file_ops_and_reveal() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-multi-root-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        std::fs::create_dir_all(root.join("frontend/src")).unwrap();
+        std::fs::create_dir_all(root.join("backend/nested")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        let front_file = frontend.join("a.txt");
+        let back_file = backend.join("nested/b.txt");
+        std::fs::write(&front_file, "needle frontend\n").unwrap();
+        std::fs::write(&back_file, "needle backend\n").unwrap();
+        let workspace_file = root.join("workspace/demo.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{
+                // multi-root workspace
+                "folders": [
+                    { "path": "../frontend", "name": "Frontend" },
+                    { "path": "../backend", "name": "Backend" },
+                ]
+            }"#,
+        )
+        .unwrap();
+        let workspace_file = std::fs::canonicalize(&workspace_file).unwrap();
+        let mut app = EditorApp::new(workspace_file.clone());
+        assert_eq!(app.workspace_roots, vec![frontend.clone(), backend.clone()]);
+        assert_eq!(app.workspace_root, frontend);
+        assert_eq!(app.explorer.root_count(), 2);
+        assert_eq!(
+            app.workspace_root_for_path(&back_file),
+            Some(backend.as_path())
+        );
+        assert_eq!(
+            app.workspace_root_for_path(&workspace_file),
+            None,
+            "the workspace manifest itself is not inside either root"
+        );
+        let rows = app.explorer.rows();
+        assert_eq!(rows[0].name, "Frontend");
+        assert!(rows[0].is_root);
+        assert!(rows.iter().any(|row| row.is_root && row.name == "Backend"));
+        assert!(rows.iter().any(|row| row.path == front_file));
+        assert!(app.workspace_files.contains(&front_file));
+        assert!(app.workspace_files.contains(&back_file));
+        assert!(app.status.is_empty() || !app.status.contains("解析失败"));
+
+        // Headless rendering shows both root headers.
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(shapes.contains("FRONTEND"), "frontend root header missing");
+        assert!(shapes.contains("BACKEND"), "backend root header missing");
+
+        // Opening a nested file in the second root auto-reveals it there.
+        app.open_path(back_file.clone());
+        assert!(app.explorer.rows().iter().any(|row| row.path == back_file));
+        assert_eq!(app.explorer_selection.active(), Some(back_file.as_path()));
+        assert_eq!(app.pending_explorer_reveal, Some(back_file.clone()));
+
+        // New-file/rename/delete target the selected root, not only the primary root.
+        app.explorer_selection.select_single(&backend);
+        app.begin_file_prompt(FilePromptKind::NewFile);
+        app.file_prompt.as_mut().unwrap().input = "created.txt".into();
+        app.submit_file_prompt(true);
+        let created = backend.join("created.txt");
+        assert!(created.is_file());
+        assert!(!frontend.join("created.txt").exists());
+
+        app.explorer_selection.select_single(&created);
+        app.begin_file_prompt(FilePromptKind::Rename(created.clone()));
+        app.file_prompt.as_mut().unwrap().input = "renamed.txt".into();
+        app.submit_file_prompt(true);
+        let renamed = backend.join("renamed.txt");
+        assert!(!created.exists());
+        assert!(renamed.is_file());
+        assert_eq!(app.document.path, renamed);
+
+        app.explorer_selection.select_single(&renamed);
+        app.begin_file_prompt(FilePromptKind::Delete(vec![renamed.clone()]));
+        app.submit_file_prompt(true);
+        assert!(!renamed.exists());
+
+        // Background workspace search aggregates both roots.
+        app.workspace_search.query = "needle".into();
+        app.workspace_search.start_roots(&app.workspace_roots);
+        assert!(app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(5)));
+        let hits: Vec<_> = app
+            .workspace_search
+            .results
+            .iter()
+            .map(|hit| hit.path.clone())
+            .collect();
+        assert!(hits.contains(&front_file));
+        assert!(hits.contains(&back_file));
+
+        // Invalid workspace files fall back to the parent root with a visible warning.
+        let invalid = root.join("workspace/broken.code-workspace");
+        std::fs::write(&invalid, r#"{"folders": []}"#).unwrap();
+        let fallback = EditorApp::new(std::fs::canonicalize(&invalid).unwrap());
+        assert_eq!(fallback.workspace_roots.len(), 1);
+        assert_eq!(fallback.workspace_roots[0], root.join("workspace"));
+        assert!(fallback.status.contains("工作区文件"));
+
+        drop(app);
+        drop(fallback);
         let _ = std::fs::remove_dir_all(root);
     }
 }
