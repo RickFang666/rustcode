@@ -22,7 +22,7 @@ use wasmi::{
     TypedFunc,
 };
 
-use crate::host::{lookup_configuration_value, WasmLog};
+use crate::host::{lookup_configuration_value, StatusBarAlignment, StatusBarItem, WasmLog};
 use crate::manifest::{ExtensionManifest, Permission};
 use crate::state::{
     load_extension_state, persist_extension_state, upsert_state_entry, StateError,
@@ -81,6 +81,16 @@ const CONFIG_STATUS_TOO_LARGE: i32 = -3;
 const CONFIG_STATUS_BUFFER_TOO_SMALL: i32 = -4;
 const CONFIG_STATUS_LIMIT: i32 = -6;
 
+const STATUS_BAR_MAX_PAYLOAD_BYTES: usize = 8 * 1024;
+const STATUS_BAR_MAX_ITEMS: usize = 64;
+const STATUS_BAR_MAX_ID_BYTES: usize = 128;
+const STATUS_BAR_MAX_TEXT_BYTES: usize = 256;
+const STATUS_BAR_MAX_TOOLTIP_BYTES: usize = 1024;
+const STATUS_BAR_MAX_COMMAND_BYTES: usize = 256;
+const STATUS_BAR_STATUS_INVALID: i32 = -2;
+const STATUS_BAR_STATUS_LIMIT: i32 = -3;
+const STATUS_BAR_STATUS_HOST_CALLS: i32 = -6;
+
 static NEXT_ATOMIC_WRITE_TEMP: AtomicU64 = AtomicU64::new(1);
 
 struct HostState {
@@ -120,6 +130,7 @@ pub(crate) struct WasmProgram {
     logs: Arc<Mutex<Vec<WasmLog>>>,
     /// Effective merged settings shared by `rustcode.config_get`.
     configuration: Arc<Mutex<Value>>,
+    status_bar: Arc<Mutex<BTreeMap<(String, String), StatusBarItem>>>,
     /// 该扩展的持久全局状态（每次命令间共享；配置了目录时写穿到磁盘）。
     state: Arc<Mutex<BTreeMap<String, String>>>,
     state_dir: Option<PathBuf>,
@@ -139,6 +150,7 @@ impl WasmProgram {
         logs: Arc<Mutex<Vec<WasmLog>>>,
         state_dir: Option<PathBuf>,
         configuration: Arc<Mutex<Value>>,
+        status_bar: Arc<Mutex<BTreeMap<(String, String), StatusBarItem>>>,
     ) -> Result<Option<Self>, ExtensionError> {
         let Some(bytes) = load_entry(extension_dir, manifest)? else {
             return Ok(None);
@@ -167,6 +179,7 @@ impl WasmProgram {
             permissions: manifest.permissions.clone(),
             logs,
             configuration,
+            status_bar,
             state: Arc::new(Mutex::new(initial_state)),
             state_dir,
             workspace_state: Arc::new(Mutex::new(initial_workspace_state)),
@@ -407,6 +420,19 @@ impl WasmProgram {
                 },
             )
             .map_err(|error| format!("failed to register host.config_get: {error}"))?;
+        let status_bar_set = Arc::clone(&self.status_bar);
+        linker
+            .func_wrap(
+                "rustcode",
+                "status_bar_set",
+                move |mut caller: Caller<'_, HostState>,
+                      payload_ptr: i32,
+                      payload_len: i32|
+                      -> i32 {
+                    host_status_bar_set(&mut caller, &status_bar_set, payload_ptr, payload_len)
+                },
+            )
+            .map_err(|error| format!("failed to register host.status_bar_set: {error}"))?;
 
         let instance = linker
             .instantiate_and_start(&mut store, module)
@@ -919,6 +945,104 @@ fn host_state_get(
         return STATE_STATUS_INVALID_ARGUMENT;
     }
     i32::try_from(value.len()).unwrap_or(STATE_STATUS_TOO_LARGE)
+}
+
+fn host_status_bar_set(
+    caller: &mut Caller<'_, HostState>,
+    status_bar: &Arc<Mutex<BTreeMap<(String, String), StatusBarItem>>>,
+    payload_ptr: i32,
+    payload_len: i32,
+) -> i32 {
+    if !begin_host_call(caller) {
+        return STATUS_BAR_STATUS_HOST_CALLS;
+    }
+    let payload = match read_guest(
+        caller,
+        payload_ptr,
+        payload_len,
+        STATUS_BAR_MAX_PAYLOAD_BYTES,
+    ) {
+        Ok(payload) => payload,
+        Err(_) => return STATUS_BAR_STATUS_INVALID,
+    };
+    let Ok(value) = serde_json::from_slice::<Value>(&payload) else {
+        return STATUS_BAR_STATUS_INVALID;
+    };
+    let Some(object) = value.as_object() else {
+        return STATUS_BAR_STATUS_INVALID;
+    };
+    let Some(id) = object
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return STATUS_BAR_STATUS_INVALID;
+    };
+    if id.len() > STATUS_BAR_MAX_ID_BYTES {
+        return STATUS_BAR_STATUS_LIMIT;
+    }
+    let Some(text) = object.get("text").and_then(Value::as_str) else {
+        return STATUS_BAR_STATUS_INVALID;
+    };
+    if text.len() > STATUS_BAR_MAX_TEXT_BYTES {
+        return STATUS_BAR_STATUS_LIMIT;
+    }
+    let tooltip = match object.get("tooltip") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(tooltip)) if tooltip.len() <= STATUS_BAR_MAX_TOOLTIP_BYTES => {
+            Some(tooltip.clone())
+        }
+        Some(Value::String(_)) => return STATUS_BAR_STATUS_LIMIT,
+        Some(_) => return STATUS_BAR_STATUS_INVALID,
+    };
+    let command = match object.get("command") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(command)) if command.trim().is_empty() => None,
+        Some(Value::String(command)) if command.len() <= STATUS_BAR_MAX_COMMAND_BYTES => {
+            Some(command.trim().to_string())
+        }
+        Some(Value::String(_)) => return STATUS_BAR_STATUS_LIMIT,
+        Some(_) => return STATUS_BAR_STATUS_INVALID,
+    };
+    let alignment = match object.get("alignment").and_then(Value::as_str) {
+        None | Some("left") => StatusBarAlignment::Left,
+        Some("right") => StatusBarAlignment::Right,
+        Some(_) => return STATUS_BAR_STATUS_INVALID,
+    };
+    let priority = match object.get("priority") {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(priority) => priority.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+            None => return STATUS_BAR_STATUS_INVALID,
+        },
+        Some(_) => return STATUS_BAR_STATUS_INVALID,
+    };
+    let args = object.get("args").filter(|value| !value.is_null()).cloned();
+    let extension = caller.data().extension.clone();
+    let key = (extension.clone(), id.to_string());
+    let mut guard = status_bar.lock().unwrap_or_else(PoisonError::into_inner);
+    if text.trim().is_empty() {
+        guard.remove(&key);
+        return 0;
+    }
+    if !guard.contains_key(&key) && guard.len() >= STATUS_BAR_MAX_ITEMS {
+        return STATUS_BAR_STATUS_LIMIT;
+    }
+    guard.insert(
+        key,
+        StatusBarItem {
+            extension,
+            id: id.to_string(),
+            text: text.to_string(),
+            tooltip,
+            command,
+            args,
+            alignment,
+            priority,
+        },
+    );
+    0
 }
 
 fn host_config_get(

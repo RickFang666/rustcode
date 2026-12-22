@@ -743,6 +743,13 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
     let mut sync_clicked = false;
     let mut debug_clicked = false;
     let mut blame_clicked = false;
+    let mut status_bar_command: Option<(String, serde_json::Value)> = None;
+    let status_items = app.extensions.status_bar_items();
+    let (left_status_items, right_status_items): (Vec<_>, Vec<_>) = status_items
+        .into_iter()
+        .partition(|item| item.alignment == rc_ext::StatusBarAlignment::Left);
+    #[cfg(test)]
+    let mut extension_status_rects = Vec::new();
     egui::Panel::bottom("vscode-statusbar")
         .exact_size(H_STATUS)
         .frame(frame_fill(rgb(0x181818)))
@@ -901,6 +908,22 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                 if warning_clicked {
                     app.toggle_problems_panel();
                 }
+                for item in &left_status_items {
+                    ui.add_space(8.0);
+                    let response = extension_status_response(ui, item);
+                    #[cfg(test)]
+                    if let Some(command) = &item.command {
+                        extension_status_rects.push((command.clone(), response.rect));
+                    }
+                    if response.clicked() {
+                        if let Some(command) = &item.command {
+                            status_bar_command = Some((
+                                command.clone(),
+                                item.args.clone().unwrap_or(serde_json::Value::Null),
+                            ));
+                        }
+                    }
+                }
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(if app.status.is_empty() {
@@ -920,6 +943,22 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                             .color(fg_primary()),
                     );
                     ui.add_space(10.0);
+                    for item in &right_status_items {
+                        let response = extension_status_response(ui, item);
+                        #[cfg(test)]
+                        if let Some(command) = &item.command {
+                            extension_status_rects.push((command.clone(), response.rect));
+                        }
+                        if response.clicked() {
+                            if let Some(command) = &item.command {
+                                status_bar_command = Some((
+                                    command.clone(),
+                                    item.args.clone().unwrap_or(serde_json::Value::Null),
+                                ));
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
                     let language =
                         rc_syntax::language_for_path(&app.document.path).unwrap_or("Plain Text");
                     let language_label = match language {
@@ -1012,6 +1051,53 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
     }
     if blame_clicked {
         app.open_blame_commit();
+    }
+    #[cfg(test)]
+    {
+        app.last_extension_status_rects = extension_status_rects;
+    }
+    if let Some((command, args)) = status_bar_command {
+        app.execute_command_with_args(&command, args, ctx);
+    }
+}
+
+fn format_extension_status_text(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("$(") {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find(')') else {
+            output.push_str(&rest[start..]);
+            return output;
+        };
+        let name = &after[..end];
+        if let Some(glyph) = codicons::glyph(name) {
+            output.push(glyph);
+        } else {
+            output.push_str("$(");
+            output.push_str(name);
+            output.push(')');
+        }
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    output
+}
+
+fn extension_status_response(ui: &mut egui::Ui, item: &rc_ext::StatusBarItem) -> egui::Response {
+    let label = RichText::new(format_extension_status_text(&item.text))
+        .size(11.0)
+        .color(fg_primary());
+    let response = if item.command.is_some() {
+        ui.add(egui::Button::new(label).frame(false))
+    } else {
+        ui.label(label)
+    };
+    if let Some(tooltip) = item.tooltip.as_deref() {
+        response.on_hover_text(tooltip)
+    } else {
+        response
     }
 }
 

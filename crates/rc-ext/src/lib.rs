@@ -17,7 +17,8 @@ pub use activation::{manifest_matches, workspace_contains_matches, ActivationTri
 pub use command::{CommandEntry, CommandRegistry};
 pub use host::{
     ExtensionCommandExecution, ExtensionCommandOutcome, ExtensionCommandPoll, ExtensionHost,
-    ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, MenuContribution, WasmLog,
+    ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, MenuContribution,
+    StatusBarAlignment, StatusBarItem, WasmLog,
 };
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,

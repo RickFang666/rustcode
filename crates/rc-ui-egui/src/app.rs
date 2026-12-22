@@ -1365,6 +1365,8 @@ pub struct EditorApp {
     pub(super) last_explorer_entry_rects: Vec<(PathBuf, egui::Rect)>,
     #[cfg(test)]
     pub(super) last_explorer_root_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    pub(super) last_extension_status_rects: Vec<(String, egui::Rect)>,
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) close_tab_prompt: Option<usize>,
@@ -2040,6 +2042,8 @@ impl EditorApp {
             last_explorer_entry_rects: Vec::new(),
             #[cfg(test)]
             last_explorer_root_rect: None,
+            #[cfg(test)]
+            last_extension_status_rects: Vec::new(),
             file_prompt: None,
             rename_prompt: None,
             close_tab_prompt: None,
@@ -28159,6 +28163,158 @@ fn main() {
             app.extensions.configuration_value("config-ext.enabled"),
             Some(serde_json::json!(true))
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_status_bar_item_renders_and_dispatches_command_with_args() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-status-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let ext = root.join(".rustcode/extensions/status-ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        let sample = root.join("sample.txt");
+        std::fs::write(&sample, "status target\n").unwrap();
+        let payload = r#"{"id":"status.ready","text":"Ready $(check)","tooltip":"Run status target","command":"status.target","args":{"from":"status-bar"},"alignment":"right","priority":5}"#;
+        let response = r#"{"ok":true,"result":{"status":"clicked"}}"#;
+        let wat_escape =
+            |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("\\{byte:02x}")).collect() };
+        let wat_source = format!(
+            r#"(module
+              (import "rustcode" "status_bar_set" (func $status_set (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (if
+                  (i32.ne
+                    (call $status_set (i32.const 1024) (i32.const {}))
+                    (i32.const 0))
+                  (then unreachable))
+                i64.const 256
+                i64.const 32
+                i64.shl
+                i64.const {}
+                i64.or)
+              (data (i32.const 256) "{}")
+              (data (i32.const 1024) "{}"))"#,
+            payload.len(),
+            response.len(),
+            wat_escape(response.as_bytes()),
+            wat_escape(payload.as_bytes()),
+        );
+        std::fs::write(ext.join("demo.wasm"), wat::parse_str(&wat_source).unwrap()).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "status-ext",
+              "displayName": "Status Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "activationEvents": ["onCommand:status.run", "onCommand:status.target"],
+              "contributes": {
+                "commands": [
+                  {"command": "status.run", "title": "Publish Status"},
+                  {"command": "status.target", "title": "Status Target"}
+                ]
+              },
+              "main": "./demo.wasm",
+              "permissions": []
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(sample);
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        app.execute_command("status.run", &ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(Instant::now() < deadline, "status publisher timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let items = app.extensions.status_bar_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "status.ready");
+        assert_eq!(items[0].text, "Ready $(check)");
+        assert_eq!(items[0].command.as_deref(), Some("status.target"));
+        assert_eq!(
+            items[0].args,
+            Some(serde_json::json!({"from": "status-bar"}))
+        );
+        assert_eq!(items[0].alignment, rc_ext::StatusBarAlignment::Right);
+
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            output.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(shapes.contains("Ready"), "status bar text missing");
+        assert!(
+            !shapes.contains("$(check)"),
+            "codicon token should be expanded in status bar text"
+        );
+        let status_rect = app
+            .last_extension_status_rects
+            .iter()
+            .find(|(command, _)| command == "status.target")
+            .map(|(_, rect)| *rect)
+            .expect("extension status bar button rect");
+        let pos = status_rect.center();
+        let mut press = frame();
+        press.events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut release = frame();
+        release.events = vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+        let mut press_output = ctx.run_ui(press, |ui| shell::render_workbench(&mut app, ui));
+        press_output.textures_delta.clear();
+        let mut release_output = ctx.run_ui(release, |ui| shell::render_workbench(&mut app, ui));
+        release_output.textures_delta.clear();
+        assert!(app.extension_command_pending());
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(Instant::now() < deadline, "status click command timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.status.contains("扩展命令完成: status.target"),
+            "{}",
+            app.status
+        );
+        let channel = app.active_output_channel.clone().unwrap();
+        assert_eq!(channel, "扩展: Status Extension");
+        assert!(app.task_outputs[&channel].text.contains("clicked"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

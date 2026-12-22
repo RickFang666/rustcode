@@ -31,6 +31,25 @@ pub(crate) fn lookup_configuration_value<'a>(root: &'a Value, key: &str) -> Opti
     Some(current)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBarAlignment {
+    Left,
+    Right,
+}
+
+/// Status bar item published by an extension command in the current session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusBarItem {
+    pub extension: String,
+    pub id: String,
+    pub text: String,
+    pub tooltip: Option<String>,
+    pub command: Option<String>,
+    pub args: Option<Value>,
+    pub alignment: StatusBarAlignment,
+    pub priority: i32,
+}
+
 /// 扩展通过 `rustcode.log` 输出的一条日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmLog {
@@ -148,6 +167,8 @@ pub struct ExtensionHost {
     /// Effective merged settings (`Settings.extra`) shared with every WASM
     /// instance for the read-only `rustcode.config_get` import.
     configuration: Arc<Mutex<Value>>,
+    /// Session-scoped status bar items keyed by (extension, id).
+    status_bar: Arc<Mutex<BTreeMap<(String, String), StatusBarItem>>>,
     /// 已触发激活事件的扩展名（同一次运行内保持激活）。
     activated: BTreeSet<String>,
     startup_finished: bool,
@@ -169,6 +190,7 @@ impl ExtensionHost {
             logs: Arc::new(Mutex::new(Vec::new())),
             execution_lock: Arc::new(Mutex::new(())),
             configuration: Arc::new(Mutex::new(Value::Object(Default::default()))),
+            status_bar: Arc::new(Mutex::new(BTreeMap::new())),
             activated: BTreeSet::new(),
             startup_finished: false,
             state_dir: None,
@@ -203,6 +225,7 @@ impl ExtensionHost {
             Arc::clone(&self.logs),
             self.state_dir.clone(),
             Arc::clone(&self.configuration),
+            Arc::clone(&self.status_bar),
         )?;
 
         #[cfg(not(feature = "wasm"))]
@@ -362,6 +385,26 @@ impl ExtensionHost {
             }
         }
         out
+    }
+
+    /// All extension status bar items in the current session, sorted by
+    /// alignment, descending priority, extension and id for stable rendering.
+    pub fn status_bar_items(&self) -> Vec<StatusBarItem> {
+        let mut items: Vec<StatusBarItem> = self
+            .status_bar
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            (a.alignment == StatusBarAlignment::Right)
+                .cmp(&(b.alignment == StatusBarAlignment::Right))
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.extension.cmp(&b.extension))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
     }
 
     /// 已加载扩展为指定菜单贡献的条目（保持扩展加载顺序，标题为命令面板展示标题）。
@@ -2017,6 +2060,69 @@ mod wasm_tests {
             host.execute("config.read", Value::Null).unwrap(),
             json!({"configured": true})
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_bar_set_publishes_session_item_to_host() {
+        let root = temp_workspace("status-bar");
+        let payload = r#"{"id":"demo.ready","text":"Ready $(check)","tooltip":"Demo ready","command":"demo.run","args":{"from":"guest"},"alignment":"right","priority":5}"#;
+        let response = r#"{"ok":true,"result":{"shown":true}}"#;
+        let source = format!(
+            r#"(module
+              (import "rustcode" "status_bar_set" (func $status_set (param i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (if
+                  (i32.ne
+                    (call $status_set (i32.const 1024) (i32.const {}))
+                    (i32.const 0))
+                  (then unreachable))
+                i64.const 256
+                i64.const 32
+                i64.shl
+                i64.const {}
+                i64.or)
+              (data (i32.const 256) "{}")
+              (data (i32.const 1024) "{}"))"#,
+            payload.len(),
+            response.len(),
+            wat_data(response.as_bytes()),
+            wat_data(payload.as_bytes()),
+        );
+        write_extension(
+            &root,
+            "status-demo",
+            &manifest_json(
+                "status-demo",
+                Some("./demo.wasm"),
+                &[],
+                "status.show",
+                "Show status",
+            ),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        assert_eq!(
+            host.load_extensions_dir(&root.join(".rustcode").join("extensions"), &root, "0.1.0")
+                .loaded,
+            1
+        );
+        assert_eq!(
+            host.execute("status.show", Value::Null).unwrap(),
+            json!({"shown": true})
+        );
+        let items = host.status_bar_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].extension, "status-demo");
+        assert_eq!(items[0].id, "demo.ready");
+        assert_eq!(items[0].text, "Ready $(check)");
+        assert_eq!(items[0].tooltip.as_deref(), Some("Demo ready"));
+        assert_eq!(items[0].command.as_deref(), Some("demo.run"));
+        assert_eq!(items[0].args, Some(json!({"from": "guest"})));
+        assert_eq!(items[0].alignment, StatusBarAlignment::Right);
+        assert_eq!(items[0].priority, 5);
         let _ = fs::remove_dir_all(&root);
     }
 

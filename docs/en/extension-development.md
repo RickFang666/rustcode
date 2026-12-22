@@ -190,7 +190,7 @@ A missing `result` becomes `null`. `ok:false` fails the command and displays `er
 
 ### Host imports
 
-Eight imports are currently exposed, all in module `rustcode`:
+Nine imports are currently exposed, all in module `rustcode`:
 
 ```wat
 (import "rustcode" "log" (func (param i32 i32 i32) (result i32)))
@@ -201,6 +201,7 @@ Eight imports are currently exposed, all in module `rustcode`:
 (import "rustcode" "workspace_state_get" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "workspace_state_set" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "config_get" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "status_bar_set" (func (param i32 i32) (result i32)))
 ```
 
 #### `rustcode.log(level, ptr, len) -> i32`
@@ -259,6 +260,13 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 - Returns the setting encoded as JSON text (for example `true`, `"fast"`, `42`), capped at 64 KiB. Contributed extension defaults are merged with user/workspace overrides, and configuration hot reload updates existing persistent instances live.
 - Each call consumes one host-call from the per-command budget. Returns: `>=0` JSON bytes; `-1` key missing; `-2` invalid argument/UTF-8/memory range; `-3` value larger than 64 KiB; `-4` destination buffer too small; `-6` host-call budget exhausted.
 
+#### `rustcode.status_bar_set(payload_ptr, payload_len) -> i32`
+
+- Takes a UTF-8 JSON object (at most 8 KiB): `id` (1–128 B), `text` (≤256 B), optional `tooltip` (≤1024 B), `command` (≤256 B), `args` (any JSON), `alignment` (`"left"`/`"right"`) and `priority` (integer).
+- Stores/replaces an item keyed by `(extension name, id)` in the current session status bar; an empty `text` removes it. Items update dynamically from any command and are cleared on host restart/extension reload.
+- The workbench renders left/right items by priority, expands `$(icon)` tokens through Codicons, and clicking an item with a `command` dispatches its `args` through `execute_command_with_args`.
+- Returns: `0` success; `-2` invalid JSON/fields/UTF-8/memory range; `-3` size limit exceeded or more than 64 items per host; `-6` host-call budget exhausted.
+
 ## 6. Resource and security limits
 
 | Resource | Current limit |
@@ -275,6 +283,7 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 | Cumulative logs per command | 64 KiB |
 | State key / value | 256 B / 64 KiB |
 | Configuration key / JSON value | 256 B / 64 KiB |
+| Status bar payload / items | 8 KiB / max 64 per host |
 | State entries / total per extension | 1,024 / 512 KiB |
 
 These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. Memory and table limits cover the lifetime of the reused instance and are not reclaimed when a command returns; extensions should avoid unbounded caches or continuous allocation. The current ABI has no explicit free callback, and hitting a limit or trapping discards and recreates the instance. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
@@ -343,4 +352,4 @@ Troubleshooting:
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
-6. Add status-bar contributions (keybinding, menu and configuration contributions are implemented); packaging/update and signature verification.
+6. Add further language/model contribution points plus packaging/update and signature verification (keybindings, menus, configuration and basic status bar items are implemented).
