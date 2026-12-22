@@ -7,7 +7,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use rc_ui_egui::lsp_client::{LspAction, LspManager};
+use rc_ui_egui::lsp_client::{DocumentHighlightKind, LspAction, LspManager};
 use rc_workspace::LanguageServerRegistry;
 use serde_json::{json, Value};
 
@@ -152,6 +152,7 @@ fn run_fake_server() {
                                 "codeActionProvider": true,
                                 "workspaceSymbolProvider": { "resolveProvider": true },
                                 "foldingRangeProvider": true,
+                                "documentHighlightProvider": true,
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -210,6 +211,42 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write diagnostics");
+            }
+            "textDocument/documentHighlight" => {
+                assert_eq!(
+                    message
+                        .pointer("/params/position/line")
+                        .and_then(Value::as_u64),
+                    Some(0)
+                );
+                assert_eq!(
+                    message
+                        .pointer("/params/position/character")
+                        .and_then(Value::as_u64),
+                    Some(7)
+                );
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [
+                            {
+                                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                                "kind": 2
+                            },
+                            {
+                                "range": {"start": {"line": 0, "character": 6}, "end": {"line": 0, "character": 13}},
+                                "kind": 3
+                            },
+                            {
+                                "range": {"start": {"line": 0, "character": 14}, "end": {"line": 0, "character": 18}},
+                                "kind": 1
+                            }
+                        ]
+                    }),
+                )
+                .expect("write documentHighlight response");
             }
             "textDocument/completion" => {
                 let context = message
@@ -564,6 +601,30 @@ fn main() {
             manager.status
         );
     }
+    assert!(manager.supports_document_highlights());
+    assert!(manager.request_document_highlights(&sample, 0, 7));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while manager.document_highlights_for(&sample).is_none() && Instant::now() < deadline {
+        let _ = manager.recv_timeout(Duration::from_millis(200));
+    }
+    let highlights = manager
+        .document_highlights_for(&sample)
+        .expect("configured server documentHighlight timed out");
+    assert_eq!(highlights.len(), 3);
+    assert_eq!(highlights[0].kind, DocumentHighlightKind::Read);
+    assert_eq!(
+        (highlights[0].start_character, highlights[0].end_character),
+        (0, 5)
+    );
+    assert_eq!(highlights[1].kind, DocumentHighlightKind::Write);
+    assert_eq!(
+        (highlights[1].start_character, highlights[1].end_character),
+        (6, 13)
+    );
+    assert_eq!(highlights[2].kind, DocumentHighlightKind::Text);
+    manager.clear_document_highlights();
+    assert!(manager.document_highlights_for(&sample).is_none());
+
     assert!(manager.supports_prepare_rename());
     assert!(manager.request_prepare_rename(&sample, 0, 7));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -734,7 +795,7 @@ fn main() {
         .is_some_and(|state| { state.items.iter().any(|item| item.label == "local-snippet") }));
 
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

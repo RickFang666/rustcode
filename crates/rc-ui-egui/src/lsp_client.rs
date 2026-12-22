@@ -1,6 +1,7 @@
 //! GUI-side LSP manager: diagnostics index, debounced document versions,
-//! stale-response filtering, and hover/completion/lazy completion resolve/
-//! definition/references, formatting, rename and code-action requests.
+//! stale-response filtering, and hover/document-highlight/completion/lazy
+//! completion-resolve/definition/references, formatting, rename and
+//! code-action requests.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ const SEMANTIC_TOKENS_FULL_CHAR_LIMIT: usize = 400_000;
 const SEMANTIC_TOKEN_RANGE_MAX_INTERVALS: usize = 24;
 const SEMANTIC_TOKEN_RANGE_MAX_LINES: usize = 6_000;
 const SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES: u32 = 2_000;
+const MAX_DOCUMENT_HIGHLIGHTS: usize = 2_048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextDocumentSyncMode {
@@ -42,6 +44,24 @@ pub struct Diagnostic {
     pub end_character: u32,
     pub severity: i64,
     pub message: String,
+}
+
+/// Semantic category of a `textDocument/documentHighlight` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentHighlightKind {
+    Text,
+    Read,
+    Write,
+}
+
+/// One occurrence returned by `textDocument/documentHighlight` (UTF-16 range).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+    pub kind: DocumentHighlightKind,
 }
 
 /// UTF-16 LSP range used by completion text edits.
@@ -294,6 +314,7 @@ pub enum LspAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestFamily {
     Hover,
+    DocumentHighlights,
     Completion,
     CompletionResolve,
     DocumentSymbols,
@@ -314,6 +335,7 @@ enum RequestFamily {
 #[derive(Debug, Clone)]
 enum PendingKind {
     Hover,
+    DocumentHighlights,
     Completion {
         prefix_chars: usize,
     },
@@ -356,6 +378,7 @@ impl PendingKind {
     fn family(&self) -> RequestFamily {
         match self {
             PendingKind::Hover => RequestFamily::Hover,
+            PendingKind::DocumentHighlights => RequestFamily::DocumentHighlights,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
             PendingKind::DocumentSymbols => RequestFamily::DocumentSymbols,
@@ -412,6 +435,8 @@ pub struct LspManager {
     pub status: String,
     pub diagnostics: HashMap<PathBuf, Vec<Diagnostic>>,
     pub hover: Option<String>,
+    document_highlight_provider: bool,
+    document_highlights: HashMap<PathBuf, Vec<DocumentHighlight>>,
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
     completion_resolve_provider: bool,
@@ -486,6 +511,8 @@ impl LspManager {
             status: status.into(),
             diagnostics: HashMap::new(),
             hover: None,
+            document_highlight_provider: false,
+            document_highlights: HashMap::new(),
             completions: None,
             signature_help: None,
             completion_resolve_provider: false,
@@ -706,6 +733,8 @@ impl LspManager {
     }
 
     fn clear_symbol_caches(&mut self) {
+        self.document_highlight_provider = false;
+        self.document_highlights.clear();
         self.document_symbol_provider = false;
         self.document_symbols.clear();
         self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
@@ -717,6 +746,27 @@ impl LspManager {
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
         self.workspace_symbol_query.clear();
         self.workspace_symbol_candidates.clear();
+    }
+
+    pub fn supports_document_highlights(&self) -> bool {
+        self.ready && self.document_highlight_provider
+    }
+
+    pub fn has_document_highlights(&self) -> bool {
+        !self.document_highlights.is_empty()
+    }
+
+    pub fn document_highlights_for(&self, path: &Path) -> Option<&[DocumentHighlight]> {
+        self.document_highlights.get(path).map(Vec::as_slice)
+    }
+
+    pub fn document_version(&self, path: &Path) -> Option<i32> {
+        self.versions.get(path).copied()
+    }
+
+    pub fn clear_document_highlights(&mut self) {
+        self.cancel_family(RequestFamily::DocumentHighlights);
+        self.document_highlights.clear();
     }
 
     pub fn document_symbols_for(&self, path: &Path) -> Option<&[LspDocumentSymbol]> {
@@ -995,6 +1045,7 @@ impl LspManager {
             }
         }
         let use_ranges = self.configure_semantic_token_mode(path, text, false);
+        self.document_highlights.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
         if !use_ranges {
@@ -1011,6 +1062,7 @@ impl LspManager {
         self.cancel_pending_for(path);
         self.versions.remove(path);
         self.synced_text.remove(path);
+        self.document_highlights.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
         self.semantic_tokens.remove(path);
@@ -1056,6 +1108,7 @@ impl LspManager {
         // completion request is pending, so keep the popup intact.
         self.cancel_family(RequestFamily::Completion);
         self.signature_help = None;
+        self.document_highlights.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
         let previous = self
@@ -1134,6 +1187,7 @@ impl LspManager {
         } else {
             self.semantic_tokens_stale.insert(path.to_path_buf());
         }
+        self.document_highlights.remove(path);
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
     }
@@ -1228,6 +1282,32 @@ impl LspManager {
             }),
             path,
             PendingKind::Hover,
+        )
+    }
+
+    /// Request `textDocument/documentHighlight` when the server advertised
+    /// `documentHighlightProvider`. A new request clears any previous result
+    /// for the document and cancels its in-flight sibling so a late response
+    /// from the previous cursor position cannot win.
+    pub fn request_document_highlights(
+        &mut self,
+        path: &Path,
+        line: u32,
+        utf16_character: u32,
+    ) -> bool {
+        if !self.supports_document_highlights() || self.service.is_none() {
+            return false;
+        }
+        self.cancel_family(RequestFamily::DocumentHighlights);
+        self.document_highlights.remove(path);
+        self.send_request(
+            "textDocument/documentHighlight",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+            }),
+            path,
+            PendingKind::DocumentHighlights,
         )
     }
 
@@ -1762,6 +1842,9 @@ impl LspManager {
                 self.text_document_sync = parse_text_document_sync(&capabilities);
                 self.synced_text.clear();
                 self.clear_symbol_caches();
+                self.document_highlight_provider = capabilities
+                    .get("documentHighlightProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.document_symbol_provider = capabilities
                     .get("documentSymbolProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
@@ -1905,6 +1988,18 @@ impl LspManager {
                         self.status = "悬停信息已返回".into();
                     }
                     None => self.status = "该位置没有悬停信息".into(),
+                }
+                None
+            }
+            PendingKind::DocumentHighlights => {
+                let highlights = result
+                    .ok()
+                    .map(|value| parse_document_highlights(&value))
+                    .unwrap_or_default();
+                if highlights.is_empty() {
+                    self.document_highlights.remove(&path);
+                } else {
+                    self.document_highlights.insert(path, highlights);
                 }
                 None
             }
@@ -2998,6 +3093,53 @@ fn parse_diagnostic(value: &Value) -> Option<Diagnostic> {
     })
 }
 
+fn parse_document_highlight(item: &Value) -> Option<DocumentHighlight> {
+    let range = item.get("range")?;
+    let start_line = u32::try_from(range.pointer("/start/line")?.as_u64()?).ok()?;
+    let start_character = u32::try_from(range.pointer("/start/character")?.as_u64()?).ok()?;
+    let end_line = u32::try_from(range.pointer("/end/line")?.as_u64()?).ok()?;
+    let end_character = u32::try_from(range.pointer("/end/character")?.as_u64()?).ok()?;
+    if (start_line, start_character) >= (end_line, end_character) {
+        return None;
+    }
+    let kind = match item.get("kind").and_then(Value::as_u64) {
+        Some(2) => DocumentHighlightKind::Read,
+        Some(3) => DocumentHighlightKind::Write,
+        _ => DocumentHighlightKind::Text,
+    };
+    Some(DocumentHighlight {
+        start_line,
+        start_character,
+        end_line,
+        end_character,
+        kind,
+    })
+}
+
+fn parse_document_highlights(value: &Value) -> Vec<DocumentHighlight> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut highlights: Vec<DocumentHighlight> =
+        items.iter().filter_map(parse_document_highlight).collect();
+    highlights.sort_by_key(|highlight| {
+        (
+            highlight.start_line,
+            highlight.start_character,
+            highlight.end_line,
+            highlight.end_character,
+            match highlight.kind {
+                DocumentHighlightKind::Text => 0,
+                DocumentHighlightKind::Read => 1,
+                DocumentHighlightKind::Write => 2,
+            },
+        )
+    });
+    highlights.dedup();
+    highlights.truncate(MAX_DOCUMENT_HIGHLIGHTS);
+    highlights
+}
+
 fn parse_hover(value: &Value) -> Option<String> {
     let contents = value.get("contents")?;
     let mut pieces = Vec::new();
@@ -3506,6 +3648,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_document_highlights_with_kinds_and_range_validation() {
+        let highlights = parse_document_highlights(&json!([
+            {
+                "range": {"start": {"line": 1, "character": 6}, "end": {"line": 1, "character": 12}},
+                "kind": 3
+            },
+            {
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 8}},
+                "kind": 2
+            },
+            {
+                "range": {"start": {"line": 0, "character": 10}, "end": {"line": 0, "character": 13}}
+            },
+            {
+                "range": {"start": {"line": 0, "character": 9}, "end": {"line": 0, "character": 9}}
+            },
+            {
+                "range": {"start": {"line": 2, "character": 5}, "end": {"line": 1, "character": 1}},
+                "kind": 2
+            },
+            {
+                "range": {"start": {"line": 3, "character": 0}, "end": {"line": 4, "character": 2}},
+                "kind": 99
+            },
+            {"kind": 2}
+        ]));
+        assert_eq!(highlights.len(), 4);
+        assert_eq!(highlights[0].kind, DocumentHighlightKind::Read);
+        assert_eq!(
+            (highlights[0].start_line, highlights[0].start_character),
+            (0, 4)
+        );
+        assert_eq!(highlights[1].kind, DocumentHighlightKind::Text);
+        assert_eq!((highlights[2].start_line, highlights[2].end_line), (1, 1));
+        assert_eq!(highlights[2].kind, DocumentHighlightKind::Write);
+        assert_eq!(highlights[3].kind, DocumentHighlightKind::Text);
+        assert_eq!((highlights[3].start_line, highlights[3].end_line), (3, 4));
+        assert!(parse_document_highlights(&json!({"not": "an array"})).is_empty());
+    }
+
+    #[test]
     fn parses_signature_help_ranges_documentation_and_active_indices() {
         let value = json!({
             "signatures": [
@@ -3918,6 +4101,82 @@ mod tests {
         });
         assert!(action.is_none());
         assert!(manager.stale_responses_dropped() > stale_before);
+    }
+
+    #[test]
+    fn manager_handles_document_highlight_capability_and_responses() {
+        let document = PathBuf::from("document-highlight-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "documentHighlightProvider": true
+        }))));
+        assert!(manager.supports_document_highlights());
+        manager.versions.insert(document.clone(), 2);
+        assert_eq!(manager.document_version(&document), Some(2));
+        manager.pending.insert(
+            71,
+            PendingRequest {
+                kind: PendingKind::DocumentHighlights,
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 71,
+            result: Ok(json!([
+                {"range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 9}}, "kind": 2},
+                {"range": {"start": {"line": 0, "character": 14}, "end": {"line": 0, "character": 19}}, "kind": 3}
+            ])),
+        });
+        let stored = manager.document_highlights_for(&document).unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0].kind, DocumentHighlightKind::Read);
+        assert_eq!(stored[1].kind, DocumentHighlightKind::Write);
+
+        let stale_before = manager.stale_responses_dropped();
+        manager.pending.insert(
+            72,
+            PendingRequest {
+                kind: PendingKind::DocumentHighlights,
+                path: document.clone(),
+                version: 1,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 72,
+            result: Ok(json!([])),
+        });
+        assert!(manager.stale_responses_dropped() > stale_before);
+        assert!(manager.document_highlights_for(&document).is_some());
+
+        manager.pending.insert(
+            73,
+            PendingRequest {
+                kind: PendingKind::DocumentHighlights,
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 73,
+            result: Ok(json!([])),
+        });
+        assert!(manager.document_highlights_for(&document).is_none());
+
+        manager.pending.insert(
+            74,
+            PendingRequest {
+                kind: PendingKind::DocumentHighlights,
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.clear_document_highlights();
+        assert!(!manager.pending.contains_key(&74));
+
+        manager.handle_event(ServiceEvent::Initialized(Err("failed".into())));
+        assert!(!manager.supports_document_highlights());
     }
 
     #[test]

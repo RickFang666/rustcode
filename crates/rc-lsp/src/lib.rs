@@ -486,6 +486,7 @@ fn client_capabilities() -> Value {
             "implementation": {},
             "references": {},
             "documentSymbol": {},
+            "documentHighlight": {},
             "rename": { "prepareSupport": true },
             "codeAction": {
                 "codeActionLiteralSupport": {
@@ -639,6 +640,9 @@ mod tests {
         let capabilities = client_capabilities();
         assert!(capabilities
             .pointer("/textDocument/documentSymbol")
+            .is_some());
+        assert!(capabilities
+            .pointer("/textDocument/documentHighlight")
             .is_some());
         assert!(capabilities
             .pointer("/workspace/symbol/resolveSupport/properties")

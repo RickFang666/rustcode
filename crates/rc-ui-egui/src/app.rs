@@ -853,8 +853,8 @@ use crate::folding::FoldRange;
 use crate::line_ops::{plan_line_op, IndentConfig, LineOp, LineOpPlan, LineSelection};
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, CompletionItem,
-    Diagnostic, LspAction, LspDocumentSymbol, LspLocation, LspManager, LspPositionRange,
-    LspTextEdit, SemanticToken, SemanticTokensLegend,
+    Diagnostic, DocumentHighlight, DocumentHighlightKind, LspAction, LspDocumentSymbol,
+    LspLocation, LspManager, LspPositionRange, LspTextEdit, SemanticToken, SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -1553,6 +1553,11 @@ pub struct EditorApp {
     format_on_save_pending: Option<PathBuf>,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
     pub(super) lsp_sync_due: Option<Instant>,
+    /// Last observed `(path, line, UTF-16 column, LSP document version)` for
+    /// automatic `textDocument/documentHighlight` requests.
+    document_highlight_observation: Option<(PathBuf, u32, u32, i32)>,
+    /// Debounce deadline while moving over a symbol before requesting highlights.
+    document_highlight_due: Option<Instant>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
     signature_help_due: Option<Instant>,
     /// Debounced automatic LSP completion scheduled by direct keyboard typing.
@@ -2209,6 +2214,8 @@ impl EditorApp {
             snippet_user_dir: default_snippet_user_dir(),
             format_on_save_pending: None,
             lsp_sync_due: None,
+            document_highlight_observation: None,
+            document_highlight_due: None,
             signature_help_due: None,
             completion_auto_due: None,
             signature_help_trigger: None,
@@ -9917,6 +9924,8 @@ impl EditorApp {
         self.lsp.clear_completions();
         self.lsp.hover = None;
         self.lsp.signature_help = None;
+        self.document_highlight_observation = None;
+        self.document_highlight_due = None;
         let old_key = self.lsp_active_key.take();
         let new_manager = if let Some(selection) = selection {
             if let Some(existing) = self.lsp_inactive.remove(&selection.cache_key) {
@@ -9928,6 +9937,7 @@ impl EditorApp {
             LspManager::disabled("当前文档没有已配置的语言服务器")
         };
         let old_manager = std::mem::replace(&mut self.lsp, new_manager);
+        self.lsp.clear_document_highlights();
         if let Some(key) = old_key {
             self.lsp_inactive.insert(key, old_manager);
         }
@@ -9950,6 +9960,8 @@ impl EditorApp {
         self.lsp_active_key = None;
         self.lsp_language_id = None;
         self.lsp_sync_due = None;
+        self.document_highlight_observation = None;
+        self.document_highlight_due = None;
         self.signature_help_due = None;
         self.completion_auto_due = None;
         self.sync_lsp_document();
@@ -11623,6 +11635,7 @@ impl EditorApp {
             let _ = manager.poll();
         }
         self.request_visible_semantic_tokens();
+        self.schedule_document_highlights();
         let lsp_outline_generation = self.lsp.document_symbols_generation();
         if lsp_outline_generation != self.lsp_outline_generation {
             self.refresh_outline_symbols();
@@ -11640,6 +11653,43 @@ impl EditorApp {
             self.lsp_folding_generation = folding_generation;
             if self.folding_enabled() {
                 self.rebuild_folding_now();
+            }
+        }
+    }
+
+    /// Schedule one `textDocument/documentHighlight` request after the cursor
+    /// settles, using the current LSP-synchronized document version as part of
+    /// the deduplication key. Moving between symbols cancels the prior request
+    /// in `LspManager`, while edits wait for the debounced `didChange` sync.
+    fn schedule_document_highlights(&mut self) {
+        if !self.lsp.supports_document_highlights() {
+            self.document_highlight_observation = None;
+            self.document_highlight_due = None;
+            return;
+        }
+        let path = self.document.path.clone();
+        let Some(version) = self.lsp.document_version(&path) else {
+            self.document_highlight_observation = None;
+            self.document_highlight_due = None;
+            return;
+        };
+        let (line, character) = self.lsp_character();
+        let key = (path, line, character, version);
+        if self.document_highlight_observation.as_ref() != Some(&key) {
+            self.lsp.clear_document_highlights();
+            self.document_highlight_observation = Some(key);
+            self.document_highlight_due = Some(Instant::now() + Duration::from_millis(90));
+        }
+        if self.lsp_sync_due.is_some() {
+            return;
+        }
+        if self
+            .document_highlight_due
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.document_highlight_due = None;
+            if let Some((path, line, character, _)) = self.document_highlight_observation.clone() {
+                let _ = self.lsp.request_document_highlights(&path, line, character);
             }
         }
     }
@@ -11702,12 +11752,15 @@ impl EditorApp {
         self.find.close();
         self.find.disable_selection_scope();
         self.lsp_sync_due = None;
+        self.document_highlight_observation = None;
+        self.document_highlight_due = None;
         self.signature_help_due = None;
         self.completion_auto_due = None;
         self.signature_help_trigger = None;
         self.signature_help_trigger_kind = 1;
         self.signature_help_is_retrigger = false;
         self.lsp.clear_completions();
+        self.lsp.clear_document_highlights();
         self.lsp.signature_help = None;
         self.outline_refresh_due = None;
         self.outline_worker = None;
@@ -13972,11 +14025,29 @@ impl EditorApp {
         let fold_collapsed = self.document.folding.is_collapsed_start(index);
         let folded_lines = self.document.folding.collapsed_line_count_at_start(index);
         let bracket_columns = self.bracket_columns_for_line(index);
-        let semantic_overlays = self
+        let mut semantic_overlays = self
             .lsp
             .semantic_tokens_for_line(&self.document.path, index as u32)
             .map(|(tokens, legend)| semantic_overlay_spans(&line, tokens, legend))
             .unwrap_or_default();
+        let line_number = index as u32;
+        let document_highlights = if self.lsp.has_document_highlights() {
+            self.lsp
+                .document_highlights_for(&self.document.path)
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        if document_highlights.iter().any(|highlight| {
+            highlight.start_line <= line_number && line_number <= highlight.end_line
+        }) {
+            semantic_overlays = merge_document_highlights_into_semantic_overlays(
+                semantic_overlays,
+                &line.text(),
+                line_number,
+                document_highlights,
+            );
+        }
 
         let mut rect = ui.available_rect_before_wrap();
         rect.max.y = rect.min.y + self.line_height();
@@ -14915,6 +14986,116 @@ fn semantic_overlay_spans(
     normalized
 }
 
+fn document_highlight_color(kind: DocumentHighlightKind) -> rc_ui::Color {
+    match kind {
+        DocumentHighlightKind::Read => rc_ui::Color {
+            r: 0x4f,
+            g: 0x8f,
+            b: 0xd0,
+            a: 0x52,
+        },
+        DocumentHighlightKind::Write => rc_ui::Color {
+            r: 0xd0,
+            g: 0x9a,
+            b: 0x45,
+            a: 0x58,
+        },
+        DocumentHighlightKind::Text => rc_ui::Color {
+            r: 0x90,
+            g: 0x90,
+            b: 0x90,
+            a: 0x44,
+        },
+    }
+}
+
+fn merge_document_highlights_into_semantic_overlays(
+    mut semantic: Vec<SemanticOverlaySpan>,
+    line_text: &str,
+    line_number: u32,
+    highlights: &[DocumentHighlight],
+) -> Vec<SemanticOverlaySpan> {
+    if highlights.is_empty() {
+        return semantic;
+    }
+    let line_len = line_text.chars().count();
+    let mut highlight_spans: Vec<(usize, usize, DocumentHighlightKind)> = Vec::new();
+    for highlight in highlights {
+        if highlight.end_line < line_number || highlight.start_line > line_number {
+            continue;
+        }
+        let start = if highlight.start_line == line_number {
+            char_column_from_utf16(line_text, highlight.start_character) as usize
+        } else {
+            0
+        };
+        let end = if highlight.end_line == line_number {
+            char_column_from_utf16(line_text, highlight.end_character) as usize
+        } else {
+            line_len
+        };
+        let start = start.min(line_len);
+        let end = end.min(line_len);
+        if start < end {
+            highlight_spans.push((start, end, highlight.kind));
+        }
+    }
+    if highlight_spans.is_empty() {
+        return semantic;
+    }
+
+    semantic.sort_by_key(|overlay| (overlay.start, overlay.end));
+    let mut boundaries = Vec::with_capacity((semantic.len() + highlight_spans.len()) * 2 + 2);
+    boundaries.push(0);
+    boundaries.push(line_len);
+    for overlay in &semantic {
+        boundaries.push(overlay.start.min(line_len));
+        boundaries.push(overlay.end.min(line_len));
+    }
+    for &(start, end, _) in &highlight_spans {
+        boundaries.push(start);
+        boundaries.push(end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut merged: Vec<SemanticOverlaySpan> = Vec::new();
+    for window in boundaries.windows(2) {
+        let (start, end) = (window[0], window[1]);
+        if start >= end {
+            continue;
+        }
+        let semantic_style = semantic
+            .iter()
+            .find(|overlay| overlay.start <= start && overlay.end >= end)
+            .map(|overlay| overlay.style);
+        let highlight_kind = highlight_spans
+            .iter()
+            .filter(|(span_start, span_end, _)| *span_start <= start && *span_end >= end)
+            .map(|(_, _, kind)| *kind)
+            .max_by_key(|kind| match kind {
+                DocumentHighlightKind::Text => 0,
+                DocumentHighlightKind::Read => 1,
+                DocumentHighlightKind::Write => 2,
+            });
+        if semantic_style.is_none() && highlight_kind.is_none() {
+            continue;
+        }
+        let mut style = semantic_style.unwrap_or_default();
+        if let Some(kind) = highlight_kind {
+            style.bg = Some(document_highlight_color(kind));
+        }
+        if let Some(previous) = merged.last_mut() {
+            if previous.end == start && previous.style == style {
+                previous.end = end;
+                continue;
+            }
+        }
+        merged.push(SemanticOverlaySpan { start, end, style });
+    }
+    merged
+}
+
 fn semantic_token_style(
     token_type: &str,
     modifiers: u32,
@@ -14971,6 +15152,11 @@ fn build_line_job_with_semantic_overlays(
                 TextFormat {
                     font_id: FontId::monospace(font_size),
                     color,
+                    background: span
+                        .style
+                        .bg
+                        .map(|color| color.into_color32())
+                        .unwrap_or(Color32::TRANSPARENT),
                     ..Default::default()
                 },
             );
@@ -14996,6 +15182,11 @@ fn build_line_job_with_semantic_overlays(
                 TextFormat {
                     font_id: FontId::monospace(font_size),
                     color,
+                    background: span
+                        .style
+                        .bg
+                        .map(|color| color.into_color32())
+                        .unwrap_or(Color32::TRANSPARENT),
                     ..Default::default()
                 },
             );
@@ -15027,6 +15218,10 @@ fn build_line_job_with_semantic_overlays(
                 TextFormat {
                     font_id: FontId::monospace(font_size),
                     color,
+                    background: style
+                        .bg
+                        .map(|color| color.into_color32())
+                        .unwrap_or(Color32::TRANSPARENT),
                     italics: style.italic,
                     underline: if style.underline {
                         Stroke::new(1.0, color)
@@ -16655,6 +16850,117 @@ mod tests {
             Color32::from_rgb(0x9c, 0xdc, 0xfe)
         ));
         assert!(colored_section("foo", Color32::from_rgb(0xdc, 0xdc, 0xaa)));
+    }
+
+    #[test]
+    fn document_highlight_overlays_preserve_semantic_fg_and_multiline_backgrounds() {
+        let fg = rc_ui::Color::rgb(0x9c, 0xdc, 0xfe);
+        let semantic = vec![SemanticOverlaySpan {
+            start: 0,
+            end: 5,
+            style: rc_ui::Style {
+                fg: Some(fg),
+                ..Default::default()
+            },
+        }];
+        let line_text = "let value = value;";
+        let line_len = line_text.chars().count();
+        let highlights = vec![
+            DocumentHighlight {
+                start_line: 0,
+                start_character: 4,
+                end_line: 0,
+                end_character: 9,
+                kind: DocumentHighlightKind::Read,
+            },
+            DocumentHighlight {
+                start_line: 0,
+                start_character: 12,
+                end_line: 0,
+                end_character: 17,
+                kind: DocumentHighlightKind::Write,
+            },
+            DocumentHighlight {
+                start_line: 0,
+                start_character: 17,
+                end_line: 1,
+                end_character: 2,
+                kind: DocumentHighlightKind::Text,
+            },
+        ];
+        let merged =
+            merge_document_highlights_into_semantic_overlays(semantic, line_text, 0, &highlights);
+        let span = |start: usize, end: usize| {
+            merged
+                .iter()
+                .find(|overlay| overlay.start == start && overlay.end == end)
+                .copied()
+                .unwrap_or_else(|| panic!("missing overlay {start}..{end}: {merged:?}"))
+        };
+        assert_eq!(span(0, 4).style.fg, Some(fg));
+        assert_eq!(span(0, 4).style.bg, None);
+        assert_eq!(span(4, 5).style.fg, Some(fg));
+        assert_eq!(
+            span(4, 5).style.bg,
+            Some(document_highlight_color(DocumentHighlightKind::Read))
+        );
+        assert_eq!(span(5, 9).style.fg, None);
+        assert_eq!(
+            span(5, 9).style.bg,
+            Some(document_highlight_color(DocumentHighlightKind::Read))
+        );
+        assert!(!merged
+            .iter()
+            .any(|overlay| overlay.start == 9 && overlay.end == 12));
+        assert_eq!(
+            span(12, 17).style.bg,
+            Some(document_highlight_color(DocumentHighlightKind::Write))
+        );
+        assert_eq!(
+            span(17, line_len).style.bg,
+            Some(document_highlight_color(DocumentHighlightKind::Text))
+        );
+
+        let next_line =
+            merge_document_highlights_into_semantic_overlays(Vec::new(), "xy", 1, &highlights);
+        assert_eq!(next_line.len(), 1);
+        assert_eq!((next_line[0].start, next_line[0].end), (0, 2));
+        assert_eq!(
+            next_line[0].style.bg,
+            Some(document_highlight_color(DocumentHighlightKind::Text))
+        );
+
+        let line = rc_ui::Line {
+            number: 1,
+            spans: vec![rc_ui::StyledSpan::new(
+                line_text,
+                rc_ui::Style {
+                    fg: Some(rc_ui::Color::WHITE),
+                    ..Default::default()
+                },
+            )],
+            is_cursor_line: false,
+        };
+        let job = build_line_job_with_semantic_overlays(
+            &line,
+            &Theme::dark_default(),
+            DEFAULT_FONT_SIZE,
+            &merged,
+        );
+        let read_bg = document_highlight_color(DocumentHighlightKind::Read).into_color32();
+        let write_bg = document_highlight_color(DocumentHighlightKind::Write).into_color32();
+        assert!(job.sections.iter().any(|section| {
+            job.text
+                .get(section.byte_range.start.0..section.byte_range.end.0)
+                == Some("alue")
+                && section.format.background == read_bg
+        }));
+        assert!(job.sections.iter().any(|section| {
+            job.text
+                .get(section.byte_range.start.0..section.byte_range.end.0)
+                == Some("value")
+                && section.format.background == write_bg
+        }));
     }
 
     #[test]
