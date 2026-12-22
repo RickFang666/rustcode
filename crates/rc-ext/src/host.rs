@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
 use crate::activation::{manifest_matches, ActivationTrigger};
-use crate::command::{CommandRegistry, CommandSource};
+use crate::command::{CommandHandler, CommandRegistry, CommandSource};
 use crate::manifest::ExtensionManifest;
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmProgram;
@@ -60,11 +62,65 @@ pub struct ExtensionLoadReport {
     pub failures: Vec<ExtensionLoadFailure>,
 }
 
+/// One completed extension command, including only the logs produced by that call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtensionCommandOutcome {
+    pub extension: String,
+    pub display_name: String,
+    pub result: Result<Value, String>,
+    pub logs: Vec<WasmLog>,
+    pub cancelled: bool,
+}
+
+/// Non-blocking status of a background extension command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExtensionCommandPoll {
+    Pending,
+    Finished(ExtensionCommandOutcome),
+    Disconnected,
+}
+
+/// Handle to a background extension command. Cancellation is cooperative: it
+/// prevents a queued command from starting and marks an in-flight command as
+/// cancelled when it returns; instruction fuel still bounds guest compute.
+pub struct ExtensionCommandExecution {
+    receiver: Receiver<ExtensionCommandOutcome>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl ExtensionCommandExecution {
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn poll(&self) -> ExtensionCommandPoll {
+        match self.receiver.try_recv() {
+            Ok(outcome) => ExtensionCommandPoll::Finished(outcome),
+            Err(TryRecvError::Empty) => ExtensionCommandPoll::Pending,
+            Err(TryRecvError::Disconnected) => ExtensionCommandPoll::Disconnected,
+        }
+    }
+
+    /// Wait for the worker to finish (intended for tests and blocking callers).
+    pub fn wait(self) -> Result<ExtensionCommandOutcome, String> {
+        self.receiver
+            .recv()
+            .map_err(|_| "extension command worker disconnected".to_string())
+    }
+}
+
 /// 扩展宿主。
 pub struct ExtensionHost {
     registry: CommandRegistry,
     extensions: Vec<LoadedExtension>,
     logs: Arc<Mutex<Vec<WasmLog>>>,
+    /// Serializes foreground and background command dispatch so one
+    /// extension instance and its log capture cannot interleave.
+    execution_lock: Arc<Mutex<()>>,
     /// 已触发激活事件的扩展名（同一次运行内保持激活）。
     activated: BTreeSet<String>,
     startup_finished: bool,
@@ -84,6 +140,7 @@ impl ExtensionHost {
             registry: CommandRegistry::new(),
             extensions: Vec::new(),
             logs: Arc::new(Mutex::new(Vec::new())),
+            execution_lock: Arc::new(Mutex::new(())),
             activated: BTreeSet::new(),
             startup_finished: false,
             state_dir: None,
@@ -385,35 +442,150 @@ impl ExtensionHost {
         newly
     }
 
-    /// 执行命令（内置或扩展贡献的）。扩展命令需要其扩展已激活，或清单的
-    /// `activationEvents` 允许由本次命令触发（`*`、`onCommand:<id>`、`onCommand:*`）；
-    /// 未声明任何激活事件的旧式清单按 VSCode 规则隐式允许命令激活。
-    pub fn execute(&mut self, id: &str, args: Value) -> Result<Value, ExtensionError> {
+    fn prepare_command_target(
+        &mut self,
+        id: &str,
+    ) -> Result<(String, String, CommandHandler), ExtensionError> {
+        let mut extension_name = String::new();
+        let mut display_name = String::new();
         if let Some(index) = self
             .extensions
             .iter()
             .rposition(|extension| extension.manifest.has_command(id))
         {
-            let extension = &self.extensions[index];
-            let name = extension.manifest.name.clone();
-            if !self.activated.contains(&name) {
-                let implicit = extension.manifest.activation_events.is_empty();
-                let command_event = manifest_matches(
-                    &extension.manifest.activation_events,
-                    ActivationTrigger::Command(id),
-                );
+            let manifest = &self.extensions[index].manifest;
+            extension_name = manifest.name.clone();
+            display_name = manifest
+                .display_name
+                .clone()
+                .unwrap_or_else(|| manifest.name.clone());
+            if !self.activated.contains(&extension_name) {
+                let implicit = manifest.activation_events.is_empty();
+                let command_event =
+                    manifest_matches(&manifest.activation_events, ActivationTrigger::Command(id));
                 if !implicit && !command_event {
                     return Err(ExtensionError::CommandFailed(format!(
-                        "extension `{name}` is not activated for `{id}` (activationEvents: {})",
-                        extension.manifest.activation_events.join(", ")
+                        "extension `{extension_name}` is not activated for `{id}` (activationEvents: {})",
+                        manifest.activation_events.join(", ")
                     )));
                 }
-                self.activated.insert(name);
+                self.activated.insert(extension_name.clone());
             }
         }
-        self.registry
-            .execute(id, args)
-            .map_err(ExtensionError::CommandFailed)
+        let handler = self
+            .registry
+            .handler(id)
+            .ok_or_else(|| ExtensionError::UnknownCommand(id.to_string()))?;
+        Ok((extension_name, display_name, handler))
+    }
+
+    fn take_pending_logs(logs: &Arc<Mutex<Vec<WasmLog>>>) -> Vec<WasmLog> {
+        std::mem::take(&mut *logs.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn restore_pending_logs(logs: &Arc<Mutex<Vec<WasmLog>>>, pending: Vec<WasmLog>) {
+        if !pending.is_empty() {
+            *logs.lock().unwrap_or_else(PoisonError::into_inner) = pending;
+        }
+    }
+
+    fn run_command_handler(handler: &CommandHandler, args: &Value) -> Result<Value, String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(args))) {
+            Ok(result) => result,
+            Err(_) => Err("extension command handler panicked".into()),
+        }
+    }
+
+    /// 执行命令并返回该次调用产生的日志，不污染宿主待消费日志队列。
+    /// 扩展命令需要其扩展已激活，或清单的 `activationEvents` 允许由本次命令
+    /// 触发（`*`、`onCommand:<id>`、`onCommand:*`）；未声明任何激活事件的
+    /// 旧式清单按 VSCode 规则隐式允许命令激活。
+    pub fn execute_captured(
+        &mut self,
+        id: &str,
+        args: Value,
+    ) -> Result<ExtensionCommandOutcome, ExtensionError> {
+        let (extension, display_name, handler) = self.prepare_command_target(id)?;
+        let _guard = self
+            .execution_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pending = Self::take_pending_logs(&self.logs);
+        let result = Self::run_command_handler(&handler, &args);
+        let logs = Self::take_pending_logs(&self.logs);
+        Self::restore_pending_logs(&self.logs, pending);
+        Ok(ExtensionCommandOutcome {
+            extension,
+            display_name,
+            result,
+            logs,
+            cancelled: false,
+        })
+    }
+
+    /// 在后台线程中执行扩展命令，返回可轮询/取消的执行句柄。多个后台与
+    /// 前台命令共享执行锁，按开始顺序串行使用扩展实例且分别捕获日志。
+    pub fn spawn_execute(
+        &mut self,
+        id: &str,
+        args: Value,
+    ) -> Result<ExtensionCommandExecution, ExtensionError> {
+        let (extension, display_name, handler) = self.prepare_command_target(id)?;
+        let logs = Arc::clone(&self.logs);
+        let execution_lock = Arc::clone(&self.execution_lock);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rc-ext-command".into())
+            .spawn(move || {
+                let _guard = execution_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let pending = ExtensionHost::take_pending_logs(&logs);
+                let mut cancelled = worker_cancel.load(Ordering::Acquire);
+                let mut captured = Vec::new();
+                let result = if cancelled {
+                    Err("extension command cancelled".into())
+                } else {
+                    let value = ExtensionHost::run_command_handler(&handler, &args);
+                    captured = ExtensionHost::take_pending_logs(&logs);
+                    if worker_cancel.load(Ordering::Acquire) {
+                        cancelled = true;
+                        Err("extension command cancelled".into())
+                    } else {
+                        value
+                    }
+                };
+                ExtensionHost::restore_pending_logs(&logs, pending);
+                let _ = sender.send(ExtensionCommandOutcome {
+                    extension,
+                    display_name,
+                    result,
+                    logs: captured,
+                    cancelled,
+                });
+            });
+        if let Err(error) = spawned {
+            return Err(ExtensionError::CommandFailed(format!(
+                "failed to start extension command worker: {error}"
+            )));
+        }
+        Ok(ExtensionCommandExecution { receiver, cancel })
+    }
+
+    /// 执行命令（内置或扩展贡献的）。扩展命令需要其扩展已激活，或清单的
+    /// `activationEvents` 允许由本次命令触发（`*`、`onCommand:<id>`、`onCommand:*`）；
+    /// 未声明任何激活事件的旧式清单按 VSCode 规则隐式允许命令激活。
+    pub fn execute(&mut self, id: &str, args: Value) -> Result<Value, ExtensionError> {
+        let ExtensionCommandOutcome { result, logs, .. } = self.execute_captured(id, args)?;
+        if !logs.is_empty() {
+            self.logs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(logs);
+        }
+        result.map_err(ExtensionError::CommandFailed)
     }
 }
 
@@ -632,6 +804,201 @@ mod tests {
         assert!(host.is_activated("py-debug"));
         assert!(host.activate_for_debug("lldb").is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_extension_commands_serialize_and_capture_isolated_logs() {
+        let dir = temp_extension("background-serial");
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+              "name": "bg",
+              "displayName": "Background Demo",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onCommand:bg.slow", "onCommand:bg.fast"],
+              "contributes": { "commands": [
+                { "command": "bg.slow", "title": "Slow" },
+                { "command": "bg.fast", "title": "Fast" }
+              ] }
+            }"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&dir, "0.1.0").unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let slow_logs = Arc::clone(&host.logs);
+        host.registry.register(
+            "bg.slow",
+            "Slow",
+            CommandSource::Extension("bg".into()),
+            move |_| {
+                let _ = started_tx.send(());
+                slow_logs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(WasmLog {
+                        extension: "bg".into(),
+                        level: 2,
+                        message: "slow log".into(),
+                    });
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Ok(serde_json::json!("slow"))
+            },
+        );
+        let fast_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fast_ran_worker = Arc::clone(&fast_ran);
+        host.registry.register(
+            "bg.fast",
+            "Fast",
+            CommandSource::Extension("bg".into()),
+            move |_| {
+                fast_ran_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!("fast"))
+            },
+        );
+        host.logs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(WasmLog {
+                extension: "other".into(),
+                level: 2,
+                message: "pending".into(),
+            });
+
+        let slow = host.spawn_execute("bg.slow", Value::Null).unwrap();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("slow command did not start");
+        let fast = host.spawn_execute("bg.fast", Value::Null).unwrap();
+        assert_eq!(fast.poll(), ExtensionCommandPoll::Pending);
+        assert!(!fast_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        let slow_outcome = slow.wait().expect("slow outcome");
+        assert_eq!(slow_outcome.extension, "bg");
+        assert_eq!(slow_outcome.display_name, "Background Demo");
+        assert_eq!(slow_outcome.result, Ok(serde_json::json!("slow")));
+        assert!(!slow_outcome.cancelled);
+        assert_eq!(slow_outcome.logs.len(), 1);
+        assert_eq!(slow_outcome.logs[0].message, "slow log");
+
+        let fast_outcome = loop {
+            match fast.poll() {
+                ExtensionCommandPoll::Finished(outcome) => break outcome,
+                ExtensionCommandPoll::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                ExtensionCommandPoll::Disconnected => panic!("fast command worker disconnected"),
+            }
+        };
+        assert_eq!(fast_outcome.result, Ok(serde_json::json!("fast")));
+        assert!(fast_ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(fast_outcome.logs.is_empty());
+        let pending = host.drain_logs();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].message, "pending");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_background_commands_skips_queued_and_marks_in_flight_execution() {
+        let dir = temp_extension("background-cancel");
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+              "name": "cancel",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": [
+                "onCommand:cancel.block",
+                "onCommand:cancel.queued",
+                "onCommand:cancel.inflight"
+              ],
+              "contributes": { "commands": [
+                { "command": "cancel.block", "title": "Block" },
+                { "command": "cancel.queued", "title": "Queued" },
+                { "command": "cancel.inflight", "title": "In-flight" }
+              ] }
+            }"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&dir, "0.1.0").unwrap();
+
+        let (block_started_tx, block_started_rx) = std::sync::mpsc::channel();
+        host.registry.register(
+            "cancel.block",
+            "Block",
+            CommandSource::Extension("cancel".into()),
+            move |_| {
+                let _ = block_started_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                Ok(serde_json::json!("blocked"))
+            },
+        );
+        let queued_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued_ran_worker = Arc::clone(&queued_ran);
+        host.registry.register(
+            "cancel.queued",
+            "Queued",
+            CommandSource::Extension("cancel".into()),
+            move |_| {
+                queued_ran_worker.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!("queued"))
+            },
+        );
+        let (inflight_started_tx, inflight_started_rx) = std::sync::mpsc::channel();
+        host.registry.register(
+            "cancel.inflight",
+            "In-flight",
+            CommandSource::Extension("cancel".into()),
+            move |_| {
+                let _ = inflight_started_tx.send(());
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                Ok(serde_json::json!("finished"))
+            },
+        );
+
+        let block = host.spawn_execute("cancel.block", Value::Null).unwrap();
+        block_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("blocking command did not start");
+        let queued = host.spawn_execute("cancel.queued", Value::Null).unwrap();
+        queued.request_cancel();
+        assert!(queued.is_cancel_requested());
+        assert_eq!(
+            block.wait().unwrap().result,
+            Ok(serde_json::json!("blocked"))
+        );
+        let queued_outcome = loop {
+            match queued.poll() {
+                ExtensionCommandPoll::Finished(outcome) => break outcome,
+                ExtensionCommandPoll::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                ExtensionCommandPoll::Disconnected => panic!("queued command disconnected"),
+            }
+        };
+        assert!(queued_outcome.cancelled);
+        assert!(queued_outcome
+            .result
+            .as_ref()
+            .is_err_and(|error| error.contains("cancelled")));
+        assert!(!queued_ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        let inflight = host.spawn_execute("cancel.inflight", Value::Null).unwrap();
+        inflight_started_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("in-flight command did not start");
+        inflight.request_cancel();
+        let inflight_outcome = inflight.wait().unwrap();
+        assert!(inflight_outcome.cancelled);
+        assert!(inflight_outcome
+            .result
+            .as_ref()
+            .is_err_and(|error| error.contains("cancelled")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

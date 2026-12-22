@@ -16,7 +16,8 @@ pub mod wasm;
 pub use activation::{manifest_matches, workspace_contains_matches, ActivationTrigger};
 pub use command::{CommandEntry, CommandRegistry};
 pub use host::{
-    ExtensionHost, ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, WasmLog,
+    ExtensionCommandExecution, ExtensionCommandOutcome, ExtensionCommandPoll, ExtensionHost,
+    ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, WasmLog,
 };
 pub use manifest::{CommandContribution, ExtensionManifest, Permission};
 pub use state::{load_extension_state, persist_extension_state, StateError};

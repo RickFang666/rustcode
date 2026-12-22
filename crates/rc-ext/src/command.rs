@@ -78,6 +78,15 @@ impl CommandRegistry {
         (entry.handler)(&args)
     }
 
+    /// Clone a registered handler so the host can execute it on a background
+    /// worker while the original registry stays available for activation and
+    /// palette queries.
+    pub fn handler(&self, id: &str) -> Option<CommandHandler> {
+        self.commands
+            .get(id)
+            .map(|entry| Arc::clone(&entry.handler))
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.commands.contains_key(id)
     }
@@ -118,6 +127,17 @@ mod tests {
         assert_eq!(out, json!({"n": 1}));
         assert!(reg.execute("missing", Value::Null).is_err());
         assert_eq!(reg.list().len(), 1);
+    }
+
+    #[test]
+    fn handler_can_be_cloned_for_background_execution() {
+        let mut reg = CommandRegistry::new();
+        reg.register("echo", "Echo", CommandSource::Builtin, |args| {
+            Ok(args.clone())
+        });
+        let handler = reg.handler("echo").expect("registered handler");
+        assert_eq!(handler(&json!({"ok": true})).unwrap(), json!({"ok": true}));
+        assert!(reg.handler("missing").is_none());
     }
 
     #[test]
