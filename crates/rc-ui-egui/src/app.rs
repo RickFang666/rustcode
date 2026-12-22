@@ -1018,6 +1018,14 @@ const COMMANDS: &[(&str, &str)] = &[
         "workbench.action.openGlobalKeybindings",
         "首选项: 打开键盘快捷方式 (JSON)",
     ),
+    (
+        "workbench.action.addRootFolder",
+        "工作区: 将文件夹添加到工作区…",
+    ),
+    (
+        "workbench.action.removeRootFolder",
+        "工作区: 从工作区移除文件夹",
+    ),
     ("rustcode.reloadConfig", "重新加载设置与快捷键"),
     ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
     ("rustcode.lsp.definition", "LSP: 转到定义"),
@@ -1049,6 +1057,7 @@ pub(super) enum FilePromptKind {
     NewFolder,
     Rename(PathBuf),
     Delete(Vec<PathBuf>),
+    AddWorkspaceFolder,
 }
 
 /// Internal Explorer file clipboard used by Ctrl+C/X/V and context menus.
@@ -1285,6 +1294,10 @@ pub struct EditorApp {
     /// `.code-workspace` multi-root); the first folder remains the primary
     /// root for document-centric services such as Git and tasks.
     workspace_roots: Vec<PathBuf>,
+    /// 当前多根工作区定义文件（仅在打开 `.code-workspace` 时存在）。
+    pub(super) workspace_file: Option<PathBuf>,
+    /// 与 `workspace_roots` 平行的显示名（来自工作区文件 `name` 或目录名）。
+    workspace_folder_names: Vec<String>,
     workspace_files: Vec<PathBuf>,
     explorer: WorkspaceFileTree,
     explorer_open: bool,
@@ -1661,8 +1674,13 @@ impl EditorApp {
         lsp_registry: LanguageServerRegistry,
         lsp_config_error: Option<String>,
     ) -> Self {
+        let workspace_file = is_code_workspace_file(&path).then(|| absolutize(path.clone()));
         let (workspace_folders, workspace_warnings) =
             discover_workspace_folders(&path, &fallback_root);
+        let workspace_folder_names: Vec<String> = workspace_folders
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         let workspace_roots: Vec<PathBuf> = workspace_folders
             .iter()
             .map(|(_, path)| path.clone())
@@ -1752,6 +1770,8 @@ impl EditorApp {
             last_editor_content_rect: None,
             workspace_root: workspace_root.clone(),
             workspace_roots,
+            workspace_file,
+            workspace_folder_names,
             workspace_files,
             explorer,
             explorer_open: true,
@@ -4310,6 +4330,10 @@ impl EditorApp {
     }
 
     pub(super) fn begin_file_prompt(&mut self, kind: FilePromptKind) {
+        if matches!(kind, FilePromptKind::AddWorkspaceFolder) && self.workspace_file.is_none() {
+            self.status = "仅打开的 .code-workspace 多根工作区支持添加文件夹".into();
+            return;
+        }
         match &kind {
             FilePromptKind::Delete(paths) if paths.is_empty() => {
                 self.status = "请先在资源管理器中选择文件或文件夹".into();
@@ -4364,6 +4388,221 @@ impl EditorApp {
         self.workspace_files = list_workspace_files(&self.workspace_roots);
         self.git.refresh();
         self.sync_file_monitor_with_open_tabs();
+    }
+
+    fn workspace_definition_snapshot(&self) -> WorkspaceDefinition {
+        WorkspaceDefinition::from_folders(
+            self.workspace_roots
+                .iter()
+                .enumerate()
+                .map(|(index, path)| crate::workspace::WorkspaceFolder {
+                    name: self
+                        .workspace_folder_names
+                        .get(index)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            path.file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        }),
+                    path: path.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    fn workspace_manifest_is_dirty(&self, workspace_file: &Path) -> bool {
+        let canonical =
+            std::fs::canonicalize(workspace_file).unwrap_or_else(|_| workspace_file.to_path_buf());
+        self.dirty_paths_all_groups().iter().any(|path| {
+            path == workspace_file
+                || std::fs::canonicalize(path).ok().as_deref() == Some(canonical.as_path())
+        })
+    }
+
+    fn submit_add_workspace_folder(&mut self, input: &str) {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            self.status = "请输入要添加的文件夹路径".into();
+            return;
+        }
+        self.add_workspace_folder(Path::new(trimmed));
+    }
+
+    /// 将文件夹追加到当前 `.code-workspace` 并写回文件；相对路径输入按
+    /// 工作区文件所在目录解析。工作区根目录不得重复，且拒绝覆盖工作区
+    /// 文件的未保存缓冲区修改。
+    pub(super) fn add_workspace_folder(&mut self, folder: &Path) -> bool {
+        let Some(workspace_file) = self.workspace_file.clone() else {
+            self.status = "仅打开的 .code-workspace 多根工作区支持添加文件夹".into();
+            return false;
+        };
+        if self.workspace_manifest_is_dirty(&workspace_file) {
+            self.status = "请先保存或关闭 .code-workspace 文件的未保存修改".into();
+            return false;
+        }
+        let resolved = if folder.is_absolute() {
+            folder.to_path_buf()
+        } else {
+            workspace_file
+                .parent()
+                .map(|parent| parent.join(folder))
+                .unwrap_or_else(|| folder.to_path_buf())
+        };
+        let Ok(canonical) = std::fs::canonicalize(&resolved) else {
+            self.status = format!("文件夹不存在: {}", resolved.display());
+            return false;
+        };
+        if !canonical.is_dir() {
+            self.status = format!("不是文件夹: {}", resolved.display());
+            return false;
+        }
+        if self.workspace_roots.iter().any(|root| root == &canonical) {
+            self.status = format!("文件夹已在工作区中: {}", canonical.display());
+            return false;
+        }
+        let name = canonical
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| canonical.display().to_string());
+        let mut definition = self.workspace_definition_snapshot();
+        definition.folders.push(crate::workspace::WorkspaceFolder {
+            name: name.clone(),
+            path: canonical.clone(),
+        });
+        if let Err(error) = definition.save(&workspace_file) {
+            self.status = format!("无法更新工作区文件: {error}");
+            return false;
+        }
+        self.workspace_roots.push(canonical.clone());
+        self.workspace_folder_names.push(name.clone());
+        self.explorer.add_root(name.clone(), canonical);
+        self.refresh_workspace_views_after_root_change(&workspace_file);
+        self.status = format!("已将文件夹添加到工作区: {name}");
+        true
+    }
+
+    /// 从当前 `.code-workspace` 移除文件夹并写回文件，保留其余文件夹的顺序。
+    /// 移除主根时会重新绑定仍以主根运行的服务（设置、任务、Git、LSP 配置、
+    /// 扩展与调试启动配置）；活动调试会话期间拒绝移除主根。
+    pub(super) fn remove_workspace_folder(&mut self, root: &Path) -> bool {
+        let Some(workspace_file) = self.workspace_file.clone() else {
+            self.status = "仅打开的 .code-workspace 多根工作区支持移除文件夹".into();
+            return false;
+        };
+        if self.workspace_manifest_is_dirty(&workspace_file) {
+            self.status = "请先保存或关闭 .code-workspace 文件的未保存修改".into();
+            return false;
+        }
+        let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let Some(index) = self
+            .workspace_roots
+            .iter()
+            .position(|candidate| candidate == &canonical)
+        else {
+            self.status = "该文件夹不在当前工作区中".into();
+            return false;
+        };
+        if self.workspace_roots.len() <= 1 {
+            self.status = "不能移除最后一个工作区文件夹".into();
+            return false;
+        }
+        let removing_primary = index == 0;
+        if removing_primary && self.debug.is_active() {
+            self.status = "调试会话运行期间不能移除主工作区文件夹".into();
+            return false;
+        }
+        let mut definition = self.workspace_definition_snapshot();
+        definition.folders.remove(index);
+        if let Err(error) = definition.save(&workspace_file) {
+            self.status = format!("无法更新工作区文件: {error}");
+            return false;
+        }
+        let removed_name = self.workspace_folder_names.remove(index);
+        self.workspace_roots.remove(index);
+        self.explorer.remove_root(&canonical);
+        if removing_primary {
+            let new_primary = self.workspace_roots[0].clone();
+            self.rebase_primary_root(new_primary);
+        }
+        self.refresh_workspace_views_after_root_change(&workspace_file);
+        self.status = format!("已从工作区移除文件夹: {removed_name}");
+        true
+    }
+
+    fn refresh_workspace_views_after_root_change(&mut self, workspace_file: &Path) {
+        self.explorer_selection.clear();
+        self.explorer_keyboard_active = false;
+        self.pending_explorer_reveal = None;
+        self.workspace_files = list_workspace_files(&self.workspace_roots);
+        if self.workspace_search.query.trim().is_empty() {
+            self.workspace_search.results.clear();
+            self.workspace_search.error = None;
+        } else {
+            self.workspace_search.start_roots(&self.workspace_roots);
+        }
+        let canonical_manifest =
+            std::fs::canonicalize(workspace_file).unwrap_or_else(|_| workspace_file.to_path_buf());
+        let active_reloaded =
+            self.reload_open_paths_all_groups(std::slice::from_ref(&canonical_manifest));
+        if active_reloaded {
+            self.reset_document_ui();
+            self.refresh_view();
+        }
+        self.file_monitor
+            .acknowledge(&canonical_manifest, file_stamp(&canonical_manifest));
+        self.sync_file_monitor_with_open_tabs();
+    }
+
+    /// 主根被移除后，把仍按主根运行的单根服务迁移到新的首根。
+    fn rebase_primary_root(&mut self, new_root: PathBuf) {
+        self.workspace_root = new_root.clone();
+        let settings = Settings::load_for_workspace(&new_root);
+        self.apply_loaded_settings(settings);
+        self.keymap = Keymap::load_for_workspace(&new_root);
+        self.pending_chord.clear();
+        self.config_paths = AppConfigPaths::for_workspace(&new_root);
+        self.config_monitor = FileMonitor::new();
+        for path in self.config_paths.watch_paths() {
+            self.config_monitor.watch(path, file_stamp(path));
+        }
+        let (extensions, extension_failures) = load_workspace_extensions(&new_root);
+        let (problem_matcher_registry, matcher_failures) =
+            load_workspace_problem_matchers(&extensions);
+        self.extensions = extensions;
+        self.problem_matcher_registry = problem_matcher_registry;
+        self.extension_load_failures = extension_failures
+            .into_iter()
+            .chain(matcher_failures)
+            .collect();
+        let _ = self.reload_workspace_tasks();
+        self.debug
+            .set_workspace_root(new_root.clone(), Some(&self.document.path));
+        let mut git = GitState::default();
+        git.set_workspace(new_root.clone());
+        self.git = git;
+        self.git_diff = None;
+        self.git_inline_peek = None;
+        self.git_commit_view = None;
+        self.git_commit_request = None;
+        self.conflict_compare = None;
+        self.merge_editor = None;
+        self.git_stash_prompt = None;
+        self.pending_git_action = None;
+        self.git_blame =
+            GitBlameState::new(new_root.clone(), self.document.path.clone(), &self.settings);
+        self.quick_diff =
+            QuickDiffState::new(new_root.clone(), self.document.path.clone(), &self.settings);
+        self.lsp_config_paths = LanguageServerRegistry::default_paths(&new_root);
+        self.lsp_config_monitor = FileMonitor::new();
+        for path in [&self.lsp_config_paths.0, &self.lsp_config_paths.1] {
+            self.lsp_config_monitor.watch(path, file_stamp(path));
+        }
+        let registry = LanguageServerRegistry::load_for_workspace(&new_root).unwrap_or_default();
+        self.apply_lsp_registry(registry);
+        self.layout_fingerprint = None;
+        self.layout_save_due = None;
     }
 
     /// Rewrite open-tab, document, LSP and file-monitor identities after a
@@ -4804,6 +5043,10 @@ impl EditorApp {
         if !confirm {
             return;
         }
+        if matches!(prompt.kind, FilePromptKind::AddWorkspaceFolder) {
+            self.submit_add_workspace_folder(&prompt.input);
+            return;
+        }
         let ops_root = match &prompt.kind {
             FilePromptKind::Rename(path) => {
                 self.workspace_root_for_path(path).map(Path::to_path_buf)
@@ -4818,6 +5061,7 @@ impl EditorApp {
                 .and_then(|path| self.workspace_root_for_path(path))
                 .map(Path::to_path_buf)
                 .or_else(|| self.workspace_roots.first().cloned()),
+            FilePromptKind::AddWorkspaceFolder => None,
         };
         let Some(ops_root) = ops_root else {
             self.status = "文件操作目标不在任何工作区根内".into();
@@ -4893,6 +5137,7 @@ impl EditorApp {
                     None => Ok(None),
                 }
             }
+            FilePromptKind::AddWorkspaceFolder => Ok(None),
         };
         match result {
             Ok(changed) => {
@@ -4921,6 +5166,7 @@ impl EditorApp {
                     FilePromptKind::Rename(_) => "已重命名".into(),
                     FilePromptKind::NewFile => "已创建文件".into(),
                     FilePromptKind::NewFolder => "已创建文件夹".into(),
+                    FilePromptKind::AddWorkspaceFolder => "已添加工作区文件夹".into(),
                 };
             }
             Err(error) => {
@@ -10765,6 +11011,21 @@ impl EditorApp {
             "workbench.action.tasks.terminate" => self.terminate_active_task(),
             "workbench.action.output.toggleOutput" => self.toggle_output_panel(),
             "workbench.action.problems.focus" => self.toggle_problems_panel(),
+            "workbench.action.addRootFolder" => {
+                self.begin_file_prompt(FilePromptKind::AddWorkspaceFolder);
+            }
+            "workbench.action.removeRootFolder" => {
+                let target = self
+                    .explorer_selection
+                    .active()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.document.path.clone());
+                let root = self
+                    .workspace_root_for_path(&target)
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.workspace_root.clone());
+                self.remove_workspace_folder(&root);
+            }
             "workbench.action.openSettings" => self.open_settings_ui(),
             "workbench.action.openSettingsJson" => self.open_user_config_layer(false),
             "workbench.action.openGlobalKeybindings" => self.open_user_config_layer(true),
@@ -26189,6 +26450,179 @@ fn main() {
         assert!(backend.is_dir());
 
         drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_root_add_remove_folders_persists_workspace_and_rebases_primary() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-workspace-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        std::fs::create_dir_all(root.join("frontend/src")).unwrap();
+        std::fs::create_dir_all(root.join("backend/.vscode")).unwrap();
+        std::fs::create_dir_all(root.join("backend/.rustcode")).unwrap();
+        std::fs::create_dir_all(root.join("third/sub")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        let third = root.join("third");
+        std::fs::write(frontend.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(backend.join("lib.rs"), "pub fn backend() {}\n").unwrap();
+        std::fs::write(third.join("sub/third.txt"), "third\n").unwrap();
+        std::fs::write(
+            backend.join(".vscode/settings.json"),
+            r#"{"editor.fontSize": 19}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backend.join(".rustcode/tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"backend-task","type":"shell","command":"echo backend"}]}"#,
+        )
+        .unwrap();
+        let workspace_file = root.join("workspace/demo.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{
+                // workspace-level settings must survive folder edits
+                "folders": [
+                    { "path": "../frontend", "name": "Frontend" },
+                    { "path": "../backend", "name": "Backend" }
+                ],
+                "settings": { "window.title": "demo" }
+            }"#,
+        )
+        .unwrap();
+        let workspace_file = std::fs::canonicalize(&workspace_file).unwrap();
+        let mut app = EditorApp::new(workspace_file.clone());
+        assert_eq!(
+            app.workspace_file.as_deref(),
+            Some(workspace_file.as_path())
+        );
+        assert_eq!(app.workspace_roots, vec![frontend.clone(), backend.clone()]);
+        assert_eq!(app.workspace_folder_names, vec!["Frontend", "Backend"]);
+        assert!(app.workspace_tasks.is_empty());
+        assert!(COMMANDS
+            .iter()
+            .any(|(id, _)| *id == "workbench.action.addRootFolder"));
+        assert!(COMMANDS
+            .iter()
+            .any(|(id, _)| *id == "workbench.action.removeRootFolder"));
+
+        // Add-folder prompt renders its dedicated title and guidance.
+        app.begin_file_prompt(FilePromptKind::AddWorkspaceFolder);
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(
+            shapes.contains("将文件夹添加到工作区"),
+            "add-folder prompt title missing"
+        );
+        assert!(
+            shapes.contains(".code-workspace 文件所在目录"),
+            "add-folder guidance missing"
+        );
+
+        // Relative input resolves against the .code-workspace directory.
+        app.file_prompt.as_mut().unwrap().input = "../third".into();
+        app.submit_file_prompt(true);
+        assert_eq!(
+            app.workspace_roots,
+            vec![frontend.clone(), backend.clone(), third.clone()]
+        );
+        assert_eq!(
+            app.workspace_folder_names,
+            vec!["Frontend", "Backend", "third"]
+        );
+        assert_eq!(app.explorer.root_count(), 3);
+        assert!(app.workspace_files.contains(&third.join("sub/third.txt")));
+        assert!(app.status.contains("已将文件夹添加到工作区"));
+        let value =
+            rc_workspace::jsonc::parse(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
+        assert_eq!(value["settings"]["window.title"], "demo");
+        assert_eq!(value["folders"].as_array().unwrap().len(), 3);
+        assert_eq!(value["folders"][0]["name"], "Frontend");
+        assert_eq!(value["folders"][1]["path"], "../backend");
+        assert_eq!(value["folders"][2]["path"], "../third");
+        assert!(
+            app.document.buffer.to_string().contains("../third"),
+            "open workspace manifest buffer must be refreshed after saving"
+        );
+
+        // Duplicate and missing folders are rejected without touching the file.
+        assert!(!app.add_workspace_folder(&third));
+        assert!(app.status.contains("已在工作区中"));
+        assert!(!app.add_workspace_folder(&root.join("missing")));
+        assert!(app.status.contains("文件夹不存在"));
+        assert_eq!(app.workspace_roots.len(), 3);
+
+        // Removing a non-primary root keeps the primary folder and rewrites the file.
+        assert!(app.remove_workspace_folder(&third));
+        assert_eq!(app.workspace_roots, vec![frontend.clone(), backend.clone()]);
+        assert_eq!(app.explorer.root_count(), 2);
+        assert!(!app
+            .workspace_files
+            .iter()
+            .any(|path| path.starts_with(&third)));
+        let value =
+            rc_workspace::jsonc::parse(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
+        assert_eq!(value["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(value["settings"]["window.title"], "demo");
+
+        // Removing the primary root rebases settings, tasks, Git and LSP config to
+        // the new first folder while open tabs stay intact.
+        assert!(app.remove_workspace_folder(&frontend));
+        assert_eq!(app.workspace_root, backend);
+        assert_eq!(app.workspace_roots, vec![backend.clone()]);
+        assert_eq!(app.workspace_folder_names, vec!["Backend"]);
+        assert_eq!(app.explorer.root_count(), 1);
+        assert_eq!(app.settings.editor.font_size, Some(19.0));
+        assert!(app
+            .workspace_tasks
+            .iter()
+            .any(|task| task.label == "backend-task"));
+        assert_eq!(app.git.workspace, backend);
+        assert!(app.workspace_files.contains(&backend.join("lib.rs")));
+        assert!(!app
+            .workspace_files
+            .iter()
+            .any(|path| path.starts_with(&frontend)));
+        assert!(app.status.contains("已从工作区移除文件夹: Frontend"));
+
+        // The final folder can never be removed.
+        assert!(!app.remove_workspace_folder(&backend));
+        assert!(app.status.contains("不能移除最后一个工作区文件夹"));
+        let value =
+            rc_workspace::jsonc::parse(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
+        assert_eq!(value["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(value["folders"][0]["path"], "../backend");
+
+        // Single-folder workspaces without a manifest reject folder management.
+        let mut single = EditorApp::new(root.join("frontend/src/main.rs"));
+        assert!(single.workspace_file.is_none());
+        assert!(!single.add_workspace_folder(&third));
+        assert!(single.status.contains(".code-workspace"));
+
+        drop(app);
+        drop(single);
         let _ = std::fs::remove_dir_all(root);
     }
 }

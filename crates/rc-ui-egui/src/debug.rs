@@ -117,6 +117,13 @@ impl DebugManager {
         &self.workspace_root
     }
 
+    /// Rebind launch configurations to a new primary workspace folder while
+    /// keeping breakpoints, watches, exception filters and UI state.
+    pub fn set_workspace_root(&mut self, workspace_root: PathBuf, active_file: Option<&Path>) {
+        self.workspace_root = workspace_root;
+        self.reload(active_file);
+    }
+
     /// Reload `.vscode/launch.json` and `.rustcode/launch.json`, preserving
     /// selection by configuration name when possible.
     pub fn reload(&mut self, active_file: Option<&Path>) {

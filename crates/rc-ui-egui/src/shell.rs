@@ -38,6 +38,7 @@ enum ExplorerContextAction {
     NewFile(PathBuf),
     NewFolder(PathBuf),
     RevealActiveFile,
+    RemoveRootFolder(PathBuf),
 }
 
 type TerminalRunStyle = (Color32, Option<Color32>, bool, bool);
@@ -470,6 +471,19 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
                     |ui| {
                         menu_item(ui, "保存", "workbench.action.files.save", &mut action);
                         menu_item(ui, "关闭编辑器", "workbench.action.closeTab", &mut action);
+                        ui.separator();
+                        menu_item(
+                            ui,
+                            "将文件夹添加到工作区…",
+                            "workbench.action.addRootFolder",
+                            &mut action,
+                        );
+                        menu_item(
+                            ui,
+                            "从工作区移除文件夹",
+                            "workbench.action.removeRootFolder",
+                            &mut action,
+                        );
                         ui.separator();
                         menu_item(ui, "退出", "workbench.action.quit", &mut action);
                     },
@@ -2643,6 +2657,17 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                         .push(ExplorerContextAction::CopyPath(root_path.clone()));
                                     ui.close();
                                 }
+                                if app.workspace_file.is_some() && app.explorer.root_count() > 1 {
+                                    ui.separator();
+                                    if ui.button("从工作区移除文件夹").clicked() {
+                                        context_actions.push(
+                                            ExplorerContextAction::RemoveRootFolder(
+                                                root_path.clone(),
+                                            ),
+                                        );
+                                        ui.close();
+                                    }
+                                }
                             });
                             continue;
                         }
@@ -2905,6 +2930,9 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             }
             ExplorerContextAction::RevealActiveFile => {
                 app.reveal_active_file_in_explorer();
+            }
+            ExplorerContextAction::RemoveRootFolder(root) => {
+                app.remove_workspace_folder(&root);
             }
         }
     }
@@ -9088,6 +9116,7 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         FilePromptKind::NewFolder => ("新建文件夹", "创建", false),
         FilePromptKind::Rename(_) => ("重命名", "重命名", false),
         FilePromptKind::Delete(_) => ("确认删除", "删除", true),
+        FilePromptKind::AddWorkspaceFolder => ("将文件夹添加到工作区", "添加", false),
     };
     let mut input = prompt.input.clone();
     let mut decision: Option<bool> = None;
@@ -9133,13 +9162,29 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                         .color(fg_muted()),
                 );
             } else {
+                let adding_root = matches!(prompt.kind, FilePromptKind::AddWorkspaceFolder);
+                if adding_root {
+                    ui.label(
+                        RichText::new(
+                            "输入要添加的文件夹路径（绝对路径，或相对 .code-workspace 文件所在目录）。",
+                        )
+                        .size(11.0)
+                        .color(fg_muted()),
+                    );
+                    ui.add_space(4.0);
+                }
+                let hint = if adding_root {
+                    "例如 ../shared 或 D:/projects/shared"
+                } else {
+                    "输入名称或相对路径"
+                };
                 let response = ui.add(
                     TextEdit::singleline(&mut input)
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(8, 5))
                         .background_color(bg_input())
                         .text_color(fg_primary())
-                        .hint_text("输入名称或相对路径"),
+                        .hint_text(hint),
                 );
                 if prompt.focus {
                     response.request_focus();

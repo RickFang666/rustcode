@@ -1,7 +1,7 @@
 //! 工作区发现与 Quick Open 过滤（与窗口后端无关）。
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
@@ -94,6 +94,154 @@ impl WorkspaceDefinition {
             return Err("工作区文件没有可用文件夹".into());
         }
         Ok(Self { folders: parsed })
+    }
+
+    /// 构造只含指定文件夹列表的工作区定义（用于添加/移除根后写回）。
+    pub fn from_folders(folders: Vec<WorkspaceFolder>) -> Self {
+        Self { folders }
+    }
+
+    /// 把当前 `folders` 写回 `.code-workspace` 文件：保留其它顶层键，
+    /// 路径优先写为相对工作区文件所在目录的 `/` 分隔形式（跨盘符写绝对路径），
+    /// 同时写入显示名。JSONC 注释与原始排版会因重新格式化而丢失。
+    pub fn save(&self, workspace_file: &Path) -> Result<(), String> {
+        if self.folders.is_empty() {
+            return Err("工作区至少需要一个文件夹".into());
+        }
+        let workspace_file = absolutize_path(workspace_file);
+        let text = std::fs::read_to_string(&workspace_file)
+            .map_err(|error| format!("无法读取工作区文件 {}: {error}", workspace_file.display()))?;
+        let mut value = rc_workspace::jsonc::parse(&text)
+            .map_err(|error| format!("工作区 JSONC 无效: {error}"))?;
+        let Some(object) = value.as_object_mut() else {
+            return Err("工作区文件根必须是对象".into());
+        };
+        let base = workspace_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
+        let folders = self
+            .folders
+            .iter()
+            .map(|folder| {
+                let folder_path =
+                    std::fs::canonicalize(&folder.path).unwrap_or_else(|_| folder.path.clone());
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "path".into(),
+                    Value::String(workspace_display_path(&base, &folder_path)),
+                );
+                if !folder.name.trim().is_empty() {
+                    entry.insert("name".into(), Value::String(folder.name.clone()));
+                }
+                Value::Object(entry)
+            })
+            .collect::<Vec<_>>();
+        object.insert("folders".into(), Value::Array(folders));
+        let mut rendered = serde_json::to_string_pretty(&value)
+            .map_err(|error| format!("无法序列化工作区文件: {error}"))?;
+        rendered.push('\n');
+        // Round-trip before replacing the file so a bad rewrite can never
+        // clobber a working workspace definition.
+        Self::parse(&rendered, &workspace_file)?;
+        let file_name = workspace_file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "workspace.code-workspace".into());
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp = workspace_file.with_file_name(format!(
+            ".{file_name}.rustcode-save-{}-{unique}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&temp, rendered.as_bytes())
+            .map_err(|error| format!("无法写入临时工作区文件: {error}"))?;
+        if let Err(error) = std::fs::rename(&temp, &workspace_file) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("无法替换工作区文件: {error}"));
+        }
+        Ok(())
+    }
+}
+
+/// 计算写入 `.code-workspace` 的路径文本：优先相对工作区文件所在目录，
+/// 跨盘符或无法比较前缀时回退为去掉 Windows verbatim 前缀的绝对路径。
+fn workspace_display_path(base: &Path, target: &Path) -> String {
+    if let Some(relative) = relative_path_between(base, target) {
+        return relative.to_string_lossy().replace('\\', "/");
+    }
+    let raw = target.to_string_lossy().replace('\\', "/");
+    raw.strip_prefix("//?/").unwrap_or(&raw).to_string()
+}
+
+fn relative_path_between(base: &Path, target: &Path) -> Option<PathBuf> {
+    let base_components: Vec<Component> = base.components().collect();
+    let target_components: Vec<Component> = target.components().collect();
+    let base_prefix = base_components
+        .first()
+        .filter(|component| matches!(component, Component::Prefix(_)));
+    let target_prefix = target_components
+        .first()
+        .filter(|component| matches!(component, Component::Prefix(_)));
+    if !same_prefix(base_prefix, target_prefix) {
+        return None;
+    }
+    let mut common = 0usize;
+    while common < base_components.len()
+        && common < target_components.len()
+        && same_component(&base_components[common], &target_components[common])
+    {
+        common += 1;
+    }
+    let mut relative = PathBuf::new();
+    for component in &base_components[common..] {
+        if matches!(component, Component::Normal(_)) {
+            relative.push("..");
+        }
+    }
+    for component in &target_components[common..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    Some(relative)
+}
+
+fn same_prefix(left: Option<&Component>, right: Option<&Component>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => prefix_text(left).eq_ignore_ascii_case(&prefix_text(right)),
+        _ => false,
+    }
+}
+
+fn prefix_text(component: &Component) -> String {
+    component.as_os_str().to_string_lossy().into_owned()
+}
+
+fn same_component(left: &Component, right: &Component) -> bool {
+    match (left, right) {
+        (Component::Prefix(left), Component::Prefix(right)) => left
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy()),
+        (Component::RootDir, Component::RootDir) => true,
+        (Component::CurDir, Component::CurDir) => true,
+        (Component::ParentDir, Component::ParentDir) => true,
+        (Component::Normal(_), Component::Normal(_)) => {
+            if cfg!(windows) {
+                left.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&right.as_os_str().to_string_lossy())
+            } else {
+                left.as_os_str() == right.as_os_str()
+            }
+        }
+        _ => false,
     }
 }
 
@@ -260,5 +408,114 @@ mod tests {
         assert!(WorkspaceDefinition::parse("{ bad", file)
             .unwrap_err()
             .contains("JSONC"));
+    }
+
+    #[test]
+    fn workspace_definition_save_round_trips_folders_and_preserves_other_keys() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-workspace-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("project-a")).unwrap();
+        std::fs::create_dir_all(root.join("apps/project-b")).unwrap();
+        let workspace_file = root.join("config/demo.code-workspace");
+        let original = r#"{
+            "folders": [{ "path": "../project-a" }],
+            "settings": { "editor.tabSize": 2 },
+            "launch": true
+        }"#;
+        std::fs::write(&workspace_file, original).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let workspace_file = root.join("config/demo.code-workspace");
+        let project_a = root.join("project-a");
+        let project_b = root.join("apps/project-b");
+
+        let mut definition = WorkspaceDefinition::load(&workspace_file).unwrap();
+        definition.folders.push(WorkspaceFolder {
+            name: "Web App".into(),
+            path: project_b.clone(),
+        });
+        definition.save(&workspace_file).unwrap();
+
+        let text = std::fs::read_to_string(&workspace_file).unwrap();
+        let value = rc_workspace::jsonc::parse(&text).unwrap();
+        assert_eq!(value["settings"]["editor.tabSize"], 2);
+        assert_eq!(value["launch"], true);
+        assert_eq!(value["folders"][0]["path"], "../project-a");
+        assert_eq!(value["folders"][1]["path"], "../apps/project-b");
+        assert_eq!(value["folders"][1]["name"], "Web App");
+
+        let reloaded = WorkspaceDefinition::load(&workspace_file).unwrap();
+        assert_eq!(reloaded.folders.len(), 2);
+        assert_eq!(reloaded.folders[0].path, project_a);
+        assert_eq!(reloaded.folders[0].name, "project-a");
+        assert_eq!(reloaded.folders[1].path, project_b);
+        assert_eq!(reloaded.folders[1].name, "Web App");
+        let leftovers: Vec<_> = std::fs::read_dir(root.join("config"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("rustcode-save")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "temporary save files must be cleaned");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_definition_save_rejects_empty_folder_list_and_bad_json() {
+        let root =
+            std::env::temp_dir().join(format!("rc-workspace-save-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace_file = root.join("demo.code-workspace");
+        std::fs::write(&workspace_file, "{ not json").unwrap();
+        let invalid = WorkspaceDefinition {
+            folders: vec![WorkspaceFolder {
+                name: "x".into(),
+                path: root.clone(),
+            }],
+        };
+        assert!(invalid.save(&workspace_file).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&workspace_file).unwrap(),
+            "{ not json"
+        );
+        assert!(WorkspaceDefinition::from_folders(Vec::new())
+            .save(&workspace_file)
+            .unwrap_err()
+            .contains("至少需要一个文件夹"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_relative_display_handles_siblings_nested_and_other_drives() {
+        let base = Path::new("C:/repo/config");
+        assert_eq!(
+            workspace_display_path(base, Path::new("C:/repo/apps/web")),
+            "../apps/web"
+        );
+        assert_eq!(
+            workspace_display_path(base, Path::new("C:/repo/config/sub")),
+            "sub"
+        );
+        assert_eq!(workspace_display_path(base, base), ".");
+        #[cfg(windows)]
+        {
+            assert!(relative_path_between(base, Path::new("D:/other")).is_none());
+            assert_eq!(
+                workspace_display_path(base, Path::new("D:/other")),
+                "D:/other"
+            );
+        }
     }
 }

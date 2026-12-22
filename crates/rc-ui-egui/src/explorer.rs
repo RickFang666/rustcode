@@ -196,6 +196,19 @@ impl WorkspaceFileTree {
         self.roots.len()
     }
 
+    /// Append a workspace folder while preserving the expansion state of the
+    /// existing trees (used when adding a root to a `.code-workspace`).
+    pub fn add_root(&mut self, name: String, path: PathBuf) {
+        self.roots.push((name, FileTree::new(path)));
+    }
+
+    /// Remove the tree whose root equals `path`; returns false when absent.
+    pub fn remove_root(&mut self, path: &Path) -> bool {
+        let before = self.roots.len();
+        self.roots.retain(|(_, tree)| tree.root() != path);
+        self.roots.len() != before
+    }
+
     pub fn refresh(&mut self) {
         for (_, tree) in &mut self.roots {
             tree.refresh();
@@ -543,6 +556,46 @@ mod tests {
             &root
         ));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_tree_adds_and_removes_roots_preserving_other_expansion() {
+        let base = std::env::temp_dir().join(format!("rc-explorer-roots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("one/src")).unwrap();
+        fs::create_dir_all(base.join("two/docs")).unwrap();
+        fs::write(base.join("one/src/main.rs"), "fn main() {}").unwrap();
+        fs::write(base.join("two/docs/readme.md"), "hello").unwrap();
+        let base = fs::canonicalize(&base).unwrap();
+        let one = base.join("one");
+        let two = base.join("two");
+
+        let mut tree = WorkspaceFileTree::new(&[("One".into(), one.clone())]);
+        tree.expand(&one.join("src"));
+        assert!(tree
+            .rows()
+            .iter()
+            .any(|row| row.path == one.join("src/main.rs")));
+        tree.add_root("Two".into(), two.clone());
+        assert_eq!(tree.root_count(), 2);
+        let rows = tree.rows();
+        assert!(rows.iter().any(|row| row.is_root && row.name == "One"));
+        assert!(rows.iter().any(|row| row.is_root && row.name == "Two"));
+        assert!(
+            rows.iter().any(|row| row.path == one.join("src/main.rs")),
+            "existing tree expansion must survive adding a root"
+        );
+        assert!(tree.reveal(&two.join("docs/readme.md")));
+
+        assert!(tree.remove_root(&one));
+        assert!(!tree.remove_root(&one));
+        assert_eq!(tree.root_count(), 1);
+        let rows = tree.rows();
+        assert!(rows.iter().all(|row| !row.path.starts_with(&one)));
+        assert!(rows
+            .iter()
+            .any(|row| row.path == two.join("docs/readme.md")));
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
