@@ -1,6 +1,6 @@
 //! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -272,13 +272,27 @@ struct InlineDiffLayout {
     line_count: usize,
     total_rows: usize,
     virtual_rows: Vec<VirtualRemovedRow>,
+    /// Buffer line index (0-based) mapped to character ranges changed relative
+    /// to the index; rendered as translucent inserted-text highlights.
+    modified_ranges: BTreeMap<usize, Vec<std::ops::Range<usize>>>,
+    /// Buffer line indices that exist only in the working tree; rendered with
+    /// a full-line inserted background.
+    added_lines: BTreeSet<usize>,
 }
 
 impl InlineDiffLayout {
     fn build(revision: u64, line_count: usize, hunks: &[rc_git::DiffHunk]) -> Self {
         let line_count = line_count.max(1);
         let mut grouped: BTreeMap<usize, Vec<(usize, u32, String)>> = BTreeMap::new();
+        let mut modified_ranges: BTreeMap<usize, Vec<std::ops::Range<usize>>> = BTreeMap::new();
+        let mut added_lines: BTreeSet<usize> = BTreeSet::new();
         for (hunk_index, hunk) in hunks.iter().enumerate() {
+            collect_quick_diff_line_decorations(
+                hunk,
+                line_count,
+                &mut modified_ranges,
+                &mut added_lines,
+            );
             let mut removed = Vec::new();
             let mut old_line = hunk.old_start;
             for line in &hunk.lines {
@@ -326,6 +340,8 @@ impl InlineDiffLayout {
             line_count,
             total_rows: line_count.saturating_add(virtual_rows.len()),
             virtual_rows,
+            modified_ranges,
+            added_lines,
         }
     }
 
@@ -370,6 +386,96 @@ impl InlineDiffLayout {
         let first = self.buffer_line_for_row(rows.start);
         let last = self.buffer_line_for_row(end - 1);
         first as u32..last.saturating_add(1) as u32
+    }
+
+    /// Character ranges on `line_index` changed relative to the index.
+    fn modified_ranges(&self, line_index: usize) -> &[std::ops::Range<usize>] {
+        self.modified_ranges
+            .get(&line_index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Whether `line_index` is a line that exists only in the working tree.
+    fn is_added_line(&self, line_index: usize) -> bool {
+        self.added_lines.contains(&line_index)
+    }
+}
+
+/// Derive per-buffer-line Quick Diff decorations from one zero-context hunk.
+///
+/// Removed and following added runs are paired by offset (mirroring the
+/// side-by-side diff view): aligned pairs produce character-level ranges on
+/// the working-tree line, while surplus added lines are marked as fully added.
+/// Lines outside the current document are ignored.
+fn collect_quick_diff_line_decorations(
+    hunk: &rc_git::DiffHunk,
+    line_count: usize,
+    modified_ranges: &mut BTreeMap<usize, Vec<std::ops::Range<usize>>>,
+    added_lines: &mut BTreeSet<usize>,
+) {
+    let lines = &hunk.lines;
+    let mut new_line = if hunk.new_lines == 0 {
+        hunk.new_start.saturating_add(1)
+    } else {
+        hunk.new_start
+    };
+    let mut index = 0usize;
+    while index < lines.len() {
+        match lines[index].kind {
+            rc_git::DiffLineKind::Context => {
+                new_line = new_line.saturating_add(1);
+                index += 1;
+            }
+            rc_git::DiffLineKind::Removed => {
+                let removed_start = index;
+                while index < lines.len() && lines[index].kind == rc_git::DiffLineKind::Removed {
+                    index += 1;
+                }
+                let removed_end = index;
+                let added_start = index;
+                while index < lines.len() && lines[index].kind == rc_git::DiffLineKind::Added {
+                    index += 1;
+                }
+                let removed = &lines[removed_start..removed_end];
+                let added = &lines[added_start..index];
+                for offset in 0..removed.len().max(added.len()) {
+                    let line_index = new_line
+                        .checked_sub(1)
+                        .map(|line| line as usize)
+                        .filter(|line| *line < line_count);
+                    match (removed.get(offset), added.get(offset)) {
+                        (Some(old), Some(new)) => {
+                            if let Some(line_index) = line_index {
+                                let diff = rc_git::inline_diff(&old.text, &new.text);
+                                if !diff.new_ranges.is_empty() {
+                                    modified_ranges.insert(line_index, diff.new_ranges);
+                                }
+                            }
+                            new_line = new_line.saturating_add(1);
+                        }
+                        (None, Some(_)) => {
+                            if let Some(line_index) = line_index {
+                                added_lines.insert(line_index);
+                            }
+                            new_line = new_line.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            rc_git::DiffLineKind::Added => {
+                if let Some(line_index) = new_line
+                    .checked_sub(1)
+                    .map(|line| line as usize)
+                    .filter(|line| *line < line_count)
+                {
+                    added_lines.insert(line_index);
+                }
+                new_line = new_line.saturating_add(1);
+                index += 1;
+            }
+        }
     }
 }
 
@@ -7334,6 +7440,41 @@ impl EditorApp {
                 debug_icon_font,
                 color,
             );
+        }
+
+        // Quick Diff 行内装饰（相对暂存区）：仅 scm.diffDecorations="all" 时
+        // 构建布局，新增行整行浅绿底，修改行按字符范围叠加更明显的插入文本底色。
+        if let Some(layout) = self.inline_diff_layout.as_ref() {
+            if layout.is_added_line(index) {
+                ui.painter().rect_filled(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0x9b, 0xb9, 0x55, 34),
+                );
+            } else {
+                let ranges = layout.modified_ranges(index);
+                if !ranges.is_empty() {
+                    let text = line.text();
+                    let text_x = rect.left() + self.text_x_offset();
+                    for range in ranges {
+                        let start_x =
+                            measure_text(ui, &prefix_chars(&text, range.start), font_size);
+                        let end_x = measure_text(ui, &prefix_chars(&text, range.end), font_size);
+                        if end_x <= start_x {
+                            continue;
+                        }
+                        let highlight = egui::Rect::from_min_max(
+                            egui::pos2(text_x + start_x, rect.top() + 2.0),
+                            egui::pos2(text_x + end_x, rect.bottom() - 2.0),
+                        );
+                        ui.painter().rect_filled(
+                            highlight,
+                            egui::CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(0x9b, 0xb9, 0x55, 72),
+                        );
+                    }
+                }
+            }
         }
 
         // 选区背景（主选区 + 多光标选区）
@@ -14952,6 +15093,70 @@ fn main() {
         assert_eq!(layout.row(13), Some(EditorDisplayRow::BufferLine(8)));
         assert_eq!(layout.visible_buffer_range(4..6), 1..3);
         assert_eq!(layout.visible_buffer_range(1..2), 0..1);
+
+        // The first hunk pairs "old-a" with the new line "new" (dissimilar =>
+        // whole middle) and leaves "old-b" as a pure deletion.
+        assert_eq!(
+            layout.modified_ranges(1),
+            &[std::ops::Range { start: 0, end: 3 }]
+        );
+        assert!(layout.added_lines.is_empty());
+    }
+
+    #[test]
+    fn inline_diff_layout_marks_modified_character_ranges_and_added_lines() {
+        let hunk = rc_git::DiffHunk {
+            old_start: 2,
+            old_lines: 2,
+            new_start: 2,
+            new_lines: 4,
+            lines: vec![
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Removed,
+                    text: "let x = 1;".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Added,
+                    text: "let y = 2;".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Added,
+                    text: "brand-new".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Context,
+                    text: "tail".into(),
+                },
+                rc_git::DiffLine {
+                    kind: rc_git::DiffLineKind::Added,
+                    text: "appended".into(),
+                },
+            ],
+        };
+        let beyond_document = rc_git::DiffHunk {
+            old_start: 9,
+            old_lines: 1,
+            new_start: 20,
+            new_lines: 1,
+            lines: vec![rc_git::DiffLine {
+                kind: rc_git::DiffLineKind::Added,
+                text: "beyond".into(),
+            }],
+        };
+        let hunks = vec![hunk, beyond_document];
+        let layout = InlineDiffLayout::build(11, 6, &hunks);
+        // New line 2 (index 1) is modified; new lines 3 and 5 (indices 2 and 4)
+        // are unpaired additions; the out-of-range hunk at line 20 is ignored.
+        assert_eq!(layout.modified_ranges(1), &[4..5, 8..9]);
+        assert!(layout.modified_ranges(0).is_empty());
+        assert!(layout.is_added_line(2));
+        assert!(layout.is_added_line(4));
+        assert!(!layout.is_added_line(1));
+        assert!(!layout.is_added_line(5));
+        assert_eq!(layout.added_lines, BTreeSet::from([2, 4]));
+        // The paired removed line still contributes one red virtual row.
+        assert_eq!(layout.virtual_rows.len(), 1);
+        assert_eq!(layout.total_rows, 7);
     }
 
     #[test]
@@ -15024,6 +15229,34 @@ fn main() {
             .shapes
             .iter()
             .any(|clipped| shape_has_fill(&clipped.shape, Color32::from_rgb(0x3b, 0x22, 0x22))));
+        {
+            let layout = app.inline_diff_layout.as_ref().unwrap();
+            assert_eq!(
+                layout.modified_ranges(1),
+                &[std::ops::Range { start: 0, end: 3 }],
+                "two -> TWO differs in all three case-sensitive characters"
+            );
+            assert!(layout.is_added_line(4));
+            assert!(layout.is_added_line(5));
+            assert!(!layout.is_added_line(0));
+            assert!(!layout.is_added_line(1));
+        }
+        let added_line_bg = Color32::from_rgba_unmultiplied(0x9b, 0xb9, 0x55, 34);
+        let modified_char_bg = Color32::from_rgba_unmultiplied(0x9b, 0xb9, 0x55, 72);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| shape_has_fill(&clipped.shape, added_line_bg)),
+            "added lines must paint a full-line inserted background"
+        );
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| shape_has_fill(&clipped.shape, modified_char_bg)),
+            "modified lines must paint character-level inserted-text highlights"
+        );
 
         assert!(app.open_git_inline_peek_by_index(app.document.path.clone(), 0, 300.0, 100.0));
         assert_eq!(
@@ -15036,9 +15269,18 @@ fn main() {
         assert!(!app.quick_diff.inline_deletions_visible());
         app.ensure_inline_diff_layout();
         assert_eq!(app.editor_row_count(), app.document.view.line_count());
+        {
+            let layout = app.inline_diff_layout.as_ref().unwrap();
+            assert!(layout.modified_ranges(1).is_empty());
+            assert!(!layout.is_added_line(4));
+        }
         let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         assert!(!format!("{:?}", output.shapes).contains("- two"));
+        assert!(!output
+            .shapes
+            .iter()
+            .any(|clipped| shape_has_fill(&clipped.shape, added_line_bg)));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
