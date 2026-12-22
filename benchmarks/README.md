@@ -72,3 +72,8 @@ The harness measures `RawInput Key(X) -> handle_input -> buffer/syntax/Outline r
 - Do not reuse an already-running editor instance for cold-start samples.
 - Publish raw JSON/CSV, CPU/OS/version metadata and any excluded/outlier samples.
 - Treat results as releasable only after at least 3 independent rounds and consistent methodology.
+
+
+## 6. Same-time controls and intermediate feature checks
+
+Do not compare a fresh build only against numbers collected hours earlier. For hot-path changes, build the parent commit in a separate Git worktree and alternate current/control benchmark runs back to back in the same time window, publishing raw JSON/CSV for every pair. The 2026-12-22 multi-character language-pair check (`c4102e0` vs `9bd7cd8`, two alternating 3×120 pairs plus retained pre-optimization diagnostics) is documented in [中文基准报告 4.3 节](../docs/基准报告.md) and [English benchmark report section 4.3](../docs/en/benchmark-report.md). Its P50 deltas range from -3.5% to +1.3% with no consistent direction; the complete desktop startup/memory baseline remains `2888978`.

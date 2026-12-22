@@ -1,0 +1,274 @@
+﻿{
+    "schemaVersion":  1,
+    "generatedAt":  "2026-12-22T19:02:43.5836453+08:00",
+    "iterations":  120,
+    "host":  {
+                 "name":  "DESKTOP-D1KIGFE",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "arch":  "x64",
+                 "cpu":  "Intel(R) Core(TM) i5-14600K",
+                 "rustc":  "rustc 1.100.1 (20ddd0171 2026-11-25)",
+                 "pwsh":  "5.1.26100.7920"
+             },
+    "syntaxEngine":  "tree-sitter",
+    "syntaxMode":  "incremental-edit",
+    "measurement":  {
+                        "scroll":  "RawInput PointerMoved + MouseWheel -\u003e full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
+                        "typing":  "RawInput Key(X) -\u003e handle_input -\u003e buffer/syntax update -\u003e full headless egui workbench frame for plain .txt and 2k-function .rs; both modes use the persistent tree-sitter engine, with syntaxMode=incremental-edit splicing only the changed range and full-reparse-baseline forcing a fresh parse per key; Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present"
+                    },
+    "viewport":  {
+                     "height":  800.0,
+                     "width":  1280.0
+                 },
+    "scenarios":  {
+                      "rustTypingFunctions":  2000,
+                      "rustTypingIncrementalReparses":  124,
+                      "rustTypingInsertedChars":  120,
+                      "rustTypingLines":  2000,
+                      "rustTypingOutlineFlushMs":  1.5672,
+                      "rustTypingOutlineSymbolsAfterFlush":  2000,
+                      "rustTypingOutlineWorkerMs":  2.1511,
+                      "scrollFinalOffsetPx":  184.27481079101562,
+                      "scrollLines":  10000,
+                      "scrollMaxOffsetPx":  745.77099609375,
+                      "typingInsertedChars":  120,
+                      "typingLines":  2000,
+                      "typingOutlineFlushMs":  0.4711,
+                      "typingOutlineWorkerMs":  0.47550000000000003
+                  },
+    "runs":  [
+                 {
+                     "arch":  "x86_64",
+                     "measurement":  {
+                                         "scroll":  "RawInput PointerMoved + MouseWheel -\u003e full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
+                                         "typing":  "RawInput Key(X) -\u003e handle_input -\u003e buffer/syntax update -\u003e full headless egui workbench frame for plain .txt and 2k-function .rs; both modes use the persistent tree-sitter engine, with syntaxMode=incremental-edit splicing only the changed range and full-reparse-baseline forcing a fresh parse per key; Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present"
+                                     },
+                     "os":  "windows",
+                     "profile":  "release",
+                     "results":  [
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  3.4109000000000003,
+                                         "meanMs":  2.9451308333333333,
+                                         "name":  "ui/type-key-to-frame-2k-lines",
+                                         "opsPerSecond":  339.54348943750944,
+                                         "p50Ms":  2.9042999999999997,
+                                         "p95Ms":  3.2558000000000002,
+                                         "p99Ms":  3.3836,
+                                         "totalMs":  353.4157
+                                     },
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  9.9217,
+                                         "meanMs":  8.881941666666668,
+                                         "name":  "ui/type-key-to-frame-rust-2k-functions",
+                                         "opsPerSecond":  112.58799455449399,
+                                         "p50Ms":  8.8311,
+                                         "p95Ms":  9.557400000000001,
+                                         "p99Ms":  9.8833,
+                                         "totalMs":  1065.833
+                                     },
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  0.49989999999999996,
+                                         "meanMs":  0.36455916666666666,
+                                         "name":  "ui/wheel-scroll-frame-10k-lines",
+                                         "opsPerSecond":  2743.0389671543944,
+                                         "p50Ms":  0.37839999999999996,
+                                         "p95Ms":  0.4353,
+                                         "p99Ms":  0.48950000000000005,
+                                         "totalMs":  43.747099999999996
+                                     }
+                                 ],
+                     "scenarios":  {
+                                       "rustTypingFunctions":  2000,
+                                       "rustTypingIncrementalReparses":  124,
+                                       "rustTypingInsertedChars":  120,
+                                       "rustTypingLines":  2000,
+                                       "rustTypingOutlineFlushMs":  1.5672,
+                                       "rustTypingOutlineSymbolsAfterFlush":  2000,
+                                       "rustTypingOutlineWorkerMs":  2.1511,
+                                       "scrollFinalOffsetPx":  184.27481079101562,
+                                       "scrollLines":  10000,
+                                       "scrollMaxOffsetPx":  745.77099609375,
+                                       "typingInsertedChars":  120,
+                                       "typingLines":  2000,
+                                       "typingOutlineFlushMs":  0.4711,
+                                       "typingOutlineWorkerMs":  0.47550000000000003
+                                   },
+                     "schemaVersion":  1,
+                     "syntaxEngine":  "tree-sitter",
+                     "syntaxMode":  "incremental-edit",
+                     "tool":  "rustcode",
+                     "version":  "0.1.0",
+                     "viewport":  {
+                                      "height":  800.0,
+                                      "width":  1280.0
+                                  }
+                 },
+                 {
+                     "arch":  "x86_64",
+                     "measurement":  {
+                                         "scroll":  "RawInput PointerMoved + MouseWheel -\u003e full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
+                                         "typing":  "RawInput Key(X) -\u003e handle_input -\u003e buffer/syntax update -\u003e full headless egui workbench frame for plain .txt and 2k-function .rs; both modes use the persistent tree-sitter engine, with syntaxMode=incremental-edit splicing only the changed range and full-reparse-baseline forcing a fresh parse per key; Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present"
+                                     },
+                     "os":  "windows",
+                     "profile":  "release",
+                     "results":  [
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  3.5212,
+                                         "meanMs":  2.9588041666666665,
+                                         "name":  "ui/type-key-to-frame-2k-lines",
+                                         "opsPerSecond":  337.97437872563944,
+                                         "p50Ms":  2.9267,
+                                         "p95Ms":  3.1893,
+                                         "p99Ms":  3.4659,
+                                         "totalMs":  355.05649999999997
+                                     },
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  11.145999999999999,
+                                         "meanMs":  9.179283333333332,
+                                         "name":  "ui/type-key-to-frame-rust-2k-functions",
+                                         "opsPerSecond":  108.9409667058249,
+                                         "p50Ms":  9.1814,
+                                         "p95Ms":  9.8409,
+                                         "p99Ms":  10.885,
+                                         "totalMs":  1101.514
+                                     },
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  0.6365000000000001,
+                                         "meanMs":  0.3695175,
+                                         "name":  "ui/wheel-scroll-frame-10k-lines",
+                                         "opsPerSecond":  2706.2317752203885,
+                                         "p50Ms":  0.37110000000000004,
+                                         "p95Ms":  0.4922,
+                                         "p99Ms":  0.6161,
+                                         "totalMs":  44.3421
+                                     }
+                                 ],
+                     "scenarios":  {
+                                       "rustTypingFunctions":  2000,
+                                       "rustTypingIncrementalReparses":  124,
+                                       "rustTypingInsertedChars":  120,
+                                       "rustTypingLines":  2000,
+                                       "rustTypingOutlineFlushMs":  1.8304,
+                                       "rustTypingOutlineSymbolsAfterFlush":  2000,
+                                       "rustTypingOutlineWorkerMs":  2.3771,
+                                       "scrollFinalOffsetPx":  184.27481079101562,
+                                       "scrollLines":  10000,
+                                       "scrollMaxOffsetPx":  745.77099609375,
+                                       "typingInsertedChars":  120,
+                                       "typingLines":  2000,
+                                       "typingOutlineFlushMs":  0.45899999999999996,
+                                       "typingOutlineWorkerMs":  0.4643
+                                   },
+                     "schemaVersion":  1,
+                     "syntaxEngine":  "tree-sitter",
+                     "syntaxMode":  "incremental-edit",
+                     "tool":  "rustcode",
+                     "version":  "0.1.0",
+                     "viewport":  {
+                                      "height":  800.0,
+                                      "width":  1280.0
+                                  }
+                 },
+                 {
+                     "arch":  "x86_64",
+                     "measurement":  {
+                                         "scroll":  "RawInput PointerMoved + MouseWheel -\u003e full headless egui workbench frame with row virtualization; excludes OS event wakeup and GPU present",
+                                         "typing":  "RawInput Key(X) -\u003e handle_input -\u003e buffer/syntax update -\u003e full headless egui workbench frame for plain .txt and 2k-function .rs; both modes use the persistent tree-sitter engine, with syntaxMode=incremental-edit splicing only the changed range and full-reparse-baseline forcing a fresh parse per key; Outline is debounced onto a background worker (UI dispatch and completion recorded separately); excludes OS event wakeup and GPU present"
+                                     },
+                     "os":  "windows",
+                     "profile":  "release",
+                     "results":  [
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  3.4135,
+                                         "meanMs":  2.961644166666667,
+                                         "name":  "ui/type-key-to-frame-2k-lines",
+                                         "opsPerSecond":  337.6502860319985,
+                                         "p50Ms":  2.9537999999999998,
+                                         "p95Ms":  3.2721,
+                                         "p99Ms":  3.411,
+                                         "totalMs":  355.39730000000003
+                                     },
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  15.362499999999999,
+                                         "meanMs":  9.261850833333334,
+                                         "name":  "ui/type-key-to-frame-rust-2k-functions",
+                                         "opsPerSecond":  107.96978033818115,
+                                         "p50Ms":  9.104,
+                                         "p95Ms":  10.2696,
+                                         "p99Ms":  12.401900000000001,
+                                         "totalMs":  1111.4221
+                                     },
+                                     {
+                                         "iterations":  120,
+                                         "maxMs":  0.7019,
+                                         "meanMs":  0.3889091666666667,
+                                         "name":  "ui/wheel-scroll-frame-10k-lines",
+                                         "opsPerSecond":  2571.2944967869535,
+                                         "p50Ms":  0.3839,
+                                         "p95Ms":  0.5397000000000001,
+                                         "p99Ms":  0.6662,
+                                         "totalMs":  46.6691
+                                     }
+                                 ],
+                     "scenarios":  {
+                                       "rustTypingFunctions":  2000,
+                                       "rustTypingIncrementalReparses":  124,
+                                       "rustTypingInsertedChars":  120,
+                                       "rustTypingLines":  2000,
+                                       "rustTypingOutlineFlushMs":  1.6129,
+                                       "rustTypingOutlineSymbolsAfterFlush":  2000,
+                                       "rustTypingOutlineWorkerMs":  2.3579,
+                                       "scrollFinalOffsetPx":  184.27481079101562,
+                                       "scrollLines":  10000,
+                                       "scrollMaxOffsetPx":  745.77099609375,
+                                       "typingInsertedChars":  120,
+                                       "typingLines":  2000,
+                                       "typingOutlineFlushMs":  0.4654,
+                                       "typingOutlineWorkerMs":  0.4699
+                                   },
+                     "schemaVersion":  1,
+                     "syntaxEngine":  "tree-sitter",
+                     "syntaxMode":  "incremental-edit",
+                     "tool":  "rustcode",
+                     "version":  "0.1.0",
+                     "viewport":  {
+                                      "height":  800.0,
+                                      "width":  1280.0
+                                  }
+                 }
+             ],
+    "summary":  [
+                    {
+                        "name":  "ui/type-key-to-frame-2k-lines",
+                        "medianOfRunMeanMs":  2.9588041666666665,
+                        "medianOfRunP50Ms":  2.9267,
+                        "medianOfRunP95Ms":  3.2558,
+                        "medianOfRunP99Ms":  3.411,
+                        "medianOfRunOpsPerSec":  337.97437872563944
+                    },
+                    {
+                        "name":  "ui/type-key-to-frame-rust-2k-functions",
+                        "medianOfRunMeanMs":  9.1792833333333324,
+                        "medianOfRunP50Ms":  9.104,
+                        "medianOfRunP95Ms":  9.8409,
+                        "medianOfRunP99Ms":  10.885,
+                        "medianOfRunOpsPerSec":  108.94096670582491
+                    },
+                    {
+                        "name":  "ui/wheel-scroll-frame-10k-lines",
+                        "medianOfRunMeanMs":  0.3695175,
+                        "medianOfRunP50Ms":  0.3784,
+                        "medianOfRunP95Ms":  0.4922,
+                        "medianOfRunP99Ms":  0.6161,
+                        "medianOfRunOpsPerSec":  2706.2317752203885
+                    }
+                ]
+}
