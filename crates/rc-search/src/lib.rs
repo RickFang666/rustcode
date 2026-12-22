@@ -81,6 +81,12 @@ pub struct SearchHit {
     pub start_char: usize,
     /// 匹配终点（字符偏移，开区间）。
     pub end_char: usize,
+    /// 实际匹配到的文本（保留大小写替换时用于判断匹配风格）。
+    pub matched: String,
+    /// 正则模式的捕获组（下标 0 为完整匹配）；字面量搜索为空。
+    pub captures: Vec<Option<String>>,
+    /// 正则模式的命名捕获组（名称, 值）。
+    pub named_captures: Vec<(String, Option<String>)>,
 }
 
 /// 枚举工作区文件（不读取内容），供 Quick Open / 文件树使用。
@@ -216,12 +222,35 @@ fn match_file(
             .unwrap_or(segment)
             .strip_suffix('\r')
             .unwrap_or_else(|| segment.strip_suffix('\n').unwrap_or(segment));
-        for m in re.find_iter(line) {
+        for captures in re.captures_iter(line) {
+            let Some(m) = captures.get(0) else {
+                continue;
+            };
             if match_count.load(Ordering::Relaxed) >= limit {
                 return;
             }
             let column_chars = line[..m.start()].chars().count();
             let match_chars = line[m.start()..m.end()].chars().count();
+            let (capture_slots, named_captures) = if opts.literal {
+                (Vec::new(), Vec::new())
+            } else {
+                let slots = (0..captures.len())
+                    .map(|index| captures.get(index).map(|group| group.as_str().to_string()))
+                    .collect();
+                let named = re
+                    .capture_names()
+                    .enumerate()
+                    .filter_map(|(index, name)| {
+                        name.map(|name| {
+                            (
+                                name.to_string(),
+                                captures.get(index).map(|group| group.as_str().to_string()),
+                            )
+                        })
+                    })
+                    .collect();
+                (slots, named)
+            };
             out.push(SearchHit {
                 path: path.to_path_buf(),
                 line: line_idx + 1,
@@ -229,6 +258,9 @@ fn match_file(
                 text: line.trim_end().to_string(),
                 start_char: line_start_char + column_chars,
                 end_char: line_start_char + column_chars + match_chars,
+                matched: m.as_str().to_string(),
+                captures: capture_slots,
+                named_captures,
             });
             match_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -236,10 +268,38 @@ fn match_file(
     }
 }
 
-/// 用同一替换文本改写命中所在的 UTF-8 文件，返回被修改的文件列表。
+/// 工作区替换选项。
+#[derive(Debug, Clone, Copy)]
+pub struct ReplaceOptions<'a> {
+    /// 替换模板；命中带捕获组（正则搜索）时按 `$0`/`$1`/`${name}`/`$$` 展开，否则按字面量写入。
+    pub replacement: &'a str,
+    /// 按每个匹配文本的大小写风格（全大写/首字母大写）转换替换结果。
+    pub preserve_case: bool,
+}
+
+impl<'a> ReplaceOptions<'a> {
+    pub fn literal(replacement: &'a str) -> Self {
+        Self {
+            replacement,
+            preserve_case: false,
+        }
+    }
+}
+
+/// 用同一替换文本改写命中所在的 UTF-8 文件（字面量替换），返回被修改的文件列表。
 ///
 /// 每个文件采用临时文件 + rename；同文件内按倒序替换字符区间。
 pub fn replace_hits(hits: &[SearchHit], replacement: &str) -> Result<Vec<PathBuf>, SearchError> {
+    replace_hits_with(hits, ReplaceOptions::literal(replacement))
+}
+
+/// 带选项的批量替换：正则命中展开捕获组，可选保留匹配大小写风格。
+///
+/// 每个文件采用临时文件 + rename；同文件内按倒序替换字符区间。
+pub fn replace_hits_with(
+    hits: &[SearchHit],
+    options: ReplaceOptions<'_>,
+) -> Result<Vec<PathBuf>, SearchError> {
     use std::collections::BTreeMap;
 
     let mut by_file: BTreeMap<&Path, Vec<&SearchHit>> = BTreeMap::new();
@@ -267,9 +327,20 @@ pub fn replace_hits(hits: &[SearchHit], replacement: &str) -> Result<Vec<PathBuf
             let Some(&end) = boundaries.get(hit.end_char) else {
                 continue;
             };
-            if start <= end && end <= updated.len() {
-                updated.replace_range(start..end, replacement);
+            if start > end || end > updated.len() {
+                continue;
             }
+            let expanded = if hit.captures.is_empty() {
+                options.replacement.to_string()
+            } else {
+                expand_replacement(options.replacement, &hit.captures, &hit.named_captures)
+            };
+            let replacement = if options.preserve_case {
+                apply_preserve_case(&hit.matched, &expanded)
+            } else {
+                expanded
+            };
+            updated.replace_range(start..end, &replacement);
         }
 
         let file_name = path
@@ -292,6 +363,106 @@ pub fn replace_hits(hits: &[SearchHit], replacement: &str) -> Result<Vec<PathBuf
         changed.push(path.to_path_buf());
     }
     Ok(changed)
+}
+
+/// 展开正则替换模板：`$$` 为字面量 `$`，`$0`/`$1`/`${name}` 引用捕获组，
+/// 未定义的组按空串处理；`$` 后不构成名称时保留原样。
+fn expand_replacement(
+    template: &str,
+    captures: &[Option<String>],
+    named: &[(String, Option<String>)],
+) -> String {
+    let mut out = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('$') => {
+                chars.next();
+                out.push('$');
+            }
+            Some('{') => {
+                chars.next();
+                let mut name = String::new();
+                let mut closed = false;
+                for inner in chars.by_ref() {
+                    if inner == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(inner);
+                }
+                if closed {
+                    out.push_str(lookup_capture(&name, captures, named));
+                } else {
+                    out.push_str("${");
+                    out.push_str(&name);
+                }
+            }
+            Some(next) if next.is_ascii_alphanumeric() || next == '_' => {
+                let mut name = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next.is_ascii_alphanumeric() || next == '_' {
+                        name.push(next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str(lookup_capture(&name, captures, named));
+            }
+            _ => out.push('$'),
+        }
+    }
+    out
+}
+
+fn lookup_capture<'a>(
+    name: &str,
+    captures: &'a [Option<String>],
+    named: &'a [(String, Option<String>)],
+) -> &'a str {
+    if let Ok(index) = name.parse::<usize>() {
+        return captures
+            .get(index)
+            .and_then(|slot| slot.as_deref())
+            .unwrap_or("");
+    }
+    named
+        .iter()
+        .find(|(key, _)| key == name)
+        .and_then(|(_, value)| value.as_deref())
+        .unwrap_or("")
+}
+
+/// 按匹配文本大小写风格映射替换结果（与文件内查找替换保持一致）。
+fn apply_preserve_case(matched: &str, replacement: &str) -> String {
+    let letters: Vec<char> = matched.chars().filter(|ch| ch.is_alphabetic()).collect();
+    if letters.is_empty() {
+        return replacement.to_string();
+    }
+    if letters.iter().all(|ch| ch.is_uppercase()) {
+        return replacement.to_uppercase();
+    }
+    let first_upper = letters.first().is_some_and(|ch| ch.is_uppercase());
+    let rest_lower = letters.iter().skip(1).all(|ch| ch.is_lowercase());
+    if first_upper && rest_lower {
+        let mut out = String::new();
+        let mut changed = false;
+        for ch in replacement.chars() {
+            if !changed && ch.is_alphabetic() {
+                out.extend(ch.to_uppercase());
+                changed = true;
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        }
+        return out;
+    }
+    replacement.to_string()
 }
 
 /// 前 8KB 内出现 `\0` 即认为是二进制文件。
@@ -522,6 +693,96 @@ mod tests {
         };
         let error = search(&dir, "needle", &bad).unwrap_err();
         assert!(matches!(error, SearchError::Glob(_)), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_replacement_expands_indexed_named_and_full_match_captures() {
+        let dir = temp_tree("regex-replace");
+        let path = dir.join("captures.txt");
+        fs::write(&path, "count=42\nitem=7\n").unwrap();
+        let opts = SearchOptions {
+            literal: false,
+            ..Default::default()
+        };
+        let hits = search(&dir, r"(?P<name>[a-z]+)=(?P<num>\d+)", &opts).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].matched, "count=42");
+        assert_eq!(hits[0].captures[0].as_deref(), Some("count=42"));
+        assert_eq!(hits[0].captures[1].as_deref(), Some("count"));
+        assert_eq!(
+            hits[0]
+                .named_captures
+                .iter()
+                .find(|(key, _)| key == "num")
+                .and_then(|(_, value)| value.as_deref()),
+            Some("42")
+        );
+        let changed = replace_hits_with(
+            &hits,
+            ReplaceOptions {
+                replacement: "${name}: $num ($$$0)",
+                preserve_case: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(changed, vec![path.clone()]);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "count: 42 ($count=42)\nitem: 7 ($item=7)\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserve_case_workspace_replace_maps_all_upper_title_and_lower_matches() {
+        let dir = std::env::temp_dir().join(format!("rc-search-test-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("case.txt");
+        fs::write(&path, "let item = 1;\nlet ITEM = 2;\nlet Item = 3;\n").unwrap();
+        let opts = SearchOptions {
+            literal: false,
+            case_insensitive: true,
+            ..Default::default()
+        };
+        let hits = search(&dir, "(item)", &opts).unwrap();
+        assert_eq!(hits.len(), 3);
+        replace_hits_with(
+            &hits,
+            ReplaceOptions {
+                replacement: "value_$1",
+                preserve_case: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "let value_item = 1;\nlet VALUE_ITEM = 2;\nlet Value_item = 3;\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_replace_keeps_dollar_sequences_and_expand_handles_edge_cases() {
+        let dir = temp_tree("literal-dollar");
+        let path = dir.join("dollar.txt");
+        fs::write(&path, "price = 10\n").unwrap();
+        let hits = search(&dir, "price", &SearchOptions::default()).unwrap();
+        assert!(hits[0].captures.is_empty());
+        replace_hits(&hits, "$1 ${price} $$").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "$1 ${price} $$ = 10\n");
+
+        let captures = vec![Some("full".to_string()), Some("one".to_string())];
+        let named = vec![("name".to_string(), Some("named".to_string()))];
+        assert_eq!(
+            expand_replacement("$0|$1|${name}|$name|$$|$1a|${missing}|$", &captures, &named),
+            "full|one|named|named|$|||$"
+        );
+        assert_eq!(apply_preserve_case("FOO", "new-value"), "NEW-VALUE");
+        assert_eq!(apply_preserve_case("Foo", "new-value"), "New-value");
+        assert_eq!(apply_preserve_case("foo", "New-Value"), "New-Value");
+        assert_eq!(apply_preserve_case("123", "new"), "new");
         let _ = fs::remove_dir_all(&dir);
     }
 

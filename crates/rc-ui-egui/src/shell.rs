@@ -3118,7 +3118,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(48.0);
-                for (label, tip, active, which) in [
+                let mut toggles: Vec<(&str, &str, bool, u8)> = vec![
                     (
                         "Aa",
                         "区分大小写（忽略大小写切换）",
@@ -3127,7 +3127,16 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                     ),
                     ("ab", "全词匹配", app.workspace_search.whole_word, 1u8),
                     (".*", "使用正则表达式", app.workspace_search.use_regex, 2u8),
-                ] {
+                ];
+                if app.workspace_search.replace_visible {
+                    toggles.push((
+                        "AB",
+                        "保留大小写（全大写/首字母大写/小写匹配风格）",
+                        app.workspace_search.preserve_case,
+                        3u8,
+                    ));
+                }
+                for (label, tip, active, which) in toggles {
                     let button = egui::Button::new(
                         RichText::new(label)
                             .size(11.0)
@@ -3151,7 +3160,11 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                                     !app.workspace_search.case_insensitive
                             }
                             1 => app.workspace_search.whole_word = !app.workspace_search.whole_word,
-                            _ => app.workspace_search.use_regex = !app.workspace_search.use_regex,
+                            2 => app.workspace_search.use_regex = !app.workspace_search.use_regex,
+                            _ => {
+                                app.workspace_search.preserve_case =
+                                    !app.workspace_search.preserve_case
+                            }
                         }
                         start_search = true;
                     }
@@ -3271,6 +3284,9 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                         .add(egui::Button::new(
                             RichText::new("全部替换").size(11.0).color(fg_primary()),
                         ))
+                        .on_hover_text(
+                            "全部替换当前结果；正则模式支持 $0/$1/${name}/$$，AB 保留匹配大小写",
+                        )
                         .clicked()
                     {
                         replace_all = true;

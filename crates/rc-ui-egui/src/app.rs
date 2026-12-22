@@ -14362,17 +14362,21 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("vendor")).unwrap();
-        std::fs::write(root.join("src/main.rs"), "let value = 1;\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "let value = 1;\nlet VALUE = 2;\n").unwrap();
         std::fs::write(root.join("src/notes.md"), "value = 1\n").unwrap();
         std::fs::write(root.join("vendor/dep.rs"), "let value = 1;\n").unwrap();
 
         let mut app = EditorApp::new(root.join("src/main.rs"));
         app.sidebar_view = SidebarView::Search;
-        app.workspace_search.query = r"value = [0-9]+".into();
+        app.workspace_search.query = r"value = ([0-9]+)".into();
+        app.workspace_search.case_insensitive = true;
         app.workspace_search.use_regex = true;
+        app.workspace_search.preserve_case = true;
+        app.workspace_search.replace_visible = true;
         app.workspace_search.details_visible = true;
         app.workspace_search.include = "src/**".into();
         app.workspace_search.exclude = "*.md".into();
+        app.workspace_search.replacement = "amount = $1".into();
         app.workspace_search.start_roots(&app.workspace_roots);
         assert!(app
             .workspace_search
@@ -14382,10 +14386,12 @@ mod tests {
             "{:?}",
             app.workspace_search.error
         );
-        assert_eq!(app.workspace_search.results.len(), 1);
-        assert!(app.workspace_search.results[0]
-            .path
-            .ends_with("src/main.rs"));
+        assert_eq!(app.workspace_search.results.len(), 2);
+        assert!(app
+            .workspace_search
+            .results
+            .iter()
+            .all(|hit| hit.path.ends_with("src/main.rs")));
 
         // The details toggle reveals populated include/exclude inputs.
         let ctx = egui::Context::default();
@@ -14402,13 +14408,18 @@ mod tests {
         let shapes = format!("{:?}", output.shapes);
         assert!(shapes.contains("src/**"), "include filter not rendered");
         assert!(shapes.contains("*.md"), "exclude filter not rendered");
+        assert!(shapes.contains("AB"), "preserve-case chip not rendered");
+        assert!(
+            shapes.contains("amount = $1"),
+            "replacement template not rendered"
+        );
 
-        // Replace All only touches files that survived the filters.
-        app.workspace_search.replacement = "value = 9".into();
+        // Replace All only touches files that survived the filters, expands
+        // capture groups and maps the replacement to each match's case style.
         app.replace_all_workspace();
         assert_eq!(
             std::fs::read_to_string(root.join("src/main.rs")).unwrap(),
-            "let value = 9;\n"
+            "let amount = 1;\nlet AMOUNT = 2;\n"
         );
         assert_eq!(
             std::fs::read_to_string(root.join("src/notes.md")).unwrap(),

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use rc_search::{replace_hits, search, SearchHit, SearchOptions};
+use rc_search::{replace_hits_with, search, ReplaceOptions, SearchHit, SearchOptions};
 
 struct SearchResponse {
     generation: u64,
@@ -17,6 +17,8 @@ pub struct WorkspaceSearchState {
     pub replacement: String,
     pub case_insensitive: bool,
     pub whole_word: bool,
+    /// 全部替换时按匹配文本大小写风格转换替换结果（全大写/首字母大写）。
+    pub preserve_case: bool,
     /// 把查询当作正则表达式（默认字面量搜索）。
     pub use_regex: bool,
     /// 以逗号分隔的包含 glob（如 `*.rs, src/**`）。
@@ -45,6 +47,7 @@ impl Default for WorkspaceSearchState {
             replacement: String::new(),
             case_insensitive: false,
             whole_word: false,
+            preserve_case: false,
             use_regex: false,
             include: String::new(),
             exclude: String::new(),
@@ -178,7 +181,11 @@ impl WorkspaceSearchState {
         if self.results.is_empty() {
             return Ok(Vec::new());
         }
-        replace_hits(&self.results, &self.replacement).map_err(|error| error.to_string())
+        let options = ReplaceOptions {
+            replacement: &self.replacement,
+            preserve_case: self.preserve_case,
+        };
+        replace_hits_with(&self.results, options).map_err(|error| error.to_string())
     }
 }
 
@@ -365,6 +372,58 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("a.txt")).unwrap(),
             "X one\nX two\n"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replace_all_expands_regex_captures_and_preserves_case() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-ws-search-captures-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("captures.txt");
+        std::fs::write(&path, "value=1\nVALUE=2\nValue=3\n").unwrap();
+
+        let mut state = WorkspaceSearchState {
+            query: r"(?P<key>value)=(\d)".into(),
+            use_regex: true,
+            case_insensitive: true,
+            preserve_case: true,
+            replacement: "${key}: $2 ($$$0)".into(),
+            ..Default::default()
+        };
+        state.start(&dir);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(state.results.len(), 3);
+        let changed = state.replace_all().unwrap();
+        assert_eq!(changed, vec![path.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "value: 1 ($value=1)\nVALUE: 2 ($VALUE=2)\nValue: 3 ($value=3)\n"
+        );
+
+        // Literal workspace replacement keeps dollar sequences untouched even
+        // when preserve-case is enabled.
+        std::fs::write(&path, "Price price PRICE\n").unwrap();
+        state.query = "price".into();
+        state.use_regex = false;
+        state.case_insensitive = true;
+        state.replacement = "$1 item".into();
+        state.start(&dir);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert_eq!(state.results.len(), 3);
+        state.replace_all().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "$1 Item $1 item $1 ITEM\n"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
