@@ -245,18 +245,28 @@ fn main() -> Result<(), String> {
     let first_names = manager.session_names();
     assert_eq!(first_names.len(), 2);
     assert!(manager.select_session(1));
+    let selected = manager
+        .active_session_name()
+        .ok_or_else(|| "selected session has no name".to_string())?
+        .to_string();
+    assert_eq!(first_names[1], selected);
     wait_for(
         &mut manager,
         Duration::from_secs(20),
-        "compound second session hits breakpoint",
+        "explicitly selected session stops at breakpoint",
         |manager| {
-            manager.is_stopped()
+            manager.active_session_name() == Some(selected.as_str())
+                && manager.is_stopped()
                 && variable_value(manager, "a").as_deref() == Some("2")
                 && variable_value(manager, "b").as_deref() == Some("3")
         },
     )?;
+    // An already stopped sibling must not steal focus back while the selected
+    // session is still running; once it stops it stays the active session.
+    assert_eq!(manager.active_session_name(), Some(selected.as_str()));
     let second_names = manager.session_names();
     assert_eq!(second_names.len(), 2);
+    assert_eq!(second_names[0], selected);
     assert_ne!(first_names, second_names);
     manager.stop();
     wait_for(

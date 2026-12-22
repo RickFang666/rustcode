@@ -425,6 +425,7 @@ pub struct DebugSession {
     exception_info: Option<ExceptionInfo>,
     inline_values: Vec<InlineValue>,
     inline_values_unavailable: bool,
+    stop_generation: u64,
     stopped_thread: Option<u64>,
     selected_thread: Option<u64>,
     selected_frame: Option<u64>,
@@ -491,6 +492,7 @@ impl DebugSession {
             exception_info: None,
             inline_values: Vec::new(),
             inline_values_unavailable: false,
+            stop_generation: 0,
             stopped_thread: None,
             selected_thread: None,
             selected_frame: None,
@@ -639,6 +641,11 @@ impl DebugSession {
 
     pub fn is_stopped(&self) -> bool {
         self.state.is_stopped()
+    }
+
+    /// Monotonic counter incremented on every adapter `stopped` event.
+    pub fn stop_generation(&self) -> u64 {
+        self.stop_generation
     }
 
     pub fn breakpoints(&self) -> &BreakpointMap {
@@ -1538,6 +1545,7 @@ impl DebugSession {
                     reason,
                     description,
                 };
+                self.stop_generation = self.stop_generation.wrapping_add(1);
                 self.stopped_thread = Some(thread_id);
                 self.selected_thread = Some(thread_id);
                 self.exception_info = None;

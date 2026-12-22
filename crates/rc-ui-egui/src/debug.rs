@@ -531,9 +531,21 @@ impl DebugManager {
         if let Some(session) = self.session.as_mut() {
             changed |= session.poll();
         }
+        let stop_generations: Vec<u64> = self
+            .inactive_sessions
+            .iter()
+            .map(DebugSession::stop_generation)
+            .collect();
         for session in &mut self.inactive_sessions {
             changed |= session.poll();
         }
+        let newly_stopped = self
+            .inactive_sessions
+            .iter()
+            .zip(&stop_generations)
+            .position(|(session, before)| {
+                session.stop_generation() != *before && session.is_stopped()
+            });
         if changed {
             if let Some(session) = self.session.as_ref() {
                 self.breakpoints = session.breakpoints().clone();
@@ -563,15 +575,11 @@ impl DebugManager {
             }
         }
 
-        // Prefer a newly stopped sibling so Variables/Call Stack/Console point
-        // at the stop that just happened. Otherwise keep an active session as
-        // the active tab when the previous one terminated.
-        if !self.session.as_ref().is_some_and(DebugSession::is_stopped) {
-            if let Some(index) = self
-                .inactive_sessions
-                .iter()
-                .position(DebugSession::is_stopped)
-            {
+        // Prefer a sibling that just reported a new stop so Variables/Call
+        // Stack/Console point at that stop. A sibling that was already stopped
+        // must not steal focus from an explicit user selection.
+        if let Some(index) = newly_stopped {
+            if !self.session.as_ref().is_some_and(DebugSession::is_stopped) {
                 self.swap_active_session(index);
                 changed = true;
             }
@@ -1340,6 +1348,48 @@ mod tests {
         gate: ReleaseGate,
     }
 
+    /// Serves pre-framed DAP messages only after the gate is released, then
+    /// blocks at EOF so the backing service stays open for the test.
+    struct ScriptedReader {
+        pending: std::io::Cursor<Vec<u8>>,
+        gate: ReleaseGate,
+    }
+
+    impl ScriptedReader {
+        fn new(messages: &[serde_json::Value]) -> (Self, ReleaseGate) {
+            let gate = ReleaseGate::new();
+            let mut bytes = Vec::new();
+            for message in messages {
+                rc_dap::write_frame(&mut bytes, message).unwrap();
+            }
+            (
+                Self {
+                    pending: std::io::Cursor::new(bytes),
+                    gate: gate.clone(),
+                },
+                gate,
+            )
+        }
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let (lock, cvar) = &*self.gate.inner;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            let read = self.pending.read(buf)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            // Hold the stream open after the scripted messages are consumed.
+            loop {
+                released = cvar.wait(released).unwrap();
+            }
+        }
+    }
+
     impl std::io::Read for HeldReader {
         fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
             let (lock, cvar) = &*self.gate.inner;
@@ -1374,6 +1424,98 @@ mod tests {
         };
         let session = DebugSession::from_service(service, config, manager.breakpoints.clone());
         (session, gate)
+    }
+
+    fn scripted_session(
+        manager: &DebugManager,
+        name: &str,
+        messages: &[serde_json::Value],
+    ) -> (DebugSession, ReleaseGate) {
+        let (reader, gate) = ScriptedReader::new(messages);
+        let service = rc_dap::DapService::from_streams(
+            reader,
+            std::io::sink(),
+            format!("scripted-{name}"),
+            Duration::from_secs(5),
+        );
+        let config = LaunchConfiguration {
+            name: name.into(),
+            kind: "fake".into(),
+            request: "launch".into(),
+            adapter: rc_dap::DebugAdapterSpec::new("scripted"),
+            arguments: serde_json::json!({}),
+            stop_on_entry: false,
+            pre_launch_task: None,
+            post_debug_task: None,
+            source: PathBuf::from("launch.json"),
+            compound_members: Vec::new(),
+            stop_all: false,
+        };
+        let session = DebugSession::from_service(service, config, manager.breakpoints.clone());
+        (session, gate)
+    }
+
+    fn poll_until(
+        manager: &mut DebugManager,
+        label: &str,
+        mut predicate: impl FnMut(&DebugManager) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            manager.poll();
+            if predicate(manager) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {label}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn manager_explicit_session_selection_is_not_stolen_by_already_stopped_sibling() {
+        let root = temp_workspace("compound-selection");
+        let mut manager = DebugManager::new(root.clone());
+        let stopped = serde_json::json!({
+            "seq": 1,
+            "type": "event",
+            "event": "stopped",
+            "body": { "reason": "breakpoint", "threadId": 1 }
+        });
+
+        // `alpha` stays running behind its gate while `beta` stops first.
+        let (alpha, alpha_gate) =
+            scripted_session(&manager, "alpha", std::slice::from_ref(&stopped));
+        let (beta, beta_gate) = scripted_session(&manager, "beta", std::slice::from_ref(&stopped));
+        manager.session = Some(alpha);
+        manager.set_secondary_sessions_for_test(vec![beta], Some("Pair"), false);
+        beta_gate.release();
+        poll_until(&mut manager, "newly stopped beta takes focus", |manager| {
+            manager.active_session_name() == Some("beta")
+        });
+        assert_eq!(manager.session_names(), vec!["beta", "alpha"]);
+
+        // The user switches to the still-running sibling. Later polls with no
+        // new stop events must leave that explicit selection alone.
+        assert!(manager.select_session(1));
+        assert_eq!(manager.active_session_name(), Some("alpha"));
+        for _ in 0..5 {
+            manager.poll();
+            assert_eq!(manager.active_session_name(), Some("alpha"));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!manager.is_stopped());
+
+        // When the selected session stops it remains active and is reported.
+        alpha_gate.release();
+        poll_until(&mut manager, "selected alpha stops", |manager| {
+            manager.is_stopped() && manager.active_session_name() == Some("alpha")
+        });
+        assert_eq!(manager.session_names(), vec!["alpha", "beta"]);
+
+        alpha_gate.release();
+        beta_gate.release();
+        manager.reset_session();
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

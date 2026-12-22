@@ -537,6 +537,7 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         },
     );
 
+    assert_eq!(session.stop_generation(), 1);
     assert!(session.capabilities().exception_breakpoint_filters.len() == 2);
     assert!(session.exception_filters().contains("raised"));
     assert!(!session.exception_filters().contains("uncaught"));
@@ -694,6 +695,11 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
             matches!(session.state(), DebugState::Running) && session.inline_values().is_empty()
         },
     );
+    assert_eq!(
+        session.stop_generation(),
+        1,
+        "continuing must not count as a new stop"
+    );
 
     assert!(session.pause());
     wait_for(
@@ -707,6 +713,7 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
             ) && session.variables().contains_key(&700)
         },
     );
+    assert_eq!(session.stop_generation(), 2);
 
     assert!(session.step_over());
     wait_for(
@@ -728,6 +735,7 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
             ) && session.exception_info().is_some()
         },
     );
+    assert_eq!(session.stop_generation(), 3);
     let exception = session.exception_info().unwrap();
     assert_eq!(exception.exception_id, "ZeroDivisionError");
     assert_eq!(exception.break_mode.as_deref(), Some("always"));
