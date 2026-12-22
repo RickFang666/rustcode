@@ -156,6 +156,26 @@ impl Keymap {
             ("ctrl+shift+z", "edit.redo", Some("editorTextFocus")),
             ("ctrl+/", "edit.toggleComment", Some("editorTextFocus")),
             (
+                "alt+up",
+                "editor.action.moveLinesUpAction",
+                Some("editorTextFocus"),
+            ),
+            (
+                "alt+down",
+                "editor.action.moveLinesDownAction",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+alt+up",
+                "editor.action.copyLinesUpAction",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+alt+down",
+                "editor.action.copyLinesDownAction",
+                Some("editorTextFocus"),
+            ),
+            (
                 "ctrl+d",
                 "edit.addSelectionToNextFindMatch",
                 Some("editorTextFocus"),
@@ -738,6 +758,22 @@ mod tests {
                 .unwrap()
                 .command,
             "editor.action.triggerParameterHints"
+        );
+        assert_eq!(
+            map.resolve_best("alt+up", &editor).unwrap().command,
+            "editor.action.moveLinesUpAction"
+        );
+        assert_eq!(
+            map.resolve_best("alt+down", &editor).unwrap().command,
+            "editor.action.moveLinesDownAction"
+        );
+        assert_eq!(
+            map.resolve_best("shift+alt+up", &editor).unwrap().command,
+            "editor.action.copyLinesUpAction"
+        );
+        assert_eq!(
+            map.resolve_best("alt+shift+down", &editor).unwrap().command,
+            "editor.action.copyLinesDownAction"
         );
         assert_eq!(
             map.resolve_best("alt+f3", &editor).unwrap().command,

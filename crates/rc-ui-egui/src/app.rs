@@ -717,6 +717,16 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.find", "查找"),
     ("workbench.action.replace", "替换"),
     ("edit.toggleComment", "切换行注释"),
+    ("editor.action.moveLinesUpAction", "向上移动行 (Alt+Up)"),
+    ("editor.action.moveLinesDownAction", "向下移动行 (Alt+Down)"),
+    (
+        "editor.action.copyLinesUpAction",
+        "向上复制行 (Shift+Alt+Up)",
+    ),
+    (
+        "editor.action.copyLinesDownAction",
+        "向下复制行 (Shift+Alt+Down)",
+    ),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
     ("editor.action.toggleMinimap", "切换缩略图 (Minimap)"),
     ("workbench.action.openSettings", "首选项: 打开设置"),
@@ -1588,6 +1598,143 @@ impl EditorApp {
         if let Some(tabs) = self.inactive_tabs.as_mut() {
             tabs.mark_path_saved(path, stamp);
         }
+    }
+
+    /// Move or copy the selected/current logical lines. `direction < 0` means
+    /// up, otherwise down. The edit is one minimal contiguous transaction so
+    /// undo, shared split documents, incremental syntax and LSP sync stay
+    /// coherent; multi-cursor sessions are rejected explicitly.
+    fn move_or_copy_lines(&mut self, direction: i32, copy: bool) {
+        if self.has_extra_cursors() {
+            self.status = "多光标模式下暂不支持移动或复制行".into();
+            return;
+        }
+        let buffer = &self.document.buffer;
+        let len = buffer.len_chars();
+        let raw_lines = buffer.len_lines().max(1);
+        let trailing_newline = len > 0 && buffer.text_range(len - 1..len) == "\n";
+        let logical_count = if trailing_newline && raw_lines > 1 {
+            raw_lines - 1
+        } else {
+            raw_lines
+        }
+        .max(1);
+        let newline = buffer.newline();
+        let lines: Vec<String> = (0..logical_count)
+            .map(|line| buffer.line_text(line))
+            .collect();
+        let anchor = self.document.anchor;
+        let cursor = self.document.cursor;
+        let (start_pt, end_pt) = if (anchor.line, anchor.column) <= (cursor.line, cursor.column) {
+            (anchor, cursor)
+        } else {
+            (cursor, anchor)
+        };
+        let start_line = (start_pt.line as usize).min(logical_count - 1);
+        let mut end_line = (end_pt.line as usize).min(logical_count - 1);
+        if end_pt.column == 0 && end_pt.line > start_pt.line && end_line > start_line {
+            end_line -= 1;
+        }
+
+        // Assemble the replacement region in logical-line coordinates.
+        let mut cursor_delta = 0i32;
+        let (region_start, region_end, replacement) = if !copy && direction < 0 {
+            if start_line == 0 {
+                return;
+            }
+            let first = start_line - 1;
+            let mut block = lines[start_line..=end_line].to_vec();
+            block.push(lines[first].clone());
+            let mut text = String::new();
+            for (offset, line) in block.iter().enumerate() {
+                text.push_str(line);
+                let logical = first + offset;
+                if logical + 1 < logical_count || trailing_newline {
+                    text.push_str(newline);
+                }
+            }
+            cursor_delta = -1;
+            (first, end_line + 1, text)
+        } else if !copy {
+            if end_line + 1 >= logical_count {
+                return;
+            }
+            let first = start_line;
+            let mut block = vec![lines[end_line + 1].clone()];
+            block.extend_from_slice(&lines[start_line..=end_line]);
+            let mut text = String::new();
+            for (offset, line) in block.iter().enumerate() {
+                text.push_str(line);
+                let logical = first + offset;
+                if logical + 1 < logical_count || trailing_newline {
+                    text.push_str(newline);
+                }
+            }
+            cursor_delta = 1;
+            (start_line, end_line + 2, text)
+        } else if direction < 0 {
+            // Copy up: insert the block (always newline-terminated) above its origin.
+            let mut text = String::new();
+            for line in &lines[start_line..=end_line] {
+                text.push_str(line);
+                text.push_str(newline);
+            }
+            let at = lines.len().min(start_line);
+            (at, at, text)
+        } else if end_line + 1 < logical_count || trailing_newline {
+            // Copy down before the next line (or at EOF of a newline-terminated file).
+            let mut text = String::new();
+            for line in &lines[start_line..=end_line] {
+                text.push_str(line);
+                text.push_str(newline);
+            }
+            cursor_delta = 1;
+            let at = end_line + 1;
+            (at, at, text)
+        } else {
+            // Copying the last line of a file without a trailing newline: the
+            // inserted copy follows a newline and is not itself terminated.
+            let text = format!("{newline}{}", lines[start_line..=end_line].join(newline));
+            cursor_delta = 1;
+            (logical_count, logical_count, text)
+        };
+        let region_start = self.document.buffer.line_to_char(region_start).min(len);
+        let region_end = self.document.buffer.line_to_char(region_end).min(len);
+        let transaction = self
+            .document
+            .buffer
+            .replace_range(region_start..region_end, &replacement);
+        if transaction.is_empty() {
+            return;
+        }
+        self.snippet_session = None;
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        if cursor_delta != 0 {
+            let max_line = self.document.buffer.len_lines().saturating_sub(1) as i32;
+            let shift = |point: Point| -> Point {
+                let line = (point.line as i32 + cursor_delta).clamp(0, max_line) as u32;
+                let max_col = self
+                    .document
+                    .buffer
+                    .line_text(line as usize)
+                    .chars()
+                    .count() as u32;
+                Point::new(line, point.column.min(max_col))
+            };
+            self.document.anchor = shift(self.document.anchor);
+            self.document.cursor = shift(self.document.cursor);
+        }
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        self.refresh_view_with_transaction(&transaction);
+        self.status = match (copy, direction < 0) {
+            (false, true) => "已向上移动行",
+            (false, false) => "已向下移动行",
+            (true, true) => "已向上复制行",
+            (true, false) => "已向下复制行",
+        }
+        .into();
     }
 
     /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
@@ -7280,6 +7427,10 @@ impl EditorApp {
             "edit.selectAll" => self.select_all(),
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
+            "editor.action.moveLinesUpAction" => self.move_or_copy_lines(-1, false),
+            "editor.action.moveLinesDownAction" => self.move_or_copy_lines(1, false),
+            "editor.action.copyLinesUpAction" => self.move_or_copy_lines(-1, true),
+            "editor.action.copyLinesDownAction" => self.move_or_copy_lines(1, true),
             "edit.toggleComment" => {
                 self.snippet_session = None;
                 let (start, end) = self.selection_offsets().unwrap_or_else(|| {
@@ -17344,6 +17495,132 @@ fn main() {
             app.settings_ui.is_none(),
             "Escape must close the Settings window"
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn move_and_copy_lines_handle_boundaries_selections_and_newlines() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-line-ops-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        // Move up/down a collapsed cursor, no-op at the first line, and undo.
+        let path = write("a.rs", "one\ntwo\nthree\n");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 2);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "two\none\nthree\n");
+        assert_eq!(
+            (app.document.cursor.line, app.document.cursor.column),
+            (0, 2)
+        );
+        assert!(app.status.contains("向上移动"));
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "two\none\nthree\n",
+            "moving the first line up is a no-op"
+        );
+        app.execute_command("editor.action.moveLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "one\ntwo\nthree\n");
+        assert_eq!(
+            (app.document.cursor.line, app.document.cursor.column),
+            (1, 2)
+        );
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "two\none\nthree\n");
+
+        // Full-line selection ending at column 0 on the next line excludes that
+        // line; moving down keeps the selection on the moved block.
+        let path = write("b.rs", "one\ntwo\nthree\n");
+        let mut app = EditorApp::new(path);
+        app.document.anchor = Point::new(0, 1);
+        app.document.cursor = Point::new(2, 0);
+        app.execute_command("editor.action.moveLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "three\none\ntwo\n");
+        assert_eq!(app.document.anchor, Point::new(1, 1));
+        assert_eq!(app.document.cursor, Point::new(3, 0));
+        assert_eq!(app.selection_offsets(), Some((7, 14)));
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "one\ntwo\nthree\n");
+
+        // Copy down duplicates the block below and follows the copy.
+        let path = write("c.rs", "alpha\nbeta\ngamma\n");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 2);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.copyLinesDownAction", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "alpha\nbeta\nbeta\ngamma\n"
+        );
+        assert_eq!(
+            (app.document.cursor.line, app.document.cursor.column),
+            (2, 2)
+        );
+        assert!(app.status.contains("向下复制"));
+        // Copy up keeps the cursor on the newly inserted copy above.
+        let path = write("d.rs", "alpha\nbeta\n");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 3);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.copyLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha\nalpha\nbeta\n");
+        assert_eq!(
+            (app.document.cursor.line, app.document.cursor.column),
+            (0, 3)
+        );
+
+        // Last line without a trailing newline: copy down inserts a newline and
+        // the copy stays unterminated; move up swaps newline placement safely.
+        let path = write("e.rs", "alpha\nbeta");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 1);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.copyLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha\nbeta\nbeta");
+        assert_eq!(
+            (app.document.cursor.line, app.document.cursor.column),
+            (2, 1)
+        );
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha\nbeta");
+        app.document.cursor = Point::new(1, 1);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "beta\nalpha");
+        // The cursor followed the moved line up to line 0, so moving it down
+        // again restores the original order; moving the true last line down is
+        // a no-op.
+        app.execute_command("editor.action.moveLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha\nbeta");
+        app.document.cursor = Point::new(1, 1);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.moveLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha\nbeta");
+
+        // CRLF documents keep their newline style.
+        let path = write("f.rs", "a\r\nb\r\n");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 0);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "b\r\na\r\n");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
