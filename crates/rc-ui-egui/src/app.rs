@@ -4101,6 +4101,10 @@ impl EditorApp {
 
     fn replace_current(&mut self) {
         self.snippet_session = None;
+        if let Some(error) = self.find.error.clone() {
+            self.status = format!("查找正则无效: {error}");
+            return;
+        }
         let Some(tx) = self.find.replace_current(&mut self.document.buffer) else {
             return;
         };
@@ -4124,6 +4128,10 @@ impl EditorApp {
 
     fn replace_all(&mut self) {
         self.snippet_session = None;
+        if let Some(error) = self.find.error.clone() {
+            self.status = format!("查找正则无效: {error}");
+            return;
+        }
         let Some(tx) = self.find.replace_all(&mut self.document.buffer) else {
             return;
         };
@@ -9333,6 +9341,7 @@ impl EditorApp {
         self.preedit.clear();
         self.last_cursor_rect = None;
         self.find.close();
+        self.find.disable_selection_scope();
         self.lsp_sync_due = None;
         self.signature_help_due = None;
         self.signature_help_trigger = None;
@@ -25449,6 +25458,106 @@ fn main() {
         );
         assert_eq!(app.status, "已复制 1 项");
         assert_eq!(app.document.path, a);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn find_replace_regex_preserve_case_and_selection_scope_render_and_apply() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-find-advanced-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file = root.join("find.txt");
+        let original = "cat Cat CAT concat\nfox-12 and dog-345\n";
+        std::fs::write(&file, original).unwrap();
+        let file = std::fs::canonicalize(&file).unwrap();
+        let mut app = EditorApp::new(file);
+
+        // Selection scope + whole-word + case-insensitive + preserve-case.
+        app.select_match(0..11);
+        {
+            let find = &mut app.find;
+            find.query = "cat".into();
+            find.replacement = "animal".into();
+            find.case_insensitive = true;
+            find.whole_word = true;
+            find.preserve_case = true;
+            find.enable_selection_scope(0..11);
+        }
+        app.open_find(true);
+        assert_eq!(app.find.matches().len(), 3);
+        app.replace_all();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "animal Animal ANIMAL concat\nfox-12 and dog-345\n"
+        );
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        // Regex capture replacement over the whole document.
+        app.find.disable_selection_scope();
+        app.find.case_insensitive = false;
+        app.find.whole_word = false;
+        app.find.preserve_case = false;
+        app.find.regex = true;
+        app.find.query = r"(\w+)-(\d+)".into();
+        app.find.replacement = "$2:$1".into();
+        app.find.refresh(&app.document.buffer, 0);
+        assert!(app.find.error.is_none());
+        assert_eq!(app.find.matches().len(), 2);
+        app.replace_all();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "cat Cat CAT concat\n12:fox and 345:dog\n"
+        );
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        // The live widget exposes regex, preserve-case, selection and replace controls.
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        for expected in [".*", "AB", "选区", "全部替换"] {
+            assert!(
+                shapes.contains(expected),
+                "missing find control {expected:?}"
+            );
+        }
+
+        // Invalid regex shows an actionable error and refuses replacement.
+        app.find.query = "([a-z".into();
+        app.find.refresh(&app.document.buffer, 0);
+        assert!(app.find.error.is_some());
+        app.replace_all();
+        assert!(app.status.contains("查找正则无效"));
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut error_render = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        error_render.textures_delta.clear();
+        assert!(format!("{:?}", error_render.shapes).contains("正则错误"));
+        assert_eq!(app.document.buffer.to_string(), original);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

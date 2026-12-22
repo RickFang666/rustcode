@@ -5614,7 +5614,7 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                 .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_width(390.0);
+                    ui.set_width(470.0);
                     ui.horizontal(|ui| {
                         let response = ui.add(
                             TextEdit::singleline(&mut app.find.query)
@@ -5660,7 +5660,47 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                             app.find.whole_word = !app.find.whole_word;
                             action = Some(0);
                         }
+                        if toggle_chip(ui, ".*", "正则表达式（替换支持 $1 捕获）", app.find.regex)
+                            .clicked()
+                        {
+                            app.find.regex = !app.find.regex;
+                            action = Some(0);
+                        }
+                        if toggle_chip(
+                            ui,
+                            "AB",
+                            "保留大小写（大写/首字母大写/小写）",
+                            app.find.preserve_case,
+                        )
+                        .clicked()
+                        {
+                            app.find.preserve_case = !app.find.preserve_case;
+                        }
+                        if toggle_chip(ui, "选区", "仅在当前选区中查找", app.find.in_selection)
+                            .clicked()
+                        {
+                            let mut refresh_scope = true;
+                            if app.find.in_selection {
+                                app.find.disable_selection_scope();
+                            } else if let Some((start, end)) = app.selection_offsets() {
+                                app.find.enable_selection_scope(start..end);
+                            } else {
+                                app.find.in_selection = false;
+                                app.find.error = Some("需要非空选区才能启用选区查找".into());
+                                refresh_scope = false;
+                            }
+                            if refresh_scope {
+                                action = Some(0);
+                            }
+                        }
                     });
+                    if let Some(error) = &app.find.error {
+                        ui.label(
+                            RichText::new(format!("正则错误: {error}"))
+                                .size(10.5)
+                                .color(error_red()),
+                        );
+                    }
                     if app.find.replace_visible {
                         ui.horizontal(|ui| {
                             ui.add(
@@ -5670,7 +5710,11 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                                     .margin(Margin::symmetric(6, 4))
                                     .background_color(rgb(0x3c3c3c))
                                     .text_color(fg_primary())
-                                    .hint_text("替换"),
+                                    .hint_text(if app.find.regex {
+                                        "替换（支持 $1 捕获与 ${name}）"
+                                    } else {
+                                        "替换"
+                                    }),
                             );
                             if ui
                                 .add(egui::Button::new(RichText::new("替换").size(11.0)))

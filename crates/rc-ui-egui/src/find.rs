@@ -15,12 +15,20 @@ pub struct FindReplaceState {
     pub replacement: String,
     pub case_insensitive: bool,
     pub whole_word: bool,
+    /// Interpret the query as a regular expression instead of escaped literal text.
+    pub regex: bool,
+    /// Preserve the matched text's all-upper / title / lower case on replacement.
+    pub preserve_case: bool,
+    /// Restrict matches to the captured primary selection range.
+    pub in_selection: bool,
+    pub error: Option<String>,
     matches: Vec<Range<usize>>,
     selected: Option<usize>,
+    scope: Option<Range<usize>>,
 }
 
 impl FindReplaceState {
-    /// 打开面板并计算第一批结果。
+    /// Open panel and compute the first batch of results.
     pub fn open(&mut self, replace: bool, buffer: &TextBuffer, cursor: usize) {
         self.visible = true;
         self.replace_visible = replace;
@@ -31,20 +39,63 @@ impl FindReplaceState {
         self.visible = false;
     }
 
-    /// 文档或查询变化后刷新，选择离光标最近的匹配。
-    pub fn refresh(&mut self, buffer: &TextBuffer, cursor: usize) {
-        self.matches = if self.query.is_empty() {
-            Vec::new()
+    /// Capture the current primary selection as the one-shot search scope.
+    pub fn enable_selection_scope(&mut self, range: Range<usize>) {
+        if range.start < range.end {
+            self.scope = Some(range);
+            self.in_selection = true;
         } else {
-            buffer.find_all(
-                &self.query,
-                &BufferSearchOptions {
-                    case_insensitive: self.case_insensitive,
-                    whole_word: self.whole_word,
-                    max_results: None,
-                },
-            )
+            self.scope = None;
+            self.in_selection = false;
+            self.matches.clear();
+            self.selected = None;
+            self.error = Some("选区为空，无法仅在选区内查找".into());
+        }
+    }
+
+    pub fn disable_selection_scope(&mut self) {
+        self.in_selection = false;
+        self.scope = None;
+        self.error = None;
+    }
+
+    pub fn scope(&self) -> Option<Range<usize>> {
+        self.scope.clone()
+    }
+
+    /// Refresh matches after query/options or document changes. Invalid regex
+    /// patterns are reported through `error` and produce no matches.
+    pub fn refresh(&mut self, buffer: &TextBuffer, cursor: usize) {
+        if self.query.is_empty() {
+            self.matches.clear();
+            self.selected = None;
+            self.error = None;
+            return;
+        }
+        let options = BufferSearchOptions {
+            case_insensitive: self.case_insensitive,
+            whole_word: self.whole_word,
+            regex: self.regex,
+            max_results: None,
         };
+        match buffer.try_find_all(&self.query, &options) {
+            Ok(mut matches) => {
+                self.error = None;
+                if self.in_selection {
+                    let scope = self.scope.clone();
+                    matches.retain(|range| {
+                        scope.as_ref().is_some_and(|scope| {
+                            range.start >= scope.start && range.end <= scope.end
+                        })
+                    });
+                }
+                self.matches = matches;
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                self.matches.clear();
+            }
+        }
         self.selected = self.nearest_match(cursor);
     }
 
@@ -80,7 +131,7 @@ impl FindReplaceState {
             .and_then(|index| self.matches.get(index).cloned())
     }
 
-    /// 选择下一个匹配，末尾循环到第一个。
+    /// Select the next match, wrapping at the end.
     pub fn select_next(&mut self) -> Option<Range<usize>> {
         if self.matches.is_empty() {
             self.selected = None;
@@ -94,7 +145,7 @@ impl FindReplaceState {
         self.selected_range()
     }
 
-    /// 选择上一个匹配，开头循环到最后一个。
+    /// Select the previous match, wrapping at the start.
     pub fn select_previous(&mut self) -> Option<Range<usize>> {
         if self.matches.is_empty() {
             self.selected = None;
@@ -108,39 +159,118 @@ impl FindReplaceState {
         self.selected_range()
     }
 
-    /// 替换当前匹配并选中下一个。返回的事务可整体撤销。
+    fn replacement_for_match(&self, matched: &str) -> String {
+        let replacement = if self.regex {
+            self.compile_regex()
+                .ok()
+                .and_then(|regex| regex.captures(matched))
+                .map(|captures| {
+                    let mut expanded = String::new();
+                    captures.expand(&self.replacement, &mut expanded);
+                    expanded
+                })
+                .unwrap_or_else(|| self.replacement.clone())
+        } else {
+            self.replacement.clone()
+        };
+        if self.preserve_case {
+            preserve_case(matched, &replacement)
+        } else {
+            replacement
+        }
+    }
+
+    fn compile_regex(&self) -> Result<regex::Regex, regex::Error> {
+        let expression = if self.whole_word {
+            format!(r"\b(?:{})\b", self.query)
+        } else {
+            self.query.clone()
+        };
+        regex::RegexBuilder::new(&expression)
+            .case_insensitive(self.case_insensitive)
+            .build()
+    }
+
+    fn adjust_scope_after_replace(&mut self, range: &Range<usize>, delta: isize) {
+        if !self.in_selection {
+            return;
+        }
+        if let Some(scope) = self.scope.as_mut() {
+            if range.end <= scope.end {
+                scope.end = (scope.end as isize + delta).max(scope.start as isize) as usize;
+            }
+        }
+    }
+
+    /// Replace the current match and select the next one. The returned
+    /// transaction can be undone as one step.
     pub fn replace_current(&mut self, buffer: &mut TextBuffer) -> Option<Transaction> {
         let range = self.selected_range()?;
-        let replacement = self.replacement.clone();
-        let next_offset = range.start + replacement.chars().count();
-        let tx = buffer.replace_range(range, &replacement);
+        let matched = buffer.text_range(range.clone());
+        let replacement = self.replacement_for_match(&matched);
+        let delta = replacement.chars().count() as isize - matched.chars().count() as isize;
+        let next_offset = (range.start as isize + replacement.chars().count() as isize) as usize;
+        let tx = buffer.replace_range(range.clone(), &replacement);
+        self.adjust_scope_after_replace(&range, delta);
         self.refresh(buffer, next_offset);
         Some(tx)
     }
 
-    /// 用单个事务替换全部匹配。
+    /// Replace all matches in a single transaction.
     pub fn replace_all(&mut self, buffer: &mut TextBuffer) -> Option<Transaction> {
         if self.matches.is_empty() {
             return None;
         }
-
+        let mut total_delta = 0isize;
         let edits = self
             .matches
             .iter()
             .map(|range| {
-                Edit::replace(
-                    range.start,
-                    range.end,
-                    buffer.text_range(range.clone()),
-                    self.replacement.clone(),
-                )
+                let matched = buffer.text_range(range.clone());
+                let replacement = self.replacement_for_match(&matched);
+                total_delta +=
+                    replacement.chars().count() as isize - matched.chars().count() as isize;
+                Edit::replace(range.start, range.end, matched, replacement)
             })
             .collect();
         let tx = Transaction::from_edits(edits);
         buffer.apply(&tx);
+        if let Some(scope) = self.scope.as_ref() {
+            if self.in_selection {
+                let start = scope.start;
+                let end = (scope.end as isize + total_delta).max(start as isize) as usize;
+                self.scope = Some(start..end);
+            }
+        }
         self.refresh(buffer, 0);
         Some(tx)
     }
+}
+
+fn preserve_case(matched: &str, replacement: &str) -> String {
+    let letters: Vec<char> = matched.chars().filter(|ch| ch.is_alphabetic()).collect();
+    if letters.is_empty() {
+        return replacement.to_string();
+    }
+    if letters.iter().all(|ch| ch.is_uppercase()) {
+        return replacement.to_uppercase();
+    }
+    let first_upper = letters.first().is_some_and(|ch| ch.is_uppercase());
+    let rest_lower = letters.iter().skip(1).all(|ch| ch.is_lowercase());
+    if first_upper && rest_lower {
+        let mut out = String::new();
+        let mut changed = false;
+        for ch in replacement.chars() {
+            if !changed && ch.is_alphabetic() {
+                out.extend(ch.to_uppercase());
+                changed = true;
+            } else {
+                out.extend(ch.to_lowercase());
+            }
+        }
+        return out;
+    }
+    replacement.to_string()
 }
 
 #[cfg(test)]
@@ -222,6 +352,78 @@ mod tests {
         state.open(true, &buf, 0);
         assert!(state.replace_current(&mut buf).is_none());
         assert!(state.replace_all(&mut buf).is_none());
+    }
+
+    #[test]
+    fn regex_mode_expands_captures_and_reports_invalid_patterns() {
+        let mut buf = TextBuffer::from_str("x-12 and y-345\n");
+        let mut state = FindReplaceState {
+            query: r"([a-z])-(\d+)".into(),
+            replacement: "$2:$1".into(),
+            regex: true,
+            ..Default::default()
+        };
+        state.open(true, &buf, 0);
+        assert!(state.error.is_none());
+        assert_eq!(state.matches().len(), 2);
+        let tx = state.replace_all(&mut buf).unwrap();
+        assert_eq!(buf.to_string(), "12:x and 345:y\n");
+        buf.revert(&tx);
+        assert_eq!(buf.to_string(), "x-12 and y-345\n");
+
+        state.query = "([a-z".into();
+        state.refresh(&buf, 0);
+        assert!(state
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("regex")));
+        assert!(state.matches().is_empty());
+        assert!(state.replace_all(&mut buf).is_none());
+    }
+
+    #[test]
+    fn preserve_case_maps_upper_title_and_lower_matches() {
+        let mut buf = TextBuffer::from_str("cat Cat CAT concat\n");
+        let mut state = FindReplaceState {
+            query: "cat".into(),
+            replacement: "dog".into(),
+            case_insensitive: true,
+            whole_word: true,
+            preserve_case: true,
+            ..Default::default()
+        };
+        state.open(true, &buf, 0);
+        state.replace_all(&mut buf).unwrap();
+        assert_eq!(buf.to_string(), "dog Dog DOG concat\n");
+        assert_eq!(preserve_case("Item", "new-value"), "New-value");
+        assert_eq!(preserve_case("ITEM", "new-value"), "NEW-VALUE");
+        assert_eq!(preserve_case("item", "New-Value"), "New-Value");
+    }
+
+    #[test]
+    fn selection_scope_restricts_matches_and_tracks_replacement_growth() {
+        let mut buf = TextBuffer::from_str("cat cat cat\n");
+        let mut state = FindReplaceState {
+            query: "cat".into(),
+            replacement: "kitten".into(),
+            ..Default::default()
+        };
+        state.enable_selection_scope(4..11);
+        state.open(true, &buf, 0);
+        assert_eq!(state.matches(), &[4..7, 8..11]);
+        let tx = state.replace_all(&mut buf).unwrap();
+        assert_eq!(buf.to_string(), "cat kitten kitten\n");
+        assert_eq!(state.scope(), Some(4..17));
+        assert_eq!(state.matches().len(), 0, "kitten no longer matches cat");
+        state.query = "kitten".into();
+        state.refresh(&buf, 0);
+        assert_eq!(
+            state.matches().len(),
+            2,
+            "shifted selection scope still contains replacements"
+        );
+        buf.revert(&tx);
+        assert_eq!(buf.to_string(), "cat cat cat\n");
     }
 
     impl FindReplaceState {

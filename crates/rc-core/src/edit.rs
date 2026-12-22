@@ -1,4 +1,4 @@
-﻿//! 编辑辅助逻辑：行尾处理、自动缩进、缓冲内查找、注释切换。
+//! 编辑辅助逻辑：行尾处理、自动缩进、缓冲内查找、注释切换。
 //!
 //! 这些函数都是「纯逻辑 + 事务」，不依赖 UI，可直接被快捷键与命令复用。
 
@@ -60,6 +60,8 @@ pub fn detect_line_ending(text: &str) -> LineEnding {
 pub struct BufferSearchOptions {
     pub case_insensitive: bool,
     pub whole_word: bool,
+    /// When true, `pattern` is a regular expression; otherwise it is escaped as a literal.
+    pub regex: bool,
     pub max_results: Option<usize>,
 }
 
@@ -127,20 +129,32 @@ impl TextBuffer {
     ///
     /// 查询按字面量处理；大小写与全词匹配由 Unicode 正则规则实现。
     pub fn find_all(&self, pattern: &str, opts: &BufferSearchOptions) -> Vec<Range<usize>> {
-        if pattern.is_empty() {
-            return Vec::new();
-        }
+        self.try_find_all(pattern, opts).unwrap_or_default()
+    }
 
-        let escaped = regex::escape(pattern);
-        let expression = if opts.whole_word {
-            format!(r"\b(?:{escaped})\b")
+    /// Find all matches and preserve regular-expression syntax errors so a UI
+    /// can report an invalid pattern instead of silently showing no results.
+    pub fn try_find_all(
+        &self,
+        pattern: &str,
+        opts: &BufferSearchOptions,
+    ) -> Result<Vec<Range<usize>>, regex::Error> {
+        if pattern.is_empty() {
+            return Ok(Vec::new());
+        }
+        let expression = if opts.regex {
+            pattern.to_string()
         } else {
-            escaped
+            regex::escape(pattern)
+        };
+        let expression = if opts.whole_word {
+            format!(r"\b(?:{expression})\b")
+        } else {
+            expression
         };
         let regex = regex::RegexBuilder::new(&expression)
             .case_insensitive(opts.case_insensitive)
-            .build()
-            .expect("an escaped literal is always a valid regex");
+            .build()?;
 
         let text = self.to_string();
         let mut out = Vec::new();
@@ -152,7 +166,7 @@ impl TextBuffer {
                 break;
             }
         }
-        out
+        Ok(out)
     }
 
     /// 切换行注释：已全部注释则取消，否则添加。
@@ -322,5 +336,21 @@ mod tests {
         assert_eq!(buf.line_text(0), "# a");
         assert_eq!(buf.line_text(1), "");
         assert_eq!(buf.line_text(2), "# b");
+    }
+    #[test]
+    fn regex_search_reports_invalid_patterns_and_returns_capture_ready_ranges() {
+        let buf = TextBuffer::from_str("x-12 and y-345 and z\n");
+        let opts = BufferSearchOptions {
+            regex: true,
+            ..Default::default()
+        };
+        let hits = buf.try_find_all(r"([a-z])-(\d+)", &opts).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(buf.text_range(hits[0].clone()), "x-12");
+        assert_eq!(buf.text_range(hits[1].clone()), "y-345");
+        assert!(buf.try_find_all("([a-z", &opts).is_err());
+        assert!(buf.find_all("([a-z", &opts).is_empty());
+        let literal = buf.find_all("([a-z]", &BufferSearchOptions::default());
+        assert!(literal.is_empty());
     }
 }
