@@ -1,4 +1,4 @@
-﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -594,6 +594,7 @@ use crate::document::DocumentState;
 use crate::explorer::FileTree;
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
+use crate::line_ops::{plan_line_op, IndentConfig, LineOp, LineOpPlan, LineSelection};
 use crate::lsp_client::{
     char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, Diagnostic,
     LspAction, LspDocumentSymbol, LspLocation, LspManager, LspPositionRange, LspTextEdit,
@@ -1908,95 +1909,135 @@ impl EditorApp {
         start_pt.column == 0 && line_len > 0 && end_pt.column >= line_len
     }
 
-    /// Indent or outdent every logical line touched by the selection or caret.
-    /// One multi-edit transaction keeps undo, shared split documents,
-    /// incremental syntax and LSP sync atomic. Returns true when the buffer
-    /// changed.
-    fn indent_selection_lines(&mut self, outdent: bool) -> bool {
-        if self.has_extra_cursors() {
-            self.status = "多光标模式下暂不支持整行缩进".into();
+    /// Build line-operation inputs in priority order: the primary selection
+    /// first, then extra selections in their stored order. Offset ranges are
+    /// normalized without losing the primary selection's direction.
+    fn line_op_selections(&self) -> Vec<LineSelection> {
+        let anchor = self.document.buffer.point_to_char(self.document.anchor);
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        let primary_start = anchor.min(cursor);
+        let primary_end = anchor.max(cursor);
+        let mut selections = vec![LineSelection {
+            start: primary_start,
+            end: primary_end,
+            reverse: anchor > cursor,
+            primary: true,
+        }];
+        for &(start, end) in &self.document.extra_selections {
+            let (start, end) = (start.min(end), start.max(end));
+            if start == primary_start && end == primary_end {
+                continue;
+            }
+            selections.push(LineSelection {
+                start,
+                end,
+                reverse: false,
+                primary: false,
+            });
+        }
+        selections
+    }
+
+    /// Commit a line-operation plan as one transaction, then restore all
+    /// surviving selections from post-edit coordinates. Conflicting secondary
+    /// candidates are omitted by the planner; the primary selection is always
+    /// processed first and therefore survives.
+    fn apply_line_op_plan(&mut self, plan: LineOpPlan) -> bool {
+        if !plan.changed {
             return false;
         }
-        let buffer = &self.document.buffer;
-        let len = buffer.len_chars();
-        let raw_lines = buffer.len_lines().max(1);
-        let trailing_newline = len > 0 && buffer.text_range(len - 1..len) == "\n";
-        let logical_count = if trailing_newline && raw_lines > 1 {
-            raw_lines - 1
-        } else {
-            raw_lines
+        let transaction = plan.transaction;
+        let buffer_changed = !transaction.is_empty();
+        self.snippet_session = None;
+        if buffer_changed {
+            self.document.buffer.apply(&transaction);
+            self.document.history.push(transaction.clone(), Merge::None);
+            self.document.dirty = true;
         }
-        .max(1);
-        let anchor = self.document.anchor;
-        let cursor = self.document.cursor;
-        let has_selection = anchor != cursor;
-        let (start_pt, end_pt) = if (anchor.line, anchor.column) <= (cursor.line, cursor.column) {
-            (anchor, cursor)
-        } else {
-            (cursor, anchor)
+
+        let clamp = |point: Point| {
+            let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
+            let line = point.line.min(last_line);
+            let max_column = self
+                .document
+                .buffer
+                .line_text(line as usize)
+                .chars()
+                .count() as u32;
+            Point::new(line, point.column.min(max_column))
         };
-        let start_line = (start_pt.line as usize).min(logical_count - 1);
-        let mut end_line = (end_pt.line as usize).min(logical_count - 1);
-        if has_selection
-            && end_pt.column == 0
-            && end_pt.line > start_pt.line
-            && end_line > start_line
-        {
-            end_line -= 1;
-        }
-        let tab_size = self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize;
-        let tab_stop = self.tab_stop();
-        let mut edits: Vec<Edit> = Vec::new();
-        let mut deltas: std::collections::BTreeMap<usize, isize> =
-            std::collections::BTreeMap::new();
-        for line in start_line..=end_line {
-            let text = buffer.line_text(line);
-            let line_start = buffer.line_to_char(line);
-            if outdent {
-                let remove = if text.starts_with('\t') {
-                    1
-                } else {
-                    text.chars()
-                        .take(tab_size)
-                        .take_while(|ch| *ch == ' ')
-                        .count()
-                };
-                if remove > 0 {
-                    let old: String = text.chars().take(remove).collect();
-                    edits.push(Edit::delete(line_start, line_start + remove, old));
-                    deltas.insert(line, -(remove as isize));
-                }
-            } else if !text.is_empty() || has_selection {
-                let added = tab_stop.chars().count() as isize;
-                edits.push(Edit::insert(line_start, tab_stop.clone()));
-                deltas.insert(line, added);
+
+        let mut primary: Option<(usize, usize, bool)> = None;
+        let mut extras: Vec<SelectionRange> = Vec::new();
+        for selection in plan.selections {
+            let start = clamp(selection.start);
+            let end = clamp(selection.end);
+            let start_offset = self.document.buffer.point_to_char(start);
+            let end_offset = self.document.buffer.point_to_char(end);
+            if selection.primary && primary.is_none() {
+                primary = Some((
+                    start_offset.min(end_offset),
+                    start_offset.max(end_offset),
+                    selection.reverse,
+                ));
+            } else {
+                extras.push(SelectionRange::new(start_offset, end_offset));
             }
         }
-        if edits.is_empty() {
-            return false;
+        let (primary_start, primary_end, reverse) = primary.unwrap_or_else(|| {
+            let fallback = extras.pop().unwrap_or(SelectionRange::caret(0));
+            (fallback.start, fallback.end, false)
+        });
+        extras.retain(|range| {
+            if range.start == range.end {
+                if primary_start == primary_end {
+                    return range.start != primary_start;
+                }
+                return !(primary_start < range.start && range.start < primary_end);
+            }
+            !(range.start < primary_end && primary_start < range.end)
+        });
+        let normalized_extras = normalize_selections(&extras, self.document.buffer.len_chars());
+        self.document.extra_selections = normalized_extras
+            .into_iter()
+            .map(|range| (range.start, range.end))
+            .collect();
+        let start_point = self.document.buffer.char_to_point(primary_start);
+        let end_point = self.document.buffer.char_to_point(primary_end);
+        if reverse {
+            self.document.anchor = end_point;
+            self.document.cursor = start_point;
+        } else {
+            self.document.anchor = start_point;
+            self.document.cursor = end_point;
         }
-        let transaction = Transaction::from_edits(edits);
-        self.document.buffer.apply(&transaction);
-        self.document.history.push(transaction.clone(), Merge::None);
-        self.document.dirty = true;
-        self.snippet_session = None;
-        let max_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
-        let adjust = |point: Point| -> Point {
-            let line = point.line.min(max_line) as usize;
-            let delta = deltas.get(&line).copied().unwrap_or(0);
-            let max_col = self.document.buffer.line_text(line).chars().count() as u32;
-            let column = if point.column == 0 {
-                0
-            } else {
-                (point.column as isize + delta).max(0) as u32
-            };
-            Point::new(line as u32, column.min(max_col))
-        };
-        self.document.anchor = adjust(self.document.anchor);
-        self.document.cursor = adjust(self.document.cursor);
         self.document.view.set_cursor(self.document.cursor);
         self.ensure_cursor_visible = true;
-        self.refresh_view_with_transaction(&transaction);
+        self.terminal_keyboard_active = false;
+        if buffer_changed {
+            self.refresh_view_with_transaction(&transaction);
+        }
+        true
+    }
+
+    /// Indent or outdent every logical line touched by any selection or caret.
+    /// Shared lines receive one edit, all edits form one atomic transaction,
+    /// and every surviving selection is mapped into the post-edit buffer.
+    fn indent_selection_lines(&mut self, outdent: bool) -> bool {
+        let selections = self.line_op_selections();
+        let config = IndentConfig {
+            tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
+            tab_stop: self.tab_stop(),
+        };
+        let operation = if outdent {
+            LineOp::Outdent
+        } else {
+            LineOp::Indent
+        };
+        let plan = plan_line_op(&self.document.buffer, &selections, operation, &config);
+        if !self.apply_line_op_plan(plan) {
+            return false;
+        }
         self.status = if outdent {
             "已减少行缩进"
         } else {
@@ -2006,134 +2047,26 @@ impl EditorApp {
         true
     }
 
-    /// Move or copy the selected/current logical lines. `direction < 0` means
-    /// up, otherwise down. The edit is one minimal contiguous transaction so
-    /// undo, shared split documents, incremental syntax and LSP sync stay
-    /// coherent; multi-cursor sessions are rejected explicitly.
+    /// Move or copy the selected/current logical lines for every selection.
+    /// Non-overlapping blocks edit one transaction; when edit regions conflict,
+    /// the primary selection wins and a conflicting secondary operation is
+    /// dropped as a whole, matching VS Code's command semantics.
     fn move_or_copy_lines(&mut self, direction: i32, copy: bool) {
-        if self.has_extra_cursors() {
-            self.status = "多光标模式下暂不支持移动或复制行".into();
+        let selections = self.line_op_selections();
+        let operation = match (copy, direction < 0) {
+            (false, true) => LineOp::MoveUp,
+            (false, false) => LineOp::MoveDown,
+            (true, true) => LineOp::CopyUp,
+            (true, false) => LineOp::CopyDown,
+        };
+        let config = IndentConfig {
+            tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
+            tab_stop: self.tab_stop(),
+        };
+        let plan = plan_line_op(&self.document.buffer, &selections, operation, &config);
+        if !self.apply_line_op_plan(plan) {
             return;
         }
-        let buffer = &self.document.buffer;
-        let len = buffer.len_chars();
-        let raw_lines = buffer.len_lines().max(1);
-        let trailing_newline = len > 0 && buffer.text_range(len - 1..len) == "\n";
-        let logical_count = if trailing_newline && raw_lines > 1 {
-            raw_lines - 1
-        } else {
-            raw_lines
-        }
-        .max(1);
-        let newline = buffer.newline();
-        let lines: Vec<String> = (0..logical_count)
-            .map(|line| buffer.line_text(line))
-            .collect();
-        let anchor = self.document.anchor;
-        let cursor = self.document.cursor;
-        let (start_pt, end_pt) = if (anchor.line, anchor.column) <= (cursor.line, cursor.column) {
-            (anchor, cursor)
-        } else {
-            (cursor, anchor)
-        };
-        let start_line = (start_pt.line as usize).min(logical_count - 1);
-        let mut end_line = (end_pt.line as usize).min(logical_count - 1);
-        if end_pt.column == 0 && end_pt.line > start_pt.line && end_line > start_line {
-            end_line -= 1;
-        }
-
-        // Assemble the replacement region in logical-line coordinates.
-        let mut cursor_delta = 0i32;
-        let (region_start, region_end, replacement) = if !copy && direction < 0 {
-            if start_line == 0 {
-                return;
-            }
-            let first = start_line - 1;
-            let mut block = lines[start_line..=end_line].to_vec();
-            block.push(lines[first].clone());
-            let mut text = String::new();
-            for (offset, line) in block.iter().enumerate() {
-                text.push_str(line);
-                let logical = first + offset;
-                if logical + 1 < logical_count || trailing_newline {
-                    text.push_str(newline);
-                }
-            }
-            cursor_delta = -1;
-            (first, end_line + 1, text)
-        } else if !copy {
-            if end_line + 1 >= logical_count {
-                return;
-            }
-            let first = start_line;
-            let mut block = vec![lines[end_line + 1].clone()];
-            block.extend_from_slice(&lines[start_line..=end_line]);
-            let mut text = String::new();
-            for (offset, line) in block.iter().enumerate() {
-                text.push_str(line);
-                let logical = first + offset;
-                if logical + 1 < logical_count || trailing_newline {
-                    text.push_str(newline);
-                }
-            }
-            cursor_delta = 1;
-            (start_line, end_line + 2, text)
-        } else if direction < 0 {
-            // Copy up: insert the block (always newline-terminated) above its origin.
-            let mut text = String::new();
-            for line in &lines[start_line..=end_line] {
-                text.push_str(line);
-                text.push_str(newline);
-            }
-            let at = lines.len().min(start_line);
-            (at, at, text)
-        } else if end_line + 1 < logical_count || trailing_newline {
-            // Copy down before the next line (or at EOF of a newline-terminated file).
-            let mut text = String::new();
-            for line in &lines[start_line..=end_line] {
-                text.push_str(line);
-                text.push_str(newline);
-            }
-            cursor_delta = 1;
-            let at = end_line + 1;
-            (at, at, text)
-        } else {
-            // Copying the last line of a file without a trailing newline: the
-            // inserted copy follows a newline and is not itself terminated.
-            let text = format!("{newline}{}", lines[start_line..=end_line].join(newline));
-            cursor_delta = 1;
-            (logical_count, logical_count, text)
-        };
-        let region_start = self.document.buffer.line_to_char(region_start).min(len);
-        let region_end = self.document.buffer.line_to_char(region_end).min(len);
-        let transaction = self
-            .document
-            .buffer
-            .replace_range(region_start..region_end, &replacement);
-        if transaction.is_empty() {
-            return;
-        }
-        self.snippet_session = None;
-        self.document.history.push(transaction.clone(), Merge::None);
-        self.document.dirty = true;
-        if cursor_delta != 0 {
-            let max_line = self.document.buffer.len_lines().saturating_sub(1) as i32;
-            let shift = |point: Point| -> Point {
-                let line = (point.line as i32 + cursor_delta).clamp(0, max_line) as u32;
-                let max_col = self
-                    .document
-                    .buffer
-                    .line_text(line as usize)
-                    .chars()
-                    .count() as u32;
-                Point::new(line, point.column.min(max_col))
-            };
-            self.document.anchor = shift(self.document.anchor);
-            self.document.cursor = shift(self.document.cursor);
-        }
-        self.document.view.set_cursor(self.document.cursor);
-        self.ensure_cursor_visible = true;
-        self.refresh_view_with_transaction(&transaction);
         self.status = match (copy, direction < 0) {
             (false, true) => "已向上移动行",
             (false, false) => "已向下移动行",
@@ -18644,6 +18577,254 @@ fn main() {
         );
         output.textures_delta.clear();
         assert_eq!(app.document.cursor, app.document.buffer.char_to_point(20));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_cursor_line_move_copy_and_indent_commit_as_single_transactions() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-multi-line-ops-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        // Two disjoint cursors move their own lines in one transaction.
+        let path = write("move.rs", "a\nb\nc\nd\ne\n");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(3, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(2, 2)];
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "b\na\nd\nc\ne\n");
+        assert_eq!(app.document.cursor, Point::new(2, 0));
+        assert_eq!(app.document.extra_selections, vec![(0, 0)]);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 0), (4, 4)]);
+        assert_eq!(app.document.history.undo_len(), 1);
+        assert!(app.document.dirty);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\nb\nc\nd\ne\n");
+
+        // Copy-down maps the primary and extra cursors to their own lower
+        // copies, even though the lower copy's line number depends on earlier
+        // insertions in the same transaction.
+        let path = write("copy.rs", "a\nb\nc\nd\n");
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(0, 0)];
+        app.execute_command("editor.action.copyLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\na\nb\nc\nc\nd\n");
+        assert_eq!(app.document.cursor, Point::new(4, 0));
+        assert_eq!(app.document.extra_selections, vec![(2, 2)]);
+        assert_eq!(app.all_selection_offsets(), vec![(2, 2), (8, 8)]);
+        assert_eq!(app.document.history.undo_len(), 1);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\nb\nc\nd\n");
+
+        // Reverse selections keep their direction while following the block.
+        let path = write("reverse.rs", "one\ntwo\nthree\n");
+        let mut app = EditorApp::new(path);
+        app.document.anchor = Point::new(1, 2);
+        app.document.cursor = Point::new(0, 1);
+        app.execute_command("editor.action.moveLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "three\none\ntwo\n");
+        assert_eq!(app.document.anchor, Point::new(2, 2));
+        assert_eq!(app.document.cursor, Point::new(1, 1));
+
+        // A multi-line full-line selection copied down follows the whole lower
+        // copy instead of drifting into the source block.
+        let path = write("copy-multiline.rs", "a\nb\nc\nd\n");
+        let mut app = EditorApp::new(path);
+        app.document.anchor = Point::new(0, 0);
+        app.document.cursor = Point::new(2, 0);
+        app.execute_command("editor.action.copyLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\nb\na\nb\nc\nd\n");
+        assert_eq!(app.document.anchor, Point::new(2, 0));
+        assert_eq!(app.document.cursor, Point::new(4, 0));
+        assert_eq!(app.selection_offsets(), Some((4, 8)));
+
+        // Shared split panes receive the same atomic transaction and undo.
+        let path = write("split.rs", "a\nb\nc\nd\n");
+        let mut app = EditorApp::new(path);
+        app.split_editor();
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(0, 0)];
+        app.execute_command("editor.action.copyLinesDownAction", &ctx);
+        let copied = "a\na\nb\nc\nc\nd\n";
+        assert_eq!(app.document.buffer.to_string(), copied);
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            copied
+        );
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\nb\nc\nd\n");
+        assert_eq!(
+            app.inactive_document.as_ref().unwrap().buffer.to_string(),
+            "a\nb\nc\nd\n"
+        );
+
+        // Three carets on two lines: shared line gets one indentation edit.
+        let path = write("indent.rs", "alpha\nbeta\ngamma\n");
+        let mut app = EditorApp::new(path);
+        app.settings.editor.tab_size = Some(2);
+        app.settings.editor.insert_spaces = Some(true);
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(0, 0), (11, 11)];
+        app.execute_command("editor.action.indentLines", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "  alpha\nbeta\n  gamma\n");
+        assert_eq!(app.document.cursor, Point::new(0, 3));
+        assert_eq!(app.document.extra_selections, vec![(2, 2), (15, 15)]);
+        app.execute_command("editor.action.outdentLines", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha\nbeta\ngamma\n");
+        assert_eq!(app.document.cursor, Point::new(0, 1));
+        assert_eq!(app.document.extra_selections, vec![(0, 0), (11, 11)]);
+
+        // Outdent removes a tab or up to tabSize spaces per touched line.
+        let path = write("outdent.rs", "\tfoo\n    bar\n  baz\n");
+        let mut app = EditorApp::new(path);
+        app.settings.editor.tab_size = Some(4);
+        app.settings.editor.insert_spaces = Some(true);
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(0, 0), (6, 6)];
+        app.execute_command("editor.action.outdentLines", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "foo\nbar\nbaz\n");
+        assert_eq!(app.document.cursor, Point::new(2, 0));
+        assert_eq!(app.document.extra_selections, vec![(0, 0), (4, 4)]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_cursor_line_conflicts_and_noops_follow_primary_priority() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-line-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+
+        // Primary c moves up over b; secondary b conflicts and is dropped.
+        let path = root.join("conflict.txt");
+        std::fs::write(&path, "a\nb\nc\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(2, 2)];
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\nc\nb\n");
+        assert_eq!(app.document.cursor, Point::new(1, 0));
+        assert!(app.document.extra_selections.is_empty());
+        assert_eq!(app.all_selection_offsets(), vec![(2, 2)]);
+        assert_eq!(app.document.history.undo_len(), 1);
+
+        // Every selection on the first line is a boundary no-op: no dirty bit,
+        // no transaction, and both carets stay intact.
+        let path = root.join("noop.txt");
+        std::fs::write(&path, "a\nb\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(1, 1)];
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\nb\n");
+        assert!(!app.document.dirty);
+        assert_eq!(app.document.history.undo_len(), 0);
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+        assert_eq!(app.document.extra_selections, vec![(1, 1)]);
+
+        // Swapping two identical empty lines only moves the caret; it does not
+        // dirty the buffer or push a no-op undo entry.
+        let path = root.join("empty-move.txt");
+        std::fs::write(&path, "a\n\n\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.moveLinesUpAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\n\n\n");
+        assert_eq!(app.document.cursor, Point::new(1, 0));
+        assert!(!app.document.dirty);
+        assert_eq!(app.document.history.undo_len(), 0);
+        assert_eq!(app.status, "已向上移动行");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_cursor_copy_lines_shortcut_dispatches_through_headless_workbench() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-line-shortcut-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shortcut.txt");
+        std::fs::write(&path, "a\nb\nc\nd\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.keymap = Keymap::default_keymap();
+        app.document.cursor = Point::new(2, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(0, 0)];
+
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::ArrowUp,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    alt: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.document.buffer.to_string(), "a\na\nb\nc\nc\nd\n");
+        assert_eq!(app.document.cursor, Point::new(3, 0));
+        assert_eq!(app.document.extra_selections, vec![(0, 0)]);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 0), (6, 6)]);
+        assert!(app.status.contains("向上复制"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

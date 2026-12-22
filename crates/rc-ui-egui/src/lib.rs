@@ -35,6 +35,9 @@ pub mod find;
 #[cfg(feature = "gui")]
 pub mod layout;
 #[cfg(feature = "gui")]
+mod line_ops;
+
+#[cfg(feature = "gui")]
 pub mod lsp_client;
 #[cfg(feature = "gui")]
 pub mod minimap;
