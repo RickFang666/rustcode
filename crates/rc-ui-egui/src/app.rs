@@ -10,7 +10,8 @@ use egui::{Color32, FontId, RichText, Stroke, TextFormat};
 
 use rc_core::{
     apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
-    delete_forward, find_conflicts, normalize_selections, replace_selections, word_range,
+    delete_forward, delete_word_left_range, delete_word_right_range, find_conflicts,
+    next_word_boundary, normalize_selections, prev_word_boundary, replace_selections, word_range,
     BufferSearchOptions, ConflictChoice, Edit, Merge, Point, SelectionRange, TextBuffer,
     Transaction,
 };
@@ -736,6 +737,15 @@ const COMMANDS: &[(&str, &str)] = &[
     ("edit.selectAll", "全选"),
     ("workbench.action.find", "查找"),
     ("workbench.action.replace", "替换"),
+    ("cursorWordLeft", "向左按词移动 (Ctrl+Left)"),
+    ("cursorWordLeftSelect", "向左按词扩展选区 (Ctrl+Shift+Left)"),
+    ("cursorWordRight", "向右按词移动 (Ctrl+Right)"),
+    (
+        "cursorWordRightSelect",
+        "向右按词扩展选区 (Ctrl+Shift+Right)",
+    ),
+    ("deleteWordLeft", "删除左侧词 (Ctrl+Backspace)"),
+    ("deleteWordRight", "删除右侧词 (Ctrl+Delete)"),
     ("edit.toggleComment", "切换行注释"),
     (
         "editor.action.jumpToBracket",
@@ -1938,6 +1948,51 @@ impl EditorApp {
         selections
     }
 
+    /// Apply a primary selection plus normalized secondary selections while
+    /// preserving the primary selection's direction. Used by navigation and
+    /// line operations after computing post-edit coordinates.
+    fn set_primary_aware_selections(
+        &mut self,
+        primary: SelectionRange,
+        mut reverse: bool,
+        mut extras: Vec<SelectionRange>,
+    ) {
+        let len = self.document.buffer.len_chars();
+        let primary = SelectionRange::new(primary.start.min(len), primary.end.min(len));
+        if primary.is_empty() {
+            reverse = false;
+        }
+        for range in &mut extras {
+            *range = SelectionRange::new(range.start.min(len), range.end.min(len));
+        }
+        extras.retain(|range| {
+            if range.start == range.end {
+                if primary.start == primary.end {
+                    return range.start != primary.start;
+                }
+                return !(primary.start < range.start && range.start < primary.end);
+            }
+            !(range.start < primary.end && primary.start < range.end)
+        });
+        let normalized_extras = normalize_selections(&extras, len);
+        self.document.extra_selections = normalized_extras
+            .into_iter()
+            .map(|range| (range.start, range.end))
+            .collect();
+        let start_point = self.document.buffer.char_to_point(primary.start);
+        let end_point = self.document.buffer.char_to_point(primary.end);
+        if reverse {
+            self.document.anchor = end_point;
+            self.document.cursor = start_point;
+        } else {
+            self.document.anchor = start_point;
+            self.document.cursor = end_point;
+        }
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        self.terminal_keyboard_active = false;
+    }
+
     /// Commit a line-operation plan as one transaction, then restore all
     /// surviving selections from post-edit coordinates. Conflicting secondary
     /// candidates are omitted by the planner; the primary selection is always
@@ -1988,32 +2043,11 @@ impl EditorApp {
             let fallback = extras.pop().unwrap_or(SelectionRange::caret(0));
             (fallback.start, fallback.end, false)
         });
-        extras.retain(|range| {
-            if range.start == range.end {
-                if primary_start == primary_end {
-                    return range.start != primary_start;
-                }
-                return !(primary_start < range.start && range.start < primary_end);
-            }
-            !(range.start < primary_end && primary_start < range.end)
-        });
-        let normalized_extras = normalize_selections(&extras, self.document.buffer.len_chars());
-        self.document.extra_selections = normalized_extras
-            .into_iter()
-            .map(|range| (range.start, range.end))
-            .collect();
-        let start_point = self.document.buffer.char_to_point(primary_start);
-        let end_point = self.document.buffer.char_to_point(primary_end);
-        if reverse {
-            self.document.anchor = end_point;
-            self.document.cursor = start_point;
-        } else {
-            self.document.anchor = start_point;
-            self.document.cursor = end_point;
-        }
-        self.document.view.set_cursor(self.document.cursor);
-        self.ensure_cursor_visible = true;
-        self.terminal_keyboard_active = false;
+        self.set_primary_aware_selections(
+            SelectionRange::new(primary_start, primary_end),
+            reverse,
+            extras,
+        );
         if buffer_changed {
             self.refresh_view_with_transaction(&transaction);
         }
@@ -2351,6 +2385,153 @@ impl EditorApp {
             self.document.cursor,
             if extend { "（选区）" } else { "" }
         );
+    }
+
+    /// Move every cursor/selection by one word in `left` or `right`
+    /// direction. Without `extend`, the active end crosses the boundary and
+    /// collapses; with `extend`, the normalized selection start stays anchored
+    /// while the active end moves, matching VS Code's cursorWord* commands.
+    fn move_by_word(&mut self, left: bool, extend: bool) {
+        self.snippet_session = None;
+        let buffer = &self.document.buffer;
+        let primary_start = buffer
+            .point_to_char(self.document.anchor)
+            .min(buffer.point_to_char(self.document.cursor));
+        let primary_end = buffer
+            .point_to_char(self.document.anchor)
+            .max(buffer.point_to_char(self.document.cursor));
+        let primary_active = buffer.point_to_char(self.document.cursor);
+        let mut requests = vec![(primary_start, primary_end, primary_active, true)];
+        for &(start, end) in &self.document.extra_selections {
+            let (start, end) = (start.min(end), start.max(end));
+            requests.push((start, end, end, false));
+        }
+
+        let mut primary = SelectionRange::caret(primary_active);
+        let mut primary_reverse = false;
+        let mut extras = Vec::new();
+        for (start, _end, active, is_primary) in requests {
+            let boundary = if left {
+                prev_word_boundary(buffer.rope(), active)
+            } else {
+                next_word_boundary(buffer.rope(), active)
+            };
+            let (from, to, reverse) = if extend {
+                if boundary < start {
+                    (boundary, start, true)
+                } else {
+                    (start, boundary, false)
+                }
+            } else {
+                (boundary, boundary, false)
+            };
+            let range = SelectionRange::new(from, to);
+            if is_primary {
+                primary = range;
+                primary_reverse = reverse;
+            } else {
+                extras.push(range);
+            }
+        }
+        self.set_primary_aware_selections(primary, primary_reverse, extras);
+        self.lsp.hover = None;
+        self.status = match (left, extend) {
+            (true, true) => "向左按词扩展选区",
+            (false, true) => "向右按词扩展选区",
+            (true, false) => "向左按词移动",
+            (false, false) => "向右按词移动",
+        }
+        .into();
+    }
+
+    /// Delete the selection or one word in the requested direction for every
+    /// cursor in a single undoable transaction. Selection deletion always
+    /// collapses to the normalized selection start, while collapsed cursors
+    /// use the line-aware ranges from `rc-core::motion`.
+    fn delete_word(&mut self, left: bool) {
+        self.snippet_session = None;
+        let buffer = &self.document.buffer;
+        let primary_start = buffer
+            .point_to_char(self.document.anchor)
+            .min(buffer.point_to_char(self.document.cursor));
+        let primary_end = buffer
+            .point_to_char(self.document.anchor)
+            .max(buffer.point_to_char(self.document.cursor));
+        let primary_active = buffer.point_to_char(self.document.cursor);
+        let mut requests = vec![(primary_start, primary_end, primary_active, true)];
+        for &(start, end) in &self.document.extra_selections {
+            let (start, end) = (start.min(end), start.max(end));
+            requests.push((start, end, end, false));
+        }
+
+        let mut deletions = Vec::new();
+        let mut destinations = Vec::with_capacity(requests.len());
+        for (start, end, active, is_primary) in requests {
+            let range = if start < end {
+                start..end
+            } else if left {
+                delete_word_left_range(buffer.rope(), active)
+            } else {
+                delete_word_right_range(buffer.rope(), active)
+            };
+            let target = if range.is_empty() {
+                active
+            } else {
+                range.start
+            };
+            destinations.push((is_primary, target));
+            if !range.is_empty() {
+                deletions.push(SelectionRange::new(range.start, range.end));
+            }
+        }
+        if deletions.is_empty() {
+            return;
+        }
+        let merged = normalize_selections(&deletions, buffer.len_chars());
+        let edits: Vec<Edit> = merged
+            .iter()
+            .map(|range| {
+                Edit::delete(
+                    range.start,
+                    range.end,
+                    buffer.text_range(range.start..range.end),
+                )
+            })
+            .collect();
+        let transaction = Transaction::from_edits(edits);
+        self.document.buffer.apply(&transaction);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+
+        let map_position = |position: usize| {
+            let mut removed = 0usize;
+            for range in &merged {
+                if position >= range.end {
+                    removed += range.end - range.start;
+                } else if position > range.start {
+                    removed += position - range.start;
+                }
+            }
+            position.saturating_sub(removed)
+        };
+        let mut primary = SelectionRange::caret(map_position(destinations[0].1));
+        let mut extras = Vec::new();
+        for (is_primary, target) in destinations.into_iter().skip(1) {
+            let mapped = SelectionRange::caret(map_position(target));
+            if is_primary {
+                primary = mapped;
+            } else {
+                extras.push(mapped);
+            }
+        }
+        self.set_primary_aware_selections(primary, false, extras);
+        self.refresh_view_with_transaction(&transaction);
+        self.status = if left {
+            "已删除左侧词"
+        } else {
+            "已删除右侧词"
+        }
+        .into();
     }
 
     /// 全选。
@@ -7843,6 +8024,12 @@ impl EditorApp {
                 self.refresh_view_with_transaction(&tx);
             }
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
+            "cursorWordLeft" => self.move_by_word(true, false),
+            "cursorWordLeftSelect" => self.move_by_word(true, true),
+            "cursorWordRight" => self.move_by_word(false, false),
+            "cursorWordRightSelect" => self.move_by_word(false, true),
+            "deleteWordLeft" => self.delete_word(true),
+            "deleteWordRight" => self.delete_word(false),
             "editor.action.toggleMinimap" => {
                 let enabled = !MinimapConfig::from_settings(&self.settings).enabled;
                 self.settings.editor.minimap_enabled = Some(enabled);
@@ -8269,6 +8456,10 @@ impl EditorApp {
                                 self.focus_editor_group(EditorGroupSide::Right, None, None)
                             }
                             egui::Key::Q => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            egui::Key::ArrowLeft => self.move_by_word(true, modifiers.shift),
+                            egui::Key::ArrowRight => self.move_by_word(false, modifiers.shift),
+                            egui::Key::Backspace => self.delete_word(true),
+                            egui::Key::Delete => self.delete_word(false),
                             _ => {}
                         }
                         continue;
@@ -18825,6 +19016,290 @@ fn main() {
         assert_eq!(app.document.extra_selections, vec![(0, 0)]);
         assert_eq!(app.all_selection_offsets(), vec![(0, 0), (6, 6)]);
         assert!(app.status.contains("向上复制"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn word_navigation_commands_preserve_direction_and_move_all_cursors() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-word-nav-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+        let source = "let alpha = beta + gamma;\nnext line\n";
+        let path = root.join("words.txt");
+        std::fs::write(&path, source).unwrap();
+        let gamma_start = source.find("gamma").unwrap();
+        let gamma_end = gamma_start + "gamma".len();
+        let mut app = EditorApp::new(path);
+
+        // Ctrl+Left lands at the start of the current word.
+        app.document.cursor = app.document.buffer.char_to_point(gamma_end);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("cursorWordLeft", &ctx);
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(gamma_start)
+        );
+        assert_eq!(app.document.anchor, app.document.cursor);
+
+        // Ctrl+Shift+Left extends backwards from the active end and preserves
+        // an active cursor at the selection start.
+        app.document.cursor = app.document.buffer.char_to_point(gamma_end);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("cursorWordLeftSelect", &ctx);
+        assert_eq!(
+            app.document.anchor,
+            app.document.buffer.char_to_point(gamma_end)
+        );
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(gamma_start)
+        );
+
+        // Ctrl+Right acts from the active cursor (the start of the reverse
+        // selection), moves to the word end, and collapses the selection.
+        app.execute_command("cursorWordRight", &ctx);
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(gamma_end)
+        );
+        assert_eq!(app.document.anchor, app.document.cursor);
+
+        // Ctrl+Shift+Right selects forward from a collapsed caret.
+        app.execute_command("cursorWordRightSelect", &ctx);
+        assert_eq!(
+            app.document.anchor,
+            app.document.buffer.char_to_point(gamma_end)
+        );
+        let semicolon = source.find(';').unwrap();
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(semicolon + 1)
+        );
+
+        // Multiple carets move by word independently in one command.
+        let multi_source = "alpha beta\ngamma delta\n";
+        let path = root.join("multi.txt");
+        std::fs::write(&path, multi_source).unwrap();
+        let mut multi = EditorApp::new(path);
+        let beta_end = multi_source.find("beta").unwrap() + 4;
+        let delta_end = multi_source.find("delta").unwrap() + 5;
+        multi.document.cursor = multi.document.buffer.char_to_point(delta_end);
+        multi.document.anchor = multi.document.cursor;
+        multi.document.extra_selections = vec![(beta_end, beta_end)];
+        multi.execute_command("cursorWordLeft", &ctx);
+        assert_eq!(
+            multi.document.cursor,
+            multi.document.buffer.char_to_point(delta_end - 5)
+        );
+        assert_eq!(
+            multi.document.extra_selections,
+            vec![(beta_end - 4, beta_end - 4)]
+        );
+
+        drop(app);
+        drop(multi);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn delete_word_commands_cover_multicursor_crlf_and_single_step_undo() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-delete-word-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+
+        // Delete left removes the previous word and its trailing space, then
+        // the preceding word on the next invocation.
+        let source = "alpha beta gamma\n";
+        let path = root.join("left.txt");
+        std::fs::write(&path, source).unwrap();
+        let gamma_start = source.find("gamma").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = app.document.buffer.char_to_point(gamma_start + 5);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("deleteWordLeft", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha beta \n");
+        assert_eq!(
+            app.document.cursor,
+            app.document.buffer.char_to_point(gamma_start)
+        );
+        app.execute_command("deleteWordLeft", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "alpha \n");
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(6));
+
+        // Delete right removes a word, and a following invocation removes the
+        // whitespace run before the next word without touching the word.
+        let path = root.join("right.txt");
+        std::fs::write(&path, "alpha beta gamma").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("deleteWordRight", &ctx);
+        assert_eq!(app.document.buffer.to_string(), " beta gamma");
+        app.execute_command("deleteWordRight", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "beta gamma");
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+
+        // Non-empty selections are deleted as a whole by either command.
+        let source = "alpha beta";
+        let path = root.join("selection.txt");
+        std::fs::write(&path, source).unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.anchor = Point::new(0, 0);
+        app.document.cursor = Point::new(0, 5);
+        app.execute_command("deleteWordLeft", &ctx);
+        assert_eq!(app.document.buffer.to_string(), " beta");
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+        app.document.anchor = Point::new(0, 5);
+        app.document.cursor = Point::new(0, 0);
+        app.execute_command("deleteWordRight", &ctx);
+        assert_eq!(app.document.buffer.to_string(), " beta");
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+
+        // Two cursors delete words in one transaction, preserving CRLF and
+        // restoring both text and newlines with a single undo.
+        let source = "one two\r\n    three four\r\n";
+        let path = root.join("multi-crlf.txt");
+        std::fs::write(&path, source).unwrap();
+        let line1_indent_end = source.find("three").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(line1_indent_end, line1_indent_end)];
+        app.execute_command("deleteWordRight", &ctx);
+        assert_eq!(app.document.buffer.to_string(), " two\r\n     four\r\n");
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+        assert_eq!(app.document.extra_selections, vec![(10, 10)]);
+        assert_eq!(app.document.history.undo_len(), 1);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+
+        // At line start Delete Word Left removes CRLF first; after indentation
+        // it removes only that indentation.
+        let source = "foo\r\n    bar\r\n";
+        let path = root.join("crlf-left.txt");
+        std::fs::write(&path, source).unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(1, 4);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("deleteWordLeft", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "foo\r\nbar\r\n");
+        assert_eq!(app.document.cursor, Point::new(1, 0));
+        app.execute_command("deleteWordLeft", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "foobar\r\n");
+        assert_eq!(app.document.cursor, Point::new(0, 3));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn word_shortcuts_dispatch_through_headless_workbench() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-word-shortcut-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("shortcut.txt");
+        std::fs::write(&path, "alpha beta gamma").unwrap();
+        let mut app = EditorApp::new(path);
+        app.keymap = Keymap::default_keymap();
+        app.document.cursor = Point::new(0, 16);
+        app.document.anchor = app.document.cursor;
+
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+
+        // Ctrl+Backspace deletes gamma.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Backspace,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.document.buffer.to_string(), "alpha beta ");
+        assert_eq!(app.document.cursor, Point::new(0, 11));
+
+        // Ctrl+Left moves to the start of beta.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.document.cursor, Point::new(0, 6));
+
+        // Ctrl+Shift+Right selects the whole word beta.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.document.anchor, Point::new(0, 6));
+        assert_eq!(app.document.cursor, Point::new(0, 10));
+        assert_eq!(app.selection_offsets(), Some((6, 10)));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

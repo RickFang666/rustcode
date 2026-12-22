@@ -23,7 +23,8 @@ pub use conflict::{
 pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
 pub use history::{History, Merge};
 pub use motion::{
-    char_kind, matching_bracket, next_word_boundary, prev_word_boundary, word_range, CharKind,
+    char_kind, delete_word_left_range, delete_word_right_range, matching_bracket,
+    next_word_boundary, prev_word_boundary, word_range, CharKind,
 };
 pub use multi::{
     delete_backward, delete_forward, normalize_selections, replace_selections, MultiEditResult,

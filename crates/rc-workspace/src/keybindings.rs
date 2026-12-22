@@ -185,6 +185,20 @@ impl Keymap {
                 "editor.action.removeBrackets",
                 Some("editorTextFocus"),
             ),
+            ("ctrl+left", "cursorWordLeft", Some("editorTextFocus")),
+            (
+                "ctrl+shift+left",
+                "cursorWordLeftSelect",
+                Some("editorTextFocus"),
+            ),
+            ("ctrl+right", "cursorWordRight", Some("editorTextFocus")),
+            (
+                "ctrl+shift+right",
+                "cursorWordRightSelect",
+                Some("editorTextFocus"),
+            ),
+            ("ctrl+backspace", "deleteWordLeft", Some("editorTextFocus")),
+            ("ctrl+delete", "deleteWordRight", Some("editorTextFocus")),
             (
                 "ctrl+d",
                 "edit.addSelectionToNextFindMatch",
@@ -795,6 +809,16 @@ mod tests {
                 .command,
             "editor.action.removeBrackets"
         );
+        for (key, command) in [
+            ("ctrl+left", "cursorWordLeft"),
+            ("ctrl+shift+left", "cursorWordLeftSelect"),
+            ("ctrl+right", "cursorWordRight"),
+            ("ctrl+shift+right", "cursorWordRightSelect"),
+            ("ctrl+backspace", "deleteWordLeft"),
+            ("ctrl+delete", "deleteWordRight"),
+        ] {
+            assert_eq!(map.resolve_best(key, &editor).unwrap().command, command);
+        }
         assert_eq!(
             map.resolve_best("alt+f3", &editor).unwrap().command,
             "editor.action.dirtydiff.next"
