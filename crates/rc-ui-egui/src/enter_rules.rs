@@ -97,6 +97,106 @@ pub(super) fn plan_enter(
     }
 }
 
+/// Plan indentation adjustment plus character insertion when typing a closing
+/// token makes a leading-whitespace line newly match `decreaseIndentPattern`.
+#[derive(Debug, Clone)]
+pub(super) struct TypeIndentPlan {
+    pub transaction: Transaction,
+    pub primary: usize,
+    pub extras: Vec<usize>,
+}
+
+/// Return `None` when any caret does not qualify so the caller can take the
+/// normal literal insertion path. All qualifying carets share one transaction.
+pub(super) fn plan_decrease_indent_on_type(
+    buffer: &TextBuffer,
+    selections: &[LineSelection],
+    typed: char,
+    indent: &IndentConfig,
+    rules: &IndentationRules,
+) -> Option<TypeIndentPlan> {
+    if selections.is_empty() {
+        return None;
+    }
+    let mut edits = Vec::with_capacity(selections.len());
+    let mut lines = Vec::with_capacity(selections.len());
+    for selection in selections {
+        if selection.start != selection.end {
+            return None;
+        }
+        let point = buffer.char_to_point(selection.start);
+        let line = point.line as usize;
+        if lines.contains(&line) {
+            return None;
+        }
+        let line_text = buffer.line_text(line);
+        let before: String = line_text.chars().take(point.column as usize).collect();
+        if !before.chars().all(|ch| matches!(ch, ' ' | '\t')) {
+            return None;
+        }
+        let after: String = line_text.chars().skip(point.column as usize).collect();
+        // Typing in the middle of leading whitespace is left to the regular
+        // insertion path; the common case types at the end of the indentation.
+        if after
+            .chars()
+            .next()
+            .is_some_and(|ch| matches!(ch, ' ' | '\t'))
+        {
+            return None;
+        }
+        let old_context = format!("{before}{after}");
+        if rules.decrease_indent_pattern.is_match(&old_context) {
+            return None;
+        }
+        let mut new_context = before.clone();
+        new_context.push(typed);
+        new_context.push_str(&after);
+        if !rules.decrease_indent_pattern.is_match(&new_context) {
+            return None;
+        }
+        let mut replacement = outdent_indent(&before, indent);
+        replacement.push(typed);
+        lines.push(line);
+        edits.push((
+            buffer.line_to_char(line),
+            selection.start,
+            replacement,
+            selection.primary,
+        ));
+    }
+    edits.sort_by_key(|edit| edit.0);
+    let mut transaction_edits = Vec::with_capacity(edits.len());
+    let mut extras = Vec::new();
+    let mut primary = None;
+    let mut shift = 0isize;
+    for (start, end, new_text, is_primary) in edits {
+        let old_text = buffer.text_range(start..end);
+        let old_len = old_text.chars().count();
+        let new_len = new_text.chars().count();
+        let new_start = (start as isize + shift).max(0) as usize;
+        let caret = new_start + new_len;
+        if is_primary && primary.is_none() {
+            primary = Some(caret);
+        } else {
+            extras.push(caret);
+        }
+        shift += new_len as isize - old_len as isize;
+        transaction_edits.push(Edit::replace(start, end, old_text, new_text));
+    }
+    let primary = primary.unwrap_or_else(|| {
+        if extras.is_empty() {
+            0
+        } else {
+            extras.remove(0)
+        }
+    });
+    Some(TypeIndentPlan {
+        transaction: Transaction::from_edits(transaction_edits),
+        primary,
+        extras,
+    })
+}
+
 fn selections_conflict(a: &LineSelection, b: &LineSelection) -> bool {
     if a.start == b.start && a.end == b.end {
         return true;
@@ -277,8 +377,9 @@ fn indentation_rule_action(rules: &IndentationRules, current_line_text: &str) ->
     // A matching decrease line already carries its actual outdented indent;
     // keep that level (rather than adding an indentation unit) for the next line.
     // Lines matching both decrease and increase (for example `} else {`) already
-    // returned above so an opening block still indents.
-    let _matches_decrease = rules.decrease_indent_pattern.is_match(current_line_text);
+    // returned above so an opening block still indents. Typing a token that
+    // newly matches decrease is handled before this function by
+    // `plan_decrease_indent_on_type`.
     EnterAction {
         indent_action: IndentAction::None,
         append_text: None,
@@ -570,5 +671,87 @@ mod tests {
         post.apply(&plan.transaction);
         assert_eq!(post.to_string(), "    \r\n    \r\nbar");
         assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 4));
+    }
+
+    #[test]
+    fn typing_decrease_token_outdents_leading_whitespace_line() {
+        let cfg = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^\\s*\\{[^}]*$",
+                "decreaseIndentPattern": "^\\s*\\}"
+              }
+            }"#,
+        );
+        let rules = cfg.indentation_rules.as_ref().unwrap();
+        let (buffer, caret) = marked("fn f() {\n        |\n}");
+        let plan = plan_decrease_indent_on_type(&buffer, &single(caret), '}', &indent(), rules)
+            .expect("closing brace should outdent");
+        assert_eq!(plan.transaction.edits[0].new_text, "    }");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "fn f() {\n    }\n}");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 5));
+
+        assert!(
+            plan_decrease_indent_on_type(&buffer, &single(caret), 'x', &indent(), rules).is_none()
+        );
+        let (already, caret) = marked("        }|");
+        assert!(
+            plan_decrease_indent_on_type(&already, &single(caret), '}', &indent(), rules).is_none()
+        );
+        let (selected_buffer, selected_caret) = marked("fn f() {\n        |\n}");
+        let selected = vec![LineSelection {
+            start: selected_buffer.line_to_char(2),
+            end: selected_caret,
+            reverse: false,
+            primary: true,
+        }];
+        assert!(
+            plan_decrease_indent_on_type(&selected_buffer, &selected, '}', &indent(), rules)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn typing_decrease_token_is_atomic_for_multiple_indented_lines() {
+        let cfg = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^\\s*\\{",
+                "decreaseIndentPattern": "^\\s*\\}"
+              }
+            }"#,
+        );
+        let rules = cfg.indentation_rules.as_ref().unwrap();
+        let source = "fn f() {\n        \nfn g() {\n            \n";
+        let buffer = TextBuffer::from_str(source);
+        let primary = buffer.point_to_char(rc_core::Point::new(1, 8));
+        let extra = buffer.point_to_char(rc_core::Point::new(3, 12));
+        let selections = vec![
+            LineSelection {
+                start: primary,
+                end: primary,
+                reverse: false,
+                primary: true,
+            },
+            LineSelection {
+                start: extra,
+                end: extra,
+                reverse: false,
+                primary: false,
+            },
+        ];
+        let plan = plan_decrease_indent_on_type(&buffer, &selections, '}', &indent(), rules)
+            .expect("both lines should outdent");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "fn f() {\n    }\nfn g() {\n        }\n");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 5));
+        assert_eq!(plan.extras.len(), 1);
+        assert_eq!(
+            post.char_to_point(plan.extras[0]),
+            rc_core::Point::new(3, 9)
+        );
     }
 }

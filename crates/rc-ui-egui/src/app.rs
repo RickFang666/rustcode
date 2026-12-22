@@ -799,7 +799,7 @@ use crate::brackets::{
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
-use crate::enter_rules::plan_enter;
+use crate::enter_rules::{plan_decrease_indent_on_type, plan_enter, TypeIndentPlan};
 use crate::explorer::{ExplorerSelection, WorkspaceFileTree};
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
@@ -3593,6 +3593,31 @@ impl EditorApp {
             }
         }
 
+        if let Some(rules) = language_config
+            .as_deref()
+            .and_then(|config| config.indentation_rules.as_ref())
+        {
+            if self.document.anchor == self.document.cursor
+                && self.cursor_is_in_leading_whitespace()
+            {
+                let selections = self.line_op_selections();
+                let indent = IndentConfig {
+                    tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
+                    tab_stop: self.tab_stop(),
+                };
+                if let Some(plan) = plan_decrease_indent_on_type(
+                    &self.document.buffer,
+                    &selections,
+                    ch,
+                    &indent,
+                    rules,
+                ) {
+                    self.apply_type_indent_plan(plan, ch);
+                    return;
+                }
+            }
+        }
+
         let mut buffer = [0u8; 4];
         let text = ch.encode_utf8(&mut buffer);
         self.insert_text(text);
@@ -3600,6 +3625,31 @@ impl EditorApp {
             self.maybe_show_snippet_completion();
         }
         self.maybe_schedule_auto_completion(ch);
+    }
+
+    fn cursor_is_in_leading_whitespace(&self) -> bool {
+        let cursor = self.document.buffer.point_to_char(self.document.cursor);
+        let line_start = self
+            .document
+            .buffer
+            .line_to_char(self.document.cursor.line as usize);
+        let rope = self.document.buffer.rope();
+        (line_start..cursor).all(|offset| matches!(rope.get_char(offset), Some(' ' | '\t')))
+    }
+
+    fn apply_type_indent_plan(&mut self, plan: TypeIndentPlan, typed: char) {
+        let multiple_cursors = plan.extras.len() + 1 > 1;
+        self.document.buffer.apply(&plan.transaction);
+        let transaction =
+            self.update_snippet_session_after_transaction(plan.transaction, multiple_cursors);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        let primary = SelectionRange::caret(plan.primary);
+        let extras = plan.extras.into_iter().map(SelectionRange::caret).collect();
+        self.set_primary_aware_selections(primary, false, extras);
+        self.status = format!("自动减少缩进并输入 {typed}");
+        self.refresh_view_with_transaction(&transaction);
+        self.maybe_schedule_auto_completion(typed);
     }
 
     /// Inserts the typed final open character plus the closing token and moves
@@ -30134,6 +30184,61 @@ fn main() {
         indent_app.undo_once();
         assert_eq!(indent_app.document.buffer.to_string(), indent_original);
         drop(indent_app);
+
+        let decrease_path = root.join("decrease.rs");
+        let decrease_original = "fn a() {\n        \n}\n";
+        std::fs::write(&decrease_path, decrease_original).unwrap();
+        let mut decrease = EditorApp::new(decrease_path);
+        let point = decrease
+            .document
+            .buffer
+            .char_to_point(decrease.document.buffer.point_to_char(Point::new(1, 8)));
+        decrease.document.anchor = point;
+        decrease.document.cursor = point;
+        decrease.document.view.set_cursor(point);
+        decrease.type_char('}');
+        assert_eq!(decrease.document.buffer.to_string(), "fn a() {\n    }\n}\n");
+        assert_eq!(decrease.document.cursor, Point::new(1, 5));
+        assert!(decrease.status.contains("自动减少缩进"));
+        decrease.undo_once();
+        assert_eq!(decrease.document.buffer.to_string(), decrease_original);
+
+        let decrease_multi_path = root.join("decrease-multi.rs");
+        let decrease_multi_original = "fn a() {\n        \nfn b() {\n            \n";
+        std::fs::write(&decrease_multi_path, decrease_multi_original).unwrap();
+        let mut decrease_multi = EditorApp::new(decrease_multi_path);
+        let primary = decrease_multi
+            .document
+            .buffer
+            .point_to_char(Point::new(1, 8));
+        let extra = decrease_multi
+            .document
+            .buffer
+            .point_to_char(Point::new(3, 12));
+        let point = decrease_multi.document.buffer.char_to_point(primary);
+        decrease_multi.document.anchor = point;
+        decrease_multi.document.cursor = point;
+        decrease_multi.document.extra_selections = vec![(extra, extra)];
+        decrease_multi.document.view.set_cursor(point);
+        decrease_multi.type_char('}');
+        assert_eq!(
+            decrease_multi.document.buffer.to_string(),
+            "fn a() {\n    }\nfn b() {\n        }\n"
+        );
+        assert_eq!(decrease_multi.document.cursor, Point::new(1, 5));
+        assert_eq!(decrease_multi.document.extra_selections.len(), 1);
+        let extra_offset = decrease_multi.document.extra_selections[0].0;
+        assert_eq!(
+            decrease_multi.document.buffer.char_to_point(extra_offset),
+            Point::new(3, 9)
+        );
+        decrease_multi.undo_once();
+        assert_eq!(
+            decrease_multi.document.buffer.to_string(),
+            decrease_multi_original
+        );
+        drop(decrease_multi);
+        drop(decrease);
 
         let multi_path = root.join("multi.rs");
         let multi_original = "fn a() {\n    one\nfn b() {\n    two\n";
