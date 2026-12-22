@@ -2390,7 +2390,9 @@ impl EditorApp {
                     return config
                         .brackets
                         .into_iter()
-                        .map(|(open, close)| AutoClosingPair::unconditional(open, close))
+                        .map(|(open, close)| {
+                            AutoClosingPair::unconditional(open.to_string(), close.to_string())
+                        })
                         .collect();
                 }
             }
@@ -2398,7 +2400,9 @@ impl EditorApp {
         DEFAULT_AUTO_CLOSING_PAIRS
             .iter()
             .copied()
-            .map(|(open, close)| AutoClosingPair::unconditional(open, close))
+            .map(|(open, close)| {
+                AutoClosingPair::unconditional(open.to_string(), close.to_string())
+            })
             .collect()
     }
 
@@ -2412,8 +2416,45 @@ impl EditorApp {
         }
         self.document_auto_closing_pairs()
             .into_iter()
-            .map(|pair| (pair.open, pair.close))
+            .filter_map(|pair| {
+                let mut open_chars = pair.open.chars();
+                let open = open_chars.next()?;
+                if open_chars.next().is_some() {
+                    return None;
+                }
+                let mut close_chars = pair.close.chars();
+                let close = close_chars.next()?;
+                if close_chars.next().is_some() {
+                    return None;
+                }
+                Some((open, close))
+            })
             .collect()
+    }
+
+    /// Whether every collapsed caret is immediately preceded by `prefix`.
+    /// Multi-character auto-closing pairs reuse the characters already typed
+    /// for the opening token and only insert the final character plus the close.
+    fn auto_closing_open_prefix_matches(&self, prefix: &str) -> bool {
+        self.all_selection_offsets()
+            .into_iter()
+            .all(|(start, end)| {
+                if start != end {
+                    return false;
+                }
+                let rope = self.document.buffer.rope();
+                let mut cursor = start;
+                for expected in prefix.chars().rev() {
+                    if cursor == 0 {
+                        return false;
+                    }
+                    cursor -= 1;
+                    if rope.get_char(cursor) != Some(expected) {
+                        return false;
+                    }
+                }
+                true
+            })
     }
 
     /// VS Code evaluates `beforeText` against the line prefix plus the typed
@@ -3427,7 +3468,10 @@ impl EditorApp {
         self.column_selection = None;
         self.column_drag_origin = None;
         let auto_pairs = self.document_auto_closing_pairs();
-        let is_closing = auto_pairs.iter().any(|pair| pair.close == ch);
+        let is_closing = auto_pairs.iter().any(|pair| {
+            let mut close = pair.close.chars();
+            close.next() == Some(ch) && close.next().is_none()
+        });
         if is_closing && !self.has_selection() {
             let offsets = self.all_selection_offsets();
             if !offsets.is_empty()
@@ -3442,20 +3486,31 @@ impl EditorApp {
             }
         }
 
-        let pair_to_insert = if self.has_selection() {
-            self.document_surrounding_pairs()
+        if self.has_selection() {
+            if let Some((open, close)) = self
+                .document_surrounding_pairs()
                 .into_iter()
                 .find(|(open, _)| *open == ch)
-        } else {
-            auto_pairs
-                .into_iter()
-                .find(|pair| pair.open == ch && self.auto_closing_pair_allowed(pair, ch))
-                .map(|pair| (pair.open, pair.close))
-        };
-        if let Some((open, close)) = pair_to_insert {
-            self.insert_pair(open, close);
-            self.maybe_schedule_signature_help(open);
-            self.maybe_schedule_auto_completion(open);
+            {
+                self.insert_pair(open, close);
+                self.maybe_schedule_signature_help(open);
+                self.maybe_schedule_auto_completion(open);
+                return;
+            }
+        } else if let Some(pair) = auto_pairs
+            .iter()
+            .filter(|pair| pair.open.ends_with(ch))
+            .filter(|pair| {
+                pair.open
+                    .strip_suffix(ch)
+                    .is_some_and(|prefix| self.auto_closing_open_prefix_matches(prefix))
+            })
+            .max_by_key(|pair| pair.open.chars().count())
+            .filter(|pair| self.auto_closing_pair_allowed(pair, ch))
+        {
+            self.insert_auto_closing_suffix(ch, &pair.open, &pair.close);
+            self.maybe_schedule_signature_help(ch);
+            self.maybe_schedule_auto_completion(ch);
             return;
         }
 
@@ -3466,6 +3521,21 @@ impl EditorApp {
             self.maybe_show_snippet_completion();
         }
         self.maybe_schedule_auto_completion(ch);
+    }
+
+    /// Inserts the typed final open character plus the closing token and moves
+    /// every resulting caret back by the closing token length.
+    fn insert_auto_closing_suffix(&mut self, ch: char, open: &str, close: &str) {
+        let text = format!("{ch}{close}");
+        self.insert_text(&text);
+        let close_len = close.chars().count();
+        let mut offsets = self.all_selection_offsets();
+        for (start, _) in &mut offsets {
+            *start = start.saturating_sub(close_len);
+        }
+        let carets: Vec<usize> = offsets.into_iter().map(|(start, _)| start).collect();
+        self.apply_multi_cursors(&carets);
+        self.status = format!("自动配对 {open}{close}");
     }
 
     /// 插入成对括号/引号；单光标时包裹选区，多光标时成对插入并回退一格。
@@ -29624,8 +29694,8 @@ fn main() {
             app.document_auto_closing_pairs(),
             vec![
                 AutoClosingPair {
-                    open: '<',
-                    close: '>',
+                    open: "<".to_string(),
+                    close: ">".to_string(),
                     conditions: rc_ext::AutoClosingConditions {
                         not_in_string: true,
                         not_in_comment: false,
@@ -29633,7 +29703,7 @@ fn main() {
                     },
                     before_text: None,
                 },
-                AutoClosingPair::unconditional('"', '"'),
+                AutoClosingPair::unconditional("\"", "\""),
             ]
         );
         assert_eq!(
@@ -29679,6 +29749,9 @@ fn main() {
                 .map(|pair| (pair.open, pair.close))
                 .collect::<Vec<_>>(),
             DEFAULT_AUTO_CLOSING_PAIRS
+                .iter()
+                .map(|(open, close)| (open.to_string(), close.to_string()))
+                .collect::<Vec<_>>()
         );
         assert_eq!(app.document_surrounding_pairs(), DEFAULT_AUTO_CLOSING_PAIRS);
 
@@ -29730,7 +29803,8 @@ fn main() {
               "autoClosingPairs": [
                 {"open": "(", "close": ")", "notIn": ["string", "comment"]},
                 {"open": "[", "close": "]"},
-                {"open": "{", "close": "}", "beforeText": {"pattern": "^\\s*if\\s+\\{$", "flags": "i"}}
+                {"open": "{", "close": "}", "beforeText": {"pattern": "^\\s*if\\s+\\{$", "flags": "i"}},
+                {"open": "/*", "close": "*/"}
               ]
             }"#,
         )
@@ -29822,6 +29896,39 @@ fn main() {
         assert!(!mixed.contains("\"va(()[]lue\""), "{mixed}");
         assert!(mixed.starts_with("fn( main"), "{mixed}");
         assert!(!mixed.starts_with("fn() main"), "{mixed}");
+
+        let end = app.document.buffer.len_chars();
+        let point = app.document.buffer.char_to_point(end);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.type_char('/');
+        app.type_char('*');
+        let after_multi = app.document.buffer.to_string();
+        assert!(after_multi.ends_with("/**/"), "{after_multi}");
+        let caret = app.document.buffer.point_to_char(app.document.cursor);
+        assert_eq!(caret, app.document.buffer.len_chars() - 2);
+
+        // Multi-character open tokens require the prefix at every caret.
+        let text = app.document.buffer.to_string();
+        let first = text.find("// no").unwrap() + 1;
+        let second = app.document.buffer.len_chars() - 3;
+        let point = app.document.buffer.char_to_point(second);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections = vec![(first, first)];
+        app.document.view.set_cursor(point);
+        app.type_char('*');
+        let multi_cursor_pair = app.document.buffer.to_string();
+        assert!(
+            multi_cursor_pair.contains("/**// no"),
+            "{multi_cursor_pair}"
+        );
+        assert!(
+            multi_cursor_pair.ends_with("/**/**/"),
+            "{multi_cursor_pair}"
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

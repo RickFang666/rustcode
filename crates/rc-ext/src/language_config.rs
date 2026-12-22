@@ -19,6 +19,8 @@ pub const MAX_BRACKET_PAIRS: usize = 32;
 pub const MAX_AUTO_PAIRS: usize = 64;
 /// Maximum `beforeText` regex pattern length in Unicode scalar values.
 pub const MAX_BEFORE_TEXT_PATTERN_CHARS: usize = 1_024;
+/// Maximum characters in one `autoClosingPairs` open or close token.
+pub const MAX_AUTO_PAIR_TOKEN_CHARS: usize = 16;
 
 /// Standard token classes that can disable an `autoClosingPairs` entry via `notIn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -104,20 +106,20 @@ impl BeforeTextPattern {
     }
 }
 
-/// One single-character `autoClosingPairs` entry and its typing conditions.
+/// One `autoClosingPairs` entry (single- or multi-character) and its typing conditions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoClosingPair {
-    pub open: char,
-    pub close: char,
+    pub open: String,
+    pub close: String,
     pub conditions: AutoClosingConditions,
     pub before_text: Option<BeforeTextPattern>,
 }
 
 impl AutoClosingPair {
-    pub const fn unconditional(open: char, close: char) -> Self {
+    pub fn unconditional(open: impl Into<String>, close: impl Into<String>) -> Self {
         Self {
-            open,
-            close,
+            open: open.into(),
+            close: close.into(),
             conditions: AutoClosingConditions {
                 not_in_string: false,
                 not_in_comment: false,
@@ -137,7 +139,7 @@ pub struct LanguageConfigurationContribution {
     pub block_comment: Option<(String, String)>,
     /// Single-character `brackets` pairs used for matching and navigation.
     pub brackets: Vec<(char, char)>,
-    /// Single-character `autoClosingPairs` used for typing open/close pairs.
+    /// `autoClosingPairs` (up to 16 chars per token) used for typing open/close pairs.
     pub auto_closing_pairs: Vec<AutoClosingPair>,
     /// Single-character `surroundingPairs` used when typing over a selection.
     pub surrounding_pairs: Vec<(char, char)>,
@@ -224,7 +226,7 @@ fn parse_auto_closing_pairs(value: Option<&Value>, limit: usize) -> Vec<AutoClos
         return out;
     };
     for item in items {
-        let Some((open, close)) = parse_character_pair(item) else {
+        let Some((open, close)) = parse_auto_closing_token_pair(item) else {
             continue;
         };
         if out
@@ -275,6 +277,38 @@ fn parse_auto_closing_pairs(value: Option<&Value>, limit: usize) -> Vec<AutoClos
         }
     }
     out
+}
+
+fn parse_auto_closing_token_pair(item: &Value) -> Option<(String, String)> {
+    if let Some(array) = item.as_array() {
+        if array.len() != 2 {
+            return None;
+        }
+        Some((
+            array[0].as_str().and_then(auto_closing_token)?,
+            array[1].as_str().and_then(auto_closing_token)?,
+        ))
+    } else if let Some(object) = item.as_object() {
+        Some((
+            object
+                .get("open")
+                .and_then(Value::as_str)
+                .and_then(auto_closing_token)?,
+            object
+                .get("close")
+                .and_then(Value::as_str)
+                .and_then(auto_closing_token)?,
+        ))
+    } else {
+        None
+    }
+}
+
+fn auto_closing_token(value: &str) -> Option<String> {
+    (!value.is_empty()
+        && !value.contains(['\n', '\r'])
+        && value.chars().count() <= MAX_AUTO_PAIR_TOKEN_CHARS)
+        .then(|| value.to_string())
 }
 
 fn parse_before_text(value: &Value) -> Option<BeforeTextPattern> {
@@ -386,6 +420,7 @@ mod tests {
                 {"open": "(", "close": ")"},
                 ["<", ">"],
                 ["<<", ">>"],
+                ["/*", "*/"],
                 {"open": 1, "close": ")"}
               ],
               "surroundingPairs": [["(", ")"], {"open": "[", "close": "]"}]
@@ -402,8 +437,8 @@ mod tests {
             config.auto_closing_pairs,
             vec![
                 AutoClosingPair {
-                    open: '(',
-                    close: ')',
+                    open: "(".to_string(),
+                    close: ")".to_string(),
                     conditions: AutoClosingConditions {
                         not_in_string: true,
                         not_in_comment: true,
@@ -412,12 +447,14 @@ mod tests {
                     before_text: Some(BeforeTextPattern::new("^\\s*\\{$", "").unwrap()),
                 },
                 AutoClosingPair {
-                    open: '{',
-                    close: '}',
+                    open: "{".to_string(),
+                    close: "}".to_string(),
                     conditions: AutoClosingConditions::default(),
                     before_text: Some(BeforeTextPattern::new("^\\s*if\\s+\\{$", "i").unwrap()),
                 },
-                AutoClosingPair::unconditional('<', '>'),
+                AutoClosingPair::unconditional("<", ">"),
+                AutoClosingPair::unconditional("<<", ">>"),
+                AutoClosingPair::unconditional("/*", "*/"),
             ]
         );
         let condition = config.auto_closing_pairs[0].before_text.as_ref().unwrap();
@@ -514,9 +551,11 @@ mod tests {
               "autoClosingPairs": [
                 {"open": "(", "close": ")"},
                 {"open": "(", "close": "]"},
-                {"open": "<<", "close": ">>"},
                 ["[", "]"],
                 {"open": "{", "close": ""},
+                {"open": "12345678901234567", "close": "z"},
+                {"open": "", "close": "z"},
+                {"open": "z", "close": "a\nb"},
                 {"open": "{", "close": "}", "notIn": ["string", 1]},
                 {"open": "<", "close": ">", "beforeText": "("},
                 {"open": "]", "close": "[", "beforeText": {"pattern": "x", "flags": "z"}},
@@ -531,8 +570,8 @@ mod tests {
         assert_eq!(
             bad_pairs.auto_closing_pairs,
             vec![
-                AutoClosingPair::unconditional('(', ')'),
-                AutoClosingPair::unconditional('[', ']'),
+                AutoClosingPair::unconditional("(", ")"),
+                AutoClosingPair::unconditional("[", "]"),
             ]
         );
         assert_eq!(bad_pairs.surrounding_pairs, vec![('<', '>')]);

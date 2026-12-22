@@ -1559,8 +1559,8 @@ mod tests {
         assert_eq!(
             config.auto_closing_pairs,
             vec![AutoClosingPair {
-                open: '{',
-                close: '}',
+                open: "{".to_string(),
+                close: "}".to_string(),
                 conditions: AutoClosingConditions {
                     not_in_string: false,
                     not_in_comment: true,
