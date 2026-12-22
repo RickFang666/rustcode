@@ -63,7 +63,7 @@ Parsed fields:
 | `activationEvents` | VS Code grammar: `*`, `onStartupFinished`, `onCommand:<id>` (including `onCommand:*`), `onLanguage:<id>`, `workspaceContains:<glob>`, `onView:<viewId>`, `onDebug`, `onDebug:<type>` and `onDebugResolve:<type>`. `onView` fires when the matching built-in sidebar/bottom-panel view becomes visible; `onDebug` fires before a debug configuration launches (before `preLaunchTask`), with compound configurations firing each member's real debug type. Commands wait until the owning extension is activated by a matching event; legacy manifests with an empty list keep VS Code's implicit command activation. The legacy `activation_events` alias is accepted |
 | `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
 | `contributes.keybindings` | Extension default shortcuts: `key`, platform overrides `win`/`mac`/`linux` (used instead of `key` when present), `command`, optional `when` and `args`; layered between built-in defaults and user/workspace `keybindings.json`, user-overridable, with binding `args` forwarded to extension commands |
-| `contributes.menus` | Menu contributions: `commandPalette` entries gate built-in/extension command visibility by `when`; `explorer/context` entries use `when` (e.g. `resourceIsFile`, `resourceIsFolder`), sort by `group` and append to Explorer file/folder context menus with `{scheme,path,fsPath,selectedPaths}` resource arguments; unsupported advanced `when` syntax hides entries conservatively |
+| `contributes.menus` | Menu contributions: `commandPalette` gates built-in/extension command visibility by `when`; `explorer/context` uses `when` (e.g. `resourceIsFile`, `resourceIsFolder`), sorts by `group` and appends to Explorer file/folder context menus with `{scheme,path,fsPath,selectedPaths}` resource arguments; `editor/context` appends entries to active editor-line context menus, sorted by `group` and filtered by boolean `when` keys such as `editorTextFocus`, `editorHasSelection`, `editorReadonly`, `editorHasMultipleSelections` and `inDebugMode` (unsupported advanced/string-comparison syntax hides entries conservatively); extension commands do not currently receive automatic resource arguments |
 | `contributes.configuration` | Settings contributions: an object or array of objects whose `properties` support boolean/integer/number/string/string enum (`minimum`/`maximum`/`multipleOf`/`default`/`description`/`markdownDescription`); rendered as dynamic Settings cards merging extension defaults with user/workspace overrides; array/object schemas are ignored; effective values are readable through `rustcode.config_get` |
 | `contributes.languages` | Language contributions: `id`, `aliases`, `extensions` (normalized with leading dot/lowercase), exact `filenames`, `firstLine` and `configuration`. Detection priority is exact filename → longest extension suffix (e.g. `.tar.gz` beats `.gz`, later entries win ties) → `firstLine` (implicit `^` anchor, BOM stripped, only the first 4,096 line chars, Rust regex syntax, compiled cache); with no path association it falls back to built-in shebang detection. The relative `configuration` path must stay inside the extension folder and is read as JSON ≤256 KiB; currently only `comments.lineComment` (non-empty, no newline, ≤16 chars) drives line-comment toggling. `brackets`/`autoClosingPairs`/`onEnterRules`, `blockComment` and custom grammars are not parsed yet |
 | `contributes.snippets` | Extension code snippets: entries are `{ "language"?: "rust", "path": "./snippets/rust.json" }`. A fixed `language` restricts the file to that language and ignores per-entry `scope`; omitting `language` requires a `.code-snippets` file and filters each entry by comma-separated `scope` (empty = all languages, with dotted parent-scope fallback). Supports string/array `prefix`, string/array `body` (joined with `\n`), string/array `description`, and one nested grouping level. Paths must stay inside the extension folder (absolute paths, `..` and symlink escapes are rejected); limits are 64 files/extension, 1 MiB / 2,000 snippets per file, 65,536 body chars, 4,096 results per query. Files parse lazily and cache per host instance, reloading on `rustcode.reloadConfig`. Matching prefixes auto-open the completion popup; `Ctrl+Space` also lists local snippets. Acceptance reuses the existing tabstop/mirror/variable snippet engine and shows name, summary, source and body documentation. The workbench also loads workspace `.vscode`/`.rustcode/*.code-snippets` and user-config `snippets/*.code-snippets` / `<languageId>.json` (lazy per-language cache cleared by `rustcode.reloadConfig`), and provides the searchable `editor.action.insertSnippet` / `editor.action.showSnippets` picker plus `{snippet}` / `{name, langId}` argument insertion; `isFileTemplate`, `include`/`exclude`, per-extension enablement and file watching remain unimplemented |
@@ -161,6 +161,30 @@ Local and extension snippets share the same bounded parser/expander (≤1 MiB an
 
 Run **Insert Snippet** from the command palette (command `editor.action.insertSnippet`, alias `editor.action.showSnippets`) to open a searchable picker showing prefix, description and source; `Enter` or click inserts at the current caret/selection and reuses placeholder, mirror and multiline indentation expansion. Command arguments follow VS Code: `{ "snippet": "..." }` (optionally with `name`) inserts inline text directly, and `{ "name": "...", "langId"?: "..." }` looks up and inserts a named snippet; with no resolvable arguments the picker opens. `Tab`/`Shift+Tab` navigate within the snippet session and `Esc` exits. Current limits: picker insertion affects only the primary caret/selection, while multi-cursor insertion, `$TM_SELECTED_TEXT`, file templates (`isFileTemplate`), `include`/`exclude` globs, snippet enable/disable, usage-frequency sorting and watching snippet files are not implemented.
 
+### Contributing editor context menus
+
+`contributes.menus` entries under `editor/context` append to the active editor line's context menu and sort lexicographically by `group`. The menu includes VS Code-style Cut, Copy, Paste, Select All, Format Document and Command Palette items; right-clicking a line outside the current selection moves the caret to the clicked position, while right-clicking inside a selection preserves it:
+
+```json
+{
+  "contributes": {
+    "commands": [
+      { "command": "demo.selectionInfo", "title": "Show Selection", "category": "Demo" },
+      { "command": "demo.emptyInfo", "title": "Show Context", "category": "Demo" }
+    ],
+    "menus": {
+      "editor/context": [
+        { "command": "demo.selectionInfo", "when": "editorHasSelection", "group": "1_selection" },
+        { "command": "demo.emptyInfo", "when": "!editorHasSelection", "group": "2_context" }
+      ]
+    }
+  }
+}
+```
+
+The current `when` evaluator supports boolean flags only. Available keys are `editorTextFocus` (true while the menu opens), `editorHasSelection`, `editorReadonly` (true when loading the document failed), `editorHasMultipleSelections` and `inDebugMode`. `!`, `&&`, `||` and parentheses work; string comparisons such as `resourceLangId == ...` / `resourceExtname == ...` and unknown keys conservatively evaluate to false and hide the entry.
+
+Limits: the menu is attached only to real lines in the active editor group (not virtual Quick Diff removed lines or empty space below lines), extension commands do not automatically receive a file URI/selection argument, and Paste uses the viewport `RequestPaste` clipboard round-trip before entering the existing paste path. Multi-cursor menu actions are not batch-expanded specially.
 ### Contributing named problem patterns and matchers
 
 An extension can contribute task diagnostics even without a WASM `main` entry:

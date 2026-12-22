@@ -1074,6 +1074,18 @@ pub(super) enum FilePromptKind {
     AddWorkspaceFolder,
 }
 
+/// Action selected from the active editor's context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum EditorContextAction {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    FormatDocument,
+    CommandPalette,
+    ExtensionCommand(String),
+}
+
 /// Internal Explorer file clipboard used by Ctrl+C/X/V and context menus.
 #[derive(Debug, Clone)]
 pub(super) struct ExplorerClipboard {
@@ -11848,6 +11860,131 @@ impl EditorApp {
             .collect()
     }
 
+    /// Resolve `menus.editor/context` entries using the boolean context keys
+    /// available to the workbench. Unsupported string-comparison syntax is
+    /// evaluated conservatively as false.
+    pub(super) fn extension_editor_menu_entries(&self) -> Vec<(String, String)> {
+        let context = ConditionContext::new()
+            .with("editorTextFocus", true)
+            .with("editorHasSelection", self.has_selection())
+            .with("editorReadonly", self.document.load_error.is_some())
+            .with(
+                "editorHasMultipleSelections",
+                !self.document.extra_selections.is_empty(),
+            )
+            .with("inDebugMode", self.debug.is_active());
+        let mut entries: Vec<_> = self
+            .extensions
+            .menu_contributions("editor/context")
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .when_expr
+                    .as_deref()
+                    .map(|expr| rc_workspace::keybindings::condition::eval(expr, &context))
+                    .unwrap_or(true)
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a.group
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.group.as_deref().unwrap_or(""))
+        });
+        let mut seen = HashSet::new();
+        entries
+            .into_iter()
+            .filter(|entry| seen.insert(entry.command.clone()))
+            .map(|entry| (entry.command, entry.title))
+            .collect()
+    }
+
+    pub(super) fn apply_editor_context_action(
+        &mut self,
+        action: EditorContextAction,
+        ctx: &egui::Context,
+    ) {
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        match action {
+            EditorContextAction::Cut => {
+                self.terminal_keyboard_active = false;
+                self.copy_selection(ctx, true);
+            }
+            EditorContextAction::Copy => {
+                self.terminal_keyboard_active = false;
+                self.copy_selection(ctx, false);
+            }
+            EditorContextAction::Paste => {
+                self.terminal_keyboard_active = false;
+                self.status = "正在粘贴…".into();
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            EditorContextAction::SelectAll => {
+                self.terminal_keyboard_active = false;
+                self.select_all();
+            }
+            EditorContextAction::FormatDocument => self.request_formatting(),
+            EditorContextAction::CommandPalette => self.open_palette(PaletteMode::Commands),
+            EditorContextAction::ExtensionCommand(command) => self.execute_command(&command, ctx),
+        }
+    }
+
+    fn render_editor_context_menu(&mut self, response: &egui::Response, ctx: &egui::Context) {
+        let mut action: Option<EditorContextAction> = None;
+        response.context_menu(|ui| {
+            // This closure only runs while this row's popup is open, keeping
+            // normal rendering allocation-free even though every visible line
+            // attaches a context-menu response.
+            let has_selection = self.has_selection();
+            let extension_entries = self.extension_editor_menu_entries();
+            ui.set_min_width(232.0);
+            if ui
+                .add_enabled(has_selection, egui::Button::new("剪切 (Ctrl+X)"))
+                .clicked()
+            {
+                action = Some(EditorContextAction::Cut);
+                ui.close();
+            }
+            if ui
+                .add_enabled(has_selection, egui::Button::new("复制 (Ctrl+C)"))
+                .clicked()
+            {
+                action = Some(EditorContextAction::Copy);
+                ui.close();
+            }
+            if ui.button("粘贴 (Ctrl+V)").clicked() {
+                action = Some(EditorContextAction::Paste);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("全选 (Ctrl+A)").clicked() {
+                action = Some(EditorContextAction::SelectAll);
+                ui.close();
+            }
+            if ui.button("格式化文档 (Shift+Alt+F)").clicked() {
+                action = Some(EditorContextAction::FormatDocument);
+                ui.close();
+            }
+            ui.separator();
+            if ui.button("命令面板… (Ctrl+Shift+P)").clicked() {
+                action = Some(EditorContextAction::CommandPalette);
+                ui.close();
+            }
+            if !extension_entries.is_empty() {
+                ui.separator();
+                for (command, title) in &extension_entries {
+                    if ui.button(title).clicked() {
+                        action = Some(EditorContextAction::ExtensionCommand(command.clone()));
+                        ui.close();
+                    }
+                }
+            }
+        });
+        if let Some(action) = action {
+            self.apply_editor_context_action(action, ctx);
+        }
+    }
+
     /// 命令面板中可见的全部命令：内置命令在前，扩展贡献命令在后。
     fn command_palette_entries(&self) -> Vec<(String, String)> {
         let query = self.palette_query.trim().to_lowercase();
@@ -13426,6 +13563,27 @@ impl EditorApp {
             self.terminal_keyboard_active = false;
             ui.ctx().memory_mut(|m| m.request_focus(editor_id()));
         }
+        if response.secondary_clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let text_x = (pos.x - rect.left() - self.text_x_offset()).max(0.0);
+                let col = column_at_x(ui, &line.text(), text_x, font_size);
+                let point = Point::new(index as u32, col);
+                let target_offset = self.document.buffer.point_to_char(point);
+                let inside_selection = self
+                    .selection_offsets()
+                    .is_some_and(|(start, end)| target_offset >= start && target_offset <= end);
+                if inside_selection {
+                    self.cancel_snippet_session();
+                } else {
+                    self.set_active_cursor(point);
+                    self.status = format!("光标 {point}");
+                }
+                self.terminal_keyboard_active = false;
+                ui.ctx().memory_mut(|m| m.request_focus(editor_id()));
+            }
+        }
+        let context_menu_ctx = ui.ctx().clone();
+        self.render_editor_context_menu(&response, &context_menu_ctx);
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -28758,6 +28916,191 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn editor_context_menu_filters_extensions_moves_caret_and_renders() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-editor-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let ext = root.join(".rustcode/extensions/editor-menu-ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        let sample = root.join("sample.rs");
+        std::fs::write(&sample, "fn main() {\n    let value = 1;\n}\n").unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "editor-menu-ext",
+              "displayName": "Editor Menu Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "activationEvents": [
+                "onCommand:editor-menu-ext.selection",
+                "onCommand:editor-menu-ext.empty"
+              ],
+              "contributes": {
+                "commands": [
+                  {"command": "editor-menu-ext.selection", "title": "Selection Command", "category": "Editor Menu"},
+                  {"command": "editor-menu-ext.empty", "title": "Empty Command", "category": "Editor Menu"}
+                ],
+                "menus": {
+                  "editor/context": [
+                    {"command": "editor-menu-ext.selection", "when": "editorHasSelection", "group": "1_selection"},
+                    {"command": "editor-menu-ext.empty", "when": "!editorHasSelection", "group": "2_empty"}
+                  ]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(sample);
+        assert_eq!(
+            app.extension_editor_menu_entries(),
+            vec![(
+                "editor-menu-ext.empty".to_string(),
+                "Editor Menu: Empty Command".to_string()
+            )]
+        );
+        let ctx = egui::Context::default();
+        app.document.anchor = Point::new(1, 4);
+        app.document.cursor = Point::new(1, 9);
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(app.document.cursor);
+        assert_eq!(
+            app.extension_editor_menu_entries(),
+            vec![(
+                "editor-menu-ext.selection".to_string(),
+                "Editor Menu: Selection Command".to_string()
+            )]
+        );
+
+        app.document.anchor = Point::ZERO;
+        app.document.cursor = Point::ZERO;
+        app.document.view.set_cursor(Point::ZERO);
+        app.apply_editor_context_action(EditorContextAction::SelectAll, &ctx);
+        assert_eq!(
+            app.selection_offsets(),
+            Some((0, app.document.buffer.len_chars()))
+        );
+        app.document.anchor = Point::ZERO;
+        app.document.cursor = Point::ZERO;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(Point::ZERO);
+
+        shell::configure_style(&ctx);
+        fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            }
+        }
+        fn render(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let mut output = ctx.run_ui(raw_input(events), |ui| shell::render_workbench(app, ui));
+            output.textures_delta.clear();
+            output
+        }
+        render(&ctx, &mut app, Vec::new());
+        render(&ctx, &mut app, Vec::new());
+        let rect = app
+            .last_editor_content_rect
+            .expect("active editor content rect");
+        let pos = egui::pos2(
+            rect.left() + app.text_x_offset() + 80.0,
+            rect.top() + app.line_height() * 1.5,
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..2 {
+            render(&ctx, &mut app, Vec::new());
+        }
+        assert_eq!(app.document.cursor.line, 1);
+        assert_eq!(app.document.cursor, app.document.anchor);
+        assert!(app.document.cursor.column > 4);
+        assert!(app.status.contains("光标"));
+        let shapes = format!("{:?}", render(&ctx, &mut app, Vec::new()).shapes);
+        for expected in [
+            "剪切 (Ctrl+X)",
+            "复制 (Ctrl+C)",
+            "粘贴 (Ctrl+V)",
+            "全选 (Ctrl+A)",
+            "格式化文档 (Shift+Alt+F)",
+            "命令面板… (Ctrl+Shift+P)",
+            "Editor Menu: Empty Command",
+        ] {
+            assert!(
+                shapes.contains(expected),
+                "missing editor menu item {expected}"
+            );
+        }
+        assert!(
+            !shapes.contains("Editor Menu: Selection Command"),
+            "selection-only extension item must stay hidden"
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        app.apply_editor_context_action(
+            EditorContextAction::ExtensionCommand("editor-menu-ext.empty".into()),
+            &ctx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(Instant::now() < deadline, "editor menu command timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.extensions.is_activated("editor-menu-ext"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
