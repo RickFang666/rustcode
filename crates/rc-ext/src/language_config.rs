@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use regex::Regex;
 use serde_json::Value;
 
 /// Maximum language-configuration JSON size accepted from an extension.
@@ -16,6 +17,8 @@ pub const MAX_COMMENT_TOKEN_CHARS: usize = 16;
 pub const MAX_BRACKET_PAIRS: usize = 32;
 /// Maximum auto-closing/surrounding pairs retained from one configuration.
 pub const MAX_AUTO_PAIRS: usize = 64;
+/// Maximum `beforeText` regex pattern length in Unicode scalar values.
+pub const MAX_BEFORE_TEXT_PATTERN_CHARS: usize = 1_024;
 
 /// Standard token classes that can disable an `autoClosingPairs` entry via `notIn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,12 +31,86 @@ pub struct AutoClosingConditions {
     pub not_in_regex: bool,
 }
 
-/// One single-character `autoClosingPairs` entry and its `notIn` conditions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Validated `beforeText` regex for `autoClosingPairs` (Rust `regex` syntax).
+///
+/// The original pattern/flags are retained for diagnostics/equality while the
+/// compiled regex makes per-keystroke checks allocation-free after loading.
+#[derive(Debug, Clone)]
+pub struct BeforeTextPattern {
+    pattern: String,
+    flags: String,
+    regex: Regex,
+}
+
+impl PartialEq for BeforeTextPattern {
+    fn eq(&self, other: &Self) -> bool {
+        self.pattern == other.pattern && self.flags == other.flags
+    }
+}
+
+impl Eq for BeforeTextPattern {}
+
+impl BeforeTextPattern {
+    /// Compile a pattern with VS Code-style flags. `i`/`m`/`s` map to Rust
+    /// inline flags, `u` is Rust's Unicode default and `g` is a no-op for a
+    /// stateless boolean test. Unsupported, duplicate or invalid flags return
+    /// `None` so the caller can skip that pair.
+    pub fn new(pattern: &str, flags: &str) -> Option<Self> {
+        if pattern.chars().count() > MAX_BEFORE_TEXT_PATTERN_CHARS {
+            return None;
+        }
+        let mut seen = 0u8;
+        let mut inline = String::new();
+        for flag in flags.chars() {
+            let bit = match flag {
+                'i' => 1,
+                'm' => 2,
+                's' => 4,
+                'u' => 8,
+                'g' => 16,
+                _ => return None,
+            };
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            if matches!(flag, 'i' | 'm' | 's') {
+                inline.push(flag);
+            }
+        }
+        let regex_source = if inline.is_empty() {
+            pattern.to_string()
+        } else {
+            format!("(?{inline}){pattern}")
+        };
+        let regex = Regex::new(&regex_source).ok()?;
+        Some(Self {
+            pattern: pattern.to_string(),
+            flags: flags.to_string(),
+            regex,
+        })
+    }
+
+    pub fn pattern(&self) -> &str {
+        &self.pattern
+    }
+
+    pub fn flags(&self) -> &str {
+        &self.flags
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        self.regex.is_match(text)
+    }
+}
+
+/// One single-character `autoClosingPairs` entry and its typing conditions.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoClosingPair {
     pub open: char,
     pub close: char,
     pub conditions: AutoClosingConditions,
+    pub before_text: Option<BeforeTextPattern>,
 }
 
 impl AutoClosingPair {
@@ -46,6 +123,7 @@ impl AutoClosingPair {
                 not_in_comment: false,
                 not_in_regex: false,
             },
+            before_text: None,
         }
     }
 }
@@ -155,31 +233,64 @@ fn parse_auto_closing_pairs(value: Option<&Value>, limit: usize) -> Vec<AutoClos
         {
             continue;
         }
+        let object = item.as_object();
         let mut conditions = AutoClosingConditions::default();
-        if let Some(labels) = item
-            .as_object()
-            .and_then(|object| object.get("notIn"))
-            .and_then(Value::as_array)
-        {
+        if let Some(raw_not_in) = object.and_then(|object| object.get("notIn")) {
+            let Some(labels) = raw_not_in.as_array() else {
+                continue;
+            };
+            let mut valid_labels = true;
             for label in labels {
-                match label.as_str() {
-                    Some("string") => conditions.not_in_string = true,
-                    Some("comment") => conditions.not_in_comment = true,
-                    Some("regex") => conditions.not_in_regex = true,
+                let Some(label) = label.as_str() else {
+                    valid_labels = false;
+                    break;
+                };
+                match label {
+                    "string" => conditions.not_in_string = true,
+                    "comment" => conditions.not_in_comment = true,
+                    "regex" => conditions.not_in_regex = true,
                     _ => {}
                 }
             }
+            if !valid_labels {
+                continue;
+            }
         }
+        let before_text = match object.and_then(|object| object.get("beforeText")) {
+            None => None,
+            Some(value) => match parse_before_text(value) {
+                Some(pattern) => Some(pattern),
+                // VS Code drops the whole entry when beforeText cannot be compiled.
+                None => continue,
+            },
+        };
         out.push(AutoClosingPair {
             open,
             close,
             conditions,
+            before_text,
         });
         if out.len() >= limit {
             break;
         }
     }
     out
+}
+
+fn parse_before_text(value: &Value) -> Option<BeforeTextPattern> {
+    match value {
+        Value::String(pattern) => BeforeTextPattern::new(pattern, ""),
+        Value::Object(object) => {
+            let pattern = object.get("pattern")?.as_str()?;
+            let flags = match object.get("flags") {
+                None => "",
+                Some(Value::String(flags)) => flags.as_str(),
+                Some(_) => return None,
+            };
+            BeforeTextPattern::new(pattern, flags)
+        }
+        _ => None,
+    }
 }
 
 fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char)> {
@@ -270,8 +381,8 @@ mod tests {
               "comments": { "lineComment": ";;", "blockComment": ["#|", "|#"] },
               "brackets": [["(", ")"], ["[", "]"], ["<", ">"], ["<", ">"], ["<<", ">>"]],
               "autoClosingPairs": [
-                {"open": "(", "close": ")", "notIn": ["string", "comment", "regex", "unknown", 1]},
-                {"open": "{", "close": "}"},
+                {"open": "(", "close": ")", "notIn": ["string", "comment", "regex", "unknown"], "beforeText": "^\\s*\\{$"},
+                {"open": "{", "close": "}", "beforeText": {"pattern": "^\\s*if\\s+\\{$", "flags": "i"}},
                 {"open": "(", "close": ")"},
                 ["<", ">"],
                 ["<<", ">>"],
@@ -298,11 +409,24 @@ mod tests {
                         not_in_comment: true,
                         not_in_regex: true,
                     },
+                    before_text: Some(BeforeTextPattern::new("^\\s*\\{$", "").unwrap()),
                 },
-                AutoClosingPair::unconditional('{', '}'),
+                AutoClosingPair {
+                    open: '{',
+                    close: '}',
+                    conditions: AutoClosingConditions::default(),
+                    before_text: Some(BeforeTextPattern::new("^\\s*if\\s+\\{$", "i").unwrap()),
+                },
                 AutoClosingPair::unconditional('<', '>'),
             ]
         );
+        let condition = config.auto_closing_pairs[0].before_text.as_ref().unwrap();
+        assert_eq!(condition.pattern(), "^\\s*\\{$");
+        assert_eq!(condition.flags(), "");
+        assert!(condition.is_match("    {"));
+        assert!(!condition.is_match("    let {"));
+        let flagged = config.auto_closing_pairs[1].before_text.as_ref().unwrap();
+        assert!(flagged.is_match("  IF {"));
         assert_eq!(config.surrounding_pairs, vec![('(', ')'), ('[', ']')]);
 
         let spaced = parse_language_configuration(r#"{"comments":{"lineComment":"// "}}"#).unwrap();
@@ -393,6 +517,10 @@ mod tests {
                 {"open": "<<", "close": ">>"},
                 ["[", "]"],
                 {"open": "{", "close": ""},
+                {"open": "{", "close": "}", "notIn": ["string", 1]},
+                {"open": "<", "close": ">", "beforeText": "("},
+                {"open": "]", "close": "[", "beforeText": {"pattern": "x", "flags": "z"}},
+                {"open": "x", "close": "y", "beforeText": {"pattern": "x", "flags": 1}},
                 "x",
                 [1, 2]
               ],

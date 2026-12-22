@@ -2416,16 +2416,30 @@ impl EditorApp {
             .collect()
     }
 
-    /// VS Code evaluates `notIn` from the token before each caret and only
-    /// auto-closes when every caret permits the pair. We mirror that for the
-    /// string/comment classes exposed by the syntax highlighter; a line start
-    /// inherits the token beginning at that column (and an empty line is free).
-    fn auto_closing_pair_allowed(&self, pair: AutoClosingPair) -> bool {
-        if !pair.conditions.not_in_string && !pair.conditions.not_in_comment {
+    /// VS Code evaluates `beforeText` against the line prefix plus the typed
+    /// character and `notIn` from the token before each caret, auto-closing only
+    /// when every caret permits the pair. A line start consults the token
+    /// beginning at that column (and an empty line is free).
+    fn auto_closing_pair_allowed(&self, pair: &AutoClosingPair, typed: char) -> bool {
+        if pair.before_text.is_none()
+            && !pair.conditions.not_in_string
+            && !pair.conditions.not_in_comment
+        {
             return true;
         }
         self.all_selection_offsets().into_iter().all(|(start, _)| {
             let point = self.document.buffer.char_to_point(start);
+            if let Some(pattern) = &pair.before_text {
+                let line = self.document.buffer.line_text(point.line as usize);
+                let mut candidate: String = line.chars().take(point.column as usize).collect();
+                candidate.push(typed);
+                if !pattern.is_match(&candidate) {
+                    return false;
+                }
+            }
+            if !pair.conditions.not_in_string && !pair.conditions.not_in_comment {
+                return true;
+            }
             let kind = if point.column > 0 {
                 self.document
                     .view
@@ -3435,7 +3449,7 @@ impl EditorApp {
         } else {
             auto_pairs
                 .into_iter()
-                .find(|pair| pair.open == ch && self.auto_closing_pair_allowed(*pair))
+                .find(|pair| pair.open == ch && self.auto_closing_pair_allowed(pair, ch))
                 .map(|pair| (pair.open, pair.close))
         };
         if let Some((open, close)) = pair_to_insert {
@@ -29617,6 +29631,7 @@ fn main() {
                         not_in_comment: false,
                         not_in_regex: false,
                     },
+                    before_text: None,
                 },
                 AutoClosingPair::unconditional('"', '"'),
             ]
@@ -29714,13 +29729,14 @@ fn main() {
             r#"{
               "autoClosingPairs": [
                 {"open": "(", "close": ")", "notIn": ["string", "comment"]},
-                {"open": "[", "close": "]"}
+                {"open": "[", "close": "]"},
+                {"open": "{", "close": "}", "beforeText": {"pattern": "^\\s*if\\s+\\{$", "flags": "i"}}
               ]
             }"#,
         )
         .unwrap();
         let sample = root.join("sample.rs");
-        let original = "fn main() {\n    let text = \"value\";\n    // note\n}\n";
+        let original = "fn main() {\n    let text = \"value\";\n    // note\n    if true {\n}\n";
         std::fs::write(&sample, original).unwrap();
 
         let mut app = EditorApp::new(sample);
@@ -29756,6 +29772,40 @@ fn main() {
         let in_comment = app.document.buffer.to_string();
         assert!(in_comment.contains("// no(te"), "{in_comment}");
         assert!(!in_comment.contains("// no()te"), "{in_comment}");
+
+        let text = app.document.buffer.to_string();
+        let if_offset = text.find("if true").unwrap() + "if ".len();
+        let point = app.document.buffer.char_to_point(if_offset);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.type_char('{');
+        let after_positive_before_text = app.document.buffer.to_string();
+        assert!(
+            after_positive_before_text.contains("if {}true"),
+            "{after_positive_before_text}"
+        );
+        app.type_char('}');
+        assert_eq!(app.document.buffer.to_string(), after_positive_before_text);
+
+        let text = app.document.buffer.to_string();
+        let let_prefix = "    let text = ";
+        let let_offset = text.find(let_prefix).unwrap() + let_prefix.len();
+        let point = app.document.buffer.char_to_point(let_offset);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.view.set_cursor(point);
+        app.type_char('{');
+        let after_negative_before_text = app.document.buffer.to_string();
+        assert!(
+            after_negative_before_text.contains("let text = {\"va"),
+            "{after_negative_before_text}"
+        );
+        assert!(
+            !after_negative_before_text.contains("let text = {}"),
+            "{after_negative_before_text}"
+        );
 
         // If any caret is in a forbidden context, VS Code skips auto-closing at all carets.
         let text = app.document.buffer.to_string();

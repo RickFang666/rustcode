@@ -23,7 +23,7 @@ pub use host::{
     StatusBarAlignment, StatusBarItem, WasmLog,
 };
 pub use language_config::{
-    AutoClosingConditions, AutoClosingPair, LanguageConfigurationContribution,
+    AutoClosingConditions, AutoClosingPair, BeforeTextPattern, LanguageConfigurationContribution,
 };
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,

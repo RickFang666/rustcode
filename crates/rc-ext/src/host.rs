@@ -1566,6 +1566,7 @@ mod tests {
                     not_in_comment: true,
                     not_in_regex: false,
                 },
+                before_text: None,
             }]
         );
         assert_eq!(config.surrounding_pairs, vec![('[', ']')]);
