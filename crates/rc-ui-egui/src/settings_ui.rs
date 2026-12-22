@@ -22,6 +22,7 @@ pub struct SettingSpec {
 }
 
 pub const DIFF_DECORATION_CHOICES: &[&str] = &["all", "gutter", "overview", "none"];
+pub const MATCH_BRACKETS_CHOICES: &[&str] = &["always", "near", "never"];
 
 /// Every entry here maps to a setting that the workbench actually consumes.
 pub const SETTINGS_SPECS: &[SettingSpec] = &[
@@ -76,6 +77,13 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         kind: SettingKind::Bool,
     },
     SettingSpec {
+        key: "editor.matchBrackets",
+        label: "括号匹配高亮",
+        description: "始终高亮光标所在括号对、仅靠近括号时高亮，或关闭高亮",
+        category: "编辑器",
+        kind: SettingKind::Choices(MATCH_BRACKETS_CHOICES),
+    },
+    SettingSpec {
         key: "editor.formatOnSave",
         label: "保存时格式化",
         description: "保存前向语言服务器请求格式化",
@@ -122,6 +130,21 @@ impl SettingSpec {
                     .or(settings.editor.minimap_enabled)
                     .unwrap_or(true),
             ),
+            "editor.matchBrackets" => {
+                let value = extra.get("editor.matchBrackets");
+                match value {
+                    Some(Value::Bool(false)) => Value::String("never".into()),
+                    Some(Value::String(mode))
+                        if matches!(
+                            mode.to_ascii_lowercase().as_str(),
+                            "always" | "near" | "never"
+                        ) =>
+                    {
+                        Value::String(mode.to_ascii_lowercase())
+                    }
+                    _ => Value::String("always".into()),
+                }
+            }
             "editor.formatOnSave" => Value::Bool(settings.editor.format_on_save.unwrap_or(false)),
             "scm.diffDecorations" => Value::String(
                 extra
@@ -235,6 +258,10 @@ mod tests {
             Value::Bool(false)
         );
         assert_eq!(
+            spec("editor.matchBrackets").effective_value(&defaults),
+            Value::String("always".into())
+        );
+        assert_eq!(
             spec("scm.diffDecorations").effective_value(&defaults),
             Value::String("all".into())
         );
@@ -252,6 +279,7 @@ mod tests {
                 "editor.fontSize": 20,
                 "editor.lineNumbers": false,
                 "editor.minimap.enabled": false,
+                "editor.matchBrackets": "near",
                 "scm.diffDecorations": "none",
                 "diffEditor.renderSideBySide": false,
                 "merge-conflict.autoNavigateNextConflict.enabled": true
@@ -266,6 +294,10 @@ mod tests {
         assert_eq!(
             spec("editor.minimap.enabled").effective_value(&custom),
             Value::Bool(false)
+        );
+        assert_eq!(
+            spec("editor.matchBrackets").effective_value(&custom),
+            Value::String("near".into())
         );
         assert_eq!(
             spec("scm.diffDecorations").effective_value(&custom),

@@ -176,6 +176,16 @@ impl Keymap {
                 Some("editorTextFocus"),
             ),
             (
+                "ctrl+shift+\\",
+                "editor.action.jumpToBracket",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+alt+backspace",
+                "editor.action.removeBrackets",
+                Some("editorTextFocus"),
+            ),
+            (
                 "ctrl+d",
                 "edit.addSelectionToNextFindMatch",
                 Some("editorTextFocus"),
@@ -774,6 +784,16 @@ mod tests {
         assert_eq!(
             map.resolve_best("alt+shift+down", &editor).unwrap().command,
             "editor.action.copyLinesDownAction"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+shift+\\", &editor).unwrap().command,
+            "editor.action.jumpToBracket"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+alt+backspace", &editor)
+                .unwrap()
+                .command,
+            "editor.action.removeBrackets"
         );
         assert_eq!(
             map.resolve_best("alt+f3", &editor).unwrap().command,

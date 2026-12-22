@@ -266,6 +266,55 @@ impl EditorView {
         }
     }
 
+    /// 返回覆盖指定字符位置的最具体语法高亮类别。
+    ///
+    /// 高亮区间采用闭开区间 `[start, end)`，因此位于字符串首引号或注释
+    /// 首字符上的点也会命中对应类别。相同跨度时后声明的片段优先。
+    pub fn highlight_kind_at(&self, point: Point) -> Option<HighlightKind> {
+        let line = point.line as usize;
+        if line >= self.line_count() {
+            return None;
+        }
+        let mut best: Option<(u32, HighlightKind)> = None;
+        let mut consider = |highlight: &rc_syntax::Highlight| {
+            if highlight.start <= point && point < highlight.end {
+                let width = highlight
+                    .end
+                    .line
+                    .saturating_sub(highlight.start.line)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(highlight.end.column.saturating_sub(highlight.start.column));
+                if best.is_none_or(|(best_width, _)| width <= best_width) {
+                    best = Some((width, highlight.kind));
+                }
+            }
+        };
+
+        let start = self
+            .highlight_index
+            .line_offsets
+            .get(line)
+            .copied()
+            .unwrap_or(0);
+        let end = self
+            .highlight_index
+            .line_offsets
+            .get(line + 1)
+            .copied()
+            .unwrap_or(start);
+        for &index in &self.highlight_index.single[start..end] {
+            consider(&self.document.highlights[index]);
+        }
+        for &index in &self.highlight_index.multiline {
+            let highlight = &self.document.highlights[index];
+            if highlight.end.line < point.line || highlight.start.line > point.line {
+                continue;
+            }
+            consider(highlight);
+        }
+        best.map(|(_, kind)| kind)
+    }
+
     /// 语法统计（节点数, 错误数）。
     pub fn document_stats(&self) -> (usize, usize) {
         (self.document.node_count, self.document.error_count)
@@ -437,5 +486,29 @@ mod tests {
         let out = view.render_ansi();
         assert!(out.contains("\x1b[0m"));
         assert!(out.contains("fn"));
+    }
+    #[test]
+    fn highlight_kind_at_identifies_strings_comments_and_plain_code() {
+        let source = "fn main() { let s = \"(\"; // (\n}\n";
+        let (snap, parsed) = doc(source);
+        let view = EditorView::new(snap, parsed);
+        let line = &source.lines().next().unwrap();
+        let string_quote = line.find("\"(").unwrap() as u32;
+        let string_paren = string_quote + 1;
+        let comment_paren = line.rfind('(').unwrap() as u32;
+        let code_paren = line.find('(').unwrap() as u32;
+        assert_eq!(
+            view.highlight_kind_at(Point::new(0, string_quote)),
+            Some(HighlightKind::String)
+        );
+        assert_eq!(
+            view.highlight_kind_at(Point::new(0, string_paren)),
+            Some(HighlightKind::String)
+        );
+        assert_eq!(
+            view.highlight_kind_at(Point::new(0, comment_paren)),
+            Some(HighlightKind::Comment)
+        );
+        assert_eq!(view.highlight_kind_at(Point::new(0, code_paren)), None);
     }
 }

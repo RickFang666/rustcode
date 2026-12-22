@@ -1,4 +1,4 @@
-//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -253,6 +253,21 @@ pub(super) fn build_inline_diff_hunk(hunk: &rc_git::DiffHunk) -> InlineDiffHunk 
         }
     }
     cache
+}
+
+/// Cache key for bracket highlights on the active editor group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BracketHighlightCacheKey {
+    cursor: Point,
+    anchor: Point,
+    extras: Vec<(usize, usize)>,
+    mode: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BracketHighlightCache {
+    key: Option<BracketHighlightCacheKey>,
+    pairs: Vec<BracketPair>,
 }
 
 /// One visual editor row: either a real buffer line or a virtual removed line
@@ -560,7 +575,7 @@ pub(super) struct ConflictCompareView {
 }
 
 use rc_search::{list_files, SearchOptions};
-use rc_syntax::language_for_path;
+use rc_syntax::{language_for_path, HighlightKind};
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
     load_task_inputs, load_tasks_with_registry, Chord, ConditionContext, FileOperations, Keymap,
@@ -569,6 +584,10 @@ use rc_workspace::{
 };
 
 use crate::blame::GitBlameState;
+use crate::brackets::{
+    cursor_touches_bracket, find_enclosing_brackets, find_next_bracket, match_bracket_at,
+    match_bracket_at_cursor, BracketPair,
+};
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
@@ -717,6 +736,15 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.find", "查找"),
     ("workbench.action.replace", "替换"),
     ("edit.toggleComment", "切换行注释"),
+    (
+        "editor.action.jumpToBracket",
+        "转到匹配括号 (Ctrl+Shift+\\)",
+    ),
+    ("editor.action.selectToBracket", "选择到括号"),
+    (
+        "editor.action.removeBrackets",
+        "移除匹配括号 (Ctrl+Alt+Backspace)",
+    ),
     ("editor.action.indentLines", "增加行缩进"),
     ("editor.action.outdentLines", "减少行缩进"),
     ("editor.action.moveLinesUpAction", "向上移动行 (Alt+Up)"),
@@ -986,6 +1014,7 @@ pub struct EditorApp {
     pub(super) git_blame: GitBlameState,
     pub(super) quick_diff: QuickDiffState,
     inline_diff_layout: Option<InlineDiffLayout>,
+    bracket_cache: BracketHighlightCache,
     pub(super) minimap: MinimapState,
     pub(super) debug: DebugManager,
     pending_debug_start: Option<PendingDebugStart>,
@@ -1277,6 +1306,7 @@ impl EditorApp {
             git_blame,
             quick_diff,
             inline_diff_layout: None,
+            bracket_cache: BracketHighlightCache::default(),
             minimap: MinimapState::new(),
             debug,
             pending_debug_start: None,
@@ -1517,6 +1547,255 @@ impl EditorApp {
         columns
     }
 
+    fn bracket_match_mode(&self) -> u8 {
+        match self.settings.extra.get("editor.matchBrackets") {
+            Some(serde_json::Value::Bool(false)) => 2,
+            Some(serde_json::Value::String(mode)) if mode.eq_ignore_ascii_case("never") => 2,
+            Some(serde_json::Value::String(mode)) if mode.eq_ignore_ascii_case("near") => 1,
+            _ => 0,
+        }
+    }
+
+    fn match_bracket_near_cursor(&self, offset: usize) -> Option<BracketPair> {
+        let view = &self.document.view;
+        match_bracket_at_cursor(&self.document.buffer, offset, &|point| {
+            bracket_position_ignored(view, point)
+        })
+    }
+
+    fn match_bracket_at_offset(&self, offset: usize) -> Option<BracketPair> {
+        let view = &self.document.view;
+        match_bracket_at(&self.document.buffer, offset, &|point| {
+            bracket_position_ignored(view, point)
+        })
+    }
+
+    fn find_enclosing_bracket_pair(&self, offset: usize) -> Option<BracketPair> {
+        let view = &self.document.view;
+        find_enclosing_brackets(&self.document.buffer, offset, &|point| {
+            bracket_position_ignored(view, point)
+        })
+    }
+
+    fn find_next_bracket_offset(&self, offset: usize) -> Option<usize> {
+        let view = &self.document.view;
+        find_next_bracket(&self.document.buffer, offset, &|point| {
+            bracket_position_ignored(view, point)
+        })
+    }
+
+    /// Return columns of matched bracket characters on one rendered line.
+    /// Matching is cached by cursor/selection/settings and invalidated on edits.
+    fn bracket_columns_for_line(&mut self, line: usize) -> Vec<usize> {
+        let mode = self.bracket_match_mode();
+        let cache_hit = self.bracket_cache.key.as_ref().is_some_and(|key| {
+            key.cursor == self.document.cursor
+                && key.anchor == self.document.anchor
+                && key.extras == self.document.extra_selections
+                && key.mode == mode
+        });
+        if !cache_hit {
+            let selections = self.all_selection_offsets();
+            let mut pairs = Vec::new();
+            if mode != 2 {
+                for &(start, _) in selections
+                    .iter()
+                    .filter(|(start, end)| start == end)
+                    .take(100)
+                {
+                    let direct = self.match_bracket_near_cursor(start);
+                    let pair = if mode == 0 {
+                        direct.or_else(|| self.find_enclosing_bracket_pair(start))
+                    } else {
+                        direct
+                    };
+                    if let Some(pair) = pair {
+                        pairs.push(pair);
+                    }
+                }
+            }
+            pairs.sort();
+            pairs.dedup();
+            self.bracket_cache = BracketHighlightCache {
+                key: Some(BracketHighlightCacheKey {
+                    cursor: self.document.cursor,
+                    anchor: self.document.anchor,
+                    extras: self.document.extra_selections.clone(),
+                    mode,
+                }),
+                pairs,
+            };
+        }
+
+        let mut columns = Vec::new();
+        if line < self.document.view.line_count() {
+            for pair in &self.bracket_cache.pairs {
+                for offset in [pair.open, pair.close] {
+                    let point = self.document.buffer.char_to_point(offset);
+                    if point.line as usize == line {
+                        columns.push(point.column as usize);
+                    }
+                }
+            }
+        }
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
+    /// Move every selection start to its matching bracket. When it is not on a
+    /// bracket, jump to the enclosing pair's closing bracket, then the next
+    /// bracket, mirroring VS Code's `editor.action.jumpToBracket`.
+    fn jump_to_bracket(&mut self) {
+        let cursors: Vec<usize> = self
+            .all_selection_offsets()
+            .into_iter()
+            .map(|(start, _)| start)
+            .collect();
+        if cursors.is_empty() {
+            return;
+        }
+        let mut targets = Vec::with_capacity(cursors.len());
+        let mut changed = false;
+        for offset in cursors {
+            let target = if let Some(pair) = self.match_bracket_near_cursor(offset) {
+                if cursor_touches_bracket(offset, pair.open)
+                    && !cursor_touches_bracket(offset, pair.close)
+                {
+                    pair.close
+                } else if cursor_touches_bracket(offset, pair.close) {
+                    pair.open
+                } else {
+                    pair.close
+                }
+            } else if let Some(pair) = self.find_enclosing_bracket_pair(offset) {
+                pair.close
+            } else if let Some(next) = self.find_next_bracket_offset(offset) {
+                next
+            } else {
+                offset
+            };
+            changed |= target != offset;
+            targets.push(target);
+        }
+        if changed {
+            self.cancel_snippet_session();
+            self.apply_multi_cursors(&targets);
+            self.terminal_keyboard_active = false;
+            self.status = format!("已转到匹配括号（{} 个光标）", targets.len());
+        }
+    }
+
+    /// Select matching brackets for every selection's normalized start,
+    /// preserving VS Code's direction when the cursor starts on a closing bracket.
+    fn select_to_bracket(&mut self) {
+        let selections = self.all_selection_offsets();
+        let buffer_len = self.document.buffer.len_chars();
+        let mut requested = Vec::new();
+        let mut reverse_flags = Vec::new();
+        for (start, _) in selections {
+            let pair = self.match_bracket_near_cursor(start).or_else(|| {
+                self.find_enclosing_bracket_pair(start).or_else(|| {
+                    self.find_next_bracket_offset(start)
+                        .and_then(|next| self.match_bracket_at_offset(next))
+                })
+            });
+            let Some(pair) = pair else {
+                continue;
+            };
+            let range = SelectionRange::new(pair.open, pair.close.saturating_add(1));
+            requested.push(range);
+            reverse_flags.push(cursor_touches_bracket(start, pair.close));
+        }
+        if requested.is_empty() {
+            return;
+        }
+        let normalized = normalize_selections(&requested, buffer_len);
+        let Some(&primary) = normalized.last() else {
+            return;
+        };
+        let reverse = requested
+            .iter()
+            .zip(reverse_flags.iter())
+            .rev()
+            .find(|(range, _)| range.start == primary.start && range.end == primary.end)
+            .is_some_and(|(_, reverse)| *reverse);
+        self.cancel_snippet_session();
+        self.document.extra_selections = normalized[..normalized.len() - 1]
+            .iter()
+            .map(|range| (range.start, range.end))
+            .collect();
+        let (anchor, cursor) = if reverse {
+            (primary.end, primary.start)
+        } else {
+            (primary.start, primary.end)
+        };
+        self.document.anchor = self.document.buffer.char_to_point(anchor);
+        self.document.cursor = self.document.buffer.char_to_point(cursor);
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        self.terminal_keyboard_active = false;
+        self.status = format!("已选择匹配括号（{} 处）", normalized.len());
+    }
+
+    /// Delete the opening and closing characters of every matched/enclosing
+    /// pair in one undoable multi-edit transaction.
+    fn remove_brackets(&mut self) {
+        let selections = self.all_selection_offsets();
+        let mut pairs = Vec::new();
+        for (start, _) in &selections {
+            if let Some(pair) = self
+                .match_bracket_near_cursor(*start)
+                .or_else(|| self.find_enclosing_bracket_pair(*start))
+            {
+                pairs.push(pair);
+            }
+        }
+        pairs.sort();
+        pairs.dedup();
+        let mut removed_offsets: Vec<usize> = pairs
+            .iter()
+            .flat_map(|pair| [pair.open, pair.close])
+            .collect();
+        removed_offsets.sort_unstable();
+        removed_offsets.dedup();
+        if removed_offsets.is_empty() {
+            return;
+        }
+        let edits = removed_offsets
+            .iter()
+            .filter_map(|&offset| {
+                let old = self.document.buffer.rope().get_char(offset)?;
+                Some(Edit::delete(offset, offset + 1, old.to_string()))
+            })
+            .collect();
+        let transaction = Transaction::from_edits(edits);
+        self.cancel_snippet_session();
+        self.document.buffer.apply(&transaction);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        let shift_after_deletions =
+            |offset: usize| offset - removed_offsets.partition_point(|&removed| removed < offset);
+        let shifted: Vec<SelectionRange> = selections
+            .iter()
+            .map(|&(start, end)| {
+                SelectionRange::new(shift_after_deletions(start), shift_after_deletions(end))
+            })
+            .collect();
+        let normalized = normalize_selections(&shifted, self.document.buffer.len_chars());
+        if let Some((last, rest)) = normalized.split_last() {
+            self.document.extra_selections =
+                rest.iter().map(|range| (range.start, range.end)).collect();
+            self.document.anchor = self.document.buffer.char_to_point(last.start);
+            self.document.cursor = self.document.buffer.char_to_point(last.end);
+            self.document.view.set_cursor(self.document.cursor);
+        }
+        self.ensure_cursor_visible = true;
+        self.terminal_keyboard_active = false;
+        self.status = format!("已移除 {} 对匹配括号", pairs.len());
+        self.refresh_view_with_transaction(&transaction);
+    }
+
     /// 全量刷新视图；用于打开、重载或多编辑回退。
     fn refresh_view(&mut self) {
         self.snippet_session = None;
@@ -1529,6 +1808,7 @@ impl EditorApp {
     }
 
     fn refresh_view_impl(&mut self, transaction: Option<&Transaction>) {
+        self.bracket_cache = BracketHighlightCache::default();
         if self.document.dirty {
             // VSCode 语义：预览标签一旦被编辑就自动固定，避免后续预览替换。
             self.tabs.pin_active();
@@ -6419,6 +6699,7 @@ impl EditorApp {
         self.ensure_cursor_visible = false;
         self.git_inline_peek = None;
         self.inline_diff_layout = None;
+        self.bracket_cache = BracketHighlightCache::default();
         self.pending_editor_scroll = None;
         self.minimap.invalidate();
         self.git_blame
@@ -7593,6 +7874,9 @@ impl EditorApp {
             "edit.selectAll" => self.select_all(),
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
+            "editor.action.jumpToBracket" => self.jump_to_bracket(),
+            "editor.action.selectToBracket" => self.select_to_bracket(),
+            "editor.action.removeBrackets" => self.remove_brackets(),
             "editor.action.indentLines" => {
                 self.indent_selection_lines(false);
             }
@@ -8178,6 +8462,7 @@ impl EditorApp {
         let theme = self.document.view.theme().clone();
         let font_size = self.font_size();
         let line = self.document.view.render_line(index);
+        let bracket_columns = self.bracket_columns_for_line(index);
         let semantic_overlays = self
             .lsp
             .semantic_tokens_for_line(&self.document.path, index as u32)
@@ -8312,6 +8597,36 @@ impl EditorApp {
                 egui::CornerRadius::ZERO,
                 theme.selection_bg.into_color32(),
             );
+        }
+
+        // 匹配括号：背景使用 VS Code 默认 #0064001a，边框 #888888。
+        if !bracket_columns.is_empty() {
+            let text = line.text();
+            let text_chars = text.chars().count();
+            let base_x = rect.left() + self.text_x_offset();
+            let fill = Color32::from_rgba_unmultiplied(0, 100, 0, 26);
+            let border = Color32::from_rgb(0x88, 0x88, 0x88);
+            for col in bracket_columns {
+                let start_x = measure_text(ui, &prefix_chars(&text, col), font_size);
+                let end_x = measure_text(
+                    ui,
+                    &prefix_chars(&text, (col + 1).min(text_chars)),
+                    font_size,
+                );
+                let width = (end_x - start_x).max(font_size * 0.45);
+                let bracket_rect = egui::Rect::from_min_max(
+                    egui::pos2(base_x + start_x, rect.top() + 2.0),
+                    egui::pos2(base_x + start_x + width, rect.bottom() - 2.0),
+                );
+                ui.painter()
+                    .rect_filled(bracket_rect, egui::CornerRadius::same(2), fill);
+                ui.painter().rect_stroke(
+                    bracket_rect,
+                    egui::CornerRadius::same(2),
+                    Stroke::new(1.0, border),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
 
         // 诊断波浪下划线（当前以实线表示，颜色区分严重度）
@@ -8643,6 +8958,13 @@ fn build_conflict_diff_rows_fallback(left: &[&str], right: &[&str]) -> Vec<Confl
 }
 
 /// 取前 count 个字符。
+fn bracket_position_ignored(view: &EditorView, point: Point) -> bool {
+    matches!(
+        view.highlight_kind_at(point),
+        Some(HighlightKind::String | HighlightKind::Comment)
+    )
+}
+
 fn prefix_chars(text: &str, count: usize) -> String {
     text.chars().take(count).collect()
 }
@@ -18019,6 +18341,311 @@ fn main() {
         drop(app);
         drop(tabs);
         drop(mixed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn new_bracket_test_app(name: &str, extension: &str, source: &str) -> (EditorApp, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-bracket-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(format!("sample.{extension}"));
+        std::fs::write(&path, source).unwrap();
+        let mut app = EditorApp::new_with_lsp_registry(path, Default::default());
+        if !app.settings.extra.is_object() {
+            app.settings.extra = serde_json::json!({});
+        }
+        if let Some(extra) = app.settings.extra.as_object_mut() {
+            extra.remove("editor.matchBrackets");
+        }
+        (app, root)
+    }
+
+    fn set_bracket_test_cursor(app: &mut EditorApp, offset: usize) {
+        let point = app.document.buffer.char_to_point(offset);
+        app.document.cursor = point;
+        app.document.anchor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.ensure_cursor_visible = false;
+    }
+
+    #[test]
+    fn jump_to_bracket_matches_vscode_direct_enclosing_and_next_cases() {
+        let source = "var x = (3 + (5-7)); y();\n";
+        let (mut app, root) = new_bracket_test_app("jump", "txt", source);
+        let ctx = egui::Context::default();
+
+        // Cursor on a closing bracket (or immediately after it) jumps to opener.
+        for start in [18, 19] {
+            set_bracket_test_cursor(&mut app, start);
+            app.execute_command("editor.action.jumpToBracket", &ctx);
+            assert_eq!(app.document.cursor, app.document.buffer.char_to_point(8));
+        }
+        // Cursor on an opener jumps to the matching closer.
+        set_bracket_test_cursor(&mut app, 8);
+        app.execute_command("editor.action.jumpToBracket", &ctx);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(18));
+
+        // Between brackets: jump to the enclosing pair's closing bracket.
+        set_bracket_test_cursor(&mut app, 15);
+        app.execute_command("editor.action.jumpToBracket", &ctx);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(17));
+
+        // Outside all pairs: jump to the first following bracket.
+        set_bracket_test_cursor(&mut app, 20);
+        app.execute_command("editor.action.jumpToBracket", &ctx);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(22));
+
+        // No bracket remains: cursor and selections stay unchanged.
+        set_bracket_test_cursor(&mut app, source.chars().count() - 1);
+        let before = app.document.cursor;
+        app.execute_command("editor.action.jumpToBracket", &ctx);
+        assert_eq!(app.document.cursor, before);
+        assert!(app.document.extra_selections.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn select_to_bracket_handles_direction_enclosing_and_multicursor() {
+        let source = "{  }   {   }   { }";
+        let (mut app, root) = new_bracket_test_app("select", "txt", source);
+        let ctx = egui::Context::default();
+
+        // Three collapsed cursors inside three pairs become three selections.
+        app.document.extra_selections = vec![(2, 2), (9, 9)];
+        set_bracket_test_cursor(&mut app, 16);
+        app.document.extra_selections = vec![(2, 2), (9, 9)];
+        app.execute_command("editor.action.selectToBracket", &ctx);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 4), (7, 12), (15, 18)]);
+        assert_eq!(app.document.anchor, app.document.buffer.char_to_point(15));
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(18));
+
+        // Starting on a closing bracket selects backwards just like VS Code.
+        set_bracket_test_cursor(&mut app, 17);
+        app.execute_command("editor.action.selectToBracket", &ctx);
+        assert_eq!(app.document.anchor, app.document.buffer.char_to_point(18));
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(15));
+        assert_eq!(app.selection_offsets(), Some((15, 18)));
+
+        // Starting immediately after a closing bracket keeps reverse direction.
+        set_bracket_test_cursor(&mut app, 4);
+        app.execute_command("editor.action.selectToBracket", &ctx);
+        assert_eq!(app.document.anchor, app.document.buffer.char_to_point(4));
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(0));
+
+        // Outside any pair, select the next matched pair.
+        let (mut outside, outside_root) = new_bracket_test_app("select-next", "txt", "x {value}");
+        set_bracket_test_cursor(&mut outside, 0);
+        outside.execute_command("editor.action.selectToBracket", &ctx);
+        assert_eq!(outside.selection_offsets(), Some((2, 9)));
+        assert_eq!(
+            outside.document.anchor,
+            outside.document.buffer.char_to_point(2)
+        );
+        assert_eq!(
+            outside.document.cursor,
+            outside.document.buffer.char_to_point(9)
+        );
+
+        drop(app);
+        drop(outside);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(outside_root);
+    }
+
+    #[test]
+    fn remove_brackets_is_atomic_undoable_and_multicursor_aware() {
+        let source = "fn f() { let x = [1, 2]; }\n";
+        let (mut app, root) = new_bracket_test_app("remove", "rs", source);
+        let ctx = egui::Context::default();
+        set_bracket_test_cursor(&mut app, 18);
+        app.execute_command("editor.action.removeBrackets", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "fn f() { let x = 1, 2; }\n"
+        );
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(17));
+        assert!(app.document.dirty);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+
+        let multi_source = "a() b[] c{}\n";
+        let (mut multi, multi_root) = new_bracket_test_app("remove-multi", "txt", multi_source);
+        multi.document.extra_selections = vec![(2, 2), (6, 6)];
+        set_bracket_test_cursor(&mut multi, 10);
+        multi.document.extra_selections = vec![(2, 2), (6, 6)];
+        multi.execute_command("editor.action.removeBrackets", &ctx);
+        assert_eq!(multi.document.buffer.to_string(), "a b c\n");
+        assert_eq!(multi.all_selection_offsets(), vec![(1, 1), (3, 3), (5, 5)]);
+        assert_eq!(
+            multi.document.cursor,
+            multi.document.buffer.char_to_point(5)
+        );
+        multi.execute_command("edit.undo", &ctx);
+        assert_eq!(multi.document.buffer.to_string(), multi_source);
+
+        drop(app);
+        drop(multi);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(multi_root);
+    }
+
+    #[test]
+    fn bracket_matching_honors_tree_sitter_string_and_comment_highlights() {
+        let source = "fn main() { let s = \"( not a bracket )\"; /* [ ] */ let x = (1); }\n";
+        let (mut app, root) = new_bracket_test_app("syntax", "rs", source);
+        app.settings.editor.font_size = Some(15.0);
+
+        // Parenthesis inside a string literal is not a bracket token.
+        set_bracket_test_cursor(&mut app, 21);
+        assert!(app.match_bracket_near_cursor(21).is_none());
+        let columns = app.bracket_columns_for_line(0);
+        assert!(!columns.contains(&21));
+        assert!(!columns.contains(&37));
+        // Default `always` still highlights the enclosing function braces.
+        assert!(columns.contains(&10));
+        assert!(columns.contains(&64));
+
+        // Comment brackets are likewise ignored.
+        set_bracket_test_cursor(&mut app, 43);
+        assert!(app.match_bracket_near_cursor(44).is_none());
+        let columns = app.bracket_columns_for_line(0);
+        assert!(!columns.contains(&44));
+        assert!(!columns.contains(&46));
+
+        // Real code brackets still match and highlight after syntax filtering.
+        set_bracket_test_cursor(&mut app, 59);
+        assert_eq!(
+            app.match_bracket_near_cursor(59),
+            Some(BracketPair {
+                open: 59,
+                close: 61
+            })
+        );
+        assert_eq!(app.bracket_columns_for_line(0), vec![59, 61]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bracket_highlight_modes_and_edit_invalidation_follow_settings() {
+        let source = "fn main() { let x = (1 + 2); }\n";
+        let (mut app, root) = new_bracket_test_app("modes", "rs", source);
+        // Cursor on `1` inside the inner parentheses.
+        set_bracket_test_cursor(&mut app, 22);
+        assert_eq!(app.bracket_columns_for_line(0), vec![20, 26]);
+
+        app.settings.extra.as_object_mut().unwrap().insert(
+            "editor.matchBrackets".into(),
+            serde_json::Value::String("near".into()),
+        );
+        assert!(app.bracket_columns_for_line(0).is_empty());
+
+        // `near` still highlights when the caret directly touches a bracket.
+        set_bracket_test_cursor(&mut app, 20);
+        assert_eq!(app.bracket_columns_for_line(0), vec![20, 26]);
+
+        app.settings.extra.as_object_mut().unwrap().insert(
+            "editor.matchBrackets".into(),
+            serde_json::Value::String("never".into()),
+        );
+        assert!(app.bracket_columns_for_line(0).is_empty());
+
+        app.settings.extra.as_object_mut().unwrap().insert(
+            "editor.matchBrackets".into(),
+            serde_json::Value::String("always".into()),
+        );
+        set_bracket_test_cursor(&mut app, 22);
+        assert_eq!(app.bracket_columns_for_line(0), vec![20, 26]);
+
+        // Editing under an unchanged cursor invalidates the cached offsets.
+        let point = app.document.cursor;
+        let transaction =
+            Transaction::from_edits(vec![Edit::insert(20, "["), Edit::insert(27, "]")]);
+        app.document.buffer.apply(&transaction);
+        app.document.history.push(transaction.clone(), Merge::None);
+        app.document.dirty = true;
+        app.refresh_view_with_transaction(&transaction);
+        app.document.cursor = point;
+        app.document.anchor = point;
+        app.document.view.set_cursor(point);
+        // After wrapping in `[]`, the same character column now touches `(`,
+        // so the stale [20, 26] cache must be replaced with the inner pair.
+        assert_eq!(app.bracket_columns_for_line(0), vec![21, 27]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_jump_shortcut_dispatches_and_bracket_box_paints_headlessly() {
+        let source = "fn main() { let x = (1 + 2); }\n";
+        let (mut app, root) = new_bracket_test_app("gui", "rs", source);
+        app.keymap = Keymap::default_keymap();
+        app.settings.editor.minimap_enabled = Some(false);
+        app.settings.extra.as_object_mut().unwrap().insert(
+            "editor.minimap.enabled".into(),
+            serde_json::Value::Bool(false),
+        );
+        set_bracket_test_cursor(&mut app, 26);
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let bracket_fill = Color32::from_rgba_unmultiplied(0, 100, 0, 26);
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|clipped| shape_tree_contains_fill(&clipped.shape, bracket_fill)),
+            "matched bracket background boxes must be painted"
+        );
+
+        // Ctrl+Shift+\ is the default jumpToBracket binding.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Backslash,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(20));
+
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 }

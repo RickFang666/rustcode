@@ -17,6 +17,9 @@ pub mod app;
 #[cfg(feature = "gui")]
 pub mod blame;
 
+#[cfg(feature = "gui")]
+mod brackets;
+
 pub mod codicons;
 
 #[cfg(feature = "gui")]
