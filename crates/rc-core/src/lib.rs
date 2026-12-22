@@ -24,9 +24,12 @@ pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
 pub use history::{History, Merge, SelectionState};
 pub use motion::{
     char_kind, delete_word_left_range, delete_word_left_range_with_pattern,
-    delete_word_right_range, delete_word_right_range_with_pattern, matching_bracket,
-    next_word_boundary, next_word_boundary_with_pattern, prev_word_boundary,
-    prev_word_boundary_with_pattern, word_range, word_range_with_pattern, CharKind,
+    delete_word_left_range_with_separators, delete_word_right_range,
+    delete_word_right_range_with_pattern, delete_word_right_range_with_separators,
+    matching_bracket, next_word_boundary, next_word_boundary_with_pattern,
+    next_word_boundary_with_separators, prev_word_boundary, prev_word_boundary_with_pattern,
+    prev_word_boundary_with_separators, word_range, word_range_with_pattern,
+    word_range_with_separators, CharKind, USUAL_WORD_SEPARATORS,
 };
 pub use multi::{
     delete_backward, delete_forward, normalize_selections, replace_selections, MultiEditResult,

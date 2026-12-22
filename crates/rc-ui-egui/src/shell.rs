@@ -8087,6 +8087,23 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                                                         }
                                                     }
                                                 }
+                                                crate::settings_ui::SettingKind::Text => {
+                                                    let mut text =
+                                                        value.as_str().unwrap_or("").to_string();
+                                                    let response = ui.add(
+                                                        TextEdit::singleline(&mut text)
+                                                            .desired_width(200.0)
+                                                            .margin(Margin::symmetric(8, 4))
+                                                            .background_color(bg_input())
+                                                            .text_color(fg_primary()),
+                                                    );
+                                                    if response.changed() {
+                                                        edits.push((
+                                                            spec.key.to_string(),
+                                                            serde_json::Value::String(text),
+                                                        ));
+                                                    }
+                                                }
                                                 crate::settings_ui::SettingKind::Choices(
                                                     choices,
                                                 ) => {

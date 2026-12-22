@@ -8,6 +8,9 @@ use std::ops::Range;
 use regex::Regex;
 use ropey::Rope;
 
+/// VS Code's default `editor.wordSeparators` setting.
+pub const USUAL_WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
 /// 字符类别（用于词边界判断）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharKind {
@@ -133,6 +136,156 @@ fn patterned_line_kinds(
         .collect()
 }
 
+fn separator_line_kinds(
+    rope: &Rope,
+    line_start: usize,
+    line_end: usize,
+    separators: &str,
+) -> Vec<CharKind> {
+    rope.slice(line_start..line_end)
+        .chars()
+        .map(|ch| {
+            if ch.is_whitespace() {
+                CharKind::Whitespace
+            } else if separators.contains(ch) {
+                CharKind::Punctuation
+            } else {
+                CharKind::Word
+            }
+        })
+        .collect()
+}
+
+/// Word range using VS Code `editor.wordSeparators` classification.
+pub fn word_range_with_separators(rope: &Rope, offset: usize, separators: &str) -> Range<usize> {
+    let len = rope.len_chars();
+    let offset = offset.min(len);
+    if offset >= len {
+        return len..len;
+    }
+    let line = rope.char_to_line(offset);
+    let (line_start, line_end) = line_content_bounds(rope, line);
+    let line_len = line_end.saturating_sub(line_start);
+    if line_len == 0 {
+        return offset..offset;
+    }
+    let kinds = separator_line_kinds(rope, line_start, line_end, separators);
+    let column = offset.saturating_sub(line_start).min(line_len - 1);
+    let kind = kinds[column];
+    let mut start = column;
+    while start > 0 && kinds[start - 1] == kind {
+        start -= 1;
+    }
+    let mut end = column + 1;
+    while end < line_len && kinds[end] == kind {
+        end += 1;
+    }
+    (line_start + start)..(line_start + end)
+}
+
+/// Previous word boundary using VS Code `editor.wordSeparators` classification.
+pub fn prev_word_boundary_with_separators(rope: &Rope, offset: usize, separators: &str) -> usize {
+    let len = rope.len_chars();
+    let offset = offset.min(len);
+    if offset == 0 {
+        return 0;
+    }
+    let line = rope.char_to_line(offset.min(len - 1));
+    let (line_start, line_end) = line_content_bounds(rope, line);
+    if offset <= line_start || offset > line_end {
+        return prev_word_boundary_with_separators_across_lines(rope, offset, separators);
+    }
+    let kinds = separator_line_kinds(rope, line_start, line_end, separators);
+    let mut column = offset - line_start;
+    while column > 0 && kinds[column - 1] == CharKind::Whitespace {
+        column -= 1;
+    }
+    if column == 0 {
+        return prev_word_boundary_with_separators_across_lines(rope, offset, separators);
+    }
+    let kind = kinds[column - 1];
+    while column > 0 && kinds[column - 1] == kind {
+        column -= 1;
+    }
+    line_start + column
+}
+
+fn prev_word_boundary_with_separators_across_lines(
+    rope: &Rope,
+    offset: usize,
+    separators: &str,
+) -> usize {
+    let mut i = offset.min(rope.len_chars());
+    while i > 0 && rope.get_char(i - 1).is_some_and(char::is_whitespace) {
+        i -= 1;
+    }
+    if i == 0 {
+        return 0;
+    }
+    let kind = separator_char_kind(rope.get_char(i - 1).unwrap_or(' '), separators);
+    while i > 0 && separator_char_kind(rope.get_char(i - 1).unwrap_or(' '), separators) == kind {
+        i -= 1;
+    }
+    i
+}
+
+/// Next word boundary using VS Code `editor.wordSeparators` classification.
+pub fn next_word_boundary_with_separators(rope: &Rope, offset: usize, separators: &str) -> usize {
+    let len = rope.len_chars();
+    let offset = offset.min(len);
+    if offset >= len {
+        return len;
+    }
+    let line = rope.char_to_line(offset);
+    let (line_start, line_end) = line_content_bounds(rope, line);
+    if offset >= line_end {
+        return next_word_boundary_with_separators_across_lines(rope, offset, separators);
+    }
+    let kinds = separator_line_kinds(rope, line_start, line_end, separators);
+    let mut column = offset - line_start;
+    while column < kinds.len() && kinds[column] == CharKind::Whitespace {
+        column += 1;
+    }
+    if column >= kinds.len() {
+        return next_word_boundary_with_separators_across_lines(rope, offset, separators);
+    }
+    let kind = kinds[column];
+    while column < kinds.len() && kinds[column] == kind {
+        column += 1;
+    }
+    line_start + column
+}
+
+fn next_word_boundary_with_separators_across_lines(
+    rope: &Rope,
+    offset: usize,
+    separators: &str,
+) -> usize {
+    let len = rope.len_chars();
+    let mut i = offset.min(len);
+    while i < len && rope.get_char(i).is_some_and(char::is_whitespace) {
+        i += 1;
+    }
+    if i >= len {
+        return len;
+    }
+    let kind = separator_char_kind(rope.get_char(i).unwrap_or(' '), separators);
+    while i < len && separator_char_kind(rope.get_char(i).unwrap_or(' '), separators) == kind {
+        i += 1;
+    }
+    i
+}
+
+fn separator_char_kind(ch: char, separators: &str) -> CharKind {
+    if ch.is_whitespace() {
+        CharKind::Whitespace
+    } else if separators.contains(ch) {
+        CharKind::Punctuation
+    } else {
+        CharKind::Word
+    }
+}
+
 /// Pattern-aware variant of [`word_range`] for language-configuration `wordPattern`.
 ///
 /// The regex is evaluated on the caret's current line (newlines are never part
@@ -224,7 +377,7 @@ pub fn next_word_boundary_with_pattern(rope: &Rope, offset: usize, pattern: &Reg
 /// 位于行首时只删除前一个换行符（CRLF 成对）；位于纯缩进之后时只删除当前行
 /// 缩进；否则删除当前行内光标前的词及其相邻空白，不跨行吞并上一行内容。
 pub fn delete_word_left_range(rope: &Rope, offset: usize) -> Range<usize> {
-    delete_word_left_range_inner(rope, offset, None)
+    delete_word_left_range_inner(rope, offset, WordBoundary::Builtin)
 }
 
 /// Pattern-aware variant of [`delete_word_left_range`].
@@ -233,13 +386,29 @@ pub fn delete_word_left_range_with_pattern(
     offset: usize,
     pattern: &Regex,
 ) -> Range<usize> {
-    delete_word_left_range_inner(rope, offset, Some(pattern))
+    delete_word_left_range_inner(rope, offset, WordBoundary::Pattern(pattern))
+}
+
+/// VS Code `editor.wordSeparators` variant of [`delete_word_left_range`].
+pub fn delete_word_left_range_with_separators(
+    rope: &Rope,
+    offset: usize,
+    separators: &str,
+) -> Range<usize> {
+    delete_word_left_range_inner(rope, offset, WordBoundary::Separators(separators))
+}
+
+#[derive(Clone, Copy)]
+enum WordBoundary<'a> {
+    Builtin,
+    Pattern(&'a Regex),
+    Separators(&'a str),
 }
 
 fn delete_word_left_range_inner(
     rope: &Rope,
     offset: usize,
-    pattern: Option<&Regex>,
+    boundary_kind: WordBoundary<'_>,
 ) -> Range<usize> {
     let len = rope.len_chars();
     let cursor = offset.min(len);
@@ -263,9 +432,12 @@ fn delete_word_left_range_inner(
     {
         return line_start..cursor;
     }
-    let boundary = match pattern {
-        Some(pattern) => prev_word_boundary_with_pattern(rope, cursor, pattern),
-        None => prev_word_boundary(rope, cursor),
+    let boundary = match boundary_kind {
+        WordBoundary::Builtin => prev_word_boundary(rope, cursor),
+        WordBoundary::Pattern(pattern) => prev_word_boundary_with_pattern(rope, cursor, pattern),
+        WordBoundary::Separators(separators) => {
+            prev_word_boundary_with_separators(rope, cursor, separators)
+        }
     };
     let start = boundary.max(line_start);
     start..cursor
@@ -276,7 +448,7 @@ fn delete_word_left_range_inner(
 /// 行内空白只删除到下一个非空白；词/标点只删除同类字符组；行尾则删除一个
 /// 换行符及下一行前导空白，但不会吞掉下一行的词本身。
 pub fn delete_word_right_range(rope: &Rope, offset: usize) -> Range<usize> {
-    delete_word_right_range_inner(rope, offset, None)
+    delete_word_right_range_inner(rope, offset, WordBoundary::Builtin)
 }
 
 /// Pattern-aware variant of [`delete_word_right_range`].
@@ -285,13 +457,22 @@ pub fn delete_word_right_range_with_pattern(
     offset: usize,
     pattern: &Regex,
 ) -> Range<usize> {
-    delete_word_right_range_inner(rope, offset, Some(pattern))
+    delete_word_right_range_inner(rope, offset, WordBoundary::Pattern(pattern))
+}
+
+/// VS Code `editor.wordSeparators` variant of [`delete_word_right_range`].
+pub fn delete_word_right_range_with_separators(
+    rope: &Rope,
+    offset: usize,
+    separators: &str,
+) -> Range<usize> {
+    delete_word_right_range_inner(rope, offset, WordBoundary::Separators(separators))
 }
 
 fn delete_word_right_range_inner(
     rope: &Rope,
     offset: usize,
-    pattern: Option<&Regex>,
+    boundary_kind: WordBoundary<'_>,
 ) -> Range<usize> {
     let len = rope.len_chars();
     let cursor = offset.min(len);
@@ -319,9 +500,14 @@ fn delete_word_right_range_inner(
             }
             return cursor..end;
         }
-        let boundary = match pattern {
-            Some(pattern) => next_word_boundary_with_pattern(rope, cursor, pattern),
-            None => next_word_boundary(rope, cursor),
+        let boundary = match boundary_kind {
+            WordBoundary::Builtin => next_word_boundary(rope, cursor),
+            WordBoundary::Pattern(pattern) => {
+                next_word_boundary_with_pattern(rope, cursor, pattern)
+            }
+            WordBoundary::Separators(separators) => {
+                next_word_boundary_with_separators(rope, cursor, separators)
+            }
         };
         let end = boundary.min(content_end).max(cursor + 1);
         return cursor..end;
@@ -535,6 +721,47 @@ mod tests {
         assert_eq!(
             delete_word_right_range_with_pattern(&r, 0, &hyphenated),
             0..7
+        );
+    }
+
+    #[test]
+    fn word_separator_settings_drive_boundaries_and_deletion() {
+        let r = rope("foo-bar baz");
+        assert_eq!(word_range(&r, 2), 0..3);
+        assert_eq!(
+            word_range_with_separators(&r, 2, USUAL_WORD_SEPARATORS),
+            0..3
+        );
+        assert_eq!(word_range_with_separators(&r, 2, ""), 0..7);
+        assert_eq!(
+            prev_word_boundary_with_separators(&r, 7, USUAL_WORD_SEPARATORS),
+            4
+        );
+        assert_eq!(prev_word_boundary_with_separators(&r, 7, ""), 0);
+        assert_eq!(
+            next_word_boundary_with_separators(&r, 0, USUAL_WORD_SEPARATORS),
+            3
+        );
+        assert_eq!(next_word_boundary_with_separators(&r, 0, ""), 7);
+        assert_eq!(
+            delete_word_left_range_with_separators(&r, 7, USUAL_WORD_SEPARATORS),
+            4..7
+        );
+        assert_eq!(delete_word_left_range_with_separators(&r, 7, ""), 0..7);
+        assert_eq!(
+            delete_word_right_range_with_separators(&r, 0, USUAL_WORD_SEPARATORS),
+            0..3
+        );
+        assert_eq!(delete_word_right_range_with_separators(&r, 0, ""), 0..7);
+
+        let multiline = rope("foo\n  bar");
+        assert_eq!(
+            prev_word_boundary_with_separators(&multiline, 4, USUAL_WORD_SEPARATORS),
+            0
+        );
+        assert_eq!(
+            next_word_boundary_with_separators(&multiline, 3, USUAL_WORD_SEPARATORS),
+            9
         );
     }
 }

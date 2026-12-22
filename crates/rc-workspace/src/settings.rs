@@ -15,6 +15,9 @@ pub struct EditorSettings {
     pub font_size: Option<f32>,
     pub tab_size: Option<u32>,
     pub insert_spaces: Option<bool>,
+    /// VS Code `editor.wordSeparators`: characters that separate words during
+    /// word navigation, word deletion and whole-word search.
+    pub word_separators: Option<String>,
     pub render_whitespace: Option<String>,
     pub word_wrap: Option<String>,
     pub minimap_enabled: Option<bool>,
@@ -54,6 +57,7 @@ impl Settings {
                 font_size: Some(14.0),
                 tab_size: Some(4),
                 insert_spaces: Some(true),
+                word_separators: Some("`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?".into()),
                 render_whitespace: Some("selection".into()),
                 word_wrap: Some("off".into()),
                 minimap_enabled: Some(true),
@@ -115,6 +119,10 @@ impl Settings {
         fill!(self.editor.font_size, f32_at("editor.fontSize"));
         fill!(self.editor.tab_size, u32_at("editor.tabSize"));
         fill!(self.editor.insert_spaces, bool_at("editor.insertSpaces"));
+        fill!(
+            self.editor.word_separators,
+            string_at("editor.wordSeparators")
+        );
         fill!(
             self.editor.render_whitespace,
             string_at("editor.renderWhitespace")
@@ -209,6 +217,10 @@ impl Settings {
         merge_field!(self.editor.font_size, overrides.editor.font_size);
         merge_field!(self.editor.tab_size, overrides.editor.tab_size);
         merge_field!(self.editor.insert_spaces, overrides.editor.insert_spaces);
+        merge_field!(
+            self.editor.word_separators,
+            overrides.editor.word_separators
+        );
         merge_field!(
             self.editor.render_whitespace,
             overrides.editor.render_whitespace
@@ -312,6 +324,7 @@ mod tests {
             "editor.lineHeight": 1.8,
             "editor.tabSize": 2,
             "editor.insertSpaces": false,
+            "editor.wordSeparators": "- ",
             "editor.lineNumbers": false,
             "editor.minimap.enabled": false,
             "editor.formatOnSave": true,
@@ -324,6 +337,7 @@ mod tests {
         assert_eq!(settings.editor.line_height, Some(1.8));
         assert_eq!(settings.editor.tab_size, Some(2));
         assert_eq!(settings.editor.insert_spaces, Some(false));
+        assert_eq!(settings.editor.word_separators.as_deref(), Some("- "));
         assert_eq!(settings.editor.line_numbers, Some(false));
         assert_eq!(settings.editor.minimap_enabled, Some(false));
         assert_eq!(settings.editor.format_on_save, Some(true));

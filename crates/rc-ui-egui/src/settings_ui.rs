@@ -9,6 +9,7 @@ pub enum SettingKind {
     Bool,
     Integer { min: i64, max: i64 },
     Float { min: f64, max: f64, step: f64 },
+    Text,
     Choices(&'static [&'static str]),
 }
 
@@ -61,6 +62,13 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         description: "按 Tab 时插入空格而不是制表符",
         category: "编辑器",
         kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "editor.wordSeparators",
+        label: "词分隔符",
+        description: "按词导航、按词删除和全词查找时作为分隔符的字符",
+        category: "编辑器",
+        kind: SettingKind::Text,
     },
     SettingSpec {
         key: "editor.lineNumbers",
@@ -245,6 +253,13 @@ impl SettingSpec {
             "editor.lineHeight" => json_f64(settings.editor.line_height.unwrap_or(1.5) as f64),
             "editor.tabSize" => Value::from(settings.editor.tab_size.unwrap_or(4)),
             "editor.insertSpaces" => Value::Bool(settings.editor.insert_spaces.unwrap_or(true)),
+            "editor.wordSeparators" => Value::String(
+                settings
+                    .editor
+                    .word_separators
+                    .clone()
+                    .unwrap_or_else(|| rc_core::USUAL_WORD_SEPARATORS.to_string()),
+            ),
             "editor.lineNumbers" => Value::Bool(settings.editor.line_numbers.unwrap_or(true)),
             "editor.minimap.enabled" => Value::Bool(
                 extra
@@ -390,6 +405,10 @@ mod tests {
         assert_eq!(
             spec("editor.insertSpaces").effective_value(&defaults),
             Value::Bool(true)
+        );
+        assert_eq!(
+            spec("editor.wordSeparators").effective_value(&defaults),
+            Value::String(rc_core::USUAL_WORD_SEPARATORS.to_string())
         );
         assert_eq!(
             spec("editor.lineNumbers").effective_value(&defaults),

@@ -25,14 +25,26 @@ pub struct FindReplaceState {
     matches: Vec<Range<usize>>,
     selected: Option<usize>,
     scope: Option<Range<usize>>,
+    /// `editor.wordSeparators` snapshot used for whole-word matching.
+    word_separators: Option<String>,
 }
 
 impl FindReplaceState {
     /// Open panel and compute the first batch of results.
     pub fn open(&mut self, replace: bool, buffer: &TextBuffer, cursor: usize) {
+        self.open_with_word_separators(replace, buffer, cursor, None);
+    }
+
+    pub fn open_with_word_separators(
+        &mut self,
+        replace: bool,
+        buffer: &TextBuffer,
+        cursor: usize,
+        word_separators: Option<&str>,
+    ) {
         self.visible = true;
         self.replace_visible = replace;
-        self.refresh(buffer, cursor);
+        self.refresh_with_word_separators(buffer, cursor, word_separators);
     }
 
     pub fn close(&mut self) {
@@ -66,6 +78,18 @@ impl FindReplaceState {
     /// Refresh matches after query/options or document changes. Invalid regex
     /// patterns are reported through `error` and produce no matches.
     pub fn refresh(&mut self, buffer: &TextBuffer, cursor: usize) {
+        self.refresh_with_word_separators(buffer, cursor, None);
+    }
+
+    /// Refresh matches while applying VS Code `editor.wordSeparators` for
+    /// whole-word filtering. Passing `None` keeps the legacy `\b` behavior.
+    pub fn refresh_with_word_separators(
+        &mut self,
+        buffer: &TextBuffer,
+        cursor: usize,
+        word_separators: Option<&str>,
+    ) {
+        self.word_separators = word_separators.map(str::to_string);
         if self.query.is_empty() {
             self.matches.clear();
             self.selected = None;
@@ -78,7 +102,15 @@ impl FindReplaceState {
             regex: self.regex,
             max_results: None,
         };
-        match buffer.try_find_all(&self.query, &options) {
+        match buffer.try_find_all_with_word_separators(
+            &self.query,
+            &options,
+            if self.whole_word {
+                word_separators
+            } else {
+                None
+            },
+        ) {
             Ok(mut matches) => {
                 self.error = None;
                 if self.in_selection {
@@ -181,12 +213,9 @@ impl FindReplaceState {
     }
 
     fn compile_regex(&self) -> Result<regex::Regex, regex::Error> {
-        let expression = if self.whole_word {
-            format!(r"\b(?:{})\b", self.query)
-        } else {
-            self.query.clone()
-        };
-        regex::RegexBuilder::new(&expression)
+        // Whole-word boundaries are applied while finding matches; replacement
+        // capture expansion always compiles the original query expression.
+        regex::RegexBuilder::new(&self.query)
             .case_insensitive(self.case_insensitive)
             .build()
     }
@@ -212,7 +241,8 @@ impl FindReplaceState {
         let next_offset = (range.start as isize + replacement.chars().count() as isize) as usize;
         let tx = buffer.replace_range(range.clone(), &replacement);
         self.adjust_scope_after_replace(&range, delta);
-        self.refresh(buffer, next_offset);
+        let separators = self.word_separators.clone();
+        self.refresh_with_word_separators(buffer, next_offset, separators.as_deref());
         Some(tx)
     }
 
@@ -242,7 +272,8 @@ impl FindReplaceState {
                 self.scope = Some(start..end);
             }
         }
-        self.refresh(buffer, 0);
+        let separators = self.word_separators.clone();
+        self.refresh_with_word_separators(buffer, 0, separators.as_deref());
         Some(tx)
     }
 }
@@ -430,5 +461,36 @@ mod tests {
         fn match_count_for_test(&self) -> usize {
             self.matches.len()
         }
+    }
+
+    #[test]
+    fn whole_word_search_uses_word_separators_and_replace_all_refreshes_with_them() {
+        let mut buffer = TextBuffer::from_str("foo-bar foo foobar");
+        let mut state = FindReplaceState {
+            query: "foo".into(),
+            replacement: "FOO".into(),
+            whole_word: true,
+            case_insensitive: true,
+            ..Default::default()
+        };
+        state.refresh_with_word_separators(&buffer, 0, Some(""));
+        assert_eq!(state.matches().len(), 1);
+        assert_eq!(state.matches()[0], 8..11);
+        state.refresh_with_word_separators(&buffer, 0, Some("- "));
+        assert_eq!(state.matches(), &[0..3, 8..11]);
+        let transaction = state.replace_all(&mut buffer).expect("replace all");
+        assert_eq!(transaction.edits.len(), 2);
+        assert_eq!(buffer.to_string(), "FOO-bar FOO foobar");
+        assert_eq!(state.matches(), &[0..3, 8..11]);
+
+        state.query = "FOO-bar".into();
+        state.replacement = "x".into();
+        state.refresh_with_word_separators(&buffer, 0, Some("- "));
+        assert_eq!(state.matches().len(), 1);
+        assert_eq!(state.matches()[0], 0..7);
+        state
+            .replace_all(&mut buffer)
+            .expect("hyphenated whole word");
+        assert_eq!(buffer.to_string(), "x FOO foobar");
     }
 }

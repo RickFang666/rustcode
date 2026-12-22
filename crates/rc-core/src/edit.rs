@@ -139,6 +139,17 @@ impl TextBuffer {
         pattern: &str,
         opts: &BufferSearchOptions,
     ) -> Result<Vec<Range<usize>>, regex::Error> {
+        self.try_find_all_with_word_separators(pattern, opts, None)
+    }
+
+    /// Search using VS Code `editor.wordSeparators` for whole-word filtering.
+    /// When `word_separators` is `None`, the legacy `\b` behavior is retained.
+    pub fn try_find_all_with_word_separators(
+        &self,
+        pattern: &str,
+        opts: &BufferSearchOptions,
+        word_separators: Option<&str>,
+    ) -> Result<Vec<Range<usize>>, regex::Error> {
         if pattern.is_empty() {
             return Ok(Vec::new());
         }
@@ -147,7 +158,8 @@ impl TextBuffer {
         } else {
             regex::escape(pattern)
         };
-        let expression = if opts.whole_word {
+        let custom_whole_word = opts.whole_word && word_separators.is_some();
+        let expression = if opts.whole_word && !custom_whole_word {
             format!(r"\b(?:{expression})\b")
         } else {
             expression
@@ -159,6 +171,16 @@ impl TextBuffer {
         let text = self.to_string();
         let mut out = Vec::new();
         for found in regex.find_iter(&text) {
+            if custom_whole_word
+                && !Self::is_whole_word_match(
+                    &text,
+                    found.start(),
+                    found.end(),
+                    word_separators.unwrap_or_default(),
+                )
+            {
+                continue;
+            }
             out.push(
                 self.rope().byte_to_char(found.start())..self.rope().byte_to_char(found.end()),
             );
@@ -167,6 +189,34 @@ impl TextBuffer {
             }
         }
         Ok(out)
+    }
+
+    fn is_regular_word_char(ch: char, separators: &str) -> bool {
+        !ch.is_whitespace() && !separators.contains(ch)
+    }
+
+    fn is_whole_word_match(text: &str, start: usize, end: usize, separators: &str) -> bool {
+        let left_boundary = if start == 0 {
+            true
+        } else {
+            let before = text[..start].chars().next_back();
+            let first = (end > start)
+                .then(|| text[start..end].chars().next())
+                .flatten();
+            before.is_none_or(|ch| !Self::is_regular_word_char(ch, separators))
+                || first.is_some_and(|ch| !Self::is_regular_word_char(ch, separators))
+        };
+        let right_boundary = if end >= text.len() {
+            true
+        } else {
+            let after = text[end..].chars().next();
+            let last = (end > start)
+                .then(|| text[start..end].chars().next_back())
+                .flatten();
+            after.is_none_or(|ch| !Self::is_regular_word_char(ch, separators))
+                || last.is_some_and(|ch| !Self::is_regular_word_char(ch, separators))
+        };
+        left_boundary && right_boundary
     }
 
     /// 切换行注释：已全部注释则取消，否则添加。
@@ -429,6 +479,39 @@ mod tests {
             },
         );
         assert!(ww.is_empty());
+    }
+
+    #[test]
+    fn whole_word_search_can_use_editor_word_separators() {
+        let buf = TextBuffer::from_str("foo-bar foo foobar -");
+        let options = BufferSearchOptions {
+            whole_word: true,
+            ..Default::default()
+        };
+        let custom = buf
+            .try_find_all_with_word_separators("foo", &options, Some(""))
+            .unwrap();
+        assert_eq!(custom, vec![8..11]);
+        let usual = buf
+            .try_find_all_with_word_separators("foo", &options, Some("- "))
+            .unwrap();
+        assert_eq!(usual, vec![0..3, 8..11]);
+        let punctuation = buf
+            .try_find_all_with_word_separators("-", &options, Some("- "))
+            .unwrap();
+        assert_eq!(punctuation, vec![3..4, 19..20]);
+        let regex = buf
+            .try_find_all_with_word_separators(
+                "fo+",
+                &BufferSearchOptions {
+                    whole_word: true,
+                    regex: true,
+                    ..Default::default()
+                },
+                Some("- "),
+            )
+            .unwrap();
+        assert_eq!(regex, vec![0..3, 8..11]);
     }
 
     #[test]

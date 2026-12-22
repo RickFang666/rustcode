@@ -13,12 +13,12 @@ use egui::{Color32, FontId, RichText, Stroke, TextFormat};
 
 use rc_core::{
     apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
-    delete_forward, delete_word_left_range, delete_word_left_range_with_pattern,
-    delete_word_right_range, delete_word_right_range_with_pattern, find_conflicts,
-    next_word_boundary, next_word_boundary_with_pattern, normalize_selections, prev_word_boundary,
-    prev_word_boundary_with_pattern, replace_selections, word_range, word_range_with_pattern,
-    BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
-    SelectionRange, SelectionState, TextBuffer, Transaction,
+    delete_forward, delete_word_left_range_with_separators,
+    delete_word_right_range_with_separators, find_conflicts, next_word_boundary_with_separators,
+    normalize_selections, prev_word_boundary_with_separators, replace_selections, word_range,
+    word_range_with_pattern, BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge,
+    Point, Selection, SelectionRange, SelectionState, TextBuffer, Transaction,
+    USUAL_WORD_SEPARATORS,
 };
 use rc_ext::{AutoClosingPair, ExtensionHost, LanguageConfigurationContribution};
 use rc_git::{GitCommitDetails, GitState};
@@ -2819,7 +2819,12 @@ impl EditorApp {
         self.minimap.sync_after_edit(&self.document, transaction);
         if self.find.visible {
             let cursor = self.document.buffer.point_to_char(self.document.cursor);
-            self.find.refresh(&self.document.buffer, cursor);
+            let separators = self.editor_word_separators();
+            self.find.refresh_with_word_separators(
+                &self.document.buffer,
+                cursor,
+                Some(&separators),
+            );
         }
         self.outline_generation = self.outline_generation.wrapping_add(1);
         self.outline_refresh_due = Some(Instant::now() + Duration::from_millis(120));
@@ -3759,6 +3764,14 @@ impl EditorApp {
         self.refresh_view_with_transaction(&transaction);
     }
 
+    fn editor_word_separators(&self) -> String {
+        self.settings
+            .editor
+            .word_separators
+            .clone()
+            .unwrap_or_else(|| USUAL_WORD_SEPARATORS.to_string())
+    }
+
     fn word_range_in_document(&self, offset: usize) -> std::ops::Range<usize> {
         if let Some(config) = self.document_language_configuration() {
             if let Some(pattern) = &config.word_pattern {
@@ -4567,11 +4580,7 @@ impl EditorApp {
         self.snippet_session = None;
         self.column_selection = None;
         self.column_drag_origin = None;
-        let language_config = self.document_language_configuration();
-        let word_pattern = language_config
-            .as_deref()
-            .and_then(|config| config.word_pattern.as_ref())
-            .map(|pattern| pattern.regex());
+        let separators = self.editor_word_separators();
         let buffer = &self.document.buffer;
         let primary_start = buffer
             .point_to_char(self.document.anchor)
@@ -4590,15 +4599,10 @@ impl EditorApp {
         let mut primary_reverse = false;
         let mut extras = Vec::new();
         for (start, _end, active, is_primary) in requests {
-            let boundary = match (left, word_pattern) {
-                (true, Some(pattern)) => {
-                    prev_word_boundary_with_pattern(buffer.rope(), active, pattern)
-                }
-                (false, Some(pattern)) => {
-                    next_word_boundary_with_pattern(buffer.rope(), active, pattern)
-                }
-                (true, None) => prev_word_boundary(buffer.rope(), active),
-                (false, None) => next_word_boundary(buffer.rope(), active),
+            let boundary = if left {
+                prev_word_boundary_with_separators(buffer.rope(), active, &separators)
+            } else {
+                next_word_boundary_with_separators(buffer.rope(), active, &separators)
             };
             let (from, to, reverse) = if extend {
                 if boundary < start {
@@ -4634,11 +4638,7 @@ impl EditorApp {
     /// use the line-aware ranges from `rc-core::motion`.
     fn delete_word(&mut self, left: bool) {
         self.snippet_session = None;
-        let language_config = self.document_language_configuration();
-        let word_pattern = language_config
-            .as_deref()
-            .and_then(|config| config.word_pattern.as_ref())
-            .map(|pattern| pattern.regex());
+        let separators = self.editor_word_separators();
         let buffer = &self.document.buffer;
         let primary_start = buffer
             .point_to_char(self.document.anchor)
@@ -4658,17 +4658,10 @@ impl EditorApp {
         for (start, end, active, is_primary) in requests {
             let range = if start < end {
                 start..end
+            } else if left {
+                delete_word_left_range_with_separators(buffer.rope(), active, &separators)
             } else {
-                match (left, word_pattern) {
-                    (true, Some(pattern)) => {
-                        delete_word_left_range_with_pattern(buffer.rope(), active, pattern)
-                    }
-                    (false, Some(pattern)) => {
-                        delete_word_right_range_with_pattern(buffer.rope(), active, pattern)
-                    }
-                    (true, None) => delete_word_left_range(buffer.rope(), active),
-                    (false, None) => delete_word_right_range(buffer.rope(), active),
-                }
+                delete_word_right_range_with_separators(buffer.rope(), active, &separators)
             };
             let target = if range.is_empty() {
                 active
@@ -4854,7 +4847,13 @@ impl EditorApp {
             }
         }
         let cursor = self.document.buffer.point_to_char(self.document.cursor);
-        self.find.open(replace, &self.document.buffer, cursor);
+        let separators = self.editor_word_separators();
+        self.find.open_with_word_separators(
+            replace,
+            &self.document.buffer,
+            cursor,
+            Some(&separators),
+        );
         self.focus_find_query = true;
     }
 
@@ -31506,7 +31505,7 @@ fn main() {
         let original = "foo-bar baz_2\n";
         std::fs::write(&sample, original).unwrap();
         let mut app = EditorApp::new(sample);
-
+        // Word-at-position operations (Ctrl+D, rename, double-click) use wordPattern.
         assert_eq!(app.word_range_in_document(2), 0..7);
         app.select_word_at(Point::new(0, 2));
         assert_eq!(app.selection_offsets(), Some((0, 7)));
@@ -31520,6 +31519,12 @@ fn main() {
             app.document.view.set_cursor(point);
         };
 
+        // Word navigation/deletion follow editor.wordSeparators, not wordPattern.
+        app.settings.editor.word_separators = None;
+        restore_cursor(&mut app, 0);
+        app.move_by_word(false, false);
+        assert_eq!(app.document.cursor, Point::new(0, 3));
+        app.settings.editor.word_separators = Some(String::new());
         restore_cursor(&mut app, 0);
         app.move_by_word(false, false);
         assert_eq!(app.document.cursor, Point::new(0, 7));
@@ -31539,6 +31544,24 @@ fn main() {
         );
         app.rename_prompt = None;
 
+        app.settings.editor.word_separators = Some("- ".into());
+        app.find.query = "foo".into();
+        app.find.whole_word = true;
+        let separators = app.editor_word_separators();
+        app.find
+            .refresh_with_word_separators(&app.document.buffer, 0, Some(&separators));
+        assert_eq!(app.find.matches().len(), 1);
+        assert_eq!(app.find.matches()[0], 0..3);
+        app.settings.editor.word_separators = Some(String::new());
+        let separators = app.editor_word_separators();
+        app.find
+            .refresh_with_word_separators(&app.document.buffer, 0, Some(&separators));
+        assert!(app.find.matches().is_empty());
+        app.find.query.clear();
+        app.find.whole_word = false;
+        app.find.visible = false;
+
+        app.settings.editor.word_separators = Some(String::new());
         restore_cursor(&mut app, 0);
         app.delete_word(false);
         assert_eq!(app.document.buffer.to_string(), " baz_2\n");
