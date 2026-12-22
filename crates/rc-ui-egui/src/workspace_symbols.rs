@@ -1,9 +1,10 @@
 //! Background workspace symbol index for `Ctrl+T` (Rust files).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use rc_syntax::{document_symbols, DocumentSymbol, SymbolKind};
 
@@ -25,9 +26,30 @@ pub struct WorkspaceSymbolEntry {
     pub lsp_index: Option<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SymbolFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct CachedSymbolFile {
+    stamp: SymbolFileStamp,
+    entries: Vec<WorkspaceSymbolEntry>,
+}
+
+type WorkspaceSymbolCache = Arc<Mutex<HashMap<PathBuf, CachedSymbolFile>>>;
+
 struct WorkspaceSymbolsMessage {
     generation: u64,
-    result: Result<(Vec<WorkspaceSymbolEntry>, u128), String>,
+    result: Result<IndexBuildResult, String>,
+}
+
+struct IndexBuildResult {
+    entries: Vec<WorkspaceSymbolEntry>,
+    elapsed_ms: u128,
+    cache_hits: usize,
+    cache_misses: usize,
 }
 
 #[derive(Default)]
@@ -47,6 +69,11 @@ pub struct WorkspaceSymbolsState {
     receiver: Option<Receiver<WorkspaceSymbolsMessage>>,
     generation: u64,
     pub elapsed_ms: Option<u128>,
+    /// Number of unchanged Rust files served from the per-session cache.
+    pub cache_hits: usize,
+    /// Number of Rust files parsed during the latest index pass.
+    pub cache_misses: usize,
+    cache: WorkspaceSymbolCache,
 }
 
 impl std::fmt::Debug for WorkspaceSymbolsState {
@@ -58,6 +85,8 @@ impl std::fmt::Debug for WorkspaceSymbolsState {
             .field("loading", &self.loading)
             .field("lsp_loading", &self.lsp_loading)
             .field("generation", &self.generation)
+            .field("cache_hits", &self.cache_hits)
+            .field("cache_misses", &self.cache_misses)
             .finish_non_exhaustive()
     }
 }
@@ -75,20 +104,19 @@ impl WorkspaceSymbolsState {
         self.error = None;
         self.lsp_error = None;
         self.elapsed_ms = None;
+        self.cache_hits = 0;
+        self.cache_misses = 0;
         self.loading = true;
         self.lsp_loading = false;
         self.resolving = None;
+        let cache = Arc::clone(&self.cache);
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
         let spawn = std::thread::Builder::new()
             .name("rc-workspace-symbols".into())
             .spawn(move || {
-                let started = Instant::now();
-                let result = index_files(&files);
-                let _ = tx.send(WorkspaceSymbolsMessage {
-                    generation,
-                    result: result.map(|entries| (entries, started.elapsed().as_millis())),
-                });
+                let result = index_files_cached(&files, &cache);
+                let _ = tx.send(WorkspaceSymbolsMessage { generation, result });
             });
         if let Err(error) = spawn {
             self.loading = false;
@@ -227,15 +255,19 @@ impl WorkspaceSymbolsState {
                 }
                 self.loading = false;
                 match message.result {
-                    Ok((entries, elapsed)) => {
-                        self.local_entries = entries;
+                    Ok(result) => {
+                        self.local_entries = result.entries;
                         self.rebuild_entries();
-                        self.elapsed_ms = Some(elapsed);
+                        self.elapsed_ms = Some(result.elapsed_ms);
+                        self.cache_hits = result.cache_hits;
+                        self.cache_misses = result.cache_misses;
                         self.error = None;
                     }
                     Err(error) => {
                         self.local_entries.clear();
                         self.rebuild_entries();
+                        self.cache_hits = 0;
+                        self.cache_misses = 0;
                         self.error = Some(error);
                     }
                 }
@@ -252,8 +284,21 @@ impl WorkspaceSymbolsState {
     }
 }
 
+#[cfg(test)]
 fn index_files(files: &[PathBuf]) -> Result<Vec<WorkspaceSymbolEntry>, String> {
+    let cache: WorkspaceSymbolCache = Arc::new(Mutex::new(HashMap::new()));
+    Ok(index_files_cached(files, &cache)?.entries)
+}
+
+fn index_files_cached(
+    files: &[PathBuf],
+    cache: &WorkspaceSymbolCache,
+) -> Result<IndexBuildResult, String> {
+    let started = Instant::now();
     let mut entries = Vec::new();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    let mut seen = HashSet::new();
     for path in files {
         let is_rust = path
             .extension()
@@ -262,10 +307,42 @@ fn index_files(files: &[PathBuf]) -> Result<Vec<WorkspaceSymbolEntry>, String> {
         if !is_rust {
             continue;
         }
-        if std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > MAX_FILE_BYTES {
+        seen.insert(path.clone());
+        let Ok(meta) = std::fs::metadata(path) else {
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(path);
+            continue;
+        };
+        if meta.len() > MAX_FILE_BYTES {
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(path);
             continue;
         }
+        let stamp = SymbolFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        let cached = cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+            .filter(|entry| entry.stamp == stamp && stamp.modified.is_some())
+            .map(|entry| entry.entries.clone());
+        if let Some(file_entries) = cached {
+            cache_hits += 1;
+            entries.extend(file_entries);
+            continue;
+        }
+        cache_misses += 1;
         let Ok(text) = std::fs::read_to_string(path) else {
+            cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(path);
             continue;
         };
         let mut line_starts = vec![0usize];
@@ -274,10 +351,23 @@ fn index_files(files: &[PathBuf]) -> Result<Vec<WorkspaceSymbolEntry>, String> {
                 line_starts.push(index + 1);
             }
         }
+        let mut file_entries = Vec::new();
         for symbol in document_symbols(&text, "rust") {
-            collect_symbol(&symbol, path, &line_starts, &mut entries);
+            collect_symbol(&symbol, path, &line_starts, &mut file_entries);
         }
+        entries.extend(file_entries.iter().cloned());
+        cache.lock().unwrap_or_else(PoisonError::into_inner).insert(
+            path.clone(),
+            CachedSymbolFile {
+                stamp,
+                entries: file_entries,
+            },
+        );
     }
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|path, _| seen.contains(path));
     entries.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -286,7 +376,12 @@ fn index_files(files: &[PathBuf]) -> Result<Vec<WorkspaceSymbolEntry>, String> {
             .then_with(|| a.offset.cmp(&b.offset))
     });
     entries.truncate(MAX_SYMBOLS);
-    Ok(entries)
+    Ok(IndexBuildResult {
+        entries,
+        elapsed_ms: started.elapsed().as_millis(),
+        cache_hits,
+        cache_misses,
+    })
 }
 
 fn collect_symbol(
@@ -351,6 +446,15 @@ pub fn filtered_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wait_for_index(state: &mut WorkspaceSymbolsState) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while state.loading && Instant::now() < deadline {
+            state.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!state.loading, "workspace symbol index timed out");
+    }
 
     #[test]
     fn indexes_rust_symbols_with_lines_and_ignores_non_rust() {
@@ -425,6 +529,56 @@ mod tests {
         assert!(!state.loading);
         assert!(state.error.is_none());
         assert!(state.entries.iter().any(|entry| entry.name == "main"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn file_cache_reuses_unchanged_and_reindexes_modified_files() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-ws-symbols-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "pub struct Alpha;\n").unwrap();
+
+        let mut state = WorkspaceSymbolsState::default();
+        state.start(vec![file.clone()]);
+        wait_for_index(&mut state);
+        assert_eq!(state.cache_hits, 0);
+        assert_eq!(state.cache_misses, 1);
+        assert!(state.entries.iter().any(|entry| entry.name == "Alpha"));
+
+        // Opening the picker again with an unchanged file avoids re-reading and
+        // reparsing it, while still rebuilding the palette entry list.
+        state.start(vec![file.clone()]);
+        wait_for_index(&mut state);
+        assert_eq!(state.cache_hits, 1);
+        assert_eq!(state.cache_misses, 0);
+        assert!(state.entries.iter().any(|entry| entry.name == "Alpha"));
+
+        // A changed size/mtime invalidates only that file's cached symbols.
+        std::fs::write(&file, "pub struct Alpha;\npub struct Beta;\n").unwrap();
+        state.start(vec![file.clone()]);
+        wait_for_index(&mut state);
+        assert_eq!(state.cache_hits, 0);
+        assert_eq!(state.cache_misses, 1);
+        assert!(state.entries.iter().any(|entry| entry.name == "Beta"));
+
+        // Files no longer present in the workspace are pruned from the cache.
+        state.start(Vec::new());
+        wait_for_index(&mut state);
+        assert!(state.entries.is_empty());
+        assert!(state
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 

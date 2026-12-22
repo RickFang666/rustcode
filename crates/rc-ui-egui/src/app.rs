@@ -8776,11 +8776,23 @@ impl EditorApp {
                 self.status = format!("工作区符号索引失败: {error}");
             } else {
                 let elapsed = self.workspace_symbols.elapsed_ms.unwrap_or_default();
-                self.status = format!(
-                    "工作区符号：{} 个（{} ms）",
-                    self.workspace_symbols.entries.len(),
-                    elapsed
-                );
+                let cached = self.workspace_symbols.cache_hits;
+                let scanned = cached + self.workspace_symbols.cache_misses;
+                self.status = if cached > 0 && scanned > 0 {
+                    format!(
+                        "工作区符号：{} 个（{} ms，缓存命中 {}/{}）",
+                        self.workspace_symbols.entries.len(),
+                        elapsed,
+                        cached,
+                        scanned
+                    )
+                } else {
+                    format!(
+                        "工作区符号：{} 个（{} ms）",
+                        self.workspace_symbols.entries.len(),
+                        elapsed
+                    )
+                };
             }
         }
     }
