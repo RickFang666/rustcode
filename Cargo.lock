@@ -2168,6 +2168,7 @@ dependencies = [
  "rc-ui",
  "rc-workspace",
  "regex",
+ "serde",
  "serde_json",
  "wat",
 ]

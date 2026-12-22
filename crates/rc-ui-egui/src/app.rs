@@ -947,6 +947,12 @@ pub struct EditorApp {
     pub(super) editor_split_ratio: f32,
     pub(super) inactive_scroll_offset: f32,
     pub(super) pending_inactive_scroll: Option<f32>,
+    /// Optional JSON session file for restoring/persisting the workspace layout.
+    workspace_state_path: Option<PathBuf>,
+    /// Last observed layout fingerprint while session persistence is enabled.
+    layout_fingerprint: Option<u64>,
+    /// Debounced session-layout write deadline.
+    pub(super) layout_save_due: Option<Instant>,
     #[cfg(test)]
     pub(super) last_editor_pane_rects: Option<(egui::Rect, egui::Rect)>,
     workspace_root: PathBuf,
@@ -1233,6 +1239,9 @@ impl EditorApp {
             editor_split_ratio: 0.5,
             inactive_scroll_offset: 0.0,
             pending_inactive_scroll: None,
+            workspace_state_path: None,
+            layout_fingerprint: None,
+            layout_save_due: None,
             #[cfg(test)]
             last_editor_pane_rects: None,
             workspace_root: workspace_root.clone(),
@@ -2942,6 +2951,7 @@ impl EditorApp {
             .map(|run| run.label().to_string())
             .collect();
         if labels.is_empty() {
+            self.save_workspace_layout();
             self.allow_close = true;
             self.task_plan = None;
             for run in &self.running_tasks {
@@ -2959,6 +2969,7 @@ impl EditorApp {
     }
 
     pub(super) fn confirm_close_with_tasks(&mut self, ctx: &egui::Context) {
+        self.save_workspace_layout();
         self.allow_close = true;
         self.task_close_prompt = None;
         self.task_plan = None;
@@ -6166,6 +6177,213 @@ impl EditorApp {
         self.status = format!("已打开 {label}（保存后自动热重载）");
     }
 
+    /// Hash of session-relevant layout state: focused side, split ratio and
+    /// the tabs/active indices of both physical groups.
+    fn layout_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.active_editor_group.hash(&mut hasher);
+        ((self.editor_split_ratio * 1000.0).round() as i32).hash(&mut hasher);
+        self.tabs.paths().hash(&mut hasher);
+        self.tabs.active_index().hash(&mut hasher);
+        match &self.inactive_tabs {
+            Some(tabs) => {
+                true.hash(&mut hasher);
+                tabs.paths().hash(&mut hasher);
+                tabs.active_index().hash(&mut hasher);
+            }
+            None => false.hash(&mut hasher),
+        }
+        hasher.finish()
+    }
+
+    /// Snapshot the open editors and split layout for persistence.
+    pub(super) fn capture_workspace_layout(&self) -> crate::layout::WorkspaceLayout {
+        use crate::layout::{GroupLayout, WorkspaceLayout};
+        let active_group = GroupLayout {
+            paths: self.tabs.paths(),
+            active: self.tabs.active_index(),
+        };
+        let inactive_group = self
+            .inactive_tabs
+            .as_ref()
+            .map(|tabs| GroupLayout {
+                paths: tabs.paths(),
+                active: tabs.active_index(),
+            })
+            .unwrap_or_default();
+        let (left, right) = match self.active_editor_group {
+            EditorGroupSide::Left => (active_group, inactive_group),
+            EditorGroupSide::Right => (inactive_group, active_group),
+        };
+        WorkspaceLayout {
+            split: self.has_split_editor(),
+            split_ratio: self.editor_split_ratio.clamp(0.25, 0.75),
+            active_group: match self.active_editor_group {
+                EditorGroupSide::Left => "left".into(),
+                EditorGroupSide::Right => "right".into(),
+            },
+            left,
+            right,
+        }
+    }
+
+    /// Persist the current layout when session persistence is enabled.
+    pub(super) fn save_workspace_layout(&self) {
+        let Some(state_path) = self.workspace_state_path.as_ref() else {
+            return;
+        };
+        let layout = self.capture_workspace_layout();
+        let _ = crate::layout::store_workspace_layout(state_path, &self.workspace_root, &layout);
+    }
+
+    /// Restore the saved tabs and split layout for this workspace. Missing
+    /// files are skipped and the initially opened document is preserved when
+    /// it is not part of the saved session. Returns true when a layout applied.
+    pub(super) fn restore_workspace_layout(&mut self) -> bool {
+        let Some(state_path) = self.workspace_state_path.clone() else {
+            return false;
+        };
+        let Some(layout) = crate::layout::load_workspace_layout(&state_path, &self.workspace_root)
+        else {
+            return false;
+        };
+        fn existing_unique(paths: &[PathBuf]) -> Vec<PathBuf> {
+            let mut unique = Vec::new();
+            for path in paths {
+                if !path.is_file() {
+                    continue;
+                }
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                if !unique.contains(&canonical) {
+                    unique.push(canonical);
+                }
+            }
+            unique
+        }
+        let left_paths = existing_unique(&layout.left.paths);
+        let right_paths = existing_unique(&layout.right.paths);
+        let current_path = std::fs::canonicalize(&self.document.path)
+            .unwrap_or_else(|_| self.document.path.clone());
+        let active_right = layout.active_group.eq_ignore_ascii_case("right");
+
+        if layout.split && !left_paths.is_empty() && !right_paths.is_empty() {
+            let mut left = left_paths;
+            let mut right = right_paths;
+            let mut left_active = layout.left.active.min(left.len() - 1);
+            let mut right_active = layout.right.active.min(right.len() - 1);
+            let saved_contains_current =
+                left.contains(&current_path) || right.contains(&current_path);
+            if !saved_contains_current {
+                if active_right {
+                    right.push(current_path);
+                    right_active = right.len() - 1;
+                } else {
+                    left.push(current_path);
+                    left_active = left.len() - 1;
+                }
+            }
+            let Some((left_tabs, left_document)) = TabManager::from_restored(&left, left_active)
+            else {
+                return false;
+            };
+            let Some((right_tabs, right_document)) =
+                TabManager::from_restored(&right, right_active)
+            else {
+                return false;
+            };
+            if active_right {
+                self.tabs = right_tabs;
+                self.document = right_document;
+                self.inactive_tabs = Some(left_tabs);
+                self.inactive_document = Some(left_document);
+                self.active_editor_group = EditorGroupSide::Right;
+            } else {
+                self.tabs = left_tabs;
+                self.document = left_document;
+                self.inactive_tabs = Some(right_tabs);
+                self.inactive_document = Some(right_document);
+                self.active_editor_group = EditorGroupSide::Left;
+            }
+            self.editor_split_ratio = layout.split_ratio.clamp(0.25, 0.75);
+        } else {
+            let mut merged = left_paths;
+            for path in right_paths {
+                if !merged.contains(&path) {
+                    merged.push(path);
+                }
+            }
+            if merged.is_empty() {
+                return false;
+            }
+            let mut active = layout.left.active.min(merged.len() - 1);
+            let saved_active_valid = layout.left.active < layout.left.paths.len();
+            match merged.iter().position(|path| *path == current_path) {
+                Some(index) => {
+                    if !saved_active_valid {
+                        active = index;
+                    }
+                }
+                None => {
+                    merged.push(current_path);
+                    active = merged.len() - 1;
+                }
+            }
+            let Some((tabs, document)) = TabManager::from_restored(&merged, active) else {
+                return false;
+            };
+            self.tabs = tabs;
+            self.document = document;
+            self.inactive_tabs = None;
+            self.inactive_document = None;
+            self.active_editor_group = EditorGroupSide::Left;
+            self.editor_split_ratio = layout.split_ratio.clamp(0.25, 0.75);
+        }
+        self.editor_scroll_offset = 0.0;
+        self.inactive_scroll_offset = 0.0;
+        self.pending_editor_scroll = None;
+        self.pending_inactive_scroll = None;
+        self.reset_document_ui();
+        self.sync_lsp_document();
+        self.sync_file_monitor_with_open_tabs();
+        self.layout_fingerprint = Some(self.layout_fingerprint());
+        self.layout_save_due = None;
+        self.status = "已恢复上次会话布局".into();
+        true
+    }
+
+    /// Enable user-level session persistence and restore this workspace.
+    fn enable_workspace_state_persistence(&mut self) {
+        let state_path =
+            rc_workspace::settings::user_config_dir().join(crate::layout::WORKSPACE_STATE_FILE);
+        self.workspace_state_path = Some(state_path);
+        self.restore_workspace_layout();
+        self.layout_fingerprint = Some(self.layout_fingerprint());
+    }
+
+    /// Track layout changes and write the session file after a short debounce.
+    /// Called once per rendered frame after tabs and the splitter have updated.
+    pub(super) fn poll_layout_persistence(&mut self, ctx: &egui::Context) {
+        if self.workspace_state_path.is_none() {
+            return;
+        }
+        let fingerprint = self.layout_fingerprint();
+        if self.layout_fingerprint != Some(fingerprint) {
+            self.layout_fingerprint = Some(fingerprint);
+            self.layout_save_due = Some(Instant::now() + Duration::from_millis(400));
+        }
+        if self
+            .layout_save_due
+            .is_some_and(|due| Instant::now() >= due)
+        {
+            self.layout_save_due = None;
+            self.save_workspace_layout();
+            self.layout_fingerprint = Some(self.layout_fingerprint());
+        } else if self.layout_save_due.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         self.open_path_mode(path, false);
     }
@@ -9138,7 +9356,9 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
         options,
         Box::new(move |cc| {
             shell::configure_style(&cc.egui_ctx);
-            Ok(Box::new(EditorApp::new(path)))
+            let mut app = EditorApp::new(path);
+            app.enable_workspace_state_persistence();
+            Ok(Box::new(app))
         }),
     )
 }
@@ -16716,6 +16936,138 @@ fn main() {
         assert!(palette_ids
             .iter()
             .any(|id| id == "workbench.action.openGlobalKeybindings"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_layout_persists_and_restores_split_tabs_ratio_and_focus() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-layout-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        let c = root.join("c.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        std::fs::write(&c, "fn c() {}\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let c = std::fs::canonicalize(c).unwrap();
+        let state_path = root.join("state/workspace-state.json");
+
+        let mut app = EditorApp::new(a.clone());
+        app.workspace_state_path = Some(state_path.clone());
+        assert!(!app.restore_workspace_layout(), "no saved state exists yet");
+        app.open_path(b.clone());
+        app.split_editor();
+        app.open_path(c.clone());
+        let c_index = app.tabs.index_of(&c).expect("c tab is open");
+        assert!(app.move_tab_between_groups(
+            EditorGroupSide::Left,
+            c_index,
+            EditorGroupSide::Right,
+            usize::MAX
+        ));
+        app.editor_split_ratio = 0.62;
+        assert_eq!(app.active_editor_group, EditorGroupSide::Right);
+        assert_eq!(app.document.path, c);
+        app.save_workspace_layout();
+
+        let mut restored = EditorApp::new(b.clone());
+        restored.workspace_state_path = Some(state_path.clone());
+        assert!(restored.restore_workspace_layout());
+        assert_eq!(restored.active_editor_group, EditorGroupSide::Right);
+        assert_eq!(restored.document.path, c);
+        assert_eq!(restored.tabs.paths(), vec![b.clone(), c.clone()]);
+        assert_eq!(restored.tabs.active_index(), 1);
+        let left_tabs = restored.inactive_tabs.as_ref().unwrap();
+        assert_eq!(left_tabs.paths(), vec![a.clone(), b.clone()]);
+        assert_eq!(left_tabs.active_index(), 1);
+        assert_eq!(restored.inactive_document.as_ref().unwrap().path, b);
+        assert!((restored.editor_split_ratio - 0.62).abs() < 0.001);
+        assert!(
+            restored.status.contains("恢复"),
+            "status={}",
+            restored.status
+        );
+
+        // A split whose secondary group lost every file collapses into a
+        // single group while the requested file is appended and focused.
+        let missing = root.join("gone.rs");
+        let collapsed_layout = crate::layout::WorkspaceLayout {
+            split: true,
+            split_ratio: 0.6,
+            active_group: "right".into(),
+            left: crate::layout::GroupLayout {
+                paths: vec![b.clone()],
+                active: 0,
+            },
+            right: crate::layout::GroupLayout {
+                paths: vec![missing],
+                active: 0,
+            },
+        };
+        crate::layout::store_workspace_layout(&state_path, &root, &collapsed_layout).unwrap();
+        let d = root.join("d.rs");
+        std::fs::write(&d, "fn d() {}\n").unwrap();
+        let d = std::fs::canonicalize(d).unwrap();
+        let mut collapsed = EditorApp::new(d.clone());
+        collapsed.workspace_state_path = Some(state_path.clone());
+        assert!(collapsed.restore_workspace_layout());
+        assert!(!collapsed.has_split_editor());
+        assert_eq!(collapsed.tabs.paths(), vec![b.clone(), d.clone()]);
+        assert_eq!(collapsed.document.path, d);
+        assert_eq!(collapsed.tabs.active_index(), 1);
+
+        drop(app);
+        drop(restored);
+        drop(collapsed);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_persistence_debounces_changes_until_due() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-layout-debounce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let state_path = root.join("workspace-state.json");
+        let mut app = EditorApp::new(file);
+        app.workspace_state_path = Some(state_path.clone());
+        app.layout_fingerprint = None;
+        let ctx = egui::Context::default();
+        app.poll_layout_persistence(&ctx);
+        assert!(
+            app.layout_save_due.is_some(),
+            "a layout change must schedule a debounced write"
+        );
+        assert!(
+            !state_path.exists(),
+            "the debounced write must not run synchronously"
+        );
+        // Once the deadline is cleared by a write, the session file exists and
+        // contains the active document for this workspace.
+        app.layout_save_due = None;
+        app.save_workspace_layout();
+        let saved = crate::layout::load_workspace_layout(&state_path, &root)
+            .expect("session file must hold this workspace");
+        assert_eq!(saved.left.paths, app.tabs.paths());
+        assert!(!saved.split);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

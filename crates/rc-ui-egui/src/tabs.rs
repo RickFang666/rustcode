@@ -101,6 +101,40 @@ impl TabManager {
         self.slots.iter().position(|slot| slot.path == path)
     }
 
+    /// Rebuild a group's tab list from persisted paths. Every entry is loaded
+    /// from disk; `active` is clamped to the available tabs. Returns `None`
+    /// when `paths` is empty.
+    pub fn from_restored(paths: &[PathBuf], active: usize) -> Option<(Self, DocumentState)> {
+        if paths.is_empty() {
+            return None;
+        }
+        let active = active.min(paths.len() - 1);
+        let mut slots = Vec::with_capacity(paths.len());
+        let mut active_document = None;
+        for (index, path) in paths.iter().enumerate() {
+            let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+            let (document, _) = DocumentState::open(canonical.clone());
+            if index == active {
+                active_document = Some(document);
+                slots.push(TabSlot {
+                    path: canonical,
+                    state: None,
+                    preview: false,
+                });
+            } else {
+                slots.push(TabSlot {
+                    path: canonical,
+                    state: Some(document),
+                    preview: false,
+                });
+            }
+        }
+        Some((
+            Self { slots, active },
+            active_document.expect("active index is within restored paths"),
+        ))
+    }
+
     /// Disk stamps for all open tabs, including the active document.
     pub fn open_stamps(&self, current: &DocumentState) -> Vec<(PathBuf, Option<FileStamp>)> {
         self.slots

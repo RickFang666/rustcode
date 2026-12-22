@@ -310,6 +310,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_task_close_prompt(app, &ctx);
     render_breakpoint_editor(app, &ctx);
     render_exception_condition_editor(app, &ctx);
+    app.poll_layout_persistence(&ctx);
 }
 
 fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {

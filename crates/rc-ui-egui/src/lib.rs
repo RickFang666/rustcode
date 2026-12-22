@@ -30,6 +30,8 @@ pub mod file_monitor;
 #[cfg(feature = "gui")]
 pub mod find;
 #[cfg(feature = "gui")]
+pub mod layout;
+#[cfg(feature = "gui")]
 pub mod lsp_client;
 #[cfg(feature = "gui")]
 pub mod minimap;
