@@ -101,6 +101,8 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
         "bench" => cmd_bench(opts.json),
         "info" => cmd_info(),
         "demo" => cmd_demo(),
+        #[cfg(feature = "gui")]
+        "extension-host" => cmd_extension_host(),
         "gui" => cmd_gui(positional.get(1).map(Path::new)),
         other => {
             eprintln!("error: unknown command `{other}`\n\n{USAGE}");
@@ -263,6 +265,17 @@ fn cmd_search(pattern: &str, root: &Path, opts: &Options) -> i32 {
         Err(e) => {
             eprintln!("error: {e}");
             2
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+fn cmd_extension_host() -> i32 {
+    match rc_ext::run_extension_host_stdio() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("extension host error: {error}");
+            1
         }
     }
 }

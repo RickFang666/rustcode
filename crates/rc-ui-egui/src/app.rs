@@ -16072,13 +16072,47 @@ fn load_workspace_extensions(workspace_root: &Path) -> (ExtensionHost, Vec<Strin
             roots.push(user_root);
         }
     }
-    for root in roots {
-        let report = host.load_extensions_dir(&root, workspace_root, env!("CARGO_PKG_VERSION"));
+    for root in &roots {
+        let report = host.load_extensions_dir(root, workspace_root, env!("CARGO_PKG_VERSION"));
         for failure in report.failures {
             failures.push(format!("{}: {}", failure.dir.display(), failure.message));
         }
     }
+    #[cfg(feature = "gui")]
+    if let Some(executable) = extension_host_executable() {
+        if let Err(error) = host.enable_process_host(
+            &executable,
+            &[],
+            workspace_root,
+            roots,
+            env!("CARGO_PKG_VERSION"),
+        ) {
+            failures.push(format!(
+                "{}: failed to enable isolated extension host: {error}",
+                executable.display()
+            ));
+        }
+    }
     (host, failures)
+}
+
+/// Locate an executable that understands the hidden `extension-host` worker
+/// subcommand. `rustcode[.exe]` enables isolation automatically; tests,
+/// examples and direct `rustcode-gui` builds can opt in via env override.
+fn extension_host_executable() -> Option<PathBuf> {
+    if std::env::var_os("RUSTCODE_DISABLE_EXTENSION_HOST_PROCESS")
+        .is_some_and(|value| !value.is_empty())
+    {
+        return None;
+    }
+    if let Some(raw) = std::env::var_os("RUSTCODE_EXTENSION_HOST_EXE") {
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    let executable = std::env::current_exe().ok()?;
+    let stem = executable.file_stem()?.to_string_lossy();
+    stem.eq_ignore_ascii_case("rustcode").then_some(executable)
 }
 
 fn load_workspace_problem_matchers(

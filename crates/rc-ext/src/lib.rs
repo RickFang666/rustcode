@@ -14,7 +14,12 @@ pub mod snippets;
 pub mod state;
 
 #[cfg(feature = "wasm")]
+pub mod process_host;
+#[cfg(feature = "wasm")]
 pub mod wasm;
+
+#[cfg(feature = "wasm")]
+pub use process_host::run_extension_host_stdio;
 
 pub use activation::{manifest_matches, workspace_contains_matches, ActivationTrigger};
 pub use builtin_languages::{builtin_language_configuration, BUILTIN_LANGUAGE_CONFIGURATION_IDS};

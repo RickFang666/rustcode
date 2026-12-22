@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::activation::{manifest_matches, ActivationTrigger};
@@ -54,14 +55,14 @@ pub(crate) fn lookup_configuration_value<'a>(root: &'a Value, key: &str) -> Opti
     Some(current)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusBarAlignment {
     Left,
     Right,
 }
 
 /// Status bar item published by an extension command in the current session.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusBarItem {
     pub extension: String,
     pub id: String,
@@ -74,7 +75,7 @@ pub struct StatusBarItem {
 }
 
 /// 扩展通过 `rustcode.log` 输出的一条日志。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmLog {
     pub extension: String,
     /// 0 = error，1 = warning，2 = info，3 = debug。
@@ -146,17 +147,22 @@ pub enum ExtensionCommandPoll {
     Disconnected,
 }
 
-/// Handle to a background extension command. Cancellation is cooperative: it
-/// prevents a queued command from starting and marks an in-flight command as
-/// cancelled when it returns; instruction fuel still bounds guest compute.
+/// Handle to a background extension command. Local mode uses cooperative
+/// cancellation plus WASM fuel; process-isolated mode hard-terminates the
+/// worker (with automatic restart on the next request) and reports cancellation.
 pub struct ExtensionCommandExecution {
     receiver: Receiver<ExtensionCommandOutcome>,
     cancel: Arc<AtomicBool>,
+    cancel_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl ExtensionCommandExecution {
     pub fn request_cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        if !self.cancel.swap(true, Ordering::AcqRel) {
+            if let Some(hook) = &self.cancel_hook {
+                hook();
+            }
+        }
     }
 
     pub fn is_cancel_requested(&self) -> bool {
@@ -213,6 +219,10 @@ pub struct ExtensionHost {
     startup_finished: bool,
     /// 持久状态目录；未设置时扩展状态仅在当前宿主进程内共享。
     state_dir: Option<PathBuf>,
+    /// Optional out-of-process WASM execution backend. Manifest/language
+    /// metadata stays local for fast UI reads; guest commands run in a child.
+    #[cfg(feature = "wasm")]
+    process_host: Option<crate::process_host::ExtensionProcessClient>,
 }
 
 impl Default for ExtensionHost {
@@ -239,7 +249,84 @@ impl ExtensionHost {
             revision: next_extension_host_revision(),
             startup_finished: false,
             state_dir: None,
+            #[cfg(feature = "wasm")]
+            process_host: None,
         }
+    }
+
+    /// Enable out-of-process WASM execution using the given executable (which
+    /// must support the hidden `extension-host` subcommand). The child starts
+    /// lazily on the first command request.
+    #[cfg(feature = "wasm")]
+    pub fn enable_process_host(
+        &mut self,
+        executable: &Path,
+        args: &[String],
+        workspace_root: &Path,
+        extension_dirs: Vec<PathBuf>,
+        current_version: &str,
+    ) -> Result<(), ExtensionError> {
+        self.enable_process_host_with_timeout(
+            executable,
+            args,
+            workspace_root,
+            extension_dirs,
+            current_version,
+            crate::process_host::default_request_timeout(),
+        )
+    }
+
+    /// Same as [`Self::enable_process_host`] with an explicit wall-clock
+    /// timeout for each command request.
+    #[cfg(feature = "wasm")]
+    pub fn enable_process_host_with_timeout(
+        &mut self,
+        executable: &Path,
+        args: &[String],
+        workspace_root: &Path,
+        extension_dirs: Vec<PathBuf>,
+        current_version: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), ExtensionError> {
+        let configuration = self
+            .configuration
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let init = crate::process_host::ExtensionHostInit {
+            workspace_root: workspace_root.to_path_buf(),
+            extension_dirs,
+            state_dir: self.state_dir.clone(),
+            configuration,
+            current_version: current_version.to_string(),
+        };
+        self.process_host = Some(crate::process_host::ExtensionProcessClient::new(
+            executable.to_path_buf(),
+            args.to_vec(),
+            init,
+            timeout,
+        ));
+        Ok(())
+    }
+
+    /// Disable process isolation (used by tests and explicit local-only mode).
+    #[cfg(feature = "wasm")]
+    pub fn disable_process_host(&mut self) {
+        if let Some(process) = self.process_host.take() {
+            process.shutdown();
+        }
+    }
+
+    #[cfg(feature = "wasm")]
+    pub fn uses_process_host(&self) -> bool {
+        self.process_host.is_some()
+    }
+
+    #[cfg(feature = "wasm")]
+    pub fn process_host_pid(&self) -> Option<u32> {
+        self.process_host
+            .as_ref()
+            .and_then(|process| process.process_id())
     }
 
     /// 从目录加载扩展，工作区根目录默认取扩展目录的父目录。
@@ -749,7 +836,11 @@ impl ExtensionHost {
         *self
             .configuration
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = merged;
+            .unwrap_or_else(PoisonError::into_inner) = merged.clone();
+        #[cfg(feature = "wasm")]
+        if let Some(process) = &self.process_host {
+            process.update_configuration(merged);
+        }
     }
 
     /// Read one effective extension setting by flat dotted key or nested path.
@@ -1032,6 +1123,65 @@ impl ExtensionHost {
         }
     }
 
+    #[cfg(feature = "wasm")]
+    fn lookup_command_target(
+        &self,
+        id: &str,
+    ) -> Result<(String, String, CommandHandler), ExtensionError> {
+        let mut extension_name = String::new();
+        let mut display_name = String::new();
+        if let Some(extension) = self
+            .extensions
+            .iter()
+            .rev()
+            .find(|extension| extension.manifest.has_command(id))
+        {
+            extension_name = extension.manifest.name.clone();
+            display_name = extension
+                .manifest
+                .display_name
+                .clone()
+                .unwrap_or_else(|| extension.manifest.name.clone());
+        }
+        let handler = self
+            .registry
+            .handler(id)
+            .ok_or_else(|| ExtensionError::UnknownCommand(id.to_string()))?;
+        Ok((extension_name, display_name, handler))
+    }
+
+    #[cfg(feature = "wasm")]
+    fn apply_status_bar_snapshot(&self, items: &[StatusBarItem]) {
+        apply_status_bar_snapshot(&self.status_bar, items);
+    }
+
+    /// Execute a command already validated/activated by the UI-side host.
+    /// Used only by the trusted extension-host worker process, which must not
+    /// re-apply activation events that are owned by the UI process.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn execute_trusted_captured(
+        &mut self,
+        id: &str,
+        args: Value,
+    ) -> Result<ExtensionCommandOutcome, ExtensionError> {
+        let (extension, display_name, handler) = self.lookup_command_target(id)?;
+        let _guard = self
+            .execution_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let pending = Self::take_pending_logs(&self.logs);
+        let result = Self::run_command_handler(&handler, &args);
+        let logs = Self::take_pending_logs(&self.logs);
+        Self::restore_pending_logs(&self.logs, pending);
+        Ok(ExtensionCommandOutcome {
+            extension,
+            display_name,
+            result,
+            logs,
+            cancelled: false,
+        })
+    }
+
     /// 执行命令并返回该次调用产生的日志，不污染宿主待消费日志队列。
     /// 扩展命令需要其扩展已激活，或清单的 `activationEvents` 允许由本次命令
     /// 触发（`*`、`onCommand:<id>`、`onCommand:*`）；未声明任何激活事件的
@@ -1046,6 +1196,28 @@ impl ExtensionHost {
             .execution_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        #[cfg(feature = "wasm")]
+        if let Some(process) = self.process_host.clone() {
+            let remote = process
+                .execute(id, args)
+                .map_err(ExtensionError::CommandFailed)?;
+            self.apply_status_bar_snapshot(&remote.status_bar);
+            return Ok(ExtensionCommandOutcome {
+                extension: if remote.extension.is_empty() {
+                    extension
+                } else {
+                    remote.extension
+                },
+                display_name: if remote.display_name.is_empty() {
+                    display_name
+                } else {
+                    remote.display_name
+                },
+                result: remote.result,
+                logs: remote.logs,
+                cancelled: remote.cancelled,
+            });
+        }
         let pending = Self::take_pending_logs(&self.logs);
         let result = Self::run_command_handler(&handler, &args);
         let logs = Self::take_pending_logs(&self.logs);
@@ -1067,6 +1239,92 @@ impl ExtensionHost {
         args: Value,
     ) -> Result<ExtensionCommandExecution, ExtensionError> {
         let (extension, display_name, handler) = self.prepare_command_target(id)?;
+        #[cfg(feature = "wasm")]
+        if let Some(process) = self.process_host.clone() {
+            let execution_lock = Arc::clone(&self.execution_lock);
+            let status_bar = Arc::clone(&self.status_bar);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let worker_cancel = Arc::clone(&cancel);
+            let kill_process = process.clone();
+            let worker_id = id.to_string();
+            let (sender, receiver) = mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("rc-ext-process-command".into())
+                .spawn(move || {
+                    let _guard = execution_lock
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let pre_cancelled = worker_cancel.load(Ordering::Acquire);
+                    let (result, logs, extension, display_name, cancelled) = if pre_cancelled {
+                        (
+                            Err("extension command cancelled".into()),
+                            Vec::new(),
+                            extension,
+                            display_name,
+                            true,
+                        )
+                    } else {
+                        match process.execute(&worker_id, args) {
+                            Ok(remote) => {
+                                apply_status_bar_snapshot(&status_bar, &remote.status_bar);
+                                let cancelled =
+                                    worker_cancel.load(Ordering::Acquire) || remote.cancelled;
+                                let result = if cancelled {
+                                    Err("extension command cancelled".into())
+                                } else {
+                                    remote.result
+                                };
+                                (
+                                    result,
+                                    remote.logs,
+                                    if remote.extension.is_empty() {
+                                        extension
+                                    } else {
+                                        remote.extension
+                                    },
+                                    if remote.display_name.is_empty() {
+                                        display_name
+                                    } else {
+                                        remote.display_name
+                                    },
+                                    cancelled,
+                                )
+                            }
+                            Err(error) => {
+                                let cancelled = worker_cancel.load(Ordering::Acquire);
+                                (
+                                    Err(if cancelled {
+                                        "extension command cancelled".into()
+                                    } else {
+                                        error
+                                    }),
+                                    Vec::new(),
+                                    extension,
+                                    display_name,
+                                    cancelled,
+                                )
+                            }
+                        }
+                    };
+                    let _ = sender.send(ExtensionCommandOutcome {
+                        extension,
+                        display_name,
+                        result,
+                        logs,
+                        cancelled,
+                    });
+                });
+            if let Err(error) = spawned {
+                return Err(ExtensionError::CommandFailed(format!(
+                    "failed to start extension host command worker: {error}"
+                )));
+            }
+            return Ok(ExtensionCommandExecution {
+                receiver,
+                cancel,
+                cancel_hook: Some(Arc::new(move || kill_process.kill())),
+            });
+        }
         let logs = Arc::clone(&self.logs);
         let execution_lock = Arc::clone(&self.execution_lock);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1107,7 +1365,11 @@ impl ExtensionHost {
                 "failed to start extension command worker: {error}"
             )));
         }
-        Ok(ExtensionCommandExecution { receiver, cancel })
+        Ok(ExtensionCommandExecution {
+            receiver,
+            cancel,
+            cancel_hook: None,
+        })
     }
 
     /// 执行命令（内置或扩展贡献的）。扩展命令需要其扩展已激活，或清单的
@@ -1122,6 +1384,27 @@ impl ExtensionHost {
                 .extend(logs);
         }
         result.map_err(ExtensionError::CommandFailed)
+    }
+}
+
+#[cfg(feature = "wasm")]
+fn apply_status_bar_snapshot(
+    target: &Arc<Mutex<BTreeMap<(String, String), StatusBarItem>>>,
+    items: &[StatusBarItem],
+) {
+    let mut map = BTreeMap::new();
+    for item in items {
+        map.insert((item.extension.clone(), item.id.clone()), item.clone());
+    }
+    *target.lock().unwrap_or_else(PoisonError::into_inner) = map;
+}
+
+impl Drop for ExtensionHost {
+    fn drop(&mut self) {
+        #[cfg(feature = "wasm")]
+        if let Some(process) = self.process_host.take() {
+            process.shutdown();
+        }
     }
 }
 

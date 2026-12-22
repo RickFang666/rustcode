@@ -84,5 +84,10 @@ name = "interactive_perf"
 path = "examples/interactive_perf.rs"
 required-features = ["gui"]
 
+[[example]]
+name = "extension_host_smoke"
+path = "examples/extension_host_smoke.rs"
+required-features = ["gui"]
+
 [dev-dependencies]
 wat = "1.264.0"

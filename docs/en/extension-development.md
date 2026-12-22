@@ -267,7 +267,7 @@ Each extension lazily compiles and instantiates one wasmi `Store`/WASM instance 
 
 Workbench UI extension commands (command palette, keybindings) are submitted by `ExtensionHost::spawn_execute` to a named background worker thread. Foreground `execute_captured` calls and background commands share an `execution_lock`, so they serialize over the same persistent WASM instance in start order. Each invocation captures only its own `rustcode.log` records, and the workbench polls every 40 ms to update the Output entry with running / completed / failed / cancelled state. `workbench.action.cancelExtensionCommand` (searchable in the command palette as “取消正在执行的扩展命令”) skips a queued command before its handler starts; cancelling an in-flight command marks its result cancelled once the bounded call returns (exit code 130). Cancellation is cooperative: pure guest instruction loops cannot be preempted mid-instruction and remain bounded by the 20M fuel budget. Task `command` inputs need an immediate return value, so they still block on the execution lock and result.
 
-The background worker still runs inside the editor process rather than a separate extension-host process. Per-command fuel, host-call and I/O budgets bound worst-case work, while hard cancellation, wall-clock timeouts, asynchronous events and process-level crash isolation remain future work. Global and workspace-scoped state that survives restarts is provided by `state_*`/`workspace_state_*`.
+Production `rustcode.exe` enables process isolation by default: the UI process still reads manifest/contribution metadata and activation gates locally for fast menus/language configuration, then lazily starts the hidden `rustcode extension-host` child on the first extension command. The parent sends the workspace root, extension directories, state directory, effective configuration and version as the first JSON line, followed by bounded 16 MiB newline-delimited JSON `execute`/configuration-notification messages; the child returns results, per-command logs, session status-bar snapshots and errors. Live configuration updates do not restart the worker; the default 10 s wall-clock timeout is configurable from 1–300 s with `RUSTCODE_EXTENSION_TIMEOUT_MS`. `workbench.action.cancelExtensionCommand`, timeout or disconnect terminates the worker and the next command restarts it; global/workspace state that survives restarts is provided by `state_*`/`workspace_state_*`, while in-memory guest state follows crash semantics. Tests/examples or direct `rustcode-gui.exe` launches can fall back to the in-process cooperative worker via `RUSTCODE_DISABLE_EXTENSION_HOST_PROCESS=1`, or select a worker executable with `RUSTCODE_EXTENSION_HOST_EXE`. Asynchronous extension events/cross-command queues and further host capabilities remain future work.
 
 ## 4. Using extension commands as task `command` inputs
 
@@ -427,6 +427,8 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 | Configuration key / JSON value | 256 B / 64 KiB |
 | Status bar payload / items | 8 KiB / max 64 per host |
 | State entries / total per extension | 1,024 / 512 KiB |
+| Extension-host protocol frame | 16 MiB |
+| Wall-clock timeout per command | 10 s default (`RUSTCODE_EXTENSION_TIMEOUT_MS`, 1–300 s) |
 
 These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. Memory and table limits cover the lifetime of the reused instance and are not reclaimed when a command returns; extensions should avoid unbounded caches or continuous allocation. The current ABI has no explicit free callback, and hitting a limit or trapping discards and recreates the instance. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
 
@@ -464,6 +466,8 @@ For production extensions written in Rust:
 ```bash
 cargo test -p rc-ext --features wasm --offline
 cargo test -p rc-ui-egui --features gui --offline workspace_wasm_extension_is_listed_filtered_and_executed
+cargo run -p rc-ui-egui --features gui --example extension_host_smoke --offline
+cargo test -p rc-app --features gui --test extension_host_process --offline
 ```
 
 Coverage includes:
@@ -474,7 +478,8 @@ Coverage includes:
 - JSON command/argument transport, log collection and error envelopes;
 - `fs.read` permission denial, traversal/absolute paths, undersized buffers and oversized files; `fs.write` permission denial, create/overwrite/empty writes, traversal/absolute/directory/missing-parent/oversized rejection, atomic replacement and temporary-file cleanup;
 - infinite-loop fuel termination, memory limits, out-of-bounds responses, invalid UTF-8/JSON and missing exports;
-- command-palette filtering and Output-panel logs/results after execution.
+- command-palette filtering and Output-panel logs/results after execution;
+- process-host protocol (ping/configuration notification/shutdown, 16 MiB frame bound and init round-trip), real distinct worker PID, guest memory across business errors, live configuration update, status/log propagation, a 250 ms wall-clock timeout, hard cancellation/restart and the hidden `extension-host` CLI protocol.
 
 Troubleshooting:
 
@@ -489,9 +494,8 @@ Troubleshooting:
 
 ## 9. Next steps
 
-1. Upgrade the background extension worker into a dedicated worker/host process with hard cancellation, wall-clock timeouts and process-level crash isolation.
-2. Add remaining activation events (`onUri`, `onFileSystem`, webview/custom editor, …) and asynchronous events/cross-command queues (core plus view/debug activation gating, background UI command workers with cooperative cancellation, persistent instances and global/workspace-scoped persistent key/value state are implemented).
-3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
-4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
-5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
-6. Add further language/model contribution points plus packaging/update and signature verification (keybindings, menus, configuration and basic status bar items are implemented).
+1. Add remaining activation events (`onUri`, `onFileSystem`, webview/custom editor, …) and asynchronous events/cross-command queues (isolated extension-host process with hard cancellation/wall-clock timeout/restart, core plus view/debug activation gating, background UI command workers, persistent instances and global/workspace-scoped persistent key/value state are implemented).
+2. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
+3. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
+4. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
+5. Add further language/model contribution points plus packaging/update and signature verification (keybindings, menus, configuration and basic status bar items are implemented).
