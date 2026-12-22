@@ -1,9 +1,11 @@
 //! 沙箱化 WebAssembly 扩展执行器。
 //!
 //! 每次命令调用都会创建新的 Store 和实例，并施加燃料、内存、表、调用次数与
-//! 文件 I/O 预算。宿主导入目前暴露日志以及受 `fs.read` / `fs.write` 权限约束的
-//! 工作区读写；写入采用同目录临时文件 + 原子重命名并拒绝符号链接目标。
+//! 文件 I/O 预算。宿主导入暴露日志、受 `fs.read` / `fs.write` 权限约束的工作区
+//! 读写（同目录临时文件 + 原子重命名并拒绝符号链接目标），以及持久键值状态
+//! `state_get` / `state_set`。
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -18,6 +20,10 @@ use wasmi::{
 
 use crate::host::WasmLog;
 use crate::manifest::{ExtensionManifest, Permission};
+use crate::state::{
+    load_extension_state, persist_extension_state, upsert_state_entry, StateError,
+    STATE_MAX_KEY_BYTES, STATE_MAX_VALUE_BYTES,
+};
 use crate::ExtensionError;
 
 /// 单个扩展模块允许的最大字节数。
@@ -56,6 +62,13 @@ const FS_STATUS_TOO_LARGE: i32 = -4;
 const FS_STATUS_BUFFER_TOO_SMALL: i32 = -5;
 const FS_STATUS_INVALID_ARGUMENT: i32 = -6;
 
+const STATE_STATUS_NOT_FOUND: i32 = -1;
+const STATE_STATUS_INVALID_ARGUMENT: i32 = -2;
+const STATE_STATUS_TOO_LARGE: i32 = -3;
+const STATE_STATUS_BUFFER_TOO_SMALL: i32 = -4;
+const STATE_STATUS_IO: i32 = -5;
+const STATE_STATUS_LIMIT: i32 = -6;
+
 static NEXT_ATOMIC_WRITE_TEMP: AtomicU64 = AtomicU64::new(1);
 
 struct HostState {
@@ -80,6 +93,9 @@ pub(crate) struct WasmProgram {
     module: Arc<OnceLock<Result<Module, String>>>,
     permissions: Vec<Permission>,
     logs: Arc<Mutex<Vec<WasmLog>>>,
+    /// 该扩展的持久状态（每次命令间共享；配置了目录时写穿到磁盘）。
+    state: Arc<Mutex<BTreeMap<String, String>>>,
+    state_dir: Option<PathBuf>,
 }
 
 impl WasmProgram {
@@ -89,11 +105,16 @@ impl WasmProgram {
         workspace_root: &Path,
         manifest: &ExtensionManifest,
         logs: Arc<Mutex<Vec<WasmLog>>>,
+        state_dir: Option<PathBuf>,
     ) -> Result<Option<Self>, ExtensionError> {
         let Some(bytes) = load_entry(extension_dir, manifest)? else {
             return Ok(None);
         };
         let workspace_root = canonical_workspace_root(workspace_root)?;
+        let initial_state = match &state_dir {
+            Some(dir) => load_extension_state(dir, &manifest.name),
+            None => BTreeMap::new(),
+        };
 
         let mut config = Config::default();
         config.consume_fuel(true);
@@ -110,6 +131,8 @@ impl WasmProgram {
             module: Arc::new(OnceLock::new()),
             permissions: manifest.permissions.clone(),
             logs,
+            state: Arc::new(Mutex::new(initial_state)),
+            state_dir,
         }))
     }
 
@@ -210,6 +233,52 @@ impl WasmProgram {
                 },
             )
             .map_err(|error| format!("failed to register host.fs_write: {error}"))?;
+        let state_get_store = Arc::clone(&self.state);
+        let state_set_store = Arc::clone(&self.state);
+        let state_dir = self.state_dir.clone();
+        linker
+            .func_wrap(
+                "rustcode",
+                "state_get",
+                move |mut caller: Caller<'_, HostState>,
+                      key_ptr: i32,
+                      key_len: i32,
+                      dst_ptr: i32,
+                      dst_cap: i32|
+                      -> i32 {
+                    host_state_get(
+                        &mut caller,
+                        &state_get_store,
+                        key_ptr,
+                        key_len,
+                        dst_ptr,
+                        dst_cap,
+                    )
+                },
+            )
+            .map_err(|error| format!("failed to register host.state_get: {error}"))?;
+        linker
+            .func_wrap(
+                "rustcode",
+                "state_set",
+                move |mut caller: Caller<'_, HostState>,
+                      key_ptr: i32,
+                      key_len: i32,
+                      value_ptr: i32,
+                      value_len: i32|
+                      -> i32 {
+                    host_state_set(
+                        &mut caller,
+                        &state_set_store,
+                        state_dir.as_deref(),
+                        key_ptr,
+                        key_len,
+                        value_ptr,
+                        value_len,
+                    )
+                },
+            )
+            .map_err(|error| format!("failed to register host.state_set: {error}"))?;
 
         let instance = linker
             .instantiate_and_start(&mut store, module)
@@ -633,6 +702,118 @@ fn host_fs_write(
     }
     caller.data_mut().io_bytes_written = caller.data().io_bytes_written.saturating_add(data.len());
     i32::try_from(data.len()).unwrap_or(FS_STATUS_TOO_LARGE)
+}
+
+fn host_state_get(
+    caller: &mut Caller<'_, HostState>,
+    state: &Arc<Mutex<BTreeMap<String, String>>>,
+    key_ptr: i32,
+    key_len: i32,
+    dst_ptr: i32,
+    dst_cap: i32,
+) -> i32 {
+    if !begin_host_call(caller) {
+        return STATE_STATUS_LIMIT;
+    }
+    let key_bytes = match read_guest(caller, key_ptr, key_len, STATE_MAX_KEY_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return STATE_STATUS_INVALID_ARGUMENT,
+    };
+    let Ok(key) = std::str::from_utf8(&key_bytes) else {
+        return STATE_STATUS_INVALID_ARGUMENT;
+    };
+    if key.is_empty() {
+        return STATE_STATUS_INVALID_ARGUMENT;
+    }
+    let value = match state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(key)
+        .cloned()
+    {
+        Some(value) => value,
+        None => return STATE_STATUS_NOT_FOUND,
+    };
+    let dst_ptr_usize = match usize::try_from(dst_ptr) {
+        Ok(ptr) => ptr,
+        Err(_) => return STATE_STATUS_INVALID_ARGUMENT,
+    };
+    let dst_cap_usize = match usize::try_from(dst_cap) {
+        Ok(cap) if cap <= STATE_MAX_VALUE_BYTES => cap,
+        _ => return STATE_STATUS_INVALID_ARGUMENT,
+    };
+    if value.len() > dst_cap_usize {
+        return STATE_STATUS_BUFFER_TOO_SMALL;
+    }
+    if value.is_empty() {
+        return 0;
+    }
+    let memory = match guest_memory(caller) {
+        Some(memory) => memory,
+        None => return STATE_STATUS_INVALID_ARGUMENT,
+    };
+    if dst_ptr_usize > memory.data_size(&*caller)
+        || memory
+            .write(&mut *caller, dst_ptr_usize, value.as_bytes())
+            .is_err()
+    {
+        return STATE_STATUS_INVALID_ARGUMENT;
+    }
+    i32::try_from(value.len()).unwrap_or(STATE_STATUS_TOO_LARGE)
+}
+
+fn host_state_set(
+    caller: &mut Caller<'_, HostState>,
+    state: &Arc<Mutex<BTreeMap<String, String>>>,
+    state_dir: Option<&Path>,
+    key_ptr: i32,
+    key_len: i32,
+    value_ptr: i32,
+    value_len: i32,
+) -> i32 {
+    if !begin_host_call(caller) {
+        return STATE_STATUS_LIMIT;
+    }
+    let key_bytes = match read_guest(caller, key_ptr, key_len, STATE_MAX_KEY_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return STATE_STATUS_INVALID_ARGUMENT,
+    };
+    let value_bytes = match read_guest(caller, value_ptr, value_len, STATE_MAX_VALUE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => return STATE_STATUS_INVALID_ARGUMENT,
+    };
+    let (Ok(key), Ok(value)) = (
+        std::str::from_utf8(&key_bytes),
+        std::str::from_utf8(&value_bytes),
+    ) else {
+        return STATE_STATUS_INVALID_ARGUMENT;
+    };
+    if key.is_empty() {
+        return STATE_STATUS_INVALID_ARGUMENT;
+    }
+    let extension = caller.data().extension.clone();
+    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = guard.get(key).cloned();
+    if let Err(error) = upsert_state_entry(&mut guard, key, value) {
+        return match error {
+            StateError::InvalidKey => STATE_STATUS_INVALID_ARGUMENT,
+            StateError::ValueTooLarge | StateError::TooManyEntries | StateError::TotalTooLarge => {
+                STATE_STATUS_TOO_LARGE
+            }
+            StateError::Io(_) => STATE_STATUS_IO,
+        };
+    }
+    if let Some(dir) = state_dir {
+        if persist_extension_state(dir, &extension, &guard).is_err() {
+            if let Some(previous) = previous {
+                guard.insert(key.to_string(), previous);
+            } else {
+                guard.remove(key);
+            }
+            return STATE_STATUS_IO;
+        }
+    }
+    0
 }
 
 fn atomic_write_workspace_file(parent: &Path, target: &Path, data: &[u8]) -> Result<(), ()> {

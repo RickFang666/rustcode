@@ -8,6 +8,7 @@ pub mod activation;
 pub mod command;
 pub mod host;
 pub mod manifest;
+pub mod state;
 
 #[cfg(feature = "wasm")]
 pub mod wasm;
@@ -18,6 +19,7 @@ pub use host::{
     ExtensionHost, ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, WasmLog,
 };
 pub use manifest::{CommandContribution, ExtensionManifest, Permission};
+pub use state::{load_extension_state, persist_extension_state, StateError};
 
 /// 扩展宿主错误。
 #[derive(Debug, thiserror::Error)]

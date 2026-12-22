@@ -186,12 +186,14 @@ A missing `result` becomes `null`. `ok:false` fails the command and displays `er
 
 ### Host imports
 
-Three imports are currently exposed, all in module `rustcode`:
+Five imports are currently exposed, all in module `rustcode`:
 
 ```wat
 (import "rustcode" "log" (func (param i32 i32 i32) (result i32)))
 (import "rustcode" "fs_read" (func (param i32 i32 i32 i32) (result i32)))
 (import "rustcode" "fs_write" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "state_get" (func (param i32 i32 i32 i32) (result i32)))
+(import "rustcode" "state_set" (func (param i32 i32 i32 i32) (result i32)))
 ```
 
 #### `rustcode.log(level, ptr, len) -> i32`
@@ -220,6 +222,20 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 - A payload may be at most 1 MiB; writes and reads share the 4 MiB cumulative per-command I/O budget. Zero-byte payloads are valid and create/truncate an empty file.
 - Returns: `>=0` bytes written; `-1` permission denied; `-2` invalid/escaping/directory/symlink path; `-3` I/O error; `-4` per-write or cumulative I/O limit exceeded; `-6` invalid pointer/arguments or host-call budget exhausted.
 
+#### `rustcode.state_get(key_ptr, key_len, dst_ptr, dst_cap) -> i32`
+
+- Reads the current extension's persistent key/value state (per-extension namespace persisted at user level in `extension-state/extension-state.json`); no extra permission is required.
+- `key` is 1–256 UTF-8 bytes; `value` is at most 64 KiB; each call consumes one host-call from the per-command budget.
+- Returns: `>=0` value bytes written to `dst_ptr`; `-1` key missing; `-2` invalid argument/UTF-8/memory range; `-3` state limit exceeded; `-4` destination buffer too small; `-5` persistence I/O failure; `-6` host-call budget exhausted.
+- Use a 64 KiB destination buffer and grow/retry on `-4`.
+
+#### `rustcode.state_set(key_ptr, key_len, value_ptr, value_len) -> i32`
+
+- Writes the current extension's state across commands and restarts: the in-memory map updates first, then only this extension's entry is merge-written to `extension-state.json` (unique same-directory temp file + atomic rename, preserving other extensions; a corrupt root file is rebuilt as an empty object).
+- Limits: key 1–256 bytes, value ≤64 KiB, ≤1,024 entries and ≤512 KiB total (keys + values) per extension; over-limit writes leave state unchanged. An empty string is a valid value.
+- Returns: `0` success; `-2` invalid argument; `-3` over limit; `-5` I/O failure (in-memory change rolled back); `-6` host-call budget exhausted.
+- Without a configured state directory (for example an embedded `ExtensionHost` that never calls `set_state_dir`), state is shared only in memory per extension within the current host process.
+
 ## 6. Resource and security limits
 
 | Resource | Current limit |
@@ -234,6 +250,8 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 | Host calls per command | 4,096 |
 | Cumulative file reads + writes per command | 4 MiB |
 | Cumulative logs per command | 64 KiB |
+| State key / value | 256 B / 64 KiB |
+| State entries / total per extension | 1,024 / 512 KiB |
 
 These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
 
@@ -297,7 +315,7 @@ Troubleshooting:
 ## 9. Next steps
 
 1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
-2. Add persistent instances, remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues and timeout management (basic activation-event gating is implemented).
+2. Add persistent extension instances, a workspace-scoped state API, remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues and timeout management (basic activation-event gating and global persistent key/value state are implemented).
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.

@@ -68,6 +68,8 @@ pub struct ExtensionHost {
     /// 已触发激活事件的扩展名（同一次运行内保持激活）。
     activated: BTreeSet<String>,
     startup_finished: bool,
+    /// 持久状态目录；未设置时扩展状态仅在当前宿主进程内共享。
+    state_dir: Option<PathBuf>,
 }
 
 impl Default for ExtensionHost {
@@ -84,6 +86,7 @@ impl ExtensionHost {
             logs: Arc::new(Mutex::new(Vec::new())),
             activated: BTreeSet::new(),
             startup_finished: false,
+            state_dir: None,
         }
     }
 
@@ -108,7 +111,13 @@ impl ExtensionHost {
         manifest.check_compatibility(current_version)?;
 
         #[cfg(feature = "wasm")]
-        let program = WasmProgram::load(dir, _workspace_root, &manifest, Arc::clone(&self.logs))?;
+        let program = WasmProgram::load(
+            dir,
+            _workspace_root,
+            &manifest,
+            Arc::clone(&self.logs),
+            self.state_dir.clone(),
+        )?;
 
         #[cfg(not(feature = "wasm"))]
         let program = {
@@ -260,6 +269,15 @@ impl ExtensionHost {
     }
 
     /// 扩展是否已由某个激活事件（或显式调用）激活。
+    /// 设置扩展持久状态的目录（通常是用户配置目录下的 `extension-state`）。
+    pub fn set_state_dir(&mut self, dir: impl Into<PathBuf>) {
+        self.state_dir = Some(dir.into());
+    }
+
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.state_dir.as_deref()
+    }
+
     pub fn is_activated(&self, extension_name: &str) -> bool {
         self.activated.contains(extension_name)
     }
@@ -1422,5 +1440,104 @@ mod wasm_tests {
             "{compile_error}"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wasm_state_persists_across_commands_and_host_instances() {
+        let root = temp_workspace("state");
+        let state_dir = temp_workspace("state-dir");
+        let first = r#"{"ok":true,"result":{"value":"first"}}"#;
+        let second = r#"{"ok":true,"result":{"value":"second"}}"#;
+        let wat_source = format!(
+            r#"(module
+              (import "rustcode" "state_get" (func $get (param i32 i32 i32 i32) (result i32)))
+              (import "rustcode" "state_set" (func $set (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $n i32)
+                (local.set $n (call $get (i32.const 1024) (i32.const 7) (i32.const 1200) (i32.const 128)))
+                (if (result i64) (i32.gt_s (local.get $n) (i32.const 0))
+                  (then
+                    (i64.or
+                      (i64.shl (i64.const 1200) (i64.const 32))
+                      (i64.extend_i32_u (local.get $n))))
+                  (else
+                    (drop (call $set (i32.const 1024) (i32.const 7) (i32.const 1500) (i32.const {})))
+                    (i64.or
+                      (i64.shl (i64.const 1800) (i64.const 32))
+                      (i64.const {})))))
+              (data (i32.const 1024) "counter")
+              (data (i32.const 1500) "{}")
+              (data (i32.const 1800) "{}"))"#,
+            second.len(),
+            first.len(),
+            wat_data(second.as_bytes()),
+            wat_data(first.as_bytes()),
+        );
+        write_extension(
+            &root,
+            "state-demo",
+            &manifest_json(
+                "state-demo",
+                Some("./demo.wasm"),
+                &[],
+                "state.demo",
+                "State Demo",
+            ),
+            &wat_source,
+        );
+        let ext_root = root.join(".rustcode").join("extensions");
+
+        let mut host = ExtensionHost::new();
+        host.set_state_dir(state_dir.clone());
+        assert_eq!(host.state_dir(), Some(state_dir.as_path()));
+        assert_eq!(
+            host.load_extensions_dir(&ext_root, &root, "0.1.0").loaded,
+            1
+        );
+        // First call misses, stores the "second" response, and returns "first".
+        assert_eq!(
+            host.execute("state.demo", Value::Null).unwrap(),
+            json!({"value": "first"})
+        );
+        // Second call reads the stored "second" response from the in-memory state.
+        assert_eq!(
+            host.execute("state.demo", Value::Null).unwrap(),
+            json!({"value": "second"})
+        );
+        let state_file = state_dir.join(crate::state::STATE_FILE_NAME);
+        let persisted = fs::read_to_string(&state_file).unwrap();
+        assert!(persisted.contains("counter"), "{persisted}");
+        assert!(persisted.contains("second"), "{persisted}");
+
+        // A fresh host sharing the state directory loads the persisted value.
+        let mut fresh = ExtensionHost::new();
+        fresh.set_state_dir(state_dir.clone());
+        assert_eq!(
+            fresh.load_extensions_dir(&ext_root, &root, "0.1.0").loaded,
+            1
+        );
+        assert_eq!(
+            fresh.execute("state.demo", Value::Null).unwrap(),
+            json!({"value": "second"})
+        );
+
+        // Without a state directory, a fresh host has no persisted state.
+        let mut ephemeral = ExtensionHost::new();
+        assert!(ephemeral.state_dir().is_none());
+        assert_eq!(
+            ephemeral
+                .load_extensions_dir(&ext_root, &root, "0.1.0")
+                .loaded,
+            1
+        );
+        assert_eq!(
+            ephemeral.execute("state.demo", Value::Null).unwrap(),
+            json!({"value": "first"})
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

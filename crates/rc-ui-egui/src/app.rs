@@ -13036,6 +13036,7 @@ fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str)> {
 /// 扫描工作区 `.rustcode/extensions` 与用户扩展目录。
 fn load_workspace_extensions(workspace_root: &Path) -> (ExtensionHost, Vec<String>) {
     let mut host = ExtensionHost::new();
+    host.set_state_dir(rc_workspace::settings::user_config_dir().join("extension-state"));
     let mut failures = Vec::new();
     let mut roots = vec![workspace_root.join(".rustcode").join("extensions")];
     if let Some(user_root) = user_extensions_dir() {
@@ -27075,6 +27076,10 @@ fn main() {
         std::fs::write(root.join("script.py"), "print('hi')\n").unwrap();
         let root = std::fs::canonicalize(&root).unwrap();
         let mut app = EditorApp::new(root.join("src/main.rs"));
+        assert!(app
+            .extensions
+            .state_dir()
+            .is_some_and(|dir| dir.ends_with("extension-state")));
 
         // Startup activates `*`; workspaceContains matches Cargo.toml; rust matches
         // the active document's language. Command/python extensions stay dormant.
