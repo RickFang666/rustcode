@@ -1,6 +1,7 @@
 //! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1047,6 +1048,13 @@ pub(super) enum FilePromptKind {
     Delete(Vec<PathBuf>),
 }
 
+/// Internal Explorer file clipboard used by Ctrl+C/X/V and context menus.
+#[derive(Debug, Clone)]
+pub(super) struct ExplorerClipboard {
+    pub paths: Vec<PathBuf>,
+    pub cut: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FilePrompt {
     pub kind: FilePromptKind,
@@ -1306,6 +1314,7 @@ pub struct EditorApp {
     pub(super) explorer_drag_paths: Option<Vec<PathBuf>>,
     /// Directory row currently hovered by an active Explorer drag.
     pub(super) explorer_drop_target: Option<PathBuf>,
+    pub(super) explorer_clipboard: Option<ExplorerClipboard>,
     #[cfg(test)]
     pub(super) last_explorer_entry_rects: Vec<(PathBuf, egui::Rect)>,
     #[cfg(test)]
@@ -1441,6 +1450,45 @@ pub struct EditorApp {
     pub(super) tab_drag_group: EditorGroupSide,
     #[cfg(test)]
     pub(super) last_tab_pane_rects: Option<(egui::Rect, egui::Rect)>,
+}
+
+fn unique_copy_path(
+    dir: &Path,
+    name: &OsStr,
+    is_dir: bool,
+    reserved: &BTreeSet<PathBuf>,
+) -> PathBuf {
+    let original = dir.join(name);
+    if !original.exists() && !reserved.contains(&original) {
+        return original;
+    }
+    let (stem, extension) = if is_dir {
+        (name.to_string_lossy().into_owned(), String::new())
+    } else {
+        let path = Path::new(name);
+        let stem = path
+            .file_stem()
+            .unwrap_or(name)
+            .to_string_lossy()
+            .into_owned();
+        let extension = path
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        (stem, extension)
+    };
+    for index in 1..=10_000usize {
+        let file_name = if index == 1 {
+            format!("{stem} copy{extension}")
+        } else {
+            format!("{stem} copy {index}{extension}")
+        };
+        let candidate = dir.join(file_name);
+        if !candidate.exists() && !reserved.contains(&candidate) {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} copy 10000{extension}"))
 }
 
 fn clean_path_for_clipboard(path: &Path) -> String {
@@ -1631,6 +1679,7 @@ impl EditorApp {
             pending_explorer_reveal: None,
             explorer_drag_paths: None,
             explorer_drop_target: None,
+            explorer_clipboard: None,
             #[cfg(test)]
             last_explorer_entry_rects: Vec::new(),
             #[cfg(test)]
@@ -4340,6 +4389,175 @@ impl EditorApp {
         }
     }
 
+    fn explorer_paste_target_dir(&self) -> PathBuf {
+        if let Some(active) = self.explorer_selection.active() {
+            if active.is_dir() && active.starts_with(&self.workspace_root) {
+                return active.to_path_buf();
+            }
+            if let Some(parent) = active.parent() {
+                if parent.starts_with(&self.workspace_root) {
+                    return parent.to_path_buf();
+                }
+            }
+        }
+        self.workspace_root.clone()
+    }
+
+    pub(super) fn set_explorer_clipboard(&mut self, paths: &[PathBuf], cut: bool) -> bool {
+        let paths: Vec<PathBuf> = crate::explorer::normalize_move_paths(paths)
+            .into_iter()
+            .filter(|path| {
+                path != &self.workspace_root
+                    && path.starts_with(&self.workspace_root)
+                    && path.exists()
+            })
+            .collect();
+        if paths.is_empty() {
+            self.status = "请先在资源管理器中选择可复制的文件或文件夹".into();
+            return false;
+        }
+        let count = paths.len();
+        self.explorer_clipboard = Some(ExplorerClipboard { paths, cut });
+        self.status = format!("已{} {count} 项", if cut { "剪切" } else { "复制" });
+        true
+    }
+
+    pub(super) fn copy_explorer_selection(&mut self, cut: bool) -> bool {
+        let visible = self.explorer_visible_paths();
+        let mut paths = self.explorer_selection.paths_in_order(&visible);
+        if paths.is_empty() {
+            if let Some(active) = self.explorer_selection.active() {
+                paths.push(active.to_path_buf());
+            }
+        }
+        self.set_explorer_clipboard(&paths, cut)
+    }
+
+    /// Copy a batch into a target directory, generating "name copy" suffixes
+    /// for every collision so existing workspace files are never overwritten.
+    pub(super) fn copy_explorer_paths_to(
+        &mut self,
+        paths: &[PathBuf],
+        target_dir: &Path,
+        _auto_rename: bool,
+    ) -> bool {
+        let paths = crate::explorer::normalize_move_paths(paths);
+        if paths.is_empty() {
+            self.status = "请先选择要复制的项目".into();
+            return false;
+        }
+        let target_dir =
+            std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+        if !target_dir.starts_with(&self.workspace_root) || !target_dir.is_dir() {
+            self.status = "复制目标必须是当前工作区内的文件夹".into();
+            return false;
+        }
+        let mut requests: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut reserved_destinations: BTreeSet<PathBuf> = BTreeSet::new();
+        for source in &paths {
+            let Ok(from_rel) = source.strip_prefix(&self.workspace_root) else {
+                self.status = "源路径不在当前工作区内".into();
+                return false;
+            };
+            let Some(name) = source.file_name() else {
+                self.status = "无法确定源名称".into();
+                return false;
+            };
+            let destination =
+                unique_copy_path(&target_dir, name, source.is_dir(), &reserved_destinations);
+            reserved_destinations.insert(destination.clone());
+            let Ok(to_rel) = destination.strip_prefix(&self.workspace_root) else {
+                self.status = "复制目标不在当前工作区内".into();
+                return false;
+            };
+            requests.push((from_rel.to_path_buf(), to_rel.to_path_buf()));
+        }
+        let Ok(operations) = FileOperations::new(&self.workspace_root) else {
+            self.status = "无法打开工作区文件操作".into();
+            return false;
+        };
+        match operations.copy_many(&requests) {
+            Ok(destinations) => {
+                let count = destinations.len();
+                if target_dir != self.workspace_root {
+                    self.explorer.expand(&target_dir);
+                }
+                self.explorer_selection.clear();
+                self.refresh_explorer_after_fs_change();
+                let visible = self.explorer_visible_paths();
+                let visible_destinations: Vec<PathBuf> = visible
+                    .iter()
+                    .filter(|path| destinations.contains(path))
+                    .cloned()
+                    .collect();
+                for (index, path) in visible_destinations.iter().enumerate() {
+                    if index == 0 {
+                        self.explorer_selection.select_single(path);
+                    } else {
+                        self.explorer_selection.click(
+                            &visible,
+                            path,
+                            crate::explorer::ExplorerSelectMode::Toggle,
+                        );
+                    }
+                }
+                if self.explorer_selection.is_empty() {
+                    if let Some(path) = destinations.first() {
+                        self.explorer_selection.select_single(path);
+                    }
+                }
+                self.explorer_keyboard_active = true;
+                self.status = format!("已复制 {count} 项");
+                true
+            }
+            Err(error) => {
+                self.status = format!("复制失败（未覆盖任何现有文件）: {error}");
+                false
+            }
+        }
+    }
+
+    pub(super) fn duplicate_explorer_paths(&mut self, paths: &[PathBuf]) -> bool {
+        let normalized = crate::explorer::normalize_move_paths(paths);
+        let mut copied = 0usize;
+        for source in normalized {
+            let Some(parent) = source.parent().map(Path::to_path_buf) else {
+                self.status = "无法确定复制位置".into();
+                return false;
+            };
+            if !self.copy_explorer_paths_to(std::slice::from_ref(&source), &parent, true) {
+                return false;
+            }
+            copied += 1;
+        }
+        if copied == 0 {
+            self.status = "请先选择要复制的文件或文件夹".into();
+            return false;
+        }
+        self.status = format!("已复制一份 {copied} 项");
+        true
+    }
+
+    pub(super) fn paste_explorer_clipboard(&mut self) -> bool {
+        let Some(clipboard) = self.explorer_clipboard.clone() else {
+            self.status = "资源管理器剪贴板为空".into();
+            return false;
+        };
+        let target_dir = self.explorer_paste_target_dir();
+        if clipboard.cut {
+            let count = clipboard.paths.len();
+            if self.move_explorer_paths(&clipboard.paths, &target_dir) {
+                self.explorer_clipboard = None;
+                self.status = format!("已移动 {count} 项");
+                true
+            } else {
+                false
+            }
+        } else {
+            self.copy_explorer_paths_to(&clipboard.paths, &target_dir, true)
+        }
+    }
+
     pub(super) fn submit_file_prompt(&mut self, confirm: bool) {
         let Some(prompt) = self.file_prompt.take() else {
             return;
@@ -4391,7 +4609,7 @@ impl EditorApp {
                 let mut failure = None;
                 for path in &paths {
                     let relative = path.strip_prefix(&self.workspace_root).unwrap_or(path);
-                    match ops.delete(relative) {
+                    match ops.delete_recursive(relative) {
                         Ok(()) => deleted += 1,
                         Err(error) => {
                             failure = Some((path.clone(), error));
@@ -4471,6 +4689,7 @@ impl EditorApp {
     fn handle_explorer_keyboard(&mut self, events: &[egui::Event], ctx: &egui::Context) -> bool {
         let visible = self.explorer_visible_paths();
         let mut handled = false;
+        let mut paste_attempted = false;
         for event in events {
             match event {
                 egui::Event::Key {
@@ -4512,6 +4731,28 @@ impl EditorApp {
                                 self.explorer_selection.len()
                             );
                             return true;
+                        }
+                        if !modifiers.shift && !modifiers.alt {
+                            match key {
+                                egui::Key::C => {
+                                    self.copy_explorer_selection(false);
+                                    return true;
+                                }
+                                egui::Key::X => {
+                                    self.copy_explorer_selection(true);
+                                    return true;
+                                }
+                                egui::Key::V => {
+                                    self.paste_explorer_clipboard();
+                                    return true;
+                                }
+                                egui::Key::D => {
+                                    let paths = self.explorer_selection.paths_in_order(&visible);
+                                    self.duplicate_explorer_paths(&paths);
+                                    return true;
+                                }
+                                _ => {}
+                            }
                         }
                         continue;
                     }
@@ -4589,13 +4830,25 @@ impl EditorApp {
                         _ => {}
                     }
                 }
-                // Plain text/paste must not leak into the editor while the
-                // Explorer is logically focused. Global chords arrive as Key
-                // events and were already allowed to fall through above.
-                egui::Event::Text(_)
-                | egui::Event::Paste(_)
-                | egui::Event::Copy
-                | egui::Event::Cut => handled = true,
+                // Plain text must not leak into the editor while the Explorer
+                // is logically focused. Native Copy/Cut/Paste events operate on
+                // the internal Explorer clipboard instead.
+                egui::Event::Text(_) => handled = true,
+                egui::Event::Copy => {
+                    self.copy_explorer_selection(false);
+                    handled = true;
+                }
+                egui::Event::Cut => {
+                    self.copy_explorer_selection(true);
+                    handled = true;
+                }
+                egui::Event::Paste(_) => {
+                    if !paste_attempted {
+                        paste_attempted = true;
+                        self.paste_explorer_clipboard();
+                    }
+                    handled = true;
+                }
                 _ => {}
             }
         }
@@ -24908,6 +25161,294 @@ fn main() {
         app.undo_once();
         assert_eq!(app.document.buffer.to_string(), source);
         assert_eq!(find_conflicts(&app.document.buffer.to_string()).len(), 2);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn explorer_clipboard_copies_pastes_duplicates_cuts_and_recursively_deletes() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-explorer-clipboard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        let archive = root.join("archive");
+        std::fs::write(src.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(src.join("nested/b.txt"), "bravo\n").unwrap();
+
+        let mut app = EditorApp::new(src.join("a.txt"));
+        app.explorer_selection.select_single(&src);
+        assert!(app.copy_explorer_selection(false));
+        let clipboard = app.explorer_clipboard.as_ref().expect("file clipboard");
+        assert_eq!(clipboard.paths, vec![src.clone()]);
+        assert!(!clipboard.cut);
+        assert_eq!(app.status, "已复制 1 项");
+
+        app.explorer_selection.select_single(&dest);
+        assert!(app.paste_explorer_clipboard());
+        let pasted = dest.join("src");
+        assert_eq!(
+            std::fs::read_to_string(pasted.join("a.txt")).unwrap(),
+            "alpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pasted.join("nested/b.txt")).unwrap(),
+            "bravo\n"
+        );
+        assert_eq!(app.explorer_selection.active(), Some(pasted.as_path()));
+
+        // Pasting again keeps the copy clipboard and never overwrites: a
+        // collision-safe "src copy" directory is created.
+        app.explorer_selection.select_single(&dest);
+        assert!(app.paste_explorer_clipboard());
+        let pasted_copy = dest.join("src copy");
+        assert!(pasted_copy.join("a.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(src.join("a.txt")).unwrap(),
+            "alpha\n"
+        );
+
+        // Duplicate creates "name copy.ext" beside the selected file.
+        let nested_file = dest.join("src/nested/b.txt");
+        assert!(app.duplicate_explorer_paths(std::slice::from_ref(&nested_file)));
+        let duplicated = dest.join("src/nested/b copy.txt");
+        assert_eq!(std::fs::read_to_string(&duplicated).unwrap(), "bravo\n");
+        assert_eq!(app.status, "已复制一份 1 项");
+
+        // Cutting an open directory into Archive moves it and remaps open tabs.
+        let open_file = dest.join("src/a.txt");
+        app.open_path(open_file.clone());
+        assert_eq!(app.document.path, open_file);
+        assert!(app.set_explorer_clipboard(std::slice::from_ref(&dest.join("src")), true));
+        app.explorer_selection.select_single(&archive);
+        assert!(app.paste_explorer_clipboard());
+        let moved_dir = archive.join("src");
+        let moved_file = moved_dir.join("a.txt");
+        assert!(!dest.join("src").exists());
+        assert!(!pasted_copy.exists() || pasted_copy.is_dir());
+        assert_eq!(std::fs::read_to_string(&moved_file).unwrap(), "alpha\n");
+        assert_eq!(app.document.path, moved_file);
+        assert!(app.tabs.index_of(&moved_file).is_some());
+        assert!(app.explorer_clipboard.is_none());
+
+        // Delete now recursively removes a non-empty directory after the one
+        // confirmation prompt.
+        app.explorer_selection.select_single(&moved_dir);
+        app.begin_file_prompt(FilePromptKind::Delete(vec![moved_dir.clone()]));
+        app.submit_file_prompt(true);
+        assert!(!moved_dir.exists());
+        assert!(app.status == "已删除 1 项");
+        assert!(app.document.buffer.to_string() == "alpha\n");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn explorer_clipboard_keyboard_context_menu_and_ctrl_drag_copy_work_headlessly() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-explorer-clipboard-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let dest = root.join("dest");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "bravo\n").unwrap();
+        let mut app = EditorApp::new(a.clone());
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        fn raw(events: Vec<egui::Event>) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            }
+        }
+        fn render(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let mut out = ctx.run_ui(raw(events), |ui| shell::render_workbench(app, ui));
+            out.textures_delta.clear();
+            out
+        }
+        fn row_rect(app: &EditorApp, path: &Path) -> egui::Rect {
+            app.last_explorer_entry_rects
+                .iter()
+                .find(|(entry, _)| entry == path)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing row {}", path.display()))
+        }
+
+        render(&ctx, &mut app, Vec::new());
+        render(&ctx, &mut app, Vec::new());
+        // Right-click A and verify the clipboard/edit actions are rendered.
+        let a_pos = row_rect(&app, &a).center();
+        render(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(a_pos),
+                egui::Event::PointerButton {
+                    pos: a_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: a_pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..2 {
+            render(&ctx, &mut app, Vec::new());
+        }
+        let menu = render(&ctx, &mut app, Vec::new());
+        let menu_shapes = format!("{:?}", menu.shapes);
+        for expected in [
+            "复制 (Ctrl+C)",
+            "剪切 (Ctrl+X)",
+            "粘贴 (Ctrl+V)",
+            "复制一份 (Ctrl+D)",
+        ] {
+            assert!(
+                menu_shapes.contains(expected),
+                "missing menu item {expected:?}"
+            );
+        }
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        // Native Copy event stores the internal Explorer clipboard after the
+        // Explorer owns keyboard focus again.
+        assert_eq!(app.explorer_selection.active(), Some(a.as_path()));
+        app.explorer_keyboard_active = true;
+        render(&ctx, &mut app, vec![egui::Event::Copy]);
+        assert_eq!(
+            app.explorer_clipboard
+                .as_ref()
+                .map(|clip| clip.paths.clone()),
+            Some(vec![a.clone()])
+        );
+        assert!(!app.explorer_clipboard.as_ref().unwrap().cut);
+
+        // Pasting into the selected destination directory copies the file.
+        app.explorer_selection.select_single(&dest);
+        app.explorer_keyboard_active = true;
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Paste("ignored-text".into())],
+        );
+        let dest_a = dest.join("a.txt");
+        assert_eq!(std::fs::read_to_string(&dest_a).unwrap(), "alpha\n");
+        assert_eq!(app.status, "已复制 1 项");
+
+        // Ctrl+D duplicates the just-pasted destination file.
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::D,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: ctrl,
+            }],
+        );
+        let dest_a_copy = dest.join("a copy.txt");
+        assert!(dest_a_copy.is_file());
+        assert_eq!(app.status, "已复制一份 1 项");
+
+        // Ctrl+drag copies B into the destination without moving the source.
+        render(&ctx, &mut app, Vec::new());
+        render(&ctx, &mut app, Vec::new());
+        let from = row_rect(&app, &b).center();
+        let to = row_rect(&app, &dest).center();
+        app.explorer_selection.select_single(&b);
+        render(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::PointerMoved(from),
+                egui::Event::PointerButton {
+                    pos: from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(ctrl),
+                egui::Event::PointerMoved(to),
+            ],
+        );
+        assert_eq!(app.explorer_drop_target, Some(dest.clone()));
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: ctrl,
+            }],
+        );
+        assert!(b.is_file(), "Ctrl+drag must keep the source file");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("b.txt")).unwrap(),
+            "bravo\n"
+        );
+        assert_eq!(app.status, "已复制 1 项");
+        assert_eq!(app.document.path, a);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

@@ -1,7 +1,8 @@
 //! 工作区内安全文件操作：禁止路径穿越、绝对路径、符号链接逃逸与递归删除。
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -18,6 +19,12 @@ pub enum FileOpError {
     NotEmpty(PathBuf),
     #[error("cannot move a directory into itself: {0}")]
     MoveIntoDescendant(PathBuf),
+    #[error("cannot copy a directory into itself: {0}")]
+    CopyIntoDescendant(PathBuf),
+    #[error("cannot copy symbolic link: {0}")]
+    Symlink(PathBuf),
+    #[error("copy exceeds the safe entry/size limit: {0}")]
+    CopyTooLarge(PathBuf),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -26,6 +33,68 @@ pub enum FileOpError {
 #[derive(Debug, Clone)]
 pub struct FileOperations {
     root: PathBuf,
+}
+
+const MAX_COPY_ENTRIES: usize = 10_000;
+const MAX_COPY_BYTES: u64 = 256 * 1024 * 1024;
+
+struct ResolvedEntry {
+    path: PathBuf,
+    is_dir: bool,
+    file_type: fs::FileType,
+}
+
+fn remove_tree_nofollow(path: &Path) -> Result<(), FileOpError> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        if let Err(error) = fs::remove_file(path) {
+            if error.kind() == ErrorKind::PermissionDenied {
+                fs::remove_dir(path)?;
+            } else {
+                return Err(FileOpError::Io(error));
+            }
+        }
+    } else if metadata.is_dir() {
+        for child in fs::read_dir(path)? {
+            remove_tree_nofollow(&child?.path())?;
+        }
+        fs::remove_dir(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn measure_copy_tree(
+    root: &Path,
+    path: &Path,
+    display_relative: &Path,
+    entries: &mut usize,
+    bytes: &mut u64,
+) -> Result<(), FileOpError> {
+    *entries = entries.saturating_add(1);
+    if *entries > MAX_COPY_ENTRIES || *bytes > MAX_COPY_BYTES {
+        return Err(FileOpError::CopyTooLarge(display_relative.to_path_buf()));
+    }
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(FileOpError::Symlink(
+            path.strip_prefix(root).unwrap_or(path).to_path_buf(),
+        ));
+    }
+    if metadata.is_dir() {
+        for child in fs::read_dir(path)? {
+            measure_copy_tree(root, &child?.path(), display_relative, entries, bytes)?;
+        }
+    } else if metadata.is_file() {
+        *bytes = bytes.saturating_add(metadata.len());
+        if *bytes > MAX_COPY_BYTES {
+            return Err(FileOpError::CopyTooLarge(display_relative.to_path_buf()));
+        }
+    } else {
+        return Err(FileOpError::Invalid(display_relative.to_path_buf()));
+    }
+    Ok(())
 }
 
 impl FileOperations {
@@ -180,6 +249,147 @@ impl FileOperations {
             moved.push(item.target);
         }
         Ok(moved)
+    }
+
+    /// Recursively remove a file or directory without following symbolic links.
+    /// The containing directory is canonicalized and must remain inside root.
+    pub fn delete_recursive(&self, relative: &Path) -> Result<(), FileOpError> {
+        Self::validate(relative)?;
+        let Some(name) = relative.file_name() else {
+            return Err(FileOpError::Invalid(relative.to_path_buf()));
+        };
+        let parent_rel = relative.parent().unwrap_or_else(|| Path::new(""));
+        let parent = if parent_rel.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            let canonical = fs::canonicalize(self.root.join(parent_rel))?;
+            if !canonical.starts_with(&self.root) || !canonical.is_dir() {
+                return Err(FileOpError::Escape(relative.to_path_buf()));
+            }
+            canonical
+        };
+        let target = parent.join(name);
+        if fs::symlink_metadata(&target).is_err() {
+            return Err(FileOpError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                "target does not exist",
+            )));
+        }
+        remove_tree_nofollow(&target)
+    }
+
+    /// Copy files/directories after preflighting the whole batch. Existing
+    /// targets, duplicate destinations, symlinks, directory-into-self copies
+    /// and oversized trees reject the batch before anything is created.
+    pub fn copy_many(&self, requests: &[(PathBuf, PathBuf)]) -> Result<Vec<PathBuf>, FileOpError> {
+        struct PreparedCopy {
+            source: PathBuf,
+            target: PathBuf,
+        }
+        let mut prepared: Vec<PreparedCopy> = Vec::new();
+        let mut destinations = BTreeSet::new();
+        let mut total_entries = 0usize;
+        let mut total_bytes = 0u64;
+        for (from, to) in requests {
+            Self::validate(from)?;
+            let entry = self.resolve_existing_entry(from)?;
+            if entry.file_type.is_symlink() {
+                return Err(FileOpError::Symlink(from.to_path_buf()));
+            }
+            let target = self.resolve_new(to)?;
+            if entry.is_dir && target.starts_with(&entry.path) {
+                return Err(FileOpError::CopyIntoDescendant(to.to_path_buf()));
+            }
+            if target.exists() {
+                return Err(FileOpError::AlreadyExists(to.to_path_buf()));
+            }
+            if !destinations.insert(target.clone()) {
+                return Err(FileOpError::AlreadyExists(to.to_path_buf()));
+            }
+            if prepared.iter().any(|other| {
+                entry.path.starts_with(&other.source) || other.source.starts_with(&entry.path)
+            }) {
+                return Err(FileOpError::Invalid(from.to_path_buf()));
+            }
+            let mut entries = 0usize;
+            let mut bytes = 0u64;
+            measure_copy_tree(&self.root, &entry.path, from, &mut entries, &mut bytes)?;
+            total_entries = total_entries.saturating_add(entries);
+            total_bytes = total_bytes.saturating_add(bytes);
+            if total_entries > MAX_COPY_ENTRIES || total_bytes > MAX_COPY_BYTES {
+                return Err(FileOpError::CopyTooLarge(from.to_path_buf()));
+            }
+            prepared.push(PreparedCopy {
+                source: entry.path,
+                target,
+            });
+        }
+
+        let mut created: Vec<PathBuf> = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            if self.copy_tree(&item.source, &item.target).is_err() {
+                let _ = remove_tree_nofollow(&item.target);
+                for path in created.iter().rev() {
+                    let _ = remove_tree_nofollow(path);
+                }
+                return Err(FileOpError::Io(std::io::Error::other(
+                    "failed to copy one or more workspace entries",
+                )));
+            }
+            created.push(item.target);
+        }
+        Ok(created)
+    }
+
+    fn resolve_existing_entry(&self, relative: &Path) -> Result<ResolvedEntry, FileOpError> {
+        Self::validate(relative)?;
+        let Some(name) = relative.file_name() else {
+            return Err(FileOpError::Invalid(relative.to_path_buf()));
+        };
+        let parent_rel = relative.parent().unwrap_or_else(|| Path::new(""));
+        let parent = if parent_rel.as_os_str().is_empty() {
+            self.root.clone()
+        } else {
+            let canonical = fs::canonicalize(self.root.join(parent_rel))?;
+            if !canonical.starts_with(&self.root) || !canonical.is_dir() {
+                return Err(FileOpError::Escape(relative.to_path_buf()));
+            }
+            canonical
+        };
+        let path = parent.join(name);
+        let metadata = fs::symlink_metadata(&path)?;
+        if path == self.root || !path.starts_with(&self.root) {
+            return Err(FileOpError::Escape(relative.to_path_buf()));
+        }
+        Ok(ResolvedEntry {
+            path,
+            is_dir: metadata.is_dir(),
+            file_type: metadata.file_type(),
+        })
+    }
+
+    fn copy_tree(&self, source: &Path, target: &Path) -> Result<(), FileOpError> {
+        let metadata = fs::symlink_metadata(source)?;
+        let relative = source
+            .strip_prefix(&self.root)
+            .unwrap_or(source)
+            .to_path_buf();
+        if metadata.file_type().is_symlink() {
+            return Err(FileOpError::Symlink(relative));
+        }
+        if metadata.is_dir() {
+            fs::create_dir(target)?;
+            let mut children: Vec<_> = fs::read_dir(source)?.flatten().collect();
+            children.sort_by_key(|entry| entry.file_name());
+            for child in children {
+                self.copy_tree(&child.path(), &target.join(child.file_name()))?;
+            }
+        } else if metadata.is_file() {
+            fs::copy(source, target)?;
+        } else {
+            return Err(FileOpError::Invalid(relative));
+        }
+        Ok(())
     }
 
     /// 删除文件或空目录；非空目录拒绝递归删除。
@@ -356,6 +566,138 @@ mod tests {
             Err(FileOpError::AlreadyExists(_))
         ));
         assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b");
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn copy_many_copies_nested_trees_preflights_conflicts_and_rejects_unsafe_sources() {
+        let (root, ops) = fixture("copy-many");
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(root.join("dest")).unwrap();
+        fs::write(root.join("src/a.txt"), "alpha").unwrap();
+        fs::write(root.join("src/nested/b.txt"), "bravo").unwrap();
+        fs::write(root.join("solo.txt"), "solo").unwrap();
+
+        let copied = ops
+            .copy_many(&[
+                (PathBuf::from("src"), PathBuf::from("dest/src")),
+                (PathBuf::from("solo.txt"), PathBuf::from("dest/solo.txt")),
+            ])
+            .unwrap();
+        assert_eq!(
+            copied,
+            vec![
+                ops.root().join("dest/src"),
+                ops.root().join("dest/solo.txt")
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dest/src/a.txt")).unwrap(),
+            "alpha"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dest/src/nested/b.txt")).unwrap(),
+            "bravo"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dest/solo.txt")).unwrap(),
+            "solo"
+        );
+        assert!(
+            root.join("src/a.txt").exists(),
+            "copy must leave source intact"
+        );
+
+        // Any existing destination rejects the entire batch before writing.
+        assert!(matches!(
+            ops.copy_many(&[
+                (PathBuf::from("src/a.txt"), PathBuf::from("dest/new-a.txt")),
+                (PathBuf::from("solo.txt"), PathBuf::from("dest/solo.txt")),
+            ]),
+            Err(FileOpError::AlreadyExists(_))
+        ));
+        assert!(!root.join("dest/new-a.txt").exists());
+
+        // Duplicate target names in one batch are rejected.
+        assert!(matches!(
+            ops.copy_many(&[
+                (PathBuf::from("src/a.txt"), PathBuf::from("dest/same.txt")),
+                (PathBuf::from("solo.txt"), PathBuf::from("dest/same.txt")),
+            ]),
+            Err(FileOpError::AlreadyExists(_))
+        ));
+        assert!(!root.join("dest/same.txt").exists());
+
+        // Copying a directory into its own descendant is rejected.
+        assert!(matches!(
+            ops.copy_many(&[(PathBuf::from("src"), PathBuf::from("src/nested/self-copy"))]),
+            Err(FileOpError::CopyIntoDescendant(_))
+        ));
+        assert!(!root.join("src/nested/self-copy").exists());
+
+        // Symlink sources are rejected when the platform allows creating one.
+        #[cfg(windows)]
+        let link_created =
+            std::os::windows::fs::symlink_file(root.join("solo.txt"), root.join("link.txt"))
+                .is_ok();
+        #[cfg(unix)]
+        let link_created =
+            std::os::unix::fs::symlink(root.join("solo.txt"), root.join("link.txt")).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let link_created = false;
+        if link_created {
+            assert!(matches!(
+                ops.copy_many(&[(PathBuf::from("link.txt"), PathBuf::from("dest/link.txt"))]),
+                Err(FileOpError::Symlink(_))
+            ));
+            assert!(!root.join("dest/link.txt").exists());
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn delete_recursive_removes_nested_directories_without_following_symlinks() {
+        let (root, ops) = fixture("delete-recursive");
+        fs::create_dir_all(root.join("tree/nested/empty")).unwrap();
+        fs::write(root.join("tree/nested/file.txt"), "remove me").unwrap();
+        ops.delete_recursive(Path::new("tree")).unwrap();
+        assert!(!root.join("tree").exists());
+
+        assert!(matches!(
+            ops.delete_recursive(Path::new("../escape")),
+            Err(FileOpError::Invalid(_))
+        ));
+        assert!(matches!(
+            ops.delete_recursive(&root.join("absolute")),
+            Err(FileOpError::NotRelative(_))
+        ));
+
+        let outside = root.parent().unwrap().join(format!(
+            "rc-fileops-outside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "keep").unwrap();
+        #[cfg(windows)]
+        let link_created =
+            std::os::windows::fs::symlink_dir(&outside, root.join("outside-link")).is_ok();
+        #[cfg(unix)]
+        let link_created = std::os::unix::fs::symlink(&outside, root.join("outside-link")).is_ok();
+        #[cfg(not(any(windows, unix)))]
+        let link_created = false;
+        if link_created {
+            ops.delete_recursive(Path::new("outside-link")).unwrap();
+            assert!(!root.join("outside-link").exists());
+            assert_eq!(
+                fs::read_to_string(outside.join("secret.txt")).unwrap(),
+                "keep",
+                "recursive delete must remove the link, never its target"
+            );
+        }
+        let _ = fs::remove_dir_all(outside);
         let _ = fs::remove_dir_all(root);
     }
 }

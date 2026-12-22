@@ -27,6 +27,10 @@ const H_ROW: f32 = 24.0;
 
 #[derive(Debug, Clone)]
 enum ExplorerContextAction {
+    Copy(Vec<PathBuf>),
+    Cut(Vec<PathBuf>),
+    Paste,
+    Duplicate(Vec<PathBuf>),
     CopyPath(PathBuf),
     CopyRelativePath(PathBuf),
     Rename(PathBuf),
@@ -2505,6 +2509,16 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                     context_actions.push(ExplorerContextAction::NewFolder);
                     ui.close();
                 }
+                if ui
+                    .add_enabled(
+                        app.explorer_clipboard.is_some(),
+                        egui::Button::new("粘贴 (Ctrl+V)"),
+                    )
+                    .clicked()
+                {
+                    context_actions.push(ExplorerContextAction::Paste);
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("在资源管理器中显示活动文件").clicked() {
                     context_actions.push(ExplorerContextAction::RevealActiveFile);
@@ -2624,20 +2638,57 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                             row_actions.push((path.clone(), false, modifiers));
                         }
                         if !dragging {
-                            let delete_paths = if app.explorer_selection.contains(path) {
+                            let action_paths = if app.explorer_selection.contains(path) {
                                 app.explorer_selection.paths_in_order(&visible_paths)
                             } else {
                                 vec![path.clone()]
                             };
-                            let can_rename = delete_paths.len() == 1;
-                            let can_delete = !delete_paths.is_empty();
-                            let delete_label = if delete_paths.len() > 1 {
-                                format!("删除所选 {} 项 (Delete)", delete_paths.len())
+                            let can_rename = action_paths.len() == 1;
+                            let can_delete = !action_paths.is_empty();
+                            let paste_available = app.explorer_clipboard.is_some();
+                            let delete_label = if action_paths.len() > 1 {
+                                format!("删除所选 {} 项 (Delete)", action_paths.len())
                             } else {
                                 "删除 (Delete)".to_string()
                             };
                             response.context_menu(|ui| {
                                 ui.set_min_width(218.0);
+                                if ui
+                                    .add_enabled(can_delete, egui::Button::new("复制 (Ctrl+C)"))
+                                    .clicked()
+                                {
+                                    context_actions
+                                        .push(ExplorerContextAction::Copy(action_paths.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(can_delete, egui::Button::new("剪切 (Ctrl+X)"))
+                                    .clicked()
+                                {
+                                    context_actions
+                                        .push(ExplorerContextAction::Cut(action_paths.clone()));
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        paste_available,
+                                        egui::Button::new("粘贴 (Ctrl+V)"),
+                                    )
+                                    .clicked()
+                                {
+                                    context_actions.push(ExplorerContextAction::Paste);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(can_delete, egui::Button::new("复制一份 (Ctrl+D)"))
+                                    .clicked()
+                                {
+                                    context_actions.push(ExplorerContextAction::Duplicate(
+                                        action_paths.clone(),
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
                                 if ui.button("复制路径").clicked() {
                                     context_actions
                                         .push(ExplorerContextAction::CopyPath(path.clone()));
@@ -2663,7 +2714,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                     .clicked()
                                 {
                                     context_actions
-                                        .push(ExplorerContextAction::Delete(delete_paths.clone()));
+                                        .push(ExplorerContextAction::Delete(action_paths.clone()));
                                     ui.close();
                                 }
                             });
@@ -2748,6 +2799,18 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     }
     for action in context_actions {
         match action {
+            ExplorerContextAction::Copy(paths) => {
+                app.set_explorer_clipboard(&paths, false);
+            }
+            ExplorerContextAction::Cut(paths) => {
+                app.set_explorer_clipboard(&paths, true);
+            }
+            ExplorerContextAction::Paste => {
+                app.paste_explorer_clipboard();
+            }
+            ExplorerContextAction::Duplicate(paths) => {
+                app.duplicate_explorer_paths(&paths);
+            }
             ExplorerContextAction::CopyPath(path) => {
                 app.copy_explorer_path(&path, false, ctx);
             }
@@ -2778,6 +2841,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
 
     let pointer_pos = ctx.input(|input| input.pointer.interact_pos());
     let pointer_released = ctx.input(|input| input.pointer.any_released());
+    let drag_copy_modifier = ctx.input(|input| input.modifiers.ctrl || input.modifiers.command);
     let drag_started_this_frame = drag_start.is_some();
     if let Some(source) = drag_start {
         let dragged = if app.explorer_selection.contains(&source) {
@@ -2816,7 +2880,13 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     let dragged_paths = app.explorer_drag_paths.clone();
     if pointer_released && dragged_paths.is_some() {
         if let (Some(dragged), Some(target)) = (dragged_paths, drop_target) {
-            app.move_explorer_paths(&dragged, &target);
+            if drag_copy_modifier {
+                app.copy_explorer_paths_to(&dragged, &target, true);
+                app.explorer_drag_paths = None;
+                app.explorer_drop_target = None;
+            } else {
+                app.move_explorer_paths(&dragged, &target);
+            }
         } else {
             app.explorer_drag_paths = None;
             app.explorer_drop_target = None;
@@ -2824,16 +2894,21 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     }
     if let Some(dragged) = app.explorer_drag_paths.as_ref() {
         if let Some(pointer) = pointer_pos {
+            let verb = if drag_copy_modifier {
+                "复制"
+            } else {
+                "移动"
+            };
             let label = if dragged.len() == 1 {
                 format!(
-                    "移动 {}",
+                    "{verb} {}",
                     dragged[0]
                         .file_name()
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| relative_display(&dragged[0], &app.workspace_root))
                 )
             } else {
-                format!("移动 {} 项", dragged.len())
+                format!("{verb} {} 项", dragged.len())
             };
             egui::Area::new(egui::Id::new("vscode-explorer-drag-ghost"))
                 .order(Order::Foreground)
@@ -8848,7 +8923,7 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                 }
                 ui.label(
-                    RichText::new("仅允许删除文件或空目录，不会递归删除。")
+                    RichText::new("将递归删除所选文件与文件夹（不跟随符号链接），此操作不可撤销。")
                         .size(11.0)
                         .color(fg_muted()),
                 );
