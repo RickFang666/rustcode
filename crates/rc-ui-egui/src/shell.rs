@@ -249,6 +249,7 @@ fn frame_fill(fill: Color32) -> egui::Frame {
 
 /// 工作台入口，每帧由 eframe 调用。
 pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
+    app.sync_active_folder_context();
     app.sync_extension_language_activation();
     let ctx = ui.ctx().clone();
     let root_rect = ui.max_rect();

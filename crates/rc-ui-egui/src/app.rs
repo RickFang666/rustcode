@@ -1296,6 +1296,8 @@ pub struct EditorApp {
     /// `.code-workspace` multi-root); the first folder remains the primary
     /// root for document-centric services such as Git and tasks.
     workspace_roots: Vec<PathBuf>,
+    /// 当前活动文档所属文件夹驱动的按根服务上下文（设置/任务/调试配置）。
+    context_root: PathBuf,
     /// 当前多根工作区定义文件（仅在打开 `.code-workspace` 时存在）。
     pub(super) workspace_file: Option<PathBuf>,
     /// 与 `workspace_roots` 平行的显示名（来自工作区文件 `name` 或目录名）。
@@ -1606,6 +1608,41 @@ impl EditorApp {
             .unwrap_or_else(|| clean_path_for_clipboard(path))
     }
 
+    /// 当前活动文档所属的工作区根；文档在工作区外（例如 `.code-workspace`
+    /// 清单本身）时回退到主根。
+    fn active_folder_root(&self) -> PathBuf {
+        self.workspace_root_for_path(&self.document.path)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_root.clone())
+    }
+
+    /// 每帧廉价检查：活动文档进入另一个工作区文件夹时，把设置、任务与
+    /// 调试启动配置切换到该文件夹的上下文（`context_root`）。没有调试会话
+    /// 运行时也把调试配置重绑到当前文件夹；会话运行期间保持原调试根。
+    pub(super) fn sync_active_folder_context(&mut self) {
+        let target = self.active_folder_root();
+        if target != self.context_root {
+            self.rebind_active_folder_context(target.clone());
+        }
+        if !self.debug.is_active() && self.debug.workspace_root() != target.as_path() {
+            self.debug
+                .set_workspace_root(target, Some(&self.document.path));
+        }
+    }
+
+    fn rebind_active_folder_context(&mut self, root: PathBuf) {
+        self.context_root = root.clone();
+        let settings = Settings::load_for_workspace(&root);
+        self.apply_loaded_settings(settings);
+        // 设置按活动文件夹分层；快捷键仍是用户/工作区级（保留主根）。
+        self.config_paths.settings = Settings::workspace_paths(&root);
+        self.config_monitor = FileMonitor::new();
+        for path in self.config_paths.watch_paths() {
+            self.config_monitor.watch(path, file_stamp(path));
+        }
+        let _ = self.reload_workspace_tasks();
+    }
+
     /// 打开文件（不存在时创建空缓冲）。
     pub fn new(path: PathBuf) -> Self {
         let path = absolutize(path);
@@ -1791,6 +1828,7 @@ impl EditorApp {
             last_editor_content_rect: None,
             workspace_root: workspace_root.clone(),
             workspace_roots,
+            context_root: workspace_root.clone(),
             workspace_file,
             workspace_folder_names,
             workspace_files,
@@ -4580,6 +4618,7 @@ impl EditorApp {
             self.rebase_primary_root(new_primary);
         }
         self.refresh_workspace_views_after_root_change(&workspace_file);
+        self.sync_active_folder_context();
         self.status = format!("已从工作区移除文件夹: {removed_name}");
         true
     }
@@ -4611,6 +4650,7 @@ impl EditorApp {
     /// 主根被移除后，把仍按主根运行的单根服务迁移到新的首根。
     fn rebase_primary_root(&mut self, new_root: PathBuf) {
         self.workspace_root = new_root.clone();
+        self.context_root = new_root.clone();
         let settings = Settings::load_for_workspace(&new_root);
         self.apply_loaded_settings(settings);
         self.keymap = Keymap::load_for_workspace(&new_root);
@@ -5514,6 +5554,7 @@ impl EditorApp {
     }
 
     pub(super) fn continue_or_start_debug(&mut self) {
+        self.sync_active_folder_context();
         let active_file = self.document.path.clone();
         if self.debug.is_stopped() {
             let result = self.debug.continue_or_start(Some(&active_file));
@@ -5703,6 +5744,7 @@ impl EditorApp {
     }
 
     pub(super) fn open_debug_configuration(&mut self) {
+        self.sync_active_folder_context();
         let active_file = self.document.path.clone();
         match self.debug.ensure_launch_file() {
             Ok(path) => {
@@ -5810,7 +5852,7 @@ impl EditorApp {
     }
 
     fn reload_workspace_tasks(&mut self) -> Result<(), String> {
-        match load_tasks_with_registry(&self.workspace_root, &self.problem_matcher_registry) {
+        match load_tasks_with_registry(&self.context_root, &self.problem_matcher_registry) {
             Ok(tasks) => {
                 self.workspace_tasks = tasks;
                 Ok(())
@@ -5823,12 +5865,14 @@ impl EditorApp {
     }
 
     fn open_task_palette(&mut self, scope: Option<TaskGroup>) {
+        self.sync_active_folder_context();
         let _ = self.reload_workspace_tasks();
         self.open_palette(PaletteMode::Tasks);
         self.palette_task_scope = scope;
     }
 
     fn run_build_task(&mut self) {
+        self.sync_active_folder_context();
         let _ = self.reload_workspace_tasks();
         if let Some(task) = default_build_task(&self.workspace_tasks).cloned() {
             self.run_task(task);
@@ -11160,7 +11204,7 @@ impl EditorApp {
             "workbench.action.openSettingsJson" => self.open_user_config_layer(false),
             "workbench.action.openGlobalKeybindings" => self.open_user_config_layer(true),
             "rustcode.reloadConfig" => {
-                self.apply_loaded_settings(Settings::load_for_workspace(&self.workspace_root));
+                self.apply_loaded_settings(Settings::load_for_workspace(&self.context_root));
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.pending_chord.clear();
                 self.debug.reload(Some(&self.document.path.clone()));
@@ -13532,11 +13576,10 @@ fn resolve_lsp_selection(
             .canonicalize()
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         let root = server.root_for_path(&workspace, path);
-        let cache_key = if root == workspace {
-            format!("config:{}", server.name)
-        } else {
-            format!("config:{}@{}", server.name, root.display())
-        };
+        // Include the resolved server root so multi-root folders that share a
+        // server name (or both use builtin rust-analyzer) never reuse a manager
+        // initialized for a different folder.
+        let cache_key = format!("config:{}@{}", server.name, root.display());
         return Some(LspSelection {
             cache_key,
             language_id,
@@ -13549,17 +13592,18 @@ fn resolve_lsp_selection(
         });
     }
     if language_id.eq_ignore_ascii_case("rust") && workspace_root.join("Cargo.toml").is_file() {
+        let root = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
         return Some(LspSelection {
-            cache_key: "builtin:rust-analyzer".into(),
+            cache_key: format!("builtin:rust-analyzer@{}", root.display()),
             language_id,
             name: "rust-analyzer".into(),
             command: None,
             args: Vec::new(),
             env: BTreeMap::new(),
             initialization_options: None,
-            root: workspace_root
-                .canonicalize()
-                .unwrap_or_else(|_| workspace_root.to_path_buf()),
+            root,
         });
     }
     None
@@ -14116,21 +14160,31 @@ mod tests {
                 "custom-rust":{"command":"custom-rust-analyzer","args":["--stdio"],"languageIds":["rust"]}
             }}"#,
         );
+        let workspace = std::fs::canonicalize(&root).unwrap();
         let python_selection = resolve_lsp_selection(&root, &python, &configured).unwrap();
-        assert_eq!(python_selection.cache_key, "config:pyright");
-        assert_eq!(python_selection.root, std::fs::canonicalize(&root).unwrap());
+        assert_eq!(
+            python_selection.cache_key,
+            format!("config:pyright@{}", workspace.display())
+        );
+        assert_eq!(python_selection.root, workspace);
         assert_eq!(python_selection.language_id, "python");
         assert_eq!(
             python_selection.command,
             Some(PathBuf::from("pyright-langserver"))
         );
         let rust_selection = resolve_lsp_selection(&root, &rust, &configured).unwrap();
-        assert_eq!(rust_selection.cache_key, "config:custom-rust");
+        assert_eq!(
+            rust_selection.cache_key,
+            format!("config:custom-rust@{}", workspace.display())
+        );
         assert!(resolve_lsp_selection(&root, &notes, &configured).is_none());
 
         let empty = LanguageServerRegistry::default();
         let builtin = resolve_lsp_selection(&root, &rust, &empty).unwrap();
-        assert_eq!(builtin.cache_key, "builtin:rust-analyzer");
+        assert_eq!(
+            builtin.cache_key,
+            format!("builtin:rust-analyzer@{}", workspace.display())
+        );
         assert_eq!(builtin.language_id, "rust");
         assert!(builtin.command.is_none());
         assert!(resolve_lsp_selection(&root, &python, &empty).is_none());
@@ -14164,37 +14218,40 @@ mod tests {
             }}"#,
         );
 
+        let workspace = std::fs::canonicalize(&root).unwrap();
+        let pyright_key = format!("config:pyright@{}", workspace.display());
+        let tsserver_key = format!("config:tsserver@{}", workspace.display());
         let mut app = EditorApp::new_with_lsp_registry(python.clone(), registry);
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:pyright"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(pyright_key.as_str()));
         assert_eq!(app.lsp_language_id.as_deref(), Some("python"));
         assert!(app.lsp_inactive.is_empty());
 
         app.open_path(typescript.clone());
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:tsserver"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(tsserver_key.as_str()));
         assert_eq!(app.lsp_language_id.as_deref(), Some("typescript"));
-        assert!(app.lsp_inactive.contains_key("config:pyright"));
+        assert!(app.lsp_inactive.contains_key(&pyright_key));
         assert_eq!(app.lsp_inactive.len(), 1);
 
         app.open_path(notes);
         assert!(app.lsp_active_key.is_none());
         assert_eq!(app.lsp_language_id.as_deref(), Some("markdown"));
-        assert!(app.lsp_inactive.contains_key("config:pyright"));
-        assert!(app.lsp_inactive.contains_key("config:tsserver"));
+        assert!(app.lsp_inactive.contains_key(&pyright_key));
+        assert!(app.lsp_inactive.contains_key(&tsserver_key));
         assert_eq!(app.lsp_inactive.len(), 2);
         assert_eq!(app.lsp_diagnostic_sets().count(), 3);
 
         app.open_path(typescript);
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:tsserver"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(tsserver_key.as_str()));
         assert_eq!(app.lsp_language_id.as_deref(), Some("typescript"));
-        assert!(app.lsp_inactive.contains_key("config:pyright"));
-        assert!(!app.lsp_inactive.contains_key("config:tsserver"));
+        assert!(app.lsp_inactive.contains_key(&pyright_key));
+        assert!(!app.lsp_inactive.contains_key(&tsserver_key));
         assert_eq!(app.lsp_diagnostic_sets().count(), 2);
 
         app.open_path(python);
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:pyright"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(pyright_key.as_str()));
         assert_eq!(app.lsp_language_id.as_deref(), Some("python"));
-        assert!(app.lsp_inactive.contains_key("config:tsserver"));
-        assert!(!app.lsp_inactive.contains_key("config:pyright"));
+        assert!(app.lsp_inactive.contains_key(&tsserver_key));
+        assert!(!app.lsp_inactive.contains_key(&pyright_key));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -20847,7 +20904,10 @@ fn main() {
         );
         let outside_selection = resolve_lsp_selection(&root, &outside, &registry).unwrap();
         assert_eq!(outside_selection.root, workspace_root);
-        assert_eq!(outside_selection.cache_key, "config:pyright");
+        assert_eq!(
+            outside_selection.cache_key,
+            format!("config:pyright@{}", workspace_root.display())
+        );
 
         drop(registry);
         let _ = std::fs::remove_dir_all(root);
@@ -20875,8 +20935,10 @@ fn main() {
         let old_registry = test_lsp_registry(
             r#"{"servers":{"old-python":{"command":"definitely-missing-old-lsp","languageIds":["python"]}}}"#,
         );
+        let workspace_root = project.parent().unwrap().to_path_buf();
+        let old_key = format!("config:old-python@{}", workspace_root.display());
         let mut app = EditorApp::new_with_lsp_registry(file, old_registry);
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:old-python"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(old_key.as_str()));
         app.lsp_inactive
             .insert("stale-python".into(), LspManager::disabled("stale"));
 
@@ -20936,6 +20998,11 @@ fn main() {
         )
         .unwrap();
         let file = std::fs::canonicalize(file).unwrap();
+        let workspace = file.parent().unwrap().to_path_buf();
+        let alpha_key = format!("config:alpha@{}", workspace.display());
+        let beta_key = format!("config:beta-expanded@{}", workspace.display());
+        let delta_key = format!("config:delta@{}", workspace.display());
+        let epsilon_key = format!("config:epsilon@{}", workspace.display());
         let user_config = root.join("user-config").join("lsp.json");
         let workspace_config = root.join(".rustcode").join("lsp.json");
         let alpha = r#"{"allowWorkspaceServers":false,"servers":{"alpha":{"command":"definitely-missing-alpha-ls","languageIds":["python"]}}}"#;
@@ -20943,7 +21010,7 @@ fn main() {
 
         let mut app =
             EditorApp::new_with_lsp_config(file, user_config.clone(), workspace_config.clone());
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:alpha"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(alpha_key.as_str()));
 
         // Saving a different effective config hot-swaps the registry and clears
         // the old server pool without requiring `rustcode.reloadConfig`.
@@ -20951,7 +21018,7 @@ fn main() {
         std::fs::write(&user_config, beta).unwrap();
         assert!(
             wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
-                app.lsp_active_key.as_deref() == Some("config:beta-expanded")
+                app.lsp_active_key.as_deref() == Some(beta_key.as_str())
             }),
             "new server key was not applied; status={}",
             app.status
@@ -20969,7 +21036,7 @@ fn main() {
             "invalid config was not reported; status={}",
             app.status
         );
-        assert_eq!(app.lsp_active_key.as_deref(), Some("config:beta-expanded"));
+        assert_eq!(app.lsp_active_key.as_deref(), Some(beta_key.as_str()));
 
         // Fixing the file changes its stamp again: recovery needs no command.
         let gamma = r#"{"allowWorkspaceServers":true,"servers":{}}"#;
@@ -20978,7 +21045,7 @@ fn main() {
         std::fs::write(&workspace_config, workspace_delta).unwrap();
         assert!(
             wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
-                app.lsp_active_key.as_deref() == Some("config:delta")
+                app.lsp_active_key.as_deref() == Some(delta_key.as_str())
             }),
             "trusted workspace layer was not applied; status={}",
             app.status
@@ -20990,7 +21057,7 @@ fn main() {
         std::fs::write(&user_config, user_only).unwrap();
         assert!(
             wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
-                app.lsp_active_key.as_deref() == Some("config:epsilon")
+                app.lsp_active_key.as_deref() == Some(epsilon_key.as_str())
             }),
             "revoking workspace trust did not fall back to user config; status={}",
             app.status
@@ -27008,6 +27075,151 @@ fn main() {
             .invoke_extension_command("py-ext.check", serde_json::Value::Null, false)
             .unwrap_err();
         assert!(error.contains("no WASM implementation"), "{error}");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_root_active_folder_context_switches_settings_tasks_debug_and_lsp_keys() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-folder-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        std::fs::create_dir_all(root.join("frontend/.vscode")).unwrap();
+        std::fs::create_dir_all(root.join("backend/.vscode")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        std::fs::write(frontend.join("Cargo.toml"), "[package]\nname = \"front\"\n").unwrap();
+        std::fs::write(backend.join("Cargo.toml"), "[package]\nname = \"back\"\n").unwrap();
+        let front_main = frontend.join("main.rs");
+        let back_main = backend.join("lib.rs");
+        std::fs::write(&front_main, "fn main() {}\n").unwrap();
+        std::fs::write(&back_main, "pub fn back() {}\n").unwrap();
+        std::fs::write(
+            frontend.join(".vscode/settings.json"),
+            r#"{"editor.fontSize": 14}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backend.join(".vscode/settings.json"),
+            r#"{"editor.fontSize": 20}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            frontend.join(".vscode/tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"front-task","type":"shell","command":"echo front"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            backend.join(".vscode/tasks.json"),
+            r#"{"version":"2.0.0","tasks":[{"label":"back-task","type":"shell","command":"echo back"}]}"#,
+        )
+        .unwrap();
+        let launch = |name: &str| {
+            format!(
+                r#"{{"version":"0.2.0","configurations":[{{"name":"{name}","type":"fake","request":"launch","debugAdapter":"fake-dap","program":"${{file}}"}}]}}"#
+            )
+        };
+        std::fs::write(frontend.join(".vscode/launch.json"), launch("Debug Front")).unwrap();
+        std::fs::write(backend.join(".vscode/launch.json"), launch("Debug Back")).unwrap();
+        let workspace_file = root.join("workspace/demo.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{"folders":[{"path":"../frontend","name":"Frontend"},{"path":"../backend","name":"Backend"}]}"#,
+        )
+        .unwrap();
+        let mut app = EditorApp::new(std::fs::canonicalize(&workspace_file).unwrap());
+
+        // The manifest itself is outside both roots: context falls back to the primary root.
+        assert_eq!(app.context_root, frontend);
+        assert_eq!(app.settings.editor.font_size, Some(14.0));
+        assert!(app
+            .workspace_tasks
+            .iter()
+            .any(|task| task.label == "front-task"));
+        assert_eq!(app.debug.workspace_root(), frontend.as_path());
+        app.debug.reload(Some(&app.document.path));
+        assert!(app
+            .debug
+            .configurations
+            .iter()
+            .any(|config| config.name == "Debug Front"));
+
+        // Opening a file in the second folder rebinds settings, tasks and debug
+        // launch configuration to that folder.
+        app.open_path(back_main.clone());
+        app.sync_active_folder_context();
+        assert_eq!(app.context_root, backend);
+        assert_eq!(app.settings.editor.font_size, Some(20.0));
+        assert_eq!(
+            app.config_paths.settings,
+            Settings::workspace_paths(&backend)
+        );
+        assert!(app
+            .workspace_tasks
+            .iter()
+            .any(|task| task.label == "back-task"));
+        assert!(!app
+            .workspace_tasks
+            .iter()
+            .any(|task| task.label == "front-task"));
+        assert_eq!(app.debug.workspace_root(), backend.as_path());
+        app.debug.reload(Some(&app.document.path));
+        let back_config = app
+            .debug
+            .configurations
+            .iter()
+            .find(|config| config.name == "Debug Back")
+            .expect("backend launch configuration");
+        assert!(!app
+            .debug
+            .configurations
+            .iter()
+            .any(|config| config.name == "Debug Front"));
+        assert!(back_config.arguments["program"]
+            .as_str()
+            .is_some_and(|program| program.ends_with("lib.rs")));
+
+        // LSP manager cache keys include the resolved server root, so two roots
+        // using builtin rust-analyzer no longer share one pool entry.
+        let registry = LanguageServerRegistry::default();
+        let front_key = resolve_lsp_selection(&frontend, &front_main, &registry)
+            .unwrap()
+            .cache_key;
+        let back_key = resolve_lsp_selection(&backend, &back_main, &registry)
+            .unwrap()
+            .cache_key;
+        assert!(front_key.starts_with("builtin:rust-analyzer@"));
+        assert!(back_key.starts_with("builtin:rust-analyzer@"));
+        assert_ne!(front_key, back_key);
+
+        // Switching back to the first folder restores its settings/tasks/debug root.
+        app.open_path(front_main.clone());
+        app.sync_active_folder_context();
+        assert_eq!(app.context_root, frontend);
+        assert_eq!(app.settings.editor.font_size, Some(14.0));
+        assert!(app
+            .workspace_tasks
+            .iter()
+            .any(|task| task.label == "front-task"));
+        assert!(!app
+            .workspace_tasks
+            .iter()
+            .any(|task| task.label == "back-task"));
+        assert_eq!(app.debug.workspace_root(), frontend.as_path());
+
+        // Reopening the manifest falls back to the primary folder again.
+        app.open_path(std::fs::canonicalize(&workspace_file).unwrap());
+        app.sync_active_folder_context();
+        assert_eq!(app.context_root, frontend);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
