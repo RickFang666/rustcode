@@ -1018,6 +1018,7 @@ const COMMANDS: &[(&str, &str)] = &[
         "workbench.action.openGlobalKeybindings",
         "首选项: 打开键盘快捷方式 (JSON)",
     ),
+    ("workbench.action.openRecent", "文件: 打开最近的工作区…"),
     (
         "workbench.action.addRootFolder",
         "工作区: 将文件夹添加到工作区…",
@@ -1048,6 +1049,7 @@ enum PaletteMode {
     GoToLine,
     Branches,
     Stashes,
+    RecentWorkspaces,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -1371,6 +1373,7 @@ pub struct EditorApp {
     pub(super) palette_locations: Vec<LspLocation>,
     pub(super) palette_code_actions: Vec<CodeActionItem>,
     pub(super) palette_branches: Vec<rc_git::Branch>,
+    pub(super) palette_recent_workspaces: Vec<crate::recent::RecentWorkspace>,
     pub(super) workspace_symbols: WorkspaceSymbolsState,
     pub(super) outline_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) outline_collapsed: HashSet<usize>,
@@ -1393,6 +1396,8 @@ pub struct EditorApp {
     status: String,
     /// 是否显示命令面板。
     palette_open: bool,
+    /// 已请求但尚未在帧首应用的同窗口工作区切换。
+    pub(super) pending_workspace_open: Option<PathBuf>,
     /// Interactive Settings window state (search query and transient error).
     pub(super) settings_ui: Option<SettingsUiState>,
     /// 命令面板的过滤关键字。
@@ -1839,6 +1844,7 @@ impl EditorApp {
             palette_locations: Vec::new(),
             palette_code_actions: Vec::new(),
             palette_branches: Vec::new(),
+            palette_recent_workspaces: Vec::new(),
             workspace_symbols: WorkspaceSymbolsState::default(),
             outline_symbols,
             outline_collapsed: HashSet::new(),
@@ -1880,6 +1886,7 @@ impl EditorApp {
             preedit: String::new(),
             last_cursor_rect: None,
             palette_open: false,
+            pending_workspace_open: None,
             settings_ui: None,
             palette_query: String::new(),
             palette_selected: 0,
@@ -8494,6 +8501,81 @@ impl EditorApp {
         }
     }
 
+    fn open_recent_workspace_palette(&mut self) {
+        let entries = crate::recent::load_recent_workspaces();
+        self.open_recent_workspace_palette_with(entries);
+    }
+
+    pub(super) fn open_recent_workspace_palette_with(
+        &mut self,
+        entries: Vec<crate::recent::RecentWorkspace>,
+    ) {
+        if entries.is_empty() {
+            self.status = "暂无最近打开的工作区".into();
+            return;
+        }
+        self.open_palette(PaletteMode::RecentWorkspaces);
+        self.palette_recent_workspaces = entries;
+    }
+
+    pub(super) fn recent_workspace_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.palette_recent_workspaces
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                query.is_empty()
+                    || entry.name.to_lowercase().contains(&query)
+                    || entry.path.to_string_lossy().to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// 请求在不重启窗口的情况下载入另一个工作区。存在未保存缓冲区、
+    /// 文件缺失或目标已是当前工作区时拒绝并给出状态提示。
+    pub(super) fn request_open_workspace(&mut self, path: PathBuf) {
+        if self.any_dirty_all_groups() {
+            self.status = "请先保存或关闭所有未保存文件，再切换工作区".into();
+            return;
+        }
+        if !path.is_file() {
+            self.status = format!("工作区文件不存在: {}", path.display());
+            return;
+        }
+        let same_as_current = self.workspace_file.as_ref().is_some_and(|current| {
+            current == &path
+                || current
+                    .canonicalize()
+                    .ok()
+                    .zip(path.canonicalize().ok())
+                    .is_some_and(|(current, target)| current == target)
+        });
+        if same_as_current {
+            self.status = "该工作区已经打开".into();
+            return;
+        }
+        self.palette_open = false;
+        self.pending_workspace_open = Some(path);
+    }
+
+    /// 在帧首应用待切换的工作区：构造新的编辑器状态并替换自身，保留
+    /// 用户级会话布局持久化（按新工作区主根恢复）并记录最近工作区。
+    pub(super) fn apply_pending_workspace_open(&mut self) {
+        let Some(path) = self.pending_workspace_open.take() else {
+            return;
+        };
+        let state_path = self.workspace_state_path.clone();
+        let mut next = EditorApp::new(path);
+        if let Some(state_path) = state_path {
+            next.enable_workspace_state_persistence_at(state_path);
+            if let Some(workspace_file) = next.workspace_file.clone() {
+                let _ = crate::recent::record_recent_workspace(&workspace_file);
+            }
+        }
+        *self = next;
+    }
+
     fn palette_file_candidates(&self) -> Vec<PathBuf> {
         filter_files(
             &self.palette_query,
@@ -11011,6 +11093,7 @@ impl EditorApp {
             "workbench.action.tasks.terminate" => self.terminate_active_task(),
             "workbench.action.output.toggleOutput" => self.toggle_output_panel(),
             "workbench.action.problems.focus" => self.toggle_problems_panel(),
+            "workbench.action.openRecent" => self.open_recent_workspace_palette(),
             "workbench.action.addRootFolder" => {
                 self.begin_file_prompt(FilePromptKind::AddWorkspaceFolder);
             }
@@ -11328,6 +11411,16 @@ impl EditorApp {
                                 }
                             }
                             PaletteMode::Stashes => self.apply_selected_stash(true),
+                            PaletteMode::RecentWorkspaces => {
+                                if let Some(&entry_index) =
+                                    self.recent_workspace_indices().get(self.palette_selected)
+                                {
+                                    let path =
+                                        self.palette_recent_workspaces[entry_index].path.clone();
+                                    self.palette_open = false;
+                                    self.request_open_workspace(path);
+                                }
+                            }
                         },
                         _ => {}
                     }
@@ -12754,6 +12847,7 @@ fn build_preedit_job(
 
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.apply_pending_workspace_open();
         let ctx = ui.ctx().clone();
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
             self.handle_close_request(&ctx);
@@ -13581,6 +13675,9 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
             shell::configure_style(&cc.egui_ctx);
             let mut app = EditorApp::new(path);
             app.enable_workspace_state_persistence();
+            if let Some(workspace_file) = app.workspace_file.clone() {
+                let _ = crate::recent::record_recent_workspace(&workspace_file);
+            }
             Ok(Box::new(app))
         }),
     )
@@ -26623,6 +26720,131 @@ fn main() {
 
         drop(app);
         drop(single);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recent_workspaces_palette_switches_in_place_and_guards_dirty_or_missing_targets() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-recent-workspaces-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("ws-a/one")).unwrap();
+        std::fs::create_dir_all(root.join("ws-b/two")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("ws-a/one/file.txt"), "a\n").unwrap();
+        std::fs::write(root.join("ws-b/two/file.txt"), "b\n").unwrap();
+        let ws_a = root.join("ws-a/a.code-workspace");
+        let ws_b = root.join("ws-b/b.code-workspace");
+        std::fs::write(&ws_a, r#"{"folders":[{"path":"./one"}]}"#).unwrap();
+        std::fs::write(&ws_b, r#"{"folders":[{"path":"./two"}]}"#).unwrap();
+        let ws_a = std::fs::canonicalize(&ws_a).unwrap();
+        let ws_b = std::fs::canonicalize(&ws_b).unwrap();
+        let mut app = EditorApp::new(ws_a.clone());
+        assert_eq!(app.workspace_file.as_deref(), Some(ws_a.as_path()));
+        assert!(COMMANDS
+            .iter()
+            .any(|(id, _)| *id == "workbench.action.openRecent"));
+
+        // Recent entries are stored most-recent-first in an isolated store.
+        let store = root.join("recent-workspaces.json");
+        crate::recent::record_recent_workspace_at(&store, &ws_a).unwrap();
+        let entries = crate::recent::record_recent_workspace_at(&store, &ws_b).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, ws_b);
+        assert_eq!(entries[1].path, ws_a);
+
+        app.open_recent_workspace_palette_with(entries);
+        assert!(app.palette_open);
+        assert_eq!(app.palette_mode, PaletteMode::RecentWorkspaces);
+
+        // Headless render shows the hint and both recent workspaces.
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(
+            shapes.contains("搜索最近打开的工作区"),
+            "recent workspace hint missing"
+        );
+        assert!(
+            shapes.contains("b.code-workspace"),
+            "recent workspace entry missing from palette"
+        );
+        assert!(
+            shapes.contains("a.code-workspace"),
+            "second recent workspace entry missing from palette"
+        );
+        app.palette_query = "b.code".into();
+        let indices = app.recent_workspace_indices();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(app.palette_recent_workspaces[indices[0]].path, ws_b);
+
+        // Selecting the current or a missing workspace is rejected.
+        app.request_open_workspace(ws_a.clone());
+        assert!(app.pending_workspace_open.is_none());
+        assert!(app.status.contains("已经打开"));
+        app.request_open_workspace(root.join("missing.code-workspace"));
+        assert!(app.pending_workspace_open.is_none());
+        assert!(app.status.contains("不存在"));
+
+        // Keyboard Enter on the filtered recent entry requests the switch; the
+        // frame-start hook then applies it in place with the new workspace.
+        app.palette_query = "b.code".into();
+        app.palette_selected = 0;
+        let enter = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut enter_output = ctx.run_ui(enter, |ui| super::shell::render_workbench(&mut app, ui));
+        enter_output.textures_delta.clear();
+        assert_eq!(app.pending_workspace_open.as_deref(), Some(ws_b.as_path()));
+        app.apply_pending_workspace_open();
+        assert_eq!(app.workspace_file.as_deref(), Some(ws_b.as_path()));
+        assert_eq!(app.workspace_roots, vec![root.join("ws-b/two")]);
+        assert_eq!(app.workspace_folder_names, vec!["two"]);
+        assert!(app.document.path.ends_with("b.code-workspace"));
+        assert!(app.pending_workspace_open.is_none());
+
+        // Unsaved edits in the new workspace block switching away.
+        app.insert_text("x");
+        assert!(app.any_dirty_all_groups());
+        app.request_open_workspace(ws_a.clone());
+        assert!(app.pending_workspace_open.is_none());
+        assert!(app.status.contains("未保存"));
+        app.document.dirty = false;
+        app.request_open_workspace(ws_a.clone());
+        assert_eq!(app.pending_workspace_open.as_deref(), Some(ws_a.as_path()));
+        app.apply_pending_workspace_open();
+        assert_eq!(app.workspace_file.as_deref(), Some(ws_a.as_path()));
+        assert_eq!(app.workspace_roots, vec![root.join("ws-a/one")]);
+
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 }

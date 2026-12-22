@@ -474,6 +474,12 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
                         ui.separator();
                         menu_item(
                             ui,
+                            "打开最近的工作区…",
+                            "workbench.action.openRecent",
+                            &mut action,
+                        );
+                        menu_item(
+                            ui,
                             "将文件夹添加到工作区…",
                             "workbench.action.addRootFolder",
                             &mut action,
@@ -5983,6 +5989,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut code_action: Option<usize> = None;
     let mut workspace_symbol_action: Option<usize> = None;
     let mut branch_action: Option<usize> = None;
+    let mut recent_action: Option<PathBuf> = None;
     let mut stash_pop_action: Option<usize> = None;
     let mut stash_apply_action: Option<usize> = None;
     let mut stash_drop_action: Option<usize> = None;
@@ -6015,6 +6022,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::GoToLine => "输入行号，例如 42 或 42:8",
                                 PaletteMode::Branches => "选择要切换到的 Git 分支",
                                 PaletteMode::Stashes => "搜索储藏（Enter 弹出 · Ctrl+Enter 应用 · Delete 删除）",
+                                PaletteMode::RecentWorkspaces => "搜索最近打开的工作区",
                             }),
                     );
                     response.request_focus();
@@ -6526,6 +6534,73 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     });
                             }
                         }
+                        PaletteMode::RecentWorkspaces => {
+                            let indices = app.recent_workspace_indices();
+                            let current =
+                                app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("没有匹配的最近工作区")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-recent-workspaces-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for (row_index, &entry_index) in indices.iter().enumerate()
+                                        {
+                                            let entry = &app.palette_recent_workspaces[entry_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 36.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 12.0, rect.top() + 11.0),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("folder"),
+                                                icon_font(13.0),
+                                                accent_light(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.top() + 11.0),
+                                                Align2::LEFT_CENTER,
+                                                entry.name.as_str(),
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 32.0, rect.top() + 26.0),
+                                                Align2::LEFT_CENTER,
+                                                entry.path.display().to_string(),
+                                                FontId::proportional(10.5),
+                                                fg_muted(),
+                                            );
+                                            if response.clicked() {
+                                                recent_action = Some(entry.path.clone());
+                                            }
+                                        }
+                                    });
+                            }
+                        }
                         PaletteMode::GoToLine => {
                             ui.add_space(8.0);
                             let valid = parse_goto_line(
@@ -6813,6 +6888,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         app.apply_stash_at(index, false);
     } else if let Some(index) = stash_drop_action {
         app.drop_stash_at(index);
+    } else if let Some(path) = recent_action {
+        app.palette_open = false;
+        app.request_open_workspace(path);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.preview_path(path);
