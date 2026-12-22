@@ -147,6 +147,44 @@ pub fn engine_name_for(language: &str) -> &'static str {
     }
 }
 
+/// Infer a language from a shebang-style first line. This is a fallback used
+/// only when no filename/extension association matched. Leading UTF-8 BOM and
+/// `/usr/bin/env` argument forms (including `-S`) are supported.
+pub fn language_for_first_line(first_line: &str) -> Option<&'static str> {
+    let line = first_line
+        .strip_prefix('\u{feff}')
+        .unwrap_or(first_line)
+        .trim_start();
+    let rest = line.strip_prefix("#!")?;
+    let mut tokens = rest.split_whitespace();
+    let command = tokens.next()?;
+    let base = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let interpreter = if base == "env" {
+        tokens.find(|token| !token.starts_with('-') && !token.contains('='))?
+    } else {
+        base
+    };
+    let interpreter = interpreter
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(interpreter);
+    let lower = interpreter.to_ascii_lowercase();
+    if lower == "python" || lower.starts_with("python2") || lower.starts_with("python3") {
+        Some("python")
+    } else if matches!(lower.as_str(), "node" | "nodejs") {
+        Some("javascript")
+    } else if matches!(lower.as_str(), "deno" | "ts-node" | "tsx") {
+        Some("typescript")
+    } else if matches!(
+        lower.as_str(),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish"
+    ) {
+        Some("shell")
+    } else {
+        None
+    }
+}
+
 /// 从文件扩展名推断语言。
 pub fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -197,6 +235,26 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn first_line_shebangs_detect_python_shell_and_javascript() {
+        for (line, expected) in [
+            ("#!/usr/bin/env python3", Some("python")),
+            ("#!/usr/bin/python3.12 -u", Some("python")),
+            ("#!/bin/bash -e", Some("shell")),
+            ("#!/usr/bin/env -S FOO=1 zsh -f", Some("shell")),
+            ("#!/usr/bin/env node", Some("javascript")),
+            ("#!/usr/bin/env deno run", Some("typescript")),
+            ("#!/usr/bin/env perl", None),
+            ("plain text", None),
+        ] {
+            assert_eq!(language_for_first_line(line), expected, "{line}");
+        }
+        assert_eq!(
+            language_for_first_line("\u{feff}#!/usr/bin/env python3\n"),
+            Some("python")
+        );
     }
 
     #[test]

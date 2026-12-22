@@ -65,6 +65,11 @@ pub struct LanguageContribution {
     pub aliases: Vec<String>,
     pub extensions: Vec<String>,
     pub filenames: Vec<String>,
+    /// Optional regex matched only against the first line when no filename or
+    /// extension association matches.
+    pub first_line: Option<String>,
+    /// Optional relative path to a language-configuration JSON file.
+    pub configuration: Option<String>,
 }
 
 impl LanguageContribution {
@@ -93,6 +98,18 @@ impl LanguageContribution {
                 .extensions
                 .iter()
                 .any(|candidate| candidate == &normalized)
+    }
+
+    /// Longest matching suffix from this contribution's normalized extensions
+    /// (for example `.tar.gz` beats `.gz`). Matching is ASCII-case-insensitive
+    /// like VS Code's `endsWithIgnoreCase` filename check.
+    pub fn matching_extension_len(&self, filename: &str) -> Option<usize> {
+        let filename = filename.to_ascii_lowercase();
+        self.extensions
+            .iter()
+            .filter(|candidate| filename.ends_with(candidate.as_str()))
+            .map(String::len)
+            .max()
     }
 }
 
@@ -259,11 +276,25 @@ impl ExtensionManifest {
                 .filter(|extension| !extension.is_empty())
                 .collect();
             let filenames = string_array(item.get("filenames"));
+            let first_line = item
+                .get("firstLine")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|pattern| !pattern.is_empty() && pattern.chars().count() <= 1_024)
+                .map(ToOwned::to_owned);
+            let configuration = item
+                .get("configuration")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| is_portable_relative_path(path))
+                .map(ToOwned::to_owned);
             out.push(LanguageContribution {
                 id: id.to_string(),
                 aliases,
                 extensions,
                 filenames,
+                first_line,
+                configuration,
             });
         }
         out
@@ -282,7 +313,7 @@ impl ExtensionManifest {
                 continue;
             };
             let path = raw_path.trim();
-            if !is_portable_snippet_path(path) {
+            if !is_portable_relative_path(path) {
                 continue;
             }
             let language = match item.get("language") {
@@ -598,7 +629,7 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn is_portable_snippet_path(path: &str) -> bool {
+fn is_portable_relative_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     if path.is_empty()
         || path.starts_with('/')
@@ -955,9 +986,10 @@ mod tests {
                     "aliases": ["Demo Language", "Demo"],
                     "extensions": [".demo", "DEMO2"],
                     "filenames": ["DemoFile"],
-                    "firstLine": "^#!.*demo"
+                    "firstLine": "^#!.*demo",
+                    "configuration": "./language-config.json"
                   },
-                  {"id": "other-lang", "extensions": ["foo"]},
+                  {"id": "other-lang", "extensions": ["foo"], "configuration": "../escape.json", "firstLine": 42},
                   {"id": "alias-only", "aliases": ["Alias Only"]},
                   {"extensions": [".invalid"]}
                 ]
@@ -972,10 +1004,18 @@ mod tests {
         assert_eq!(demo.display_name(), "Demo Language");
         assert_eq!(demo.extensions, vec![".demo", ".demo2"]);
         assert_eq!(demo.filenames, vec!["DemoFile"]);
+        assert_eq!(demo.first_line.as_deref(), Some("^#!.*demo"));
+        assert_eq!(
+            demo.configuration.as_deref(),
+            Some("./language-config.json")
+        );
         assert!(demo.matches_extension(".DEMO"));
         assert!(demo.matches_extension("demo2"));
         assert!(demo.matches_filename("DemoFile"));
+        assert_eq!(demo.matching_extension_len("src/foo.DEMO2"), Some(6));
         assert_eq!(languages[1].extensions, vec![".foo"]);
+        assert_eq!(languages[1].first_line, None);
+        assert_eq!(languages[1].configuration, None);
         assert!(languages[1].matches_extension("FOO"));
         assert_eq!(languages[2].display_name(), "Alias Only");
         assert!(languages[2].extensions.is_empty());

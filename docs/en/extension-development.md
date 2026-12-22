@@ -65,7 +65,7 @@ Parsed fields:
 | `contributes.keybindings` | Extension default shortcuts: `key`, platform overrides `win`/`mac`/`linux` (used instead of `key` when present), `command`, optional `when` and `args`; layered between built-in defaults and user/workspace `keybindings.json`, user-overridable, with binding `args` forwarded to extension commands |
 | `contributes.menus` | Menu contributions: `commandPalette` entries gate built-in/extension command visibility by `when`; `explorer/context` entries use `when` (e.g. `resourceIsFile`, `resourceIsFolder`), sort by `group` and append to Explorer file/folder context menus with `{scheme,path,fsPath,selectedPaths}` resource arguments; unsupported advanced `when` syntax hides entries conservatively |
 | `contributes.configuration` | Settings contributions: an object or array of objects whose `properties` support boolean/integer/number/string/string enum (`minimum`/`maximum`/`multipleOf`/`default`/`description`/`markdownDescription`); rendered as dynamic Settings cards merging extension defaults with user/workspace overrides; array/object schemas are ignored; effective values are readable through `rustcode.config_get` |
-| `contributes.languages` | Language contributions: `id`, `aliases`, `extensions` (normalized with leading dot/lowercase) and exact `filenames`; used for extension-contributed language detection, `onLanguage:<id>` activation, status-bar display names and `lsp.json` routing; exact filenames beat extensions and later extensions override; `firstLine`, `configuration` and custom grammars are not parsed yet |
+| `contributes.languages` | Language contributions: `id`, `aliases`, `extensions` (normalized with leading dot/lowercase), exact `filenames`, `firstLine` and `configuration`. Detection priority is exact filename → longest extension suffix (e.g. `.tar.gz` beats `.gz`, later entries win ties) → `firstLine` (implicit `^` anchor, BOM stripped, only the first 4,096 line chars, Rust regex syntax, compiled cache); with no path association it falls back to built-in shebang detection. The relative `configuration` path must stay inside the extension folder and is read as JSON ≤256 KiB; currently only `comments.lineComment` (non-empty, no newline, ≤16 chars) drives line-comment toggling. `brackets`/`autoClosingPairs`/`onEnterRules`, `blockComment` and custom grammars are not parsed yet |
 | `contributes.snippets` | Extension code snippets: entries are `{ "language"?: "rust", "path": "./snippets/rust.json" }`. A fixed `language` restricts the file to that language and ignores per-entry `scope`; omitting `language` requires a `.code-snippets` file and filters each entry by comma-separated `scope` (empty = all languages, with dotted parent-scope fallback). Supports string/array `prefix`, string/array `body` (joined with `\n`), string/array `description`, and one nested grouping level. Paths must stay inside the extension folder (absolute paths, `..` and symlink escapes are rejected); limits are 64 files/extension, 1 MiB / 2,000 snippets per file, 65,536 body chars, 4,096 results per query. Files parse lazily and cache per host instance, reloading on `rustcode.reloadConfig`. Matching prefixes auto-open the completion popup; `Ctrl+Space` also lists local snippets. Acceptance reuses the existing tabstop/mirror/variable snippet engine and shows name, summary, source and body documentation. Workspace/user snippet files, a separate `Snippets: Insert Snippet` picker, `isFileTemplate`, `include`/`exclude` globs and file watching remain unimplemented |
 | `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
@@ -75,6 +75,50 @@ Parsed fields:
 Load failures are counted in the startup/reload status bar message. A broken manifest, missing entry or oversized entry in one folder does not prevent other extensions from loading.
 
 
+### Language detection and configuration
+
+`contributes.languages` can declare file associations, first-line detection and language configuration. The resolved language ID drives `onLanguage:<id>` activation, status-bar naming, `lsp.json` routing, snippet selection and line-comment toggling:
+
+```json
+{
+  "contributes": {
+    "languages": [
+      {
+        "id": "lispy",
+        "aliases": ["Lispy"],
+        "extensions": [".lisp", ".lispy"],
+        "filenames": ["LispInit"],
+        "firstLine": "^#!.*lispy",
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "archive",
+        "aliases": ["Archive"],
+        "extensions": [".tar.gz"]
+      }
+    ]
+  }
+}
+```
+
+`language-configuration.json` uses a subset of the VS Code schema:
+
+```json
+{
+  "comments": { "lineComment": ";;", "blockComment": ["#|", "|#"] },
+  "brackets": [["(", ")"]]
+}
+```
+
+What is active today:
+
+- `comments.lineComment`: used by `edit.toggleComment`; intentional spacing is preserved, while empty, multiline or >16-char prefixes are rejected. The UTF-8 JSON file must be ≤256 KiB and its canonical path must stay inside the extension folder (absolute paths, `..` and symlink escapes are rejected); missing or invalid files are ignored.
+- Detection priority matches VS Code: exact filenames first; otherwise the longest extension suffix across all extension/built-in associations wins (`.tar.gz` over `.gz`), with later-loaded extensions/later entries breaking ties; `firstLine` runs only when no path association matched. Patterns receive an implicit `^` when missing, inspect the first line after stripping UTF-8 BOM, and are capped at the first 4,096 chars. They compile as Rust `regex` and are cached; invalid patterns or patterns over 1,024 chars are ignored.
+- A first-line match is captured when the document opens or reloads, so editing the first line (for example commenting out a shebang) does not change the language of an already-open document; closing/reopening or an external reload detects it again.
+- When no path association and no extension `firstLine` match, built-in shebang fallback recognizes common interpreters (`python`/`python3.x`, `sh`/`bash`/`zsh`/`fish`, `node`, `deno`, `ts-node` and similar, including `/usr/bin/env` and `-S`).
+- After editing `firstLine` or a language configuration file, run `rustcode.reloadConfig` or switch workspaces to rebuild the extension host.
+
+Not implemented yet: custom behavior for `brackets`, `autoClosingPairs`, `surroundingPairs`, `onEnterRules`, `indentationRules` and `wordPattern`, plus `blockComment` toggling; those fields are safely ignored today.
 ### Contributing snippets
 
 An extension can contribute snippets without a WASM `main` entry. Declare the language (or reuse a built-in ID such as `rust`) and point `contributes.snippets` at a relative file:

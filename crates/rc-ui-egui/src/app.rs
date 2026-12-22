@@ -1930,9 +1930,11 @@ impl EditorApp {
             })
             .collect();
         extensions.activate_for_workspace_files(&relative_workspace_files);
-        let extension_language = extensions
-            .language_id_for_path(&document.path)
-            .or_else(|| language_for_path(&document.path).map(str::to_string));
+        let extension_language = detect_document_language(
+            &extensions,
+            &document.path,
+            document.initial_first_line.as_deref(),
+        );
         if let Some(language) = &extension_language {
             extensions.activate_for_language(language);
         }
@@ -4710,12 +4712,33 @@ impl EditorApp {
         self.sync_extension_view_activation();
     }
 
-    /// 当前文档语言 id：优先采用扩展贡献的精确文件名/扩展名关联，再回退
-    /// 内置 `language_for_path`。
+    /// 当前文档语言 id：精确文件名/最长扩展名关联优先，其次内置扩展名，
+    /// 最后才回退扩展与内置的 firstLine（shebang）检测，匹配 VS Code 优先级。
     pub(super) fn document_language_id(&self) -> Option<String> {
-        self.extensions
-            .language_id_for_path(&self.document.path)
-            .or_else(|| language_for_path(&self.document.path).map(str::to_string))
+        detect_document_language(
+            &self.extensions,
+            &self.document.path,
+            self.document.initial_first_line.as_deref(),
+        )
+    }
+
+    /// 当前文档的行注释前缀：优先读取扩展语言配置的
+    /// `comments.lineComment`，其次内置语言映射，最后沿用路径回退。
+    fn document_comment_prefix(&self) -> Option<String> {
+        let language = self.document_language_id();
+        if let Some(language) = language.as_deref() {
+            if let Some(prefix) = self
+                .extensions
+                .language_configuration(language)
+                .and_then(|config| config.line_comment)
+            {
+                return Some(prefix);
+            }
+            if let Some(prefix) = comment_prefix_for_language(language) {
+                return Some(prefix.to_string());
+            }
+        }
+        comment_prefix_for_path(&self.document.path).map(str::to_string)
     }
 
     /// 状态栏语言显示名：扩展贡献使用首个 alias，内置语言沿用既有标签。
@@ -4730,9 +4753,20 @@ impl EditorApp {
             "rust" => "Rust".into(),
             "python" => "Python".into(),
             "javascript" => "JavaScript".into(),
+            "javascriptreact" => "JavaScript React".into(),
             "typescript" => "TypeScript".into(),
+            "typescriptreact" => "TypeScript React".into(),
+            "shell" => "Shell Script".into(),
             "markdown" => "Markdown".into(),
-            "json" => "JSON".into(),
+            "json" | "jsonc" => "JSON".into(),
+            "toml" => "TOML".into(),
+            "yaml" => "YAML".into(),
+            "html" => "HTML".into(),
+            "css" => "CSS".into(),
+            "c" => "C".into(),
+            "cpp" => "C++".into(),
+            "go" => "Go".into(),
+            "java" => "Java".into(),
             "plain" => "Plain Text".into(),
             other => other.to_string(),
         }
@@ -12063,14 +12097,14 @@ impl EditorApp {
                         self.document.buffer.line_to_char(line + 1),
                     )
                 });
-                let Some(prefix) = comment_prefix_for_path(&self.document.path) else {
+                let Some(prefix) = self.document_comment_prefix() else {
                     self.status = "当前语言没有行注释语法".into();
                     return;
                 };
                 let tx = self
                     .document
                     .buffer
-                    .toggle_line_comments(start..end, prefix);
+                    .toggle_line_comments(start..end, &prefix);
                 self.document.history.push(tx.clone(), Merge::None);
                 self.document.dirty = true;
                 self.status = "切换行注释".into();
@@ -13709,6 +13743,36 @@ impl eframe::App for EditorApp {
             self.handle_close_request(&ctx);
         }
         shell::render_workbench(self, ui);
+    }
+}
+
+/// Resolve a document language using VS Code association priority:
+/// extension/built-in filename or extension mappings first, then extension
+/// firstLine patterns, then built-in shebang detection.
+fn detect_document_language(
+    extensions: &ExtensionHost,
+    path: &Path,
+    first_line: Option<&str>,
+) -> Option<String> {
+    if let Some(language) = extensions.language_id_for_path(path) {
+        return Some(language);
+    }
+    if let Some(language) = language_for_path(path) {
+        return Some(language.to_string());
+    }
+    let first_line = first_line?;
+    extensions
+        .language_id_for_first_line(first_line)
+        .or_else(|| rc_syntax::language_for_first_line(first_line).map(str::to_string))
+}
+
+/// Built-in line-comment prefix by canonical language id.
+fn comment_prefix_for_language(language: &str) -> Option<&'static str> {
+    match language {
+        "rust" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" | "c"
+        | "cpp" | "java" | "go" | "css" | "json" | "jsonc" => Some("//"),
+        "python" | "shell" | "toml" | "yaml" | "ini" | "conf" => Some("#"),
+        _ => None,
     }
 }
 
@@ -28590,6 +28654,88 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_line_language_configuration_and_longest_extension_drive_editor() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lang-firstline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext = root.join(".rustcode/extensions/lang-firstline");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "lang-firstline",
+              "displayName": "Language Firstline",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [
+                  {
+                    "id": "lispy",
+                    "aliases": ["Lispy"],
+                    "firstLine": "^#!.*lispy",
+                    "configuration": "./language-configuration.json"
+                  },
+                  {"id": "archive", "aliases": ["Archive"], "extensions": [".tar.gz"]},
+                  {"id": "gzip", "aliases": ["Gzip"], "extensions": [".gz"]}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{"comments":{"lineComment":";;"},"brackets":[["(",")"]]}"#,
+        )
+        .unwrap();
+        let script = root.join("script");
+        let original_script = "#!/usr/bin/env lispy\n(print 1)\n";
+        std::fs::write(&script, original_script).unwrap();
+        let archive = root.join("bundle.tar.gz");
+        std::fs::write(&archive, "").unwrap();
+        let python = root.join("run-python");
+        std::fs::write(&python, "#!/usr/bin/env python3\nprint(1)\n").unwrap();
+        let node = root.join("run-node");
+        std::fs::write(&node, "#!/usr/bin/env node\nconsole.log(1)\n").unwrap();
+
+        let mut app = EditorApp::new(script);
+        assert_eq!(app.document_language_id().as_deref(), Some("lispy"));
+        assert_eq!(app.document_language_display_name(), "Lispy");
+        assert_eq!(app.document_comment_prefix().as_deref(), Some(";;"));
+
+        let ctx = egui::Context::default();
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            ";; #!/usr/bin/env lispy\n(print 1)\n"
+        );
+        app.execute_command("edit.toggleComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), original_script);
+
+        app.open_path(archive);
+        assert_eq!(app.document_language_id().as_deref(), Some("archive"));
+        assert_eq!(app.document_language_display_name(), "Archive");
+
+        app.open_path(python);
+        assert_eq!(app.document_language_id().as_deref(), Some("python"));
+        assert_eq!(app.document_language_display_name(), "Python");
+        assert_eq!(app.document_comment_prefix().as_deref(), Some("#"));
+
+        app.open_path(node);
+        assert_eq!(app.document_language_id().as_deref(), Some("javascript"));
+        assert_eq!(app.document_language_display_name(), "JavaScript");
+        assert_eq!(app.document_comment_prefix().as_deref(), Some("//"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

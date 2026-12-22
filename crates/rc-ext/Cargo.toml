@@ -9,6 +9,7 @@ license.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+regex = { workspace = true }
 wasmi = { version = "2.0.6", optional = true, default-features = false, features = ["stable", "std", "wat", "validate", "auto-dispatch"] }
 
 [dev-dependencies]

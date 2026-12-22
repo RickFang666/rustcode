@@ -178,7 +178,13 @@ impl TextBuffer {
         let end = range.end.min(len).max(start);
 
         let first = self.char_to_line(start);
-        let last = self.char_to_line(end);
+        // The range end is exclusive: a selection ending at the start of the
+        // next line must not toggle that next line.
+        let last = if end > start {
+            self.char_to_line(end - 1)
+        } else {
+            first
+        };
 
         let mut all_commented = true;
         let mut has_content = false;
@@ -312,6 +318,18 @@ mod tests {
 
         buf.revert(&tx);
         assert_eq!(buf.line_text(0), "fn main() {");
+
+        let start = buf.line_to_char(1);
+        let end = buf.line_to_char(2);
+        let toggle_on = buf.toggle_line_comments(start..end, "//");
+        assert_eq!(buf.line_text(0), "fn main() {");
+        assert_eq!(buf.line_text(1), "    // let x = 1;");
+        assert_eq!(buf.line_text(2), "}");
+        let toggle_off = buf.toggle_line_comments(start..end, "//");
+        assert_eq!(buf.line_text(1), "    let x = 1;");
+        buf.revert(&toggle_off);
+        buf.revert(&toggle_on);
+        assert_eq!(buf.to_string(), "fn main() {\n    let x = 1;\n}\n");
 
         let tx2 = buf.toggle_line_comments(0..buf.len_chars(), "//");
         let tx3 = buf.toggle_line_comments(0..buf.len_chars(), "//");

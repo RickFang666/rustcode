@@ -8,10 +8,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use regex::Regex;
 use serde_json::Value;
 
 use crate::activation::{manifest_matches, ActivationTrigger};
 use crate::command::{CommandHandler, CommandRegistry, CommandSource};
+use crate::language_config::{
+    load_language_configuration_in_dir, LanguageConfigurationContribution,
+};
 use crate::manifest::{
     ConfigurationPropertyContribution, ExtensionManifest, KeybindingContribution,
     LanguageContribution,
@@ -22,6 +26,10 @@ use crate::snippets::{
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmProgram;
 use crate::ExtensionError;
+
+/// Maximum number of characters from the first document line inspected by
+/// extension `firstLine` regexes.
+const MAX_FIRST_LINE_CHARS: usize = 4_096;
 
 /// Look up a setting by flat dotted key first, then by nested object path.
 pub(crate) fn lookup_configuration_value<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
@@ -177,6 +185,11 @@ pub struct ExtensionHost {
     activated: BTreeSet<String>,
     /// Lazily parsed snippet files keyed by lexically joined extension path.
     snippet_cache: Mutex<BTreeMap<PathBuf, Arc<Vec<SnippetTemplate>>>>,
+    /// Compiled extension `firstLine` regexes (None caches invalid patterns).
+    first_line_patterns: Mutex<BTreeMap<String, Option<Regex>>>,
+    /// Parsed extension language-configuration files keyed by joined path.
+    language_configuration_cache:
+        Mutex<BTreeMap<PathBuf, Option<LanguageConfigurationContribution>>>,
     startup_finished: bool,
     /// 持久状态目录；未设置时扩展状态仅在当前宿主进程内共享。
     state_dir: Option<PathBuf>,
@@ -199,6 +212,8 @@ impl ExtensionHost {
             status_bar: Arc::new(Mutex::new(BTreeMap::new())),
             activated: BTreeSet::new(),
             snippet_cache: Mutex::new(BTreeMap::new()),
+            first_line_patterns: Mutex::new(BTreeMap::new()),
+            language_configuration_cache: Mutex::new(BTreeMap::new()),
             startup_finished: false,
             state_dir: None,
         }
@@ -349,30 +364,133 @@ impl ExtensionHost {
     }
 
     /// Resolve an extension-contributed language id for a path. Exact filename
-    /// contributions win over extension associations; later-loaded extensions
-    /// and later language entries override earlier ones.
+    /// contributions win; otherwise the longest matching extension suffix wins
+    /// (for example `.tar.gz` over `.gz`), with later-loaded extensions and
+    /// later language entries breaking ties.
     pub fn language_id_for_path(&self, path: &Path) -> Option<String> {
-        if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
-            for extension in self.extensions.iter().rev() {
-                let languages = extension.manifest.language_contributions();
-                if let Some(language) = languages
-                    .iter()
-                    .rev()
-                    .find(|language| language.matches_filename(filename))
-                {
+        let filename = path.file_name().and_then(|name| name.to_str())?;
+        for extension in self.extensions.iter().rev() {
+            let languages = extension.manifest.language_contributions();
+            if let Some(language) = languages
+                .iter()
+                .rev()
+                .find(|language| language.matches_filename(filename))
+            {
+                return Some(language.id.clone());
+            }
+        }
+        let mut best: Option<(usize, String)> = None;
+        for extension in &self.extensions {
+            for language in extension.manifest.language_contributions() {
+                let Some(len) = language.matching_extension_len(filename) else {
+                    continue;
+                };
+                if best.as_ref().is_some_and(|(best_len, _)| len < *best_len) {
+                    continue;
+                }
+                best = Some((len, language.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Resolve an extension language from the first document line. This is a
+    /// lowest-priority fallback after filename/extension associations in the
+    /// workbench. Patterns are implicitly anchored with `^` unless already
+    /// anchored, matching VS Code; a leading UTF-8 BOM and only the first 4,096
+    /// characters are inspected.
+    pub fn language_id_for_first_line(&self, first_line: &str) -> Option<String> {
+        let first_line = first_line.strip_prefix('\u{feff}').unwrap_or(first_line);
+        if first_line.is_empty() {
+            return None;
+        }
+        let sample = match first_line.char_indices().nth(MAX_FIRST_LINE_CHARS) {
+            Some((index, _)) => &first_line[..index],
+            None => first_line,
+        };
+        for extension in self.extensions.iter().rev() {
+            let languages = extension.manifest.language_contributions();
+            for language in languages.iter().rev() {
+                let Some(pattern) = language.first_line.as_deref() else {
+                    continue;
+                };
+                if self.first_line_pattern_matches(pattern, sample) {
                     return Some(language.id.clone());
                 }
             }
         }
-        let extension = path.extension().and_then(|ext| ext.to_str())?;
-        for extension_manifest in self.extensions.iter().rev() {
-            let languages = extension_manifest.manifest.language_contributions();
-            if let Some(language) = languages
-                .iter()
-                .rev()
-                .find(|language| language.matches_extension(extension))
-            {
-                return Some(language.id.clone());
+        None
+    }
+
+    /// Combined association lookup: filename/extension wins over first-line
+    /// matching, mirroring VS Code's association priority.
+    pub fn language_id_for_path_and_first_line(
+        &self,
+        path: &Path,
+        first_line: Option<&str>,
+    ) -> Option<String> {
+        self.language_id_for_path(path)
+            .or_else(|| first_line.and_then(|line| self.language_id_for_first_line(line)))
+    }
+
+    fn first_line_pattern_matches(&self, pattern: &str, first_line: &str) -> bool {
+        let normalized = if pattern.starts_with('^') {
+            pattern.to_string()
+        } else {
+            format!("^{pattern}")
+        };
+        let mut cache = self
+            .first_line_patterns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !cache.contains_key(&normalized) {
+            let compiled = Regex::new(&normalized).ok();
+            cache.insert(normalized.clone(), compiled);
+        }
+        cache
+            .get(&normalized)
+            .and_then(Option::as_ref)
+            .is_some_and(|regex| regex.is_match(first_line))
+    }
+
+    /// Load the consumed subset of an extension language-configuration file
+    /// (currently `comments.lineComment`). Files parse lazily and are cached;
+    /// the first valid configuration for a language id wins in reverse load
+    /// order, and unsafe/missing files fall through to earlier contributions.
+    pub fn language_configuration(
+        &self,
+        language_id: &str,
+    ) -> Option<LanguageConfigurationContribution> {
+        let language_id = language_id.trim();
+        if language_id.is_empty() {
+            return None;
+        }
+        for extension in self.extensions.iter().rev() {
+            let languages = extension.manifest.language_contributions();
+            for language in languages.iter().rev() {
+                if language.id != language_id {
+                    continue;
+                }
+                let Some(path) = language.configuration.as_deref() else {
+                    continue;
+                };
+                let key = extension.dir.join(path);
+                let loaded = {
+                    let mut cache = self
+                        .language_configuration_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(cached) = cache.get(&key) {
+                        (*cached).clone()
+                    } else {
+                        let loaded = load_language_configuration_in_dir(&extension.dir, path);
+                        cache.insert(key, loaded.clone());
+                        loaded
+                    }
+                };
+                if loaded.is_some() {
+                    return loaded;
+                }
             }
         }
         None
@@ -1334,6 +1452,116 @@ mod tests {
         );
         assert!(host.language_display_name("unknown").is_none());
         assert_eq!(host.language_contributions().len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_line_longest_extension_and_language_configuration_are_scoped() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-ext-lang-detect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        fs::write(
+            first.join("package.json"),
+            r#"{
+              "name": "lang-first", "version": "0.1.0",
+              "contributes": {"languages": [
+                {"id": "archive", "aliases": ["Archive"], "extensions": [".tar.gz"], "firstLine": "^ARCHIVE:"},
+                {"id": "gzip", "aliases": ["Gzip"], "extensions": [".gz"], "firstLine": "^GZIP:"},
+                {
+                  "id": "shell-script",
+                  "aliases": ["Shell Script"],
+                  "firstLine": "^#!.*(?:sh|bash)$",
+                  "configuration": "./shell-config.json"
+                },
+                {"id": "tie-first", "extensions": [".tie"]},
+                {"id": "bad-config", "configuration": "../outside.json"}
+              ]}
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            first.join("shell-config.json"),
+            r#"{"comments":{"lineComment":";;"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            second.join("package.json"),
+            r#"{
+              "name": "lang-second", "version": "0.1.0",
+              "contributes": {"languages": [
+                {"id": "tie-second", "extensions": [".tie"]},
+                {"id": "broken-first", "firstLine": "[unclosed"}
+              ]}
+            }"#,
+        )
+        .unwrap();
+
+        let mut host = ExtensionHost::new();
+        host.load_dir(&first, "0.1.0").unwrap();
+        host.load_dir(&second, "0.1.0").unwrap();
+
+        assert_eq!(
+            host.language_id_for_path(Path::new("bundle.tar.gz")),
+            Some("archive".to_string())
+        );
+        assert_eq!(
+            host.language_id_for_path(Path::new("single.gz")),
+            Some("gzip".to_string())
+        );
+        assert_eq!(
+            host.language_id_for_path(Path::new("file.tie")),
+            Some("tie-second".to_string())
+        );
+        assert_eq!(
+            host.language_id_for_path_and_first_line(
+                Path::new("script"),
+                Some("\u{feff}#!/bin/bash")
+            ),
+            Some("shell-script".to_string())
+        );
+        assert_eq!(
+            host.language_id_for_first_line("GZIP: payload"),
+            Some("gzip".to_string())
+        );
+        // A filename/extension association beats a conflicting first line.
+        assert_eq!(
+            host.language_id_for_path_and_first_line(
+                Path::new("file.gz"),
+                Some("ARCHIVE: payload")
+            ),
+            Some("gzip".to_string())
+        );
+        // Invalid regexes are ignored (and cached as invalid) without panicking.
+        assert_eq!(host.language_id_for_first_line("anything"), None);
+        assert_eq!(host.language_id_for_first_line(""), None);
+        assert!(!host.first_line_patterns.lock().unwrap().is_empty());
+
+        let config = host
+            .language_configuration("shell-script")
+            .expect("line comment configuration");
+        assert_eq!(config.line_comment.as_deref(), Some(";;"));
+        assert!(host.language_configuration("archive").is_none());
+        assert!(host.language_configuration("bad-config").is_none());
+        assert!(host.language_configuration("  ").is_none());
+
+        // Configuration files are cached lazily until the host is rebuilt.
+        fs::remove_file(first.join("shell-config.json")).unwrap();
+        assert_eq!(
+            host.language_configuration("shell-script")
+                .and_then(|config| config.line_comment)
+                .as_deref(),
+            Some(";;")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

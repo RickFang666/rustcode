@@ -117,6 +117,9 @@ pub struct DocumentState {
     /// 主选区之外的额外选区（字符偏移，含零长度光标）。
     pub extra_selections: Vec<(usize, usize)>,
     pub dirty: bool,
+    /// 打开/重载时捕获的首行，用于保持 firstLine 语言检测稳定（编辑首行
+    /// 不应改变已打开文档的语言）。
+    pub initial_first_line: Option<String>,
     /// 文件读取失败时保留错误，禁止空缓冲覆盖原文件。
     pub load_error: Option<String>,
     /// 最近一次与编辑器内容同步时的磁盘元数据（用于外部修改检测）。
@@ -138,6 +141,8 @@ impl DocumentState {
                 format!("文件读取失败: {e}"),
             ),
         };
+        let first_line = buffer.line_text(0);
+        let initial_first_line = (!first_line.is_empty()).then_some(first_line);
         let mut syntax = SyntaxSession::for_path(&path);
         let parsed = syntax.parse(&buffer);
         let view = crate::app::build_view_with_document(&buffer, parsed);
@@ -154,6 +159,7 @@ impl DocumentState {
                 anchor: Point::ZERO,
                 extra_selections: Vec::new(),
                 dirty: false,
+                initial_first_line,
                 load_error,
                 disk_stamp,
             },
@@ -182,6 +188,7 @@ impl DocumentState {
             anchor: self.anchor,
             extra_selections: self.extra_selections.clone(),
             dirty: self.dirty,
+            initial_first_line: self.initial_first_line.clone(),
             load_error: self.load_error.clone(),
             disk_stamp: self.disk_stamp,
         }

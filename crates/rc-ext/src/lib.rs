@@ -7,6 +7,7 @@
 pub mod activation;
 pub mod command;
 pub mod host;
+pub mod language_config;
 pub mod manifest;
 pub mod snippets;
 pub mod state;
@@ -21,6 +22,7 @@ pub use host::{
     ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, MenuContribution,
     StatusBarAlignment, StatusBarItem, WasmLog,
 };
+pub use language_config::LanguageConfigurationContribution;
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,
     ExtensionManifest, KeybindingContribution, LanguageContribution, Permission,
