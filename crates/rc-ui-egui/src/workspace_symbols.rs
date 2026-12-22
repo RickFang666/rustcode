@@ -1,15 +1,20 @@
 //! Background workspace symbol index for `Ctrl+T` (Rust files).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rc_syntax::{document_symbols, DocumentSymbol, SymbolKind};
+use serde::{Deserialize, Serialize};
 
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SYMBOLS: usize = 20_000;
+const SYMBOL_CACHE_VERSION: u32 = 1;
+const SYMBOL_CACHE_MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const SYMBOL_CACHE_MAX_SYMBOLS: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSymbolEntry {
@@ -29,7 +34,7 @@ pub struct WorkspaceSymbolEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SymbolFileStamp {
     len: u64,
-    modified: Option<SystemTime>,
+    modified_ns: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -38,7 +43,38 @@ struct CachedSymbolFile {
     entries: Vec<WorkspaceSymbolEntry>,
 }
 
-type WorkspaceSymbolCache = Arc<Mutex<HashMap<PathBuf, CachedSymbolFile>>>;
+#[derive(Default)]
+struct WorkspaceSymbolCache {
+    files: HashMap<PathBuf, CachedSymbolFile>,
+    loaded_from_disk: bool,
+    path: Option<PathBuf>,
+    workspace_key: Option<String>,
+    dirty: bool,
+}
+
+type WorkspaceSymbolCacheHandle = Arc<Mutex<WorkspaceSymbolCache>>;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSymbolCache {
+    version: u32,
+    workspace: String,
+    files: BTreeMap<String, PersistedSymbolFile>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSymbolFile {
+    len: u64,
+    modified_ns: u64,
+    entries: Vec<PersistedSymbolEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedSymbolEntry {
+    name: String,
+    kind: u8,
+    offset: usize,
+    line: u32,
+}
 
 struct WorkspaceSymbolsMessage {
     generation: u64,
@@ -73,7 +109,7 @@ pub struct WorkspaceSymbolsState {
     pub cache_hits: usize,
     /// Number of Rust files parsed during the latest index pass.
     pub cache_misses: usize,
-    cache: WorkspaceSymbolCache,
+    cache: WorkspaceSymbolCacheHandle,
 }
 
 impl std::fmt::Debug for WorkspaceSymbolsState {
@@ -92,6 +128,26 @@ impl std::fmt::Debug for WorkspaceSymbolsState {
 }
 
 impl WorkspaceSymbolsState {
+    /// Bind this state to a user-level persistent per-file symbol cache keyed by
+    /// the canonical workspace (manifest path for multi-root workspaces).
+    pub fn set_disk_cache_key(&mut self, workspace_key: &Path) {
+        let path = workspace_symbol_cache_path(workspace_key);
+        self.configure_disk_cache(workspace_key, Some(path));
+    }
+
+    fn configure_disk_cache(&mut self, workspace_key: &Path, path: Option<PathBuf>) {
+        let key = workspace_key.to_string_lossy().into_owned();
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.workspace_key.as_deref() == Some(key.as_str()) && cache.path == path {
+            return;
+        }
+        cache.files.clear();
+        cache.loaded_from_disk = false;
+        cache.dirty = false;
+        cache.workspace_key = Some(key);
+        cache.path = path;
+    }
+
     /// Start a new index build; any older in-flight build is ignored.
     pub fn start(&mut self, files: Vec<PathBuf>) {
         self.generation = self.generation.wrapping_add(1);
@@ -284,16 +340,235 @@ impl WorkspaceSymbolsState {
     }
 }
 
+pub fn workspace_symbol_cache_path(workspace_key: &Path) -> PathBuf {
+    let key = workspace_key.to_string_lossy();
+    let hash = fnv1a64(key.as_bytes());
+    rc_workspace::settings::user_config_dir()
+        .join("workspace-symbol-cache")
+        .join(format!("{hash:016x}.json"))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn modified_ns(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_nanos().min(u128::from(u64::MAX)) as u64)
+}
+
 #[cfg(test)]
 fn index_files(files: &[PathBuf]) -> Result<Vec<WorkspaceSymbolEntry>, String> {
-    let cache: WorkspaceSymbolCache = Arc::new(Mutex::new(HashMap::new()));
+    let cache: WorkspaceSymbolCacheHandle = Arc::new(Mutex::new(WorkspaceSymbolCache::default()));
     Ok(index_files_cached(files, &cache)?.entries)
+}
+
+fn ensure_disk_cache_loaded(cache: &WorkspaceSymbolCacheHandle) {
+    let (path, workspace_key) = {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.loaded_from_disk {
+            return;
+        }
+        guard.loaded_from_disk = true;
+        (guard.path.clone(), guard.workspace_key.clone())
+    };
+    let (Some(path), Some(workspace_key)) = (path, workspace_key) else {
+        return;
+    };
+    let Some(files) = load_persisted_symbol_cache(&path, &workspace_key) else {
+        return;
+    };
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    for (path, file) in files {
+        guard.files.entry(path).or_insert(file);
+    }
+}
+
+fn load_persisted_symbol_cache(
+    path: &Path,
+    workspace_key: &str,
+) -> Option<HashMap<PathBuf, CachedSymbolFile>> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() > SYMBOL_CACHE_MAX_FILE_BYTES {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
+    let persisted: PersistedSymbolCache = serde_json::from_str(&text).ok()?;
+    if persisted.version != SYMBOL_CACHE_VERSION || persisted.workspace != workspace_key {
+        return None;
+    }
+    let mut files = HashMap::new();
+    let mut total_symbols = 0usize;
+    for (raw_path, file) in persisted.files {
+        let file_path = PathBuf::from(raw_path);
+        let is_rust = file_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+        if !is_rust {
+            continue;
+        }
+        let mut entries = Vec::with_capacity(file.entries.len());
+        for entry in file.entries {
+            if total_symbols >= SYMBOL_CACHE_MAX_SYMBOLS {
+                break;
+            }
+            if entry.name.is_empty() {
+                continue;
+            }
+            entries.push(WorkspaceSymbolEntry {
+                name: entry.name,
+                kind: symbol_kind_from_u8(entry.kind),
+                path: file_path.clone(),
+                offset: entry.offset,
+                line: entry.line,
+                utf16_column: None,
+                needs_resolve: false,
+                lsp_index: None,
+            });
+            total_symbols += 1;
+        }
+        files.insert(
+            file_path,
+            CachedSymbolFile {
+                stamp: SymbolFileStamp {
+                    len: file.len,
+                    modified_ns: Some(file.modified_ns),
+                },
+                entries,
+            },
+        );
+    }
+    Some(files)
+}
+
+fn persist_disk_cache(cache: &WorkspaceSymbolCacheHandle) {
+    let (path, workspace_key, files) = {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.dirty {
+            return;
+        }
+        let (Some(path), Some(workspace_key)) = (guard.path.clone(), guard.workspace_key.clone())
+        else {
+            return;
+        };
+        guard.dirty = false;
+        let mut files = BTreeMap::new();
+        let mut total_symbols = 0usize;
+        for (file_path, file) in &guard.files {
+            let Some(modified_ns) = file.stamp.modified_ns else {
+                continue;
+            };
+            let Some(raw_path) = file_path.to_str() else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            for entry in &file.entries {
+                if total_symbols >= SYMBOL_CACHE_MAX_SYMBOLS {
+                    break;
+                }
+                entries.push(PersistedSymbolEntry {
+                    name: entry.name.clone(),
+                    kind: symbol_kind_to_u8(entry.kind),
+                    offset: entry.offset,
+                    line: entry.line,
+                });
+                total_symbols += 1;
+            }
+            files.insert(
+                raw_path.to_string(),
+                PersistedSymbolFile {
+                    len: file.stamp.len,
+                    modified_ns,
+                    entries,
+                },
+            );
+        }
+        (path, workspace_key, files)
+    };
+    let persisted = PersistedSymbolCache {
+        version: SYMBOL_CACHE_VERSION,
+        workspace: workspace_key,
+        files,
+    };
+    let Ok(bytes) = serde_json::to_vec(&persisted) else {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
+        return;
+    };
+    if atomic_write_symbol_cache(&path, &bytes).is_err() {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
+    }
+}
+
+fn atomic_write_symbol_cache(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "symbols.json".into());
+    let unique = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = parent.join(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
+    fs::write(&temp, bytes)?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn symbol_kind_to_u8(kind: SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Function => 0,
+        SymbolKind::Method => 1,
+        SymbolKind::Struct => 2,
+        SymbolKind::Enum => 3,
+        SymbolKind::Trait => 4,
+        SymbolKind::Interface => 5,
+        SymbolKind::Class => 6,
+        SymbolKind::Module => 7,
+        SymbolKind::Constant => 8,
+        SymbolKind::Variable => 9,
+        SymbolKind::Field => 10,
+        SymbolKind::Impl => 11,
+        SymbolKind::Other => 12,
+    }
+}
+
+fn symbol_kind_from_u8(kind: u8) -> SymbolKind {
+    match kind {
+        0 => SymbolKind::Function,
+        1 => SymbolKind::Method,
+        2 => SymbolKind::Struct,
+        3 => SymbolKind::Enum,
+        4 => SymbolKind::Trait,
+        5 => SymbolKind::Interface,
+        6 => SymbolKind::Class,
+        7 => SymbolKind::Module,
+        8 => SymbolKind::Constant,
+        9 => SymbolKind::Variable,
+        10 => SymbolKind::Field,
+        11 => SymbolKind::Impl,
+        _ => SymbolKind::Other,
+    }
 }
 
 fn index_files_cached(
     files: &[PathBuf],
-    cache: &WorkspaceSymbolCache,
+    cache: &WorkspaceSymbolCacheHandle,
 ) -> Result<IndexBuildResult, String> {
+    ensure_disk_cache_loaded(cache);
     let started = Instant::now();
     let mut entries = Vec::new();
     let mut cache_hits = 0usize;
@@ -308,41 +583,43 @@ fn index_files_cached(
             continue;
         }
         seen.insert(path.clone());
-        let Ok(meta) = std::fs::metadata(path) else {
-            cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(path);
+        let Ok(meta) = fs::metadata(path) else {
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.files.remove(path).is_some() {
+                guard.dirty = true;
+            }
             continue;
         };
         if meta.len() > MAX_FILE_BYTES {
-            cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(path);
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.files.remove(path).is_some() {
+                guard.dirty = true;
+            }
             continue;
         }
         let stamp = SymbolFileStamp {
             len: meta.len(),
-            modified: meta.modified().ok(),
+            modified_ns: modified_ns(&meta),
         };
-        let cached = cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-            .filter(|entry| entry.stamp == stamp && stamp.modified.is_some())
-            .map(|entry| entry.entries.clone());
+        let cached = {
+            let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .files
+                .get(path)
+                .filter(|entry| entry.stamp == stamp && stamp.modified_ns.is_some())
+                .map(|entry| entry.entries.clone())
+        };
         if let Some(file_entries) = cached {
             cache_hits += 1;
             entries.extend(file_entries);
             continue;
         }
         cache_misses += 1;
-        let Ok(text) = std::fs::read_to_string(path) else {
-            cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(path);
+        let Ok(text) = fs::read_to_string(path) else {
+            let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard.files.remove(path).is_some() {
+                guard.dirty = true;
+            }
             continue;
         };
         let mut line_starts = vec![0usize];
@@ -356,18 +633,27 @@ fn index_files_cached(
             collect_symbol(&symbol, path, &line_starts, &mut file_entries);
         }
         entries.extend(file_entries.iter().cloned());
-        cache.lock().unwrap_or_else(PoisonError::into_inner).insert(
+        let persistable = stamp.modified_ns.is_some();
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.files.insert(
             path.clone(),
             CachedSymbolFile {
                 stamp,
                 entries: file_entries,
             },
         );
+        if persistable {
+            guard.dirty = true;
+        }
     }
-    cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .retain(|path, _| seen.contains(path));
+    {
+        let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = guard.files.len();
+        guard.files.retain(|path, _| seen.contains(path));
+        if guard.files.len() != before {
+            guard.dirty = true;
+        }
+    }
     entries.sort_by(|a, b| {
         a.name
             .to_lowercase()
@@ -376,6 +662,7 @@ fn index_files_cached(
             .then_with(|| a.offset.cmp(&b.offset))
     });
     entries.truncate(MAX_SYMBOLS);
+    persist_disk_cache(cache);
     Ok(IndexBuildResult {
         entries,
         elapsed_ms: started.elapsed().as_millis(),
@@ -578,7 +865,82 @@ mod tests {
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .files
             .is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn disk_cache_survives_state_restart_and_recovers_from_corruption() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-ws-symbols-disk-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("lib.rs");
+        std::fs::write(&file, "pub struct Alpha;\n").unwrap();
+        let workspace_key = root.join("workspace.code-workspace");
+        let cache_path = root.join("cache/symbols.json");
+
+        let mut first = WorkspaceSymbolsState::default();
+        first.configure_disk_cache(&workspace_key, Some(cache_path.clone()));
+        first.start(vec![file.clone()]);
+        wait_for_index(&mut first);
+        assert_eq!(first.cache_hits, 0);
+        assert_eq!(first.cache_misses, 1);
+        assert!(first.entries.iter().any(|entry| entry.name == "Alpha"));
+        assert!(cache_path.is_file(), "disk cache should be written");
+
+        // A fresh state loads the valid file cache by (size, mtime) and avoids
+        // re-reading the Rust file entirely.
+        let mut second = WorkspaceSymbolsState::default();
+        second.configure_disk_cache(&workspace_key, Some(cache_path.clone()));
+        second.start(vec![file.clone()]);
+        wait_for_index(&mut second);
+        assert_eq!(second.cache_hits, 1);
+        assert_eq!(second.cache_misses, 0);
+        assert!(second.entries.iter().any(|entry| entry.name == "Alpha"));
+
+        // A changed file invalidates its persisted entry and rewrites the cache.
+        std::fs::write(&file, "pub struct Alpha;\npub struct Beta;\n").unwrap();
+        let mut third = WorkspaceSymbolsState::default();
+        third.configure_disk_cache(&workspace_key, Some(cache_path.clone()));
+        third.start(vec![file.clone()]);
+        wait_for_index(&mut third);
+        assert_eq!(third.cache_hits, 0);
+        assert_eq!(third.cache_misses, 1);
+        assert!(third.entries.iter().any(|entry| entry.name == "Beta"));
+
+        // Corrupt cache JSON is ignored, the index still succeeds and the next
+        // save repairs the cache file.
+        std::fs::write(&cache_path, "{ not valid json").unwrap();
+        let mut fourth = WorkspaceSymbolsState::default();
+        fourth.configure_disk_cache(&workspace_key, Some(cache_path.clone()));
+        fourth.start(vec![file.clone()]);
+        wait_for_index(&mut fourth);
+        assert_eq!(fourth.cache_hits, 0);
+        assert_eq!(fourth.cache_misses, 1);
+        assert!(fourth.entries.iter().any(|entry| entry.name == "Beta"));
+        let repaired: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        assert_eq!(repaired["version"], 1);
+
+        // A different workspace key never reuses another workspace's disk cache.
+        let other_key = root.join("other.code-workspace");
+        let other_cache = root.join("cache/other.json");
+        let mut isolated = WorkspaceSymbolsState::default();
+        isolated.configure_disk_cache(&other_key, Some(other_cache));
+        isolated.start(vec![file]);
+        wait_for_index(&mut isolated);
+        assert_eq!(isolated.cache_hits, 0);
+        assert_eq!(isolated.cache_misses, 1);
+        assert!(isolated.entries.iter().any(|entry| entry.name == "Beta"));
+
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -2139,6 +2139,11 @@ impl EditorApp {
             #[cfg(test)]
             last_tab_pane_rects: None,
         };
+        #[cfg(not(test))]
+        {
+            let symbol_cache_key = app.workspace_layout_key().to_path_buf();
+            app.workspace_symbols.set_disk_cache_key(&symbol_cache_key);
+        }
         app.rebuild_folding_now();
         app
     }
@@ -4925,6 +4930,11 @@ impl EditorApp {
     fn rebase_primary_root(&mut self, new_root: PathBuf) {
         self.workspace_root = new_root.clone();
         self.context_root = new_root.clone();
+        #[cfg(not(test))]
+        {
+            let symbol_cache_key = self.workspace_layout_key().to_path_buf();
+            self.workspace_symbols.set_disk_cache_key(&symbol_cache_key);
+        }
         let settings = Settings::load_for_workspace(&new_root);
         self.apply_loaded_settings(settings);
         self.pending_chord.clear();
