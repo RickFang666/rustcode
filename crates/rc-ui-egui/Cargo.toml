@@ -21,6 +21,7 @@ gui = [
     "dep:serde_json",
     "dep:serde",
     "dep:regex",
+    "dep:unicode-width",
     "dep:rc-git",
     "dep:rc-terminal",
     "dep:rc-tasks",
@@ -39,6 +40,7 @@ rc-lsp = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
+unicode-width = { workspace = true, optional = true }
 rc-git = { workspace = true, optional = true }
 rc-terminal = { workspace = true, optional = true }
 rc-tasks = { workspace = true, optional = true }

@@ -4748,8 +4748,11 @@ fn render_active_editor_pane(
         })
         .inner;
     app.editor_scroll_offset = scroll_output.state.offset().y;
+    app.handle_editor_column_drag(ui, ctx, content_rect);
     if let Some(cursor) = app.pending_cursor.take() {
         app.cancel_snippet_session();
+        app.column_selection = None;
+        app.column_drag_origin = None;
         app.document.cursor = cursor;
         app.document.anchor = cursor;
         app.document.extra_selections.clear();

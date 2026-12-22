@@ -214,6 +214,36 @@ impl Keymap {
                 "editor.action.insertCursorBelow",
                 Some("editorTextFocus"),
             ),
+            (
+                "ctrl+shift+alt+up",
+                "cursorColumnSelectUp",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+shift+alt+down",
+                "cursorColumnSelectDown",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+shift+alt+left",
+                "cursorColumnSelectLeft",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+shift+alt+right",
+                "cursorColumnSelectRight",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+shift+alt+pageup",
+                "cursorColumnSelectPageUp",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+shift+alt+pagedown",
+                "cursorColumnSelectPageDown",
+                Some("editorTextFocus"),
+            ),
             ("ctrl+left", "cursorWordLeft", Some("editorTextFocus")),
             (
                 "ctrl+shift+left",
@@ -858,6 +888,12 @@ mod tests {
         for (key, command) in [
             ("ctrl+alt+up", "editor.action.insertCursorAbove"),
             ("ctrl+alt+down", "editor.action.insertCursorBelow"),
+            ("ctrl+shift+alt+up", "cursorColumnSelectUp"),
+            ("ctrl+shift+alt+down", "cursorColumnSelectDown"),
+            ("ctrl+shift+alt+left", "cursorColumnSelectLeft"),
+            ("ctrl+shift+alt+right", "cursorColumnSelectRight"),
+            ("ctrl+shift+alt+pageup", "cursorColumnSelectPageUp"),
+            ("ctrl+shift+alt+pagedown", "cursorColumnSelectPageDown"),
             ("ctrl+left", "cursorWordLeft"),
             ("ctrl+shift+left", "cursorWordLeftSelect"),
             ("ctrl+right", "cursorWordRight"),

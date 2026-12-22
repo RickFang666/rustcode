@@ -42,6 +42,17 @@ enum KeybindingOutcome {
     NoMatch,
 }
 
+/// A rectangular selection tracked in VS Code-style visible columns
+/// (tabs advance to configured tab stops; full-width characters occupy two
+/// columns). The active endpoint is always on `active_line`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColumnSelectionBand {
+    anchor_line: u32,
+    anchor_visible_column: u32,
+    active_line: u32,
+    active_visible_column: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FoldAction {
     Fold,
@@ -872,6 +883,27 @@ const COMMANDS: &[(&str, &str)] = &[
         "editor.action.insertCursorBelow",
         "在下方添加光标 (Ctrl+Alt+Down)",
     ),
+    ("cursorColumnSelectUp", "向上扩展列选择 (Ctrl+Shift+Alt+Up)"),
+    (
+        "cursorColumnSelectDown",
+        "向下扩展列选择 (Ctrl+Shift+Alt+Down)",
+    ),
+    (
+        "cursorColumnSelectLeft",
+        "向左扩展列选择 (Ctrl+Shift+Alt+Left)",
+    ),
+    (
+        "cursorColumnSelectRight",
+        "向右扩展列选择 (Ctrl+Shift+Alt+Right)",
+    ),
+    (
+        "cursorColumnSelectPageUp",
+        "向上翻页扩展列选择 (Ctrl+Shift+Alt+PageUp)",
+    ),
+    (
+        "cursorColumnSelectPageDown",
+        "向下翻页扩展列选择 (Ctrl+Shift+Alt+PageDown)",
+    ),
     ("editor.fold", "折叠当前区域 (Ctrl+Shift+[)"),
     ("editor.unfold", "展开当前区域 (Ctrl+Shift+])"),
     ("editor.toggleFold", "切换折叠 (Ctrl+K Ctrl+L)"),
@@ -1210,6 +1242,10 @@ pub struct EditorApp {
     palette_mode: PaletteMode,
     /// 鼠标点击产生的待应用光标位置。
     pending_cursor: Option<Point>,
+    /// Active keyboard/mouse column selection, if any.
+    column_selection: Option<ColumnSelectionBand>,
+    /// Anchor `(buffer line, visible column)` captured on Alt/Shift+Alt press.
+    column_drag_origin: Option<(u32, u32)>,
     /// 输入法组合中的预编辑文本。
     preedit: String,
     /// 光标行最后一次渲染的矩形（用于 IME 候选窗定位）。
@@ -1531,6 +1567,8 @@ impl EditorApp {
             benchmark_full_syntax_reparse: false,
             status,
             pending_cursor: None,
+            column_selection: None,
+            column_drag_origin: None,
             preedit: String::new(),
             last_cursor_rect: None,
             palette_open: false,
@@ -1583,6 +1621,10 @@ impl EditorApp {
 
     fn gutter_width(&self) -> f32 {
         (self.font_size() * 3.8).max(48.0) + 14.0
+    }
+
+    fn tab_size(&self) -> u32 {
+        self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16)
     }
 
     fn tab_stop(&self) -> String {
@@ -1700,6 +1742,29 @@ impl EditorApp {
         columns
     }
 
+    /// Character columns of secondary cursors/active selection ends on `line`.
+    /// Extra selection direction is not stored separately; column selections
+    /// inherit their active side from the primary band, while other multi-cursor
+    /// selections activate at their normalized end.
+    fn extra_caret_columns_for_line(&self, line: usize) -> Vec<u32> {
+        let reverse = self
+            .column_selection
+            .is_some_and(|band| band.active_visible_column < band.anchor_visible_column);
+        let mut columns: Vec<u32> = self
+            .document
+            .extra_selections
+            .iter()
+            .filter_map(|&(start, end)| {
+                let active = if reverse && start < end { start } else { end };
+                let point = self.document.buffer.char_to_point(active);
+                (point.line as usize == line).then_some(point.column)
+            })
+            .collect();
+        columns.sort_unstable();
+        columns.dedup();
+        columns
+    }
+
     fn bracket_match_mode(&self) -> u8 {
         match self.settings.extra.get("editor.matchBrackets") {
             Some(serde_json::Value::Bool(false)) => 2,
@@ -1800,6 +1865,8 @@ impl EditorApp {
     /// bracket, jump to the enclosing pair's closing bracket, then the next
     /// bracket, mirroring VS Code's `editor.action.jumpToBracket`.
     fn jump_to_bracket(&mut self) {
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let cursors: Vec<usize> = self
             .all_selection_offsets()
             .into_iter()
@@ -1842,6 +1909,8 @@ impl EditorApp {
     /// Select matching brackets for every selection's normalized start,
     /// preserving VS Code's direction when the cursor starts on a closing bracket.
     fn select_to_bracket(&mut self) {
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let selections = self.all_selection_offsets();
         let buffer_len = self.document.buffer.len_chars();
         let mut requested = Vec::new();
@@ -1963,6 +2032,8 @@ impl EditorApp {
     }
 
     fn refresh_view_impl(&mut self, transaction: Option<&Transaction>) {
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.bracket_cache = BracketHighlightCache::default();
         if self.document.dirty {
             // VSCode 语义：预览标签一旦被编辑就自动固定，避免后续预览替换。
@@ -2327,6 +2398,8 @@ impl EditorApp {
 
     /// 输入普通字符或配对符号；已有配对闭符号时只越过，不重复插入。
     fn type_char(&mut self, ch: char) {
+        self.column_selection = None;
+        self.column_drag_origin = None;
         if matches!(ch, ')' | ']' | '}' | '"' | '\'') && !self.has_selection() {
             let offsets = self.all_selection_offsets();
             if !offsets.is_empty()
@@ -2463,6 +2536,8 @@ impl EditorApp {
     /// Ctrl+D：无选区时选中当前词，再次触发时添加下一个相同文本选区。
     fn add_selection_to_next_match(&mut self) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let offset = self.document.buffer.point_to_char(self.document.cursor);
         let has_primary = self.document.anchor != self.document.cursor;
         if !has_primary && !self.has_extra_cursors() {
@@ -2522,6 +2597,8 @@ impl EditorApp {
             }
         }
         self.cancel_snippet_session();
+        self.column_selection = None;
+        self.column_drag_origin = None;
         if self.has_extra_cursors() {
             self.move_multiple_cursors(dc, dl, extend);
             return;
@@ -2662,6 +2739,8 @@ impl EditorApp {
     /// target line edge.
     fn move_to_line_edge(&mut self, end: bool, extend: bool) {
         self.cancel_snippet_session();
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let buffer = &self.document.buffer;
         let anchor_offset = buffer.point_to_char(self.document.anchor);
         let active_offset = buffer.point_to_char(self.document.cursor);
@@ -2723,6 +2802,8 @@ impl EditorApp {
     /// caret or selection in `extras`; the primary selection stays in place.
     fn add_cursor_vertical(&mut self, direction: i32) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let before_count = self.all_selection_offsets().len();
         if before_count >= 10_000 {
             self.status = "光标数量已达到上限".into();
@@ -2775,6 +2856,8 @@ impl EditorApp {
     /// selection or the primary cursor.
     fn add_cursor_at_point(&mut self, point: Point) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let before_count = self.all_selection_offsets().len();
         let anchor_offset = self.document.buffer.point_to_char(self.document.anchor);
         let active_offset = self.document.buffer.point_to_char(self.document.cursor);
@@ -2799,13 +2882,270 @@ impl EditorApp {
         };
     }
 
+    /// Materialize a column band into primary + secondary selections, matching
+    /// VS Code's grapheme/visible-column behavior. Lines whose reachable visible
+    /// range does not intersect the band are skipped; when none qualify, every
+    /// line receives a caret at its end.
+    fn apply_column_selection_band(&mut self) {
+        let Some(band) = self.column_selection else {
+            return;
+        };
+        let tab_size = self.tab_size();
+        let buffer = &self.document.buffer;
+        let last_line = buffer.len_lines().saturating_sub(1) as u32;
+        let anchor_line = band.anchor_line.min(last_line);
+        let active_line = band.active_line.min(last_line);
+        let first_line = anchor_line.min(active_line) as usize;
+        let final_line = anchor_line.max(active_line) as usize;
+        let is_ltr = band.anchor_visible_column < band.active_visible_column;
+        let is_rtl = band.anchor_visible_column > band.active_visible_column;
+        let mut generated: Vec<(u32, SelectionRange)> = Vec::new();
+        for line in first_line..=final_line {
+            let text = buffer.line_text(line);
+            let start_column =
+                char_column_from_visible_column(&text, band.anchor_visible_column, tab_size);
+            let end_column =
+                char_column_from_visible_column(&text, band.active_visible_column, tab_size);
+            let visible_start =
+                visible_column_from_char_column(&text, start_column as usize, tab_size);
+            let visible_end = visible_column_from_char_column(&text, end_column as usize, tab_size);
+            if is_ltr
+                && (visible_start > band.active_visible_column
+                    || visible_end < band.anchor_visible_column)
+            {
+                continue;
+            }
+            if is_rtl
+                && (visible_end > band.anchor_visible_column
+                    || visible_start < band.active_visible_column)
+            {
+                continue;
+            }
+            let line = line as u32;
+            let start = buffer.point_to_char(Point::new(line, start_column));
+            let end = buffer.point_to_char(Point::new(line, end_column));
+            generated.push((line, SelectionRange::new(start, end)));
+        }
+        if generated.is_empty() {
+            for line in first_line..=final_line {
+                let line_len = buffer.line_text(line).chars().count() as u32;
+                let point = Point::new(line as u32, line_len);
+                generated.push((
+                    line as u32,
+                    SelectionRange::caret(buffer.point_to_char(point)),
+                ));
+            }
+        }
+        let primary_index = generated
+            .iter()
+            .position(|(line, _)| *line == active_line)
+            .unwrap_or_else(|| {
+                if active_line >= anchor_line {
+                    generated.len().saturating_sub(1)
+                } else {
+                    0
+                }
+            });
+        let primary = generated.remove(primary_index).1;
+        let reverse =
+            !primary.is_empty() && band.active_visible_column < band.anchor_visible_column;
+        let extras = generated.into_iter().map(|(_, range)| range).collect();
+        self.set_primary_aware_selections(primary, reverse, extras);
+        self.lsp.hover = None;
+        self.status = format!(
+            "列选择：{} 行 / {} 个光标",
+            final_line.saturating_sub(first_line) + 1,
+            self.all_selection_offsets().len()
+        );
+    }
+
+    /// Run one `cursorColumnSelect*` command. Starting from a normal caret or
+    /// selection captures its normalized anchor and active visible columns, like
+    /// VS Code's implicit `IColumnSelectData`; subsequent commands preserve the
+    /// original anchor while moving only the active endpoint.
+    fn run_column_selection_command(&mut self, line_delta: i32, column_delta: i32) {
+        self.snippet_session = None;
+        self.column_drag_origin = None;
+        let tab_size = self.tab_size();
+        let buffer = &self.document.buffer;
+        let last_line = buffer.len_lines().saturating_sub(1) as i32;
+        let mut band = if let Some(band) = self.column_selection {
+            band
+        } else {
+            let anchor_offset = buffer
+                .point_to_char(self.document.anchor)
+                .min(buffer.point_to_char(self.document.cursor));
+            let active_offset = buffer.point_to_char(self.document.cursor);
+            let anchor = buffer.char_to_point(anchor_offset);
+            let active = buffer.char_to_point(active_offset);
+            let anchor_visible_column = visible_column_from_char_column(
+                &buffer.line_text(anchor.line as usize),
+                anchor.column as usize,
+                tab_size,
+            );
+            let active_visible_column = visible_column_from_char_column(
+                &buffer.line_text(active.line as usize),
+                active.column as usize,
+                tab_size,
+            );
+            ColumnSelectionBand {
+                anchor_line: anchor.line,
+                anchor_visible_column,
+                active_line: active.line,
+                active_visible_column,
+            }
+        };
+        if line_delta != 0 {
+            band.active_line = (band.active_line as i32 + line_delta).clamp(0, last_line) as u32;
+        }
+        if column_delta > 0 {
+            let first = band.anchor_line.min(band.active_line) as usize;
+            let last = band.anchor_line.max(band.active_line) as usize;
+            let max_visible_column = (first..=last)
+                .map(|line| {
+                    let text = buffer.line_text(line);
+                    visible_column_from_char_column(&text, text.chars().count(), tab_size)
+                })
+                .max()
+                .unwrap_or(0);
+            if band.active_visible_column < max_visible_column {
+                band.active_visible_column = band
+                    .active_visible_column
+                    .saturating_add(column_delta as u32)
+                    .min(max_visible_column);
+            }
+        } else if column_delta < 0 {
+            band.active_visible_column = band
+                .active_visible_column
+                .saturating_sub(column_delta.unsigned_abs());
+        }
+        self.column_selection = Some(band);
+        self.apply_column_selection_band();
+    }
+
+    /// Resolve the visible display row under `pointer.y` back to a buffer line,
+    /// accounting for both folding and Quick Diff virtual removed rows.
+    fn buffer_line_for_display_row(&self, display_row: usize) -> u32 {
+        let underlying_row = self
+            .fold_display_layout
+            .as_ref()
+            .map_or(display_row, |layout| layout.map_row(display_row));
+        let line = self
+            .inline_diff_layout
+            .as_ref()
+            .and_then(|layout| layout.row(underlying_row))
+            .map(|row| match row {
+                EditorDisplayRow::BufferLine(line) => line,
+                EditorDisplayRow::RemovedLine { anchor_line, .. } => anchor_line,
+            })
+            .unwrap_or(underlying_row);
+        line.min(self.document.buffer.len_lines().saturating_sub(1)) as u32
+    }
+
+    /// Convert a pointer position inside the editor viewport to a buffer line
+    /// and visible column. Positions outside the viewport clamp to its nearest
+    /// visible row/column so dragging into the gutter or right margin still works.
+    fn column_pointer_hit(
+        &self,
+        ui: &egui::Ui,
+        content_rect: egui::Rect,
+        pointer: egui::Pos2,
+    ) -> Option<(u32, u32)> {
+        if self.editor_row_count() == 0 {
+            return None;
+        }
+        let line_height = self.line_height().max(1.0);
+        let rows = self.editor_row_count();
+        let top = content_rect.top();
+        let bottom = content_rect.bottom().max(top + line_height);
+        let pointer_y = pointer.y.clamp(top, bottom);
+        let display_y = (pointer_y - top + self.editor_scroll_offset).max(0.0);
+        let display_row = ((display_y / line_height).floor() as usize).min(rows - 1);
+        let line = self.buffer_line_for_display_row(display_row);
+        let text = self.document.buffer.line_text(line as usize);
+        let text_x = (pointer.x - content_rect.left() - self.text_x_offset()).max(0.0);
+        let char_column = column_at_x(ui, &text, text_x, self.font_size()) as usize;
+        let visible_column = visible_column_from_char_column(&text, char_column, self.tab_size());
+        Some((line, visible_column))
+    }
+
+    /// Track Alt+drag / Shift+Alt+drag box selection without interfering with
+    /// Alt+click (which remains an add-cursor gesture because no band is
+    /// materialized until egui reports a decided drag).
+    pub(super) fn handle_editor_column_drag(
+        &mut self,
+        ui: &egui::Ui,
+        ctx: &egui::Context,
+        content_rect: egui::Rect,
+    ) {
+        struct PointerSnapshot {
+            alt: bool,
+            ctrl: bool,
+            primary_pressed: bool,
+            primary_down: bool,
+            any_released: bool,
+            decided_drag: bool,
+            press_origin: Option<egui::Pos2>,
+            latest_pos: Option<egui::Pos2>,
+        }
+        let pointer = ctx.input(|input| PointerSnapshot {
+            alt: input.modifiers.alt,
+            ctrl: input.modifiers.ctrl || input.modifiers.command,
+            primary_pressed: input.pointer.primary_pressed(),
+            primary_down: input.pointer.primary_down(),
+            any_released: input.pointer.any_released(),
+            decided_drag: input.pointer.is_decidedly_dragging(),
+            press_origin: input.pointer.press_origin(),
+            latest_pos: input.pointer.latest_pos(),
+        });
+        if pointer.primary_pressed {
+            self.column_drag_origin = None;
+            if pointer.alt && !pointer.ctrl {
+                if let Some(origin) = pointer.press_origin.or(pointer.latest_pos) {
+                    let text_left = content_rect.left() + self.text_x_offset();
+                    if content_rect.y_range().contains(origin.y)
+                        && origin.x >= text_left
+                        && origin.x <= content_rect.right()
+                    {
+                        self.column_drag_origin = self.column_pointer_hit(ui, content_rect, origin);
+                    }
+                }
+            }
+        }
+        let Some((anchor_line, anchor_visible_column)) = self.column_drag_origin else {
+            return;
+        };
+        if pointer.decided_drag && (pointer.primary_down || pointer.any_released) {
+            if let Some(active) = pointer
+                .latest_pos
+                .or(pointer.press_origin)
+                .and_then(|pos| self.column_pointer_hit(ui, content_rect, pos))
+            {
+                self.column_selection = Some(ColumnSelectionBand {
+                    anchor_line,
+                    anchor_visible_column,
+                    active_line: active.0,
+                    active_visible_column: active.1,
+                });
+                self.apply_column_selection_band();
+                self.ensure_cursor_visible = false;
+                ctx.request_repaint();
+            }
+        }
+        if pointer.any_released {
+            self.column_drag_origin = None;
+        }
+    }
+
     /// Escape first exits an active snippet, otherwise removes secondary
     /// cursors while preserving the primary selection and caret.
     fn escape_editor(&mut self) {
         if self.snippet_session.is_some() {
             self.cancel_snippet_session();
-        } else if !self.document.extra_selections.is_empty() {
+        } else if !self.document.extra_selections.is_empty() || self.column_selection.is_some() {
             self.document.extra_selections.clear();
+            self.column_selection = None;
+            self.column_drag_origin = None;
             self.document.view.set_cursor(self.document.cursor);
             self.status = "已收起额外光标".into();
         }
@@ -2817,6 +3157,8 @@ impl EditorApp {
     /// while the active end moves, matching VS Code's cursorWord* commands.
     fn move_by_word(&mut self, left: bool, extend: bool) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let buffer = &self.document.buffer;
         let primary_start = buffer
             .point_to_char(self.document.anchor)
@@ -2969,6 +3311,8 @@ impl EditorApp {
     /// 全选。
     fn select_all(&mut self) {
         self.cancel_snippet_session();
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.extra_selections.clear();
         self.document.anchor = Point::ZERO;
         let last = self.document.buffer.len_lines().saturating_sub(1);
@@ -2985,6 +3329,8 @@ impl EditorApp {
     /// the legacy cursor placement at the first/last edit boundary.
     fn undo_once(&mut self) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let Some((tx, selections)) = self
             .document
             .history
@@ -3010,6 +3356,8 @@ impl EditorApp {
 
     fn redo_once(&mut self) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let Some((tx, selections)) = self
             .document
             .history
@@ -3083,6 +3431,8 @@ impl EditorApp {
     /// 选中一个匹配并滚动到可见区域。
     fn select_match(&mut self, range: std::ops::Range<usize>) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let start = self.document.buffer.char_to_point(range.start);
         let end = self.document.buffer.char_to_point(range.end);
         self.document.extra_selections.clear();
@@ -3623,6 +3973,8 @@ impl EditorApp {
             return;
         }
         self.open_path(location.path.clone());
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let last_line = self.document.buffer.len_lines().saturating_sub(1);
         let line = (location.line.saturating_sub(1) as usize).min(last_line);
         let text = self.document.buffer.line_text(line);
@@ -4753,6 +5105,8 @@ impl EditorApp {
         let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
         let target = start.saturating_sub(1).min(last_line);
         let point = Point::new(target, 0);
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.cursor = point;
         self.document.anchor = point;
         self.document.extra_selections.clear();
@@ -4974,6 +5328,8 @@ impl EditorApp {
         self.pending_editor_scroll = Some(offset);
         if move_cursor {
             self.cancel_snippet_session();
+            self.column_selection = None;
+            self.column_drag_origin = None;
             let point = Point::new(target_line as u32, 0);
             self.document.cursor = point;
             self.document.anchor = point;
@@ -5371,6 +5727,8 @@ impl EditorApp {
                 .unwrap_or(conflicts.len() - 1)
         };
         let point = self.document.buffer.char_to_point(conflicts[index].start);
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.cursor = point;
         self.document.anchor = point;
         self.document.extra_selections.clear();
@@ -5647,6 +6005,8 @@ impl EditorApp {
         let line = (hit.line.saturating_sub(1) as u32).min(last_line);
         let column = hit.column.saturating_sub(1) as u32;
         let point = Point::new(line, column);
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.anchor = point;
         self.document.cursor = point;
         self.document.extra_selections.clear();
@@ -5976,6 +6336,8 @@ impl EditorApp {
         let line_len = self.document.buffer.line_text(line_index).chars().count();
         let column_index = column.saturating_sub(1).min(line_len);
         let point = Point::new(line_index as u32, column_index as u32);
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.cursor = point;
         self.document.anchor = point;
         self.document.extra_selections.clear();
@@ -6476,6 +6838,8 @@ impl EditorApp {
         let text = self.document.buffer.line_text(line as usize);
         let column = char_column_from_utf16(&text, utf16_col);
         let point = Point::new(line, column);
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.cursor = point;
         self.document.anchor = point;
         self.document.extra_selections.clear();
@@ -7096,6 +7460,8 @@ impl EditorApp {
     }
 
     fn advance_snippet(&mut self, forward: bool) -> bool {
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let Some(session) = self.snippet_session.as_ref() else {
             return false;
         };
@@ -7493,6 +7859,8 @@ impl EditorApp {
     /// 重置与文档相关的临时 UI 状态。
     fn reset_document_ui(&mut self) {
         self.pending_cursor = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.snippet_session = None;
         self.format_on_save_pending = None;
         self.lsp.cancel_formatting();
@@ -8017,6 +8385,8 @@ impl EditorApp {
         );
         let point = Point::new(line, column);
         self.cancel_snippet_session();
+        self.column_selection = None;
+        self.column_drag_origin = None;
         self.document.cursor = point;
         self.document.anchor = point;
         self.document.extra_selections.clear();
@@ -8719,6 +9089,12 @@ impl EditorApp {
                 self.refresh_view_with_transaction(&tx);
             }
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
+            "cursorColumnSelectUp" => self.run_column_selection_command(-1, 0),
+            "cursorColumnSelectDown" => self.run_column_selection_command(1, 0),
+            "cursorColumnSelectLeft" => self.run_column_selection_command(0, -1),
+            "cursorColumnSelectRight" => self.run_column_selection_command(0, 1),
+            "cursorColumnSelectPageUp" => self.run_column_selection_command(-20, 0),
+            "cursorColumnSelectPageDown" => self.run_column_selection_command(20, 0),
             "editor.action.insertCursorAbove" => self.add_cursor_vertical(-1),
             "editor.action.insertCursorBelow" => self.add_cursor_vertical(1),
             "cursorWordLeft" => self.move_by_word(true, false),
@@ -9511,20 +9887,29 @@ impl EditorApp {
             }
         }
 
-        // 光标（细竖线，位于真实字符边界）
+        // 光标（主光标与额外光标均以细竖线显示，位于真实字符边界）
+        let mut caret_columns = self.extra_caret_columns_for_line(index);
         if line.is_cursor_line {
+            caret_columns.push(self.document.cursor.column);
+        }
+        caret_columns.sort_unstable();
+        caret_columns.dedup();
+        if !caret_columns.is_empty() {
             let text = line.text();
-            let prefix = prefix_chars(&text, self.document.cursor.column as usize);
-            let caret_x = rect.left() + self.text_x_offset() + measure_text(ui, &prefix, font_size);
-            let caret_rect = egui::Rect::from_min_size(
-                egui::pos2(caret_x, rect.top() + 3.0),
-                egui::vec2(2.0, (self.line_height() - 6.0).max(8.0)),
-            );
-            ui.painter().rect_filled(
-                caret_rect,
-                egui::CornerRadius::ZERO,
-                theme.default_fg.into_color32(),
-            );
+            for column in caret_columns {
+                let prefix = prefix_chars(&text, column as usize);
+                let caret_x =
+                    rect.left() + self.text_x_offset() + measure_text(ui, &prefix, font_size);
+                let caret_rect = egui::Rect::from_min_size(
+                    egui::pos2(caret_x, rect.top() + 3.0),
+                    egui::vec2(2.0, (self.line_height() - 6.0).max(8.0)),
+                );
+                ui.painter().rect_filled(
+                    caret_rect,
+                    egui::CornerRadius::ZERO,
+                    theme.default_fg.into_color32(),
+                );
+            }
         }
 
         // 鼠标点击定位：把点击位置换算为字符列
@@ -9789,6 +10174,60 @@ fn build_conflict_diff_rows_fallback(left: &[&str], right: &[&str]) -> Vec<Confl
         }
     }
     rows
+}
+
+/// Advance one rendered tab stop, matching VS Code `CursorColumns`.
+fn next_render_tab_stop(visible_column: u32, tab_size: u32) -> u32 {
+    let tab_size = tab_size.max(1);
+    visible_column + tab_size - (visible_column % tab_size)
+}
+
+fn next_visible_column(character: char, visible_column: u32, tab_size: u32) -> u32 {
+    if character == '\t' {
+        return next_render_tab_stop(visible_column, tab_size);
+    }
+    let width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+    if width >= 2 {
+        visible_column.saturating_add(2)
+    } else {
+        visible_column.saturating_add(1)
+    }
+}
+
+/// Convert a 0-based character boundary to VS Code's approximate visible
+/// column (Tab stops, full-width CJK and emoji occupy two columns).
+fn visible_column_from_char_column(text: &str, char_column: usize, tab_size: u32) -> u32 {
+    let mut visible = 0u32;
+    for character in text.chars().take(char_column) {
+        visible = next_visible_column(character, visible, tab_size);
+    }
+    visible
+}
+
+/// Convert a visible column to the nearest character boundary. Ties prefer the
+/// boundary before the character, mirroring `CursorColumns.columnFromVisibleColumn`.
+fn char_column_from_visible_column(text: &str, visible_column: u32, tab_size: u32) -> u32 {
+    if visible_column == 0 {
+        return 0;
+    }
+    let mut before_visible = 0u32;
+    let mut before_char = 0u32;
+    for (index, character) in text.chars().enumerate() {
+        let after_visible = next_visible_column(character, before_visible, tab_size);
+        let after_char = index as u32 + 1;
+        if after_visible >= visible_column {
+            let before_delta = visible_column.saturating_sub(before_visible);
+            let after_delta = after_visible.saturating_sub(visible_column);
+            return if after_delta < before_delta {
+                after_char
+            } else {
+                before_char
+            };
+        }
+        before_visible = after_visible;
+        before_char = after_char;
+    }
+    text.chars().count() as u32
 }
 
 /// 取前 count 个字符。
@@ -20582,6 +21021,519 @@ fn main() {
         app.ensure_inline_diff_layout();
         assert!(!app.document.folding.is_collapsed_start(0));
         assert!(app.editor_row_count() >= 4);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn column_test_app(label: &str, text: &str) -> (EditorApp, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("case.txt");
+        std::fs::write(&path, text).unwrap();
+        (EditorApp::new(path), root)
+    }
+
+    #[test]
+    fn visible_column_conversion_matches_tabs_and_full_width_characters() {
+        assert_eq!(visible_column_from_char_column("\tab", 1, 4), 4);
+        assert_eq!(char_column_from_visible_column("x\tz", 4, 4), 2);
+        assert_eq!(visible_column_from_char_column("a中b", 2, 4), 3);
+        // VS Code rounds visible columns to the nearest character boundary and
+        // prefers the earlier boundary on an exact tie.
+        assert_eq!(char_column_from_visible_column("a中b", 2, 4), 1);
+        assert_eq!(char_column_from_visible_column("a中b", 3, 4), 2);
+        assert_eq!(visible_column_from_char_column("ab", 99, 4), 2);
+    }
+
+    #[test]
+    fn column_selection_commands_build_rectangles_skip_short_lines_and_fallback() {
+        let (mut app, root) = column_test_app("column-band", "abcdef\nabcd\nabcdef\n");
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.run_column_selection_command(1, 0);
+        assert_eq!(
+            app.column_selection,
+            Some(ColumnSelectionBand {
+                anchor_line: 0,
+                anchor_visible_column: 1,
+                active_line: 1,
+                active_visible_column: 1,
+            })
+        );
+        app.run_column_selection_command(1, 0);
+        assert_eq!(app.document.cursor, Point::new(2, 1));
+        assert_eq!(app.document.extra_selections, vec![(1, 1), (8, 8)]);
+        assert_eq!(app.all_selection_offsets(), vec![(1, 1), (8, 8), (13, 13)]);
+
+        app.run_column_selection_command(0, 1);
+        app.run_column_selection_command(0, 1);
+        assert_eq!(
+            app.column_selection,
+            Some(ColumnSelectionBand {
+                anchor_line: 0,
+                anchor_visible_column: 1,
+                active_line: 2,
+                active_visible_column: 3,
+            })
+        );
+        assert_eq!(app.document.anchor, Point::new(2, 1));
+        assert_eq!(app.document.cursor, Point::new(2, 3));
+        assert_eq!(app.document.extra_selections, vec![(1, 3), (8, 10)]);
+        assert_eq!(app.all_selection_offsets(), vec![(1, 3), (8, 10), (13, 15)]);
+
+        // Moving the active visible column left of the anchor reverses the
+        // primary selection while every secondary range stays normalized.
+        for _ in 0..3 {
+            app.run_column_selection_command(0, -1);
+        }
+        assert_eq!(app.document.anchor, Point::new(2, 1));
+        assert_eq!(app.document.cursor, Point::new(2, 0));
+        assert_eq!(app.document.extra_selections, vec![(0, 1), (7, 8)]);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 1), (7, 8), (12, 13)]);
+        assert_eq!(app.extra_caret_columns_for_line(0), vec![0]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+
+        // Lines that cannot reach the requested visible span are skipped when a
+        // non-empty overlap exists elsewhere.
+        let (mut app, root) = column_test_app("column-short", "0123456789\nx\ny\n0123456789\n");
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        for _ in 0..3 {
+            app.run_column_selection_command(1, 0);
+        }
+        assert_eq!(
+            app.all_selection_offsets(),
+            vec![(2, 2), (12, 12), (14, 14), (17, 17)]
+        );
+        app.run_column_selection_command(0, 1);
+        assert_eq!(
+            app.column_selection,
+            Some(ColumnSelectionBand {
+                anchor_line: 0,
+                anchor_visible_column: 2,
+                active_line: 3,
+                active_visible_column: 3,
+            })
+        );
+        assert_eq!(app.document.extra_selections, vec![(2, 3)]);
+        assert_eq!(app.all_selection_offsets(), vec![(2, 3), (17, 18)]);
+        assert_eq!(app.document.anchor, Point::new(3, 2));
+        assert_eq!(app.document.cursor, Point::new(3, 3));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+
+        // If no line intersects the band, VS Code falls back to one caret at
+        // the end of every line in the requested line span.
+        let (mut app, root) = column_test_app("column-fallback", "0123456789\nx\ny\n0123456789\n");
+        app.column_selection = Some(ColumnSelectionBand {
+            anchor_line: 1,
+            anchor_visible_column: 5,
+            active_line: 2,
+            active_visible_column: 7,
+        });
+        app.apply_column_selection_band();
+        assert_eq!(app.document.extra_selections, vec![(12, 12)]);
+        assert_eq!(app.all_selection_offsets(), vec![(12, 12), (14, 14)]);
+        assert_eq!(app.document.cursor, Point::new(2, 1));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn column_selection_uses_visible_tab_stops_and_wide_glyphs() {
+        let (mut app, root) = column_test_app("column-tabs", "\tab\nx\tz\n");
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.run_column_selection_command(1, 0);
+        assert_eq!(
+            app.column_selection,
+            Some(ColumnSelectionBand {
+                anchor_line: 0,
+                anchor_visible_column: 4,
+                active_line: 1,
+                active_visible_column: 4,
+            })
+        );
+        // The caret after the leading Tab on line 0 maps to the character
+        // boundary after the Tab on line 1, not the raw character column 1.
+        assert_eq!(app.document.cursor, Point::new(1, 2));
+        assert_eq!(app.all_selection_offsets(), vec![(1, 1), (6, 6)]);
+        app.run_column_selection_command(0, 1);
+        assert_eq!(app.document.anchor, Point::new(1, 2));
+        assert_eq!(app.document.cursor, Point::new(1, 3));
+        assert_eq!(app.all_selection_offsets(), vec![(1, 2), (6, 7)]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+
+        let (mut app, root) = column_test_app("column-wide", "a中b\nx中y\n");
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.run_column_selection_command(1, 0);
+        assert_eq!(app.document.cursor, Point::new(1, 1));
+        app.run_column_selection_command(0, 1);
+        assert_eq!(app.document.cursor, Point::new(1, 1));
+        assert_eq!(app.all_selection_offsets(), vec![(1, 1), (5, 5)]);
+        app.run_column_selection_command(0, 1);
+        assert_eq!(app.document.anchor, Point::new(1, 1));
+        assert_eq!(app.document.cursor, Point::new(1, 2));
+        assert_eq!(app.all_selection_offsets(), vec![(1, 2), (5, 6)]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn column_selection_edits_are_atomic_undoable_and_clear_on_escape_or_navigation() {
+        let source = "abcd\nabcd\nabcd\n";
+        let ctx = egui::Context::default();
+        let (mut app, root) = column_test_app("column-edit", source);
+        let configure = |app: &mut EditorApp| {
+            app.document.cursor = Point::new(0, 1);
+            app.document.anchor = app.document.cursor;
+            app.document.extra_selections.clear();
+            app.column_selection = None;
+            app.column_drag_origin = None;
+            app.run_column_selection_command(1, 0);
+            app.run_column_selection_command(1, 0);
+            app.run_column_selection_command(0, 1);
+            app.run_column_selection_command(0, 1);
+        };
+
+        configure(&mut app);
+        app.insert_text("XY");
+        assert_eq!(app.document.buffer.to_string(), "aXYd\naXYd\naXYd\n");
+        assert_eq!(app.document.history.undo_len(), 1);
+        assert!(app.column_selection.is_none());
+        assert_eq!(app.document.extra_selections, vec![(3, 3), (8, 8)]);
+        assert_eq!(app.document.cursor, Point::new(2, 3));
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+
+        configure(&mut app);
+        app.backspace();
+        assert_eq!(app.document.buffer.to_string(), "ad\nad\nad\n");
+        assert_eq!(app.document.history.undo_len(), 1);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+
+        configure(&mut app);
+        app.delete_forward();
+        assert_eq!(app.document.buffer.to_string(), "ad\nad\nad\n");
+        assert_eq!(app.document.history.undo_len(), 1);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+
+        configure(&mut app);
+        let active_cursor = app.document.cursor;
+        app.escape_editor();
+        assert!(app.column_selection.is_none());
+        assert!(app.column_drag_origin.is_none());
+        assert!(app.document.extra_selections.is_empty());
+        assert_eq!(app.document.cursor, active_cursor);
+
+        configure(&mut app);
+        app.move_cursor(1, 0, false);
+        assert!(app.column_selection.is_none());
+        assert!(app.column_drag_origin.is_none());
+
+        configure(&mut app);
+        app.move_by_word(false, false);
+        assert!(app.column_selection.is_none());
+        assert!(app.column_drag_origin.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn column_selection_shortcuts_dispatch_through_headless_workbench() {
+        let (mut app, root) = column_test_app("column-keys", "abcdef\nabcdef\nabcdef\n");
+        app.keymap = Keymap::default_keymap();
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+
+        let press = |app: &mut EditorApp, key: egui::Key, modifiers: egui::Modifiers| {
+            ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            let mut output = ctx.run_ui(
+                frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }]),
+                |ui| shell::render_workbench(app, ui),
+            );
+            output.textures_delta.clear();
+        };
+        let shortcut = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: true,
+            ..Default::default()
+        };
+        press(&mut app, egui::Key::ArrowDown, shortcut);
+        press(&mut app, egui::Key::ArrowDown, shortcut);
+        press(&mut app, egui::Key::ArrowRight, shortcut);
+        press(&mut app, egui::Key::ArrowRight, shortcut);
+        assert_eq!(
+            app.column_selection,
+            Some(ColumnSelectionBand {
+                anchor_line: 0,
+                anchor_visible_column: 1,
+                active_line: 2,
+                active_visible_column: 3,
+            })
+        );
+        assert_eq!(app.document.anchor, Point::new(2, 1));
+        assert_eq!(app.document.cursor, Point::new(2, 3));
+        assert_eq!(app.document.extra_selections, vec![(1, 3), (8, 10)]);
+
+        press(&mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.column_selection.is_none());
+        assert!(app.document.extra_selections.is_empty());
+        assert_eq!(app.document.cursor, Point::new(2, 3));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+
+        let (mut app, root) = column_test_app(
+            "column-pages",
+            &(0..40).map(|i| format!("line{i:02}\n")).collect::<String>(),
+        );
+        app.document.cursor = Point::new(25, 4);
+        app.document.anchor = app.document.cursor;
+        let ctx = egui::Context::default();
+        app.execute_command("cursorColumnSelectPageUp", &ctx);
+        assert_eq!(app.column_selection.unwrap().active_line, 5);
+        app.execute_command("cursorColumnSelectPageDown", &ctx);
+        assert_eq!(app.column_selection.unwrap().active_line, 25);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn alt_drag_builds_column_selection_across_rows_without_breaking_alt_click() {
+        let (mut app, root) = column_test_app("column-drag", "abcdef\nabcdef\nabcdef\n");
+        app.keymap = Keymap::default_keymap();
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+
+        let first_row = app.last_cursor_rect.expect("first editor row rect");
+        let text_left = first_row.left() + app.text_x_offset();
+        let start_pos = egui::pos2(text_left + 1.0, first_row.center().y);
+        let end_pos = egui::pos2(
+            text_left + 500.0,
+            first_row.center().y + 2.0 * app.line_height(),
+        );
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(
+            frame(vec![
+                egui::Event::ModifiersChanged(alt),
+                egui::Event::PointerMoved(start_pos),
+                egui::Event::PointerButton {
+                    pos: start_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: alt,
+                },
+            ]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.column_drag_origin, Some((0, 0)));
+        assert!(app.column_selection.is_none());
+
+        let mut output = ctx.run_ui(
+            frame(vec![
+                egui::Event::ModifiersChanged(alt),
+                egui::Event::PointerMoved(end_pos),
+            ]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(
+            app.column_selection,
+            Some(ColumnSelectionBand {
+                anchor_line: 0,
+                anchor_visible_column: 0,
+                active_line: 2,
+                active_visible_column: 6,
+            })
+        );
+        assert_eq!(app.document.anchor, Point::new(2, 0));
+        assert_eq!(app.document.cursor, Point::new(2, 6));
+        assert_eq!(app.document.extra_selections, vec![(0, 6), (7, 13)]);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 6), (7, 13), (14, 20)]);
+        assert_eq!(app.extra_caret_columns_for_line(0), vec![6]);
+        assert_eq!(app.extra_caret_columns_for_line(1), vec![6]);
+
+        let mut output = ctx.run_ui(
+            frame(vec![
+                egui::Event::ModifiersChanged(alt),
+                egui::Event::PointerButton {
+                    pos: end_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: alt,
+                },
+            ]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.column_drag_origin.is_none());
+        assert!(app.column_selection.is_some());
+
+        // A plain click collapses the band and restores ordinary caret behavior.
+        app.escape_editor();
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let row = app.last_cursor_rect.expect("active editor row rect");
+        let click_pos = egui::pos2(row.left() + app.text_x_offset() + 12.0, row.center().y);
+        let mut output = ctx.run_ui(
+            frame(vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.column_selection.is_none());
+        assert!(app.document.extra_selections.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn column_pointer_mapping_uses_folding_quick_diff_and_scroll_offsets() {
+        let (mut app, root) =
+            column_test_app("column-fold-map", "root\n  hidden_one\n  hidden_two\nafter");
+        let ctx = egui::Context::default();
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.toggleFold", &ctx);
+        app.ensure_inline_diff_layout();
+        assert_eq!(app.editor_row_count(), 2);
+        assert_eq!(app.buffer_line_for_display_row(0), 0);
+        assert_eq!(app.buffer_line_for_display_row(1), 3);
+
+        let frame = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let content_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 400.0));
+        let mut folded_hit = None;
+        let mut output = ctx.run_ui(frame.clone(), |ui| {
+            folded_hit = app.column_pointer_hit(
+                ui,
+                content_rect,
+                egui::pos2(100.0, app.line_height() * 1.5),
+            );
+        });
+        output.textures_delta.clear();
+        assert_eq!(folded_hit.unwrap().0, 3);
+
+        // Virtual removed rows resolve to their anchor buffer line, while the
+        // following real row still maps to the next buffer line.
+        app.fold_display_layout = None;
+        app.fold_display_key = None;
+        app.inline_diff_layout = Some(InlineDiffLayout {
+            revision: 0,
+            line_count: 3,
+            total_rows: 4,
+            virtual_rows: vec![VirtualRemovedRow {
+                row_index: 1,
+                hunk_index: 0,
+                old_line: 2,
+                anchor_line: 1,
+                text: "removed".into(),
+            }],
+            modified_ranges: BTreeMap::new(),
+            added_lines: BTreeSet::new(),
+        });
+        assert_eq!(app.buffer_line_for_display_row(0), 0);
+        assert_eq!(app.buffer_line_for_display_row(1), 1);
+        assert_eq!(app.buffer_line_for_display_row(2), 1);
+        assert_eq!(app.buffer_line_for_display_row(3), 2);
+
+        app.editor_scroll_offset = app.line_height();
+        let mut scrolled_hit = None;
+        let mut output = ctx.run_ui(frame, |ui| {
+            scrolled_hit = app.column_pointer_hit(
+                ui,
+                content_rect,
+                egui::pos2(100.0, app.line_height() * 0.5),
+            );
+        });
+        output.textures_delta.clear();
+        assert_eq!(scrolled_hit.unwrap().0, 1);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
