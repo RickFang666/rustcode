@@ -62,11 +62,13 @@ impl DebugAdapterSpec {
 pub struct LaunchConfiguration {
     pub name: String,
     /// VSCode debugger type, for example `lldb`, `cppdbg`, or `debugpy`.
+    /// Compound entries use the synthetic kind `compound`.
     pub kind: String,
-    /// `launch` or `attach`.
+    /// `launch` or `attach`. Compound entries use `launch`.
     pub request: String,
     pub adapter: DebugAdapterSpec,
     /// Fully expanded arguments sent to the DAP `launch` or `attach` request.
+    /// Compound entries store `null`.
     pub arguments: Value,
     pub stop_on_entry: bool,
     /// VSCode task label to run and complete/ready before starting the session.
@@ -75,6 +77,17 @@ pub struct LaunchConfiguration {
     pub post_debug_task: Option<String>,
     /// File from which this configuration was loaded.
     pub source: PathBuf,
+    /// Non-empty for a VS Code `compounds` entry: names of configurations
+    /// launched together, in declaration order.
+    pub compound_members: Vec<String>,
+    /// For compound entries, stop all sibling sessions when one is stopped.
+    pub stop_all: bool,
+}
+
+impl LaunchConfiguration {
+    pub fn is_compound(&self) -> bool {
+        !self.compound_members.is_empty()
+    }
 }
 
 /// Load configurations from `.vscode/launch.json` and `.rustcode/launch.json`.
@@ -217,7 +230,102 @@ pub fn parse_launch_configurations(
             pre_launch_task,
             post_debug_task,
             source: source.to_path_buf(),
+            compound_members: Vec::new(),
+            stop_all: false,
         });
+    }
+
+    if let Some(compounds) = document.get("compounds") {
+        let compounds = compounds.as_array().ok_or_else(|| {
+            LaunchError::Invalid("`compounds` must be an array of compound configurations".into())
+        })?;
+        let single_names: std::collections::BTreeSet<String> =
+            resolved.iter().map(|config| config.name.clone()).collect();
+        for (index, item) in compounds.iter().enumerate() {
+            let Some(object) = item.as_object() else {
+                return Err(LaunchError::Invalid(format!(
+                    "compound #{index} must be an object"
+                )));
+            };
+            let name = required_string(object, "name", index)?;
+            if resolved.iter().any(|config| config.name == name) {
+                return Err(LaunchError::Invalid(format!(
+                    "compound `{name}` duplicates an existing configuration name"
+                )));
+            }
+            let member_values = object
+                .get("configurations")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    LaunchError::Invalid(format!(
+                        "compound `{name}` requires a non-empty `configurations` array"
+                    ))
+                })?;
+            if member_values.is_empty() {
+                return Err(LaunchError::Invalid(format!(
+                    "compound `{name}` requires at least one member configuration"
+                )));
+            }
+            let mut compound_members = Vec::with_capacity(member_values.len());
+            for member in member_values {
+                let member = member
+                    .as_str()
+                    .map(|value| expand_in_context(value, &context))
+                    .filter(|value| !value.trim().is_empty())
+                    .ok_or_else(|| {
+                        LaunchError::Invalid(format!(
+                            "compound `{name}` configuration entries must be non-empty strings"
+                        ))
+                    })?;
+                if !single_names.contains(&member) {
+                    return Err(LaunchError::Invalid(format!(
+                        "compound `{name}` references unknown configuration `{member}`"
+                    )));
+                }
+                if compound_members.contains(&member) {
+                    return Err(LaunchError::Invalid(format!(
+                        "compound `{name}` references configuration `{member}` more than once"
+                    )));
+                }
+                compound_members.push(member);
+            }
+            let pre_launch_task = parse_task_reference(
+                object.get("preLaunchTask"),
+                "preLaunchTask",
+                &name,
+                &context,
+            )?;
+            let post_debug_task = parse_task_reference(
+                object.get("postDebugTask"),
+                "postDebugTask",
+                &name,
+                &context,
+            )?;
+            let stop_all = object
+                .get("stopAll")
+                .map(|value| {
+                    value.as_bool().ok_or_else(|| {
+                        LaunchError::Invalid(format!(
+                            "compound `{name}` `stopAll` must be a boolean"
+                        ))
+                    })
+                })
+                .transpose()?
+                .unwrap_or(false);
+            resolved.push(LaunchConfiguration {
+                name,
+                kind: "compound".into(),
+                request: "launch".into(),
+                adapter: DebugAdapterSpec::new(""),
+                arguments: Value::Null,
+                stop_on_entry: false,
+                pre_launch_task,
+                post_debug_task,
+                source: source.to_path_buf(),
+                compound_members,
+                stop_all,
+            });
+        }
     }
     Ok(resolved)
 }
@@ -829,5 +937,80 @@ mod tests {
         );
         assert_eq!(configs[0].source, root.join(".vscode/launch.json"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_compounds_with_members_tasks_and_stop_all() {
+        let root = Path::new("/work");
+        let text = r#"{
+            // VS Code compound launch entry.
+            "configurations": [
+                {"name":"server","type":"fake","request":"launch","debugAdapter":"fake-dap"},
+                {"name":"client","type":"fake","request":"launch","debugAdapter":"fake-dap"}
+            ],
+            "compounds": [
+                {
+                    "name":"Server + Client",
+                    "configurations":["server","client"],
+                    "preLaunchTask":"build all",
+                    "postDebugTask":"cleanup all",
+                    "stopAll":true
+                },
+                {"name":"Client only","configurations":["client"]}
+            ]
+        }"#;
+        let configs =
+            parse_launch_configurations(text, Path::new("/work/launch.json"), root, None).unwrap();
+        assert_eq!(configs.len(), 4);
+        assert!(!configs[0].is_compound());
+        let compound = &configs[2];
+        assert!(compound.is_compound());
+        assert_eq!(compound.name, "Server + Client");
+        assert_eq!(compound.kind, "compound");
+        assert_eq!(compound.request, "launch");
+        assert_eq!(compound.compound_members, vec!["server", "client"]);
+        assert!(compound.stop_all);
+        assert_eq!(compound.pre_launch_task.as_deref(), Some("build all"));
+        assert_eq!(compound.post_debug_task.as_deref(), Some("cleanup all"));
+        assert!(compound.arguments.is_null());
+        let second = &configs[3];
+        assert_eq!(second.compound_members, vec!["client"]);
+        assert!(!second.stop_all);
+    }
+
+    #[test]
+    fn rejects_invalid_compounds_with_actionable_errors() {
+        let root = Path::new("/work");
+        let source = Path::new("/work/launch.json");
+        let base = r#"{"configurations":[{"name":"one","type":"fake","request":"launch","debugAdapter":"fake-dap"}],"compounds":[COMPOUND]}"#;
+        for (compound, expected) in [
+            (
+                r#"{"name":"bad","configurations":[]}"#,
+                "requires at least one member configuration",
+            ),
+            (
+                r#"{"name":"bad","configurations":["missing"]}"#,
+                "references unknown configuration `missing`",
+            ),
+            (
+                r#"{"name":"bad","configurations":["one","one"]}"#,
+                "more than once",
+            ),
+            (
+                r#"{"name":"bad","configurations":["one"],"stopAll":"yes"}"#,
+                "`stopAll` must be a boolean",
+            ),
+            (
+                r#"{"name":"one","configurations":["one"]}"#,
+                "duplicates an existing configuration name",
+            ),
+        ] {
+            let text = base.replace("COMPOUND", compound);
+            let error = parse_launch_configurations(&text, source, root, None).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected:?}, got {error}"
+            );
+        }
     }
 }

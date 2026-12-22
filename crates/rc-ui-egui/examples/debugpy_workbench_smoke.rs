@@ -78,14 +78,30 @@ fn main() -> Result<(), String> {
     let launch = json!({
         "version": "0.2.0",
         "debugAdapters": { "debugpy": adapter },
-        "configurations": [{
-            "name": "Debug Python",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${file}",
-            "cwd": "${workspaceFolder}",
-            "console": "internalConsole",
-            "justMyCode": true
+        "configurations": [
+            {
+                "name": "Debug Python",
+                "type": "debugpy",
+                "request": "launch",
+                "program": "${file}",
+                "cwd": "${workspaceFolder}",
+                "console": "internalConsole",
+                "justMyCode": true
+            },
+            {
+                "name": "Debug Python 2",
+                "type": "debugpy",
+                "request": "launch",
+                "program": "${file}",
+                "cwd": "${workspaceFolder}",
+                "console": "internalConsole",
+                "justMyCode": true
+            }
+        ],
+        "compounds": [{
+            "name": "Python Pair",
+            "configurations": ["Debug Python", "Debug Python 2"],
+            "stopAll": true
         }]
     });
     std::fs::write(
@@ -96,7 +112,7 @@ fn main() -> Result<(), String> {
 
     let mut manager = DebugManager::new(root.clone());
     manager.reload(Some(&source));
-    if manager.load_error.is_some() || manager.configurations.len() != 1 {
+    if manager.load_error.is_some() || manager.configurations.len() != 3 {
         return Err(format!(
             "launch config failed to load: error={:?}, configs={}",
             manager.load_error,
@@ -202,8 +218,61 @@ fn main() -> Result<(), String> {
     if let Some(rc_dap::DebugState::Failed(error)) = manager.state() {
         return Err(format!("debug session failed: {error}"));
     }
+
+    // Launch two real debugpy processes through a VS Code compound entry. Both
+    // stop independently, the active session can be switched, and stopAll tears
+    // down both adapters/debuggees.
+    manager.reload(Some(&source));
+    let compound_index = manager
+        .configurations
+        .iter()
+        .position(|config| config.is_compound() && config.name == "Python Pair")
+        .ok_or_else(|| "compound configuration missing".to_string())?;
+    assert!(manager.select_configuration(compound_index));
+    manager.start(Some(&source))?;
+    wait_for(
+        &mut manager,
+        Duration::from_secs(20),
+        "compound first session hits breakpoint",
+        |manager| {
+            manager.is_compound()
+                && manager.session_count() == 2
+                && manager.is_stopped()
+                && variable_value(manager, "a").as_deref() == Some("2")
+        },
+    )?;
+    assert_eq!(manager.compound_name(), Some("Python Pair"));
+    let first_names = manager.session_names();
+    assert_eq!(first_names.len(), 2);
+    assert!(manager.select_session(1));
+    wait_for(
+        &mut manager,
+        Duration::from_secs(20),
+        "compound second session hits breakpoint",
+        |manager| {
+            manager.is_stopped()
+                && variable_value(manager, "a").as_deref() == Some("2")
+                && variable_value(manager, "b").as_deref() == Some("3")
+        },
+    )?;
+    let second_names = manager.session_names();
+    assert_eq!(second_names.len(), 2);
+    assert_ne!(first_names, second_names);
+    manager.stop();
+    wait_for(
+        &mut manager,
+        Duration::from_secs(15),
+        "compound stopAll terminates both sessions",
+        |manager| !manager.is_active(),
+    )?;
+    assert_eq!(manager.session_count(), 2);
+    manager.poll();
+    if let Some(rc_dap::DebugState::Failed(error)) = manager.state() {
+        return Err(format!("compound debug session failed: {error}"));
+    }
+
     println!(
-        "GUI debug controller smoke ok: verified breakpoint, stop navigation, watch=5, REPL=20, step-over total=5, restart re-hit, debuggee output=5"
+        "GUI debug controller smoke ok: verified breakpoint, stop navigation, watch=5, REPL=20, step-over total=5, restart re-hit, debuggee output=5, compound debugpy pair stopped with stopAll"
     );
     drop(manager);
     let _ = std::fs::remove_dir_all(&root);

@@ -50,7 +50,13 @@ pub struct DebugManager {
     pub selected_config: usize,
     pub load_error: Option<String>,
     pub status: String,
+    /// Active session shown in Variables, Call Stack and Debug Console.
     pub(super) session: Option<DebugSession>,
+    /// Sibling sessions launched by a compound configuration.
+    inactive_sessions: Vec<DebugSession>,
+    compound_name: Option<String>,
+    compound_stop_all: bool,
+    compound_stop_requested: bool,
     pub breakpoints: BreakpointMap,
     pub watches: Vec<String>,
     pub watch_input: String,
@@ -80,6 +86,10 @@ impl DebugManager {
             load_error: None,
             status: String::new(),
             session: None,
+            inactive_sessions: Vec::new(),
+            compound_name: None,
+            compound_stop_all: false,
+            compound_stop_requested: false,
             breakpoints: BreakpointMap::new(),
             watches: Vec::new(),
             watch_input: String::new(),
@@ -150,18 +160,92 @@ impl DebugManager {
         self.session.as_ref()
     }
 
+    pub fn session_count(&self) -> usize {
+        usize::from(self.session.is_some()) + self.inactive_sessions.len()
+    }
+
+    /// Active session first, then sibling sessions in declaration order.
+    pub fn session_names(&self) -> Vec<String> {
+        self.session
+            .iter()
+            .chain(self.inactive_sessions.iter())
+            .map(|session| session.config().name.clone())
+            .collect()
+    }
+
+    pub fn active_session_name(&self) -> Option<&str> {
+        self.session
+            .as_ref()
+            .map(|session| session.config().name.as_str())
+    }
+
+    pub fn is_compound(&self) -> bool {
+        self.compound_name.is_some()
+    }
+
+    pub fn compound_name(&self) -> Option<&str> {
+        self.compound_name.as_deref()
+    }
+
+    pub fn stops_all_on_stop(&self) -> bool {
+        self.compound_stop_all
+    }
+
+    /// Switch the active session; index 0 is the current session.
+    pub fn select_session(&mut self, index: usize) -> bool {
+        if index == 0 {
+            return self.session.is_some();
+        }
+        let Some(inactive_index) = index.checked_sub(1) else {
+            return false;
+        };
+        if inactive_index >= self.inactive_sessions.len() {
+            return false;
+        }
+        self.swap_active_session(inactive_index);
+        if let Some(name) = self.active_session_name() {
+            self.status = format!("当前调试会话: {name}");
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_secondary_sessions_for_test(
+        &mut self,
+        sessions: Vec<DebugSession>,
+        compound_name: Option<&str>,
+        stop_all: bool,
+    ) {
+        self.inactive_sessions = sessions;
+        self.compound_name = compound_name.map(str::to_string);
+        self.compound_stop_all = stop_all;
+        self.compound_stop_requested = false;
+    }
+
+    fn swap_active_session(&mut self, inactive_index: usize) {
+        let incoming = self.inactive_sessions.remove(inactive_index);
+        if let Some(previous) = self.session.replace(incoming) {
+            self.inactive_sessions.insert(inactive_index, previous);
+        }
+        self.expanded_variables.clear();
+        self.last_opened_stop = None;
+        self.pending_open = None;
+    }
+
     pub fn state(&self) -> Option<&DebugState> {
         self.session.as_ref().map(DebugSession::state)
     }
 
     pub fn needs_poll(&self) -> bool {
         self.session
-            .as_ref()
-            .is_some_and(|session| session.is_active() || session.has_service())
+            .iter()
+            .chain(self.inactive_sessions.iter())
+            .any(|session| session.is_active() || session.has_service())
     }
 
     pub fn is_active(&self) -> bool {
         self.session.as_ref().is_some_and(DebugSession::is_active)
+            || self.inactive_sessions.iter().any(DebugSession::is_active)
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -210,33 +294,21 @@ impl DebugManager {
     }
 
     /// Spawn a configuration previously returned by [`Self::prepare_start`].
+    /// Compound configurations launch every member into one managed session set.
     pub fn start_prepared(&mut self, config: LaunchConfiguration) -> Result<String, String> {
         if self.is_active() {
             return Err("调试会话正在运行".into());
         }
+        if config.is_compound() {
+            return self.start_compound(config);
+        }
         let post_task = config.post_debug_task.clone();
-        match DebugSession::spawn(
-            config.clone(),
-            self.breakpoints.clone(),
-            DEBUG_REQUEST_TIMEOUT,
-        ) {
-            Ok(mut session) => {
-                for watch in &self.watches {
-                    session.add_watch(watch);
-                }
-                if let Some(filters) = &self.exception_filter_selection {
-                    session.set_exception_filters(filters.clone());
-                }
-                for (filter, condition) in &self.exception_filter_conditions {
-                    session.set_exception_filter_condition(filter, Some(condition.clone()));
-                }
-                self.session = Some(session);
-                self.post_debug_task_pending = post_task;
-                self.expanded_variables.clear();
-                self.last_opened_stop = None;
-                self.pending_open = None;
-                self.status = format!("正在启动调试: {}", config.name);
-                Ok(config.name)
+        let name = config.name.clone();
+        match self.spawn_configured_session(config) {
+            Ok(session) => {
+                self.install_sessions(vec![session], None, false, post_task);
+                self.status = format!("正在启动调试: {name}");
+                Ok(name)
             }
             Err(error) => {
                 self.post_debug_task_pending = None;
@@ -246,22 +318,121 @@ impl DebugManager {
         }
     }
 
+    fn spawn_configured_session(
+        &self,
+        config: LaunchConfiguration,
+    ) -> Result<DebugSession, String> {
+        let mut session =
+            DebugSession::spawn(config, self.breakpoints.clone(), DEBUG_REQUEST_TIMEOUT)?;
+        for watch in &self.watches {
+            session.add_watch(watch);
+        }
+        if let Some(filters) = &self.exception_filter_selection {
+            session.set_exception_filters(filters.clone());
+        }
+        for (filter, condition) in &self.exception_filter_conditions {
+            session.set_exception_filter_condition(filter, Some(condition.clone()));
+        }
+        Ok(session)
+    }
+
+    fn start_compound(&mut self, compound: LaunchConfiguration) -> Result<String, String> {
+        let mut member_configs = Vec::with_capacity(compound.compound_members.len());
+        for member in &compound.compound_members {
+            let Some(config) = self
+                .configurations
+                .iter()
+                .find(|config| config.name == *member && !config.is_compound())
+                .cloned()
+            else {
+                let error = format!("复合配置 `{}` 引用了未知配置 `{member}`", compound.name);
+                self.status = error.clone();
+                return Err(error);
+            };
+            member_configs.push(config);
+        }
+        let mut sessions = Vec::with_capacity(member_configs.len());
+        for config in member_configs {
+            match self.spawn_configured_session(config.clone()) {
+                Ok(session) => sessions.push(session),
+                Err(error) => {
+                    for session in &mut sessions {
+                        if session.is_active() {
+                            session.stop();
+                        }
+                    }
+                    let message = format!(
+                        "启动复合配置 `{}` 的 `{}` 失败: {error}",
+                        compound.name, config.name
+                    );
+                    self.status = message.clone();
+                    return Err(message);
+                }
+            }
+        }
+        let count = sessions.len();
+        let post_task = compound.post_debug_task.clone();
+        self.install_sessions(
+            sessions,
+            Some(compound.name.clone()),
+            compound.stop_all,
+            post_task,
+        );
+        self.status = format!("正在启动复合调试: {}（{count} 个会话）", compound.name);
+        Ok(compound.name)
+    }
+
+    fn install_sessions(
+        &mut self,
+        sessions: Vec<DebugSession>,
+        compound_name: Option<String>,
+        stop_all: bool,
+        post_task: Option<String>,
+    ) {
+        let mut sessions = sessions.into_iter();
+        let Some(first) = sessions.next() else {
+            return;
+        };
+        self.session = Some(first);
+        self.inactive_sessions = sessions.collect();
+        self.compound_name = compound_name;
+        self.compound_stop_all = stop_all;
+        self.compound_stop_requested = false;
+        self.post_debug_task_pending = post_task;
+        self.expanded_variables.clear();
+        self.last_opened_stop = None;
+        self.pending_open = None;
+    }
+
     /// Start the selected configuration. Existing terminated sessions are replaced.
     pub fn start(&mut self, active_file: Option<&Path>) -> Result<String, String> {
         let config = self.prepare_start(active_file)?;
         self.start_prepared(config)
     }
 
-    /// Stop and discard the current session without starting another one.
-    pub fn reset_session(&mut self) {
+    fn stop_all_session_requests(&mut self) {
         if let Some(session) = self.session.as_mut() {
             if session.is_active() {
                 session.stop();
             }
         }
-        // Dropping the old service sends Stop to its worker, which terminates
-        // the isolated adapter process before a fresh session starts.
+        for session in &mut self.inactive_sessions {
+            if session.is_active() {
+                session.stop();
+            }
+        }
+    }
+
+    /// Stop and discard all active/sibling sessions without starting another one.
+    pub fn reset_session(&mut self) {
+        self.stop_all_session_requests();
+        // Dropping old services sends Stop to each worker, which terminates
+        // isolated adapter processes before a fresh session set starts.
         self.session = None;
+        self.inactive_sessions.clear();
+        self.compound_name = None;
+        self.compound_stop_all = false;
+        self.compound_stop_requested = false;
         self.post_debug_task_pending = None;
         self.breakpoint_editor = None;
         self.exception_condition_editor = None;
@@ -270,12 +441,9 @@ impl DebugManager {
         self.last_opened_stop = None;
     }
 
-    /// Return the configured `postDebugTask` once the session has ended.
+    /// Return the configured `postDebugTask` once every session has ended.
     pub fn take_post_debug_task(&mut self) -> Option<String> {
-        let ended = self
-            .session
-            .as_ref()
-            .is_some_and(|session| !session.is_active());
+        let ended = self.session.is_some() && !self.is_active();
         ended.then(|| self.post_debug_task_pending.take()).flatten()
     }
 
@@ -305,11 +473,30 @@ impl DebugManager {
     }
 
     pub fn stop(&mut self) {
+        if self.compound_stop_all {
+            self.compound_stop_requested = true;
+            self.stop_all_session_requests();
+            self.status = "正在停止全部调试会话".into();
+            return;
+        }
         if let Some(session) = self.session.as_mut() {
             if session.is_active() {
                 session.stop();
-                self.status = "正在停止调试".into();
+                self.status = if self.inactive_sessions.is_empty() {
+                    "正在停止调试".into()
+                } else {
+                    "正在停止当前调试会话".into()
+                };
             }
+        }
+    }
+
+    /// Stop every active sibling session regardless of the compound `stopAll` flag.
+    pub fn stop_all(&mut self) {
+        self.compound_stop_requested = true;
+        self.stop_all_session_requests();
+        if self.session.is_some() {
+            self.status = "正在停止全部调试会话".into();
         }
     }
 
@@ -337,47 +524,100 @@ impl DebugManager {
         sent
     }
 
-    /// Poll the background adapter and mirror verified breakpoint state.
+    /// Poll every adapter in the session set, switch to newly stopped siblings
+    /// and mirror verified breakpoint state from the active session.
     pub fn poll(&mut self) -> bool {
-        let Some(session) = self.session.as_mut() else {
-            return false;
-        };
-        let changed = session.poll();
-        if changed {
-            self.breakpoints = session.breakpoints().clone();
-            for scope in session.scopes() {
-                if scope.variables_reference > 0
-                    && session.variables().contains_key(&scope.variables_reference)
-                {
-                    self.expanded_variables.insert(scope.variables_reference);
-                }
-            }
+        let mut changed = false;
+        if let Some(session) = self.session.as_mut() {
+            changed |= session.poll();
         }
-        if session.is_stopped() {
-            if let Some(frame) = session.stack_frames().first() {
-                if let Some(path) = &frame.source_path {
-                    let key = (path.clone(), frame.line, frame.id);
-                    if self.last_opened_stop.as_ref() != Some(&key) {
-                        self.last_opened_stop = Some(key);
-                        self.pending_open = Some(DebugStopLocation {
-                            path: path.clone(),
-                            line: frame.line,
-                            column: frame.column,
-                        });
+        for session in &mut self.inactive_sessions {
+            changed |= session.poll();
+        }
+        if changed {
+            if let Some(session) = self.session.as_ref() {
+                self.breakpoints = session.breakpoints().clone();
+                for scope in session.scopes() {
+                    if scope.variables_reference > 0
+                        && session.variables().contains_key(&scope.variables_reference)
+                    {
+                        self.expanded_variables.insert(scope.variables_reference);
                     }
                 }
             }
-        } else if matches!(session.state(), DebugState::Running) {
-            self.last_opened_stop = None;
+        }
+
+        // `stopAll` tears down sibling processes as soon as any member ends.
+        if self.compound_stop_all && !self.compound_stop_requested {
+            let any_active = self.is_active();
+            let any_ended = self
+                .session
+                .iter()
+                .chain(self.inactive_sessions.iter())
+                .any(|session| !session.is_active());
+            if any_active && any_ended {
+                self.compound_stop_requested = true;
+                self.stop_all_session_requests();
+                self.status = "复合调试中有会话结束，正在停止其余会话".into();
+                changed = true;
+            }
+        }
+
+        // Prefer a newly stopped sibling so Variables/Call Stack/Console point
+        // at the stop that just happened. Otherwise keep an active session as
+        // the active tab when the previous one terminated.
+        if !self.session.as_ref().is_some_and(DebugSession::is_stopped) {
+            if let Some(index) = self
+                .inactive_sessions
+                .iter()
+                .position(DebugSession::is_stopped)
+            {
+                self.swap_active_session(index);
+                changed = true;
+            }
+        }
+        if !self.session.as_ref().is_some_and(DebugSession::is_active) {
+            if let Some(index) = self
+                .inactive_sessions
+                .iter()
+                .position(DebugSession::is_active)
+            {
+                self.swap_active_session(index);
+                changed = true;
+            }
+        }
+
+        if let Some(session) = self.session.as_ref() {
+            if session.is_stopped() {
+                if let Some(frame) = session.stack_frames().first() {
+                    if let Some(path) = &frame.source_path {
+                        let key = (path.clone(), frame.line, frame.id);
+                        if self.last_opened_stop.as_ref() != Some(&key) {
+                            self.last_opened_stop = Some(key);
+                            self.pending_open = Some(DebugStopLocation {
+                                path: path.clone(),
+                                line: frame.line,
+                                column: frame.column,
+                            });
+                        }
+                    }
+                }
+            } else if matches!(session.state(), DebugState::Running) {
+                self.last_opened_stop = None;
+            }
         }
         changed
     }
 
     pub fn take_terminal_requests(&mut self) -> Vec<rc_dap::TerminalLaunchRequest> {
-        self.session
-            .as_mut()
-            .map(DebugSession::take_terminal_requests)
-            .unwrap_or_default()
+        let mut requests = Vec::new();
+        if let Some(session) = self.session.as_mut() {
+            requests.extend(session.take_terminal_requests());
+        }
+        for session in &mut self.inactive_sessions {
+            requests.extend(session.take_terminal_requests());
+        }
+        requests
     }
 
     pub fn take_open_location(&mut self) -> Option<DebugStopLocation> {
@@ -422,7 +662,11 @@ impl DebugManager {
             return None;
         }
         let enabled = session.toggle_exception_filter(filter);
-        self.exception_filter_selection = Some(session.exception_filters().clone());
+        let selection = session.exception_filters().clone();
+        self.exception_filter_selection = Some(selection.clone());
+        for sibling in &mut self.inactive_sessions {
+            sibling.set_exception_filters(selection.clone());
+        }
         Some(enabled)
     }
 
@@ -488,6 +732,15 @@ impl DebugManager {
                 return false;
             }
             self.exception_filter_selection = Some(session.exception_filters().clone());
+        }
+        for sibling in &mut self.inactive_sessions {
+            if sibling
+                .exception_breakpoint_filters()
+                .iter()
+                .any(|entry| entry.filter == editor.filter && entry.supports_condition)
+            {
+                sibling.set_exception_filter_condition(&editor.filter, condition.clone());
+            }
         }
         match &condition {
             Some(condition) => {
@@ -567,11 +820,15 @@ impl DebugManager {
         )
     }
 
-    /// Toggle a line breakpoint and keep a live DAP session synchronized.
+    /// Toggle a line breakpoint and keep every live DAP session synchronized.
     pub fn toggle_breakpoint(&mut self, path: &Path, line: u32) -> bool {
         if let Some(session) = self.session.as_mut() {
             let enabled = session.toggle_breakpoint(path, line);
             self.breakpoints = session.breakpoints().clone();
+            let entries = self.breakpoints.get(path).cloned().unwrap_or_default();
+            for sibling in &mut self.inactive_sessions {
+                sibling.set_breakpoints(path, entries.clone());
+            }
             enabled
         } else {
             toggle_breakpoint(&mut self.breakpoints, path, line)
@@ -590,8 +847,13 @@ impl DebugManager {
     pub fn clear_breakpoints(&mut self) {
         let paths: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
         if let Some(session) = self.session.as_mut() {
-            for path in paths {
-                session.set_breakpoints(&path, Vec::new());
+            for path in &paths {
+                session.set_breakpoints(path, Vec::new());
+            }
+            for sibling in &mut self.inactive_sessions {
+                for path in &paths {
+                    sibling.set_breakpoints(path, Vec::new());
+                }
             }
             self.breakpoints = session.breakpoints().clone();
         } else {
@@ -626,6 +888,9 @@ impl DebugManager {
         if let Some(session) = self.session.as_mut() {
             session.add_watch(expression);
         }
+        for sibling in &mut self.inactive_sessions {
+            sibling.add_watch(expression);
+        }
         true
     }
 
@@ -644,7 +909,11 @@ impl DebugManager {
             return false;
         }
         let expression = self.watches.remove(index);
-        if let Some(session) = self.session.as_mut() {
+        for session in self
+            .session
+            .iter_mut()
+            .chain(self.inactive_sessions.iter_mut())
+        {
             if let Some(entry) = session
                 .watches()
                 .iter()
@@ -790,6 +1059,9 @@ impl DebugManager {
         if let Some(session) = self.session.as_mut() {
             session.set_breakpoints(&path, entries.clone());
             self.breakpoints = session.breakpoints().clone();
+        }
+        for sibling in &mut self.inactive_sessions {
+            sibling.set_breakpoints(&path, entries.clone());
         }
         self.status = if log_message.is_some() {
             format!("已更新日志断点：{}:{line}", path.display())
@@ -1039,6 +1311,129 @@ mod tests {
         manager.reload(Some(&active));
         let args = &manager.selected_configuration().unwrap().arguments["args"];
         assert_eq!(args[0].as_str().unwrap().replace('\\', "/"), "src/lib.rs");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[derive(Clone)]
+    struct ReleaseGate {
+        inner: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ReleaseGate {
+        fn new() -> Self {
+            Self {
+                inner: std::sync::Arc::new((
+                    std::sync::Mutex::new(false),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.inner;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    struct HeldReader {
+        gate: ReleaseGate,
+    }
+
+    impl std::io::Read for HeldReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            let (lock, cvar) = &*self.gate.inner;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cvar.wait(released).unwrap();
+            }
+            Ok(0)
+        }
+    }
+
+    fn held_session(manager: &DebugManager, name: &str) -> (DebugSession, ReleaseGate) {
+        let gate = ReleaseGate::new();
+        let service = rc_dap::DapService::from_streams(
+            HeldReader { gate: gate.clone() },
+            std::io::sink(),
+            format!("held-{name}"),
+            Duration::from_secs(5),
+        );
+        let config = LaunchConfiguration {
+            name: name.into(),
+            kind: "fake".into(),
+            request: "launch".into(),
+            adapter: rc_dap::DebugAdapterSpec::new("held"),
+            arguments: serde_json::json!({}),
+            stop_on_entry: false,
+            pre_launch_task: None,
+            post_debug_task: None,
+            source: PathBuf::from("launch.json"),
+            compound_members: Vec::new(),
+            stop_all: false,
+        };
+        let session = DebugSession::from_service(service, config, manager.breakpoints.clone());
+        (session, gate)
+    }
+
+    #[test]
+    fn manager_tracks_compound_sessions_selects_active_and_resets_all() {
+        let root = temp_workspace("compound-manager");
+        let mut manager = DebugManager::new(root.clone());
+        let (server, server_gate) = held_session(&manager, "server");
+        let (client, client_gate) = held_session(&manager, "client");
+        manager.session = Some(server);
+        manager.set_secondary_sessions_for_test(vec![client], Some("Full stack"), true);
+
+        assert_eq!(manager.session_count(), 2);
+        assert_eq!(manager.session_names(), vec!["server", "client"]);
+        assert_eq!(manager.active_session_name(), Some("server"));
+        assert!(manager.is_compound());
+        assert_eq!(manager.compound_name(), Some("Full stack"));
+        assert!(manager.stops_all_on_stop());
+        assert!(manager.needs_poll());
+        assert!(manager.is_active());
+
+        assert!(manager.select_session(1));
+        assert_eq!(manager.session_names(), vec!["client", "server"]);
+        assert_eq!(manager.active_session_name(), Some("client"));
+        assert!(manager.status.contains("client"));
+        assert!(!manager.select_session(2));
+        assert!(manager.select_session(0));
+
+        manager.stop_all();
+        assert!(manager.status.contains("停止全部"));
+        assert!(manager.compound_stop_requested);
+        server_gate.release();
+        client_gate.release();
+        manager.reset_session();
+        assert_eq!(manager.session_count(), 0);
+        assert!(manager.inactive_sessions.is_empty());
+        assert!(!manager.is_compound());
+        assert!(!manager.is_active());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn manager_rejects_unknown_compound_member_before_spawning() {
+        let root = temp_workspace("compound-missing");
+        let mut manager = DebugManager::new(root.clone());
+        let compound = LaunchConfiguration {
+            name: "broken".into(),
+            kind: "compound".into(),
+            request: "launch".into(),
+            adapter: rc_dap::DebugAdapterSpec::new(""),
+            arguments: serde_json::Value::Null,
+            stop_on_entry: false,
+            pre_launch_task: None,
+            post_debug_task: None,
+            source: root.join(".vscode/launch.json"),
+            compound_members: vec!["ghost".into()],
+            stop_all: true,
+        };
+        let error = manager.start_prepared(compound).unwrap_err();
+        assert!(error.contains("未知配置 `ghost`"), "{error}");
+        assert_eq!(manager.session_count(), 0);
         let _ = std::fs::remove_dir_all(root);
     }
 }

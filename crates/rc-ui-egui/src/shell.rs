@@ -966,6 +966,7 @@ fn render_sidebar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 #[derive(Debug, Clone)]
 enum DebugUiAction {
     SelectConfig(usize),
+    SelectSession(usize),
     StartContinue,
     Pause,
     Stop,
@@ -1030,6 +1031,11 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
         match action {
             DebugUiAction::SelectConfig(index) => {
                 app.debug.select_configuration(index);
+            }
+            DebugUiAction::SelectSession(index) => {
+                if app.debug.select_session(index) {
+                    app.status = app.debug.status.clone();
+                }
             }
             DebugUiAction::StartContinue => app.continue_or_start_debug(),
             DebugUiAction::Pause => app.pause_debug(),
@@ -1117,7 +1123,13 @@ fn render_debug_controls(
     let config_names: Vec<String> = debug
         .configurations
         .iter()
-        .map(|config| config.name.clone())
+        .map(|config| {
+            if config.is_compound() {
+                format!("{} (复合)", config.name)
+            } else {
+                config.name.clone()
+            }
+        })
         .collect();
     ui.horizontal(|ui| {
         ui.add_space(10.0);
@@ -1177,6 +1189,42 @@ fn render_debug_controls(
         }
     });
 
+    if debug.session_count() > 1 {
+        let session_names = debug.session_names();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new("会话").size(11.0).color(fg_muted()));
+            let mut selected = 0usize;
+            let selected_label = session_names.first().map(String::as_str).unwrap_or("会话");
+            egui::ComboBox::from_id_salt("vscode-debug-session")
+                .selected_text(RichText::new(selected_label).size(11.5).color(fg_primary()))
+                .width((ui.available_width() - 18.0).max(96.0))
+                .show_ui(ui, |ui| {
+                    for (index, name) in session_names.iter().enumerate() {
+                        ui.selectable_value(
+                            &mut selected,
+                            index,
+                            format!("{name}{}", if index == 0 { " (当前)" } else { "" }),
+                        );
+                    }
+                });
+            if selected > 0 && selected < session_names.len() {
+                actions.push(DebugUiAction::SelectSession(selected));
+            }
+        });
+        if let Some(compound) = debug.compound_name() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new(format!("复合配置：{compound}"))
+                        .size(10.5)
+                        .color(fg_muted()),
+                );
+            });
+        }
+    }
+
     if debug.session().is_some() {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -1195,7 +1243,15 @@ fn render_debug_controls(
                 None => (fg_muted(), "未调试"),
             };
             ui.label(RichText::new("●").size(10.0).color(dot_color));
-            ui.label(RichText::new(label).size(11.5).color(fg_primary()));
+            let status_label = if debug.session_count() > 1 {
+                format!(
+                    "{label} · {}",
+                    debug.active_session_name().unwrap_or("调试会话")
+                )
+            } else {
+                label.to_string()
+            };
+            ui.label(RichText::new(status_label).size(11.5).color(fg_primary()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
                 if small_icon_button(ui, "debug-pause", "暂停 (F6)").clicked() && debug.is_running()
@@ -1207,8 +1263,14 @@ fn render_debug_controls(
                 {
                     actions.push(DebugUiAction::Restart);
                 }
-                if small_icon_button(ui, "debug-stop", "停止 (Shift+F5)").clicked()
-                    && debug.is_active()
+                let stop_tooltip = if debug.stops_all_on_stop() {
+                    "停止全部调试会话 (Shift+F5)"
+                } else if debug.session_count() > 1 {
+                    "停止当前调试会话 (Shift+F5)"
+                } else {
+                    "停止 (Shift+F5)"
+                };
+                if small_icon_button(ui, "debug-stop", stop_tooltip).clicked() && debug.is_active()
                 {
                     actions.push(DebugUiAction::Stop);
                 }

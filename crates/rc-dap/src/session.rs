@@ -2066,6 +2066,8 @@ mod tests {
             pre_launch_task: None,
             post_debug_task: None,
             source: PathBuf::from("launch.json"),
+            compound_members: Vec::new(),
+            stop_all: false,
         };
         let service = DapService::from_streams(
             std::io::empty(),

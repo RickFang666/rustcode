@@ -501,6 +501,8 @@ fn debug_session_completes_handshake_inspection_watch_repl_stepping_and_shutdown
         pre_launch_task: None,
         post_debug_task: None,
         source: PathBuf::from("D:/work/.vscode/launch.json"),
+        compound_members: Vec::new(),
+        stop_all: false,
     };
     let to_adapter = Pipe::new();
     let to_client = Pipe::new();

@@ -12428,6 +12428,36 @@ mod tests {
         };
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
+
+        // A second in-memory session renders the compound/session selector and
+        // active-session label in the Run and Debug view.
+        let gate2 = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let service2 = rc_dap::DapService::from_streams(
+            HoldingReader {
+                gate: gate2.clone(),
+            },
+            std::io::sink(),
+            "fake-dap-2",
+            std::time::Duration::from_secs(5),
+        );
+        let mut config2 = app.debug.selected_configuration().unwrap().clone();
+        config2.name = "Second Session".into();
+        let secondary =
+            rc_dap::DebugSession::from_service(service2, config2, rc_dap::BreakpointMap::new());
+        app.debug
+            .set_secondary_sessions_for_test(vec![secondary], Some("Pair"), true);
+        assert_eq!(app.debug.session_count(), 2);
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(
+            shapes.contains("复合配置"),
+            "compound label missing: {shapes}"
+        );
+        assert!(shapes.contains("Pair"), "compound name missing: {shapes}");
+        assert!(app.debug.select_session(1));
+        app.debug.select_session(0);
+
         app.debug.variables_open = false;
         app.debug.watch_open = false;
         app.debug.call_stack_open = false;
@@ -12451,6 +12481,9 @@ mod tests {
         rendered.textures_delta.clear();
 
         let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        let (lock, cvar) = &*gate2;
         *lock.lock().unwrap() = true;
         cvar.notify_all();
         drop(app);
