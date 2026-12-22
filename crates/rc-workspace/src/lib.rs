@@ -11,7 +11,7 @@ pub mod tasks;
 pub mod watcher;
 
 pub use file_ops::{FileOpError, FileOperations};
-pub use keybindings::{ConditionContext, Keybinding, Keymap};
+pub use keybindings::{Chord, ConditionContext, Keybinding, Keymap};
 pub use lsp::{LanguageServerConfig, LanguageServerRegistry, LspConfigError};
 pub use problem_matchers::{ProblemMatcherRegistration, ProblemMatcherRegistry};
 pub use settings::{EditorSettings, Settings, WorkbenchSettings};

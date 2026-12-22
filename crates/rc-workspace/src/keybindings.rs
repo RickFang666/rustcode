@@ -30,6 +30,14 @@ pub struct Keymap {
     pub bindings: Vec<Keybinding>,
 }
 
+impl Keybinding {
+    /// Parsed chord sequence: one entry for ordinary bindings and several for
+    /// chords such as `ctrl+k ctrl+s`.
+    pub fn chord_sequence(&self) -> Vec<Chord> {
+        Chord::parse_sequence(&self.key)
+    }
+}
+
 /// 键位解析结果。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Chord {
@@ -68,6 +76,26 @@ impl Chord {
         }
 
         Self { modifiers, key }
+    }
+
+    /// Parse a whitespace-separated chord sequence such as `ctrl+k ctrl+s`.
+    pub fn parse_sequence(spec: &str) -> Vec<Self> {
+        spec.split_whitespace()
+            .map(Self::parse)
+            .filter(|chord| !chord.key.is_empty() || !chord.modifiers.is_empty())
+            .collect()
+    }
+
+    /// Canonical chord string, e.g. `ctrl+shift+p`.
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        for modifier in ["ctrl", "shift", "alt", "meta"] {
+            if self.modifiers.contains(modifier) {
+                parts.push(modifier.to_string());
+            }
+        }
+        parts.push(self.key.clone());
+        parts.join("+")
     }
 }
 
@@ -241,13 +269,51 @@ impl Keymap {
         Ok(Self { bindings })
     }
 
-    /// 查找匹配某个按键的绑定（可能有多条，按 `when` 更具体者优先，由调用方裁决）。
+    /// 查找匹配某个单段按键的绑定（多段 chord 不参与单键匹配）。
     pub fn resolve(&self, pressed: &str) -> Vec<&Keybinding> {
         let chord = Chord::parse(pressed);
         self.bindings
             .iter()
-            .filter(|b| Chord::parse(&b.key) == chord)
+            .filter(|b| {
+                let sequence = b.chord_sequence();
+                sequence.len() == 1 && sequence[0] == chord
+            })
             .collect()
+    }
+
+    /// Bindings whose complete chord sequence equals `pressed`.
+    pub fn resolve_sequence(&self, pressed: &[Chord]) -> Vec<&Keybinding> {
+        self.bindings
+            .iter()
+            .filter(|binding| binding.chord_sequence() == pressed)
+            .collect()
+    }
+
+    /// Best binding for a completed chord sequence, honoring `when` and the
+    /// later-declaration override order.
+    pub fn resolve_sequence_best<'a>(
+        &'a self,
+        pressed: &[Chord],
+        ctx: &ConditionContext,
+    ) -> Option<&'a Keybinding> {
+        self.resolve_sequence(pressed)
+            .into_iter()
+            .rev()
+            .find(|binding| binding_enabled(binding, ctx))
+    }
+
+    /// Whether `pressed` is a strict prefix of at least one enabled binding,
+    /// meaning the caller should wait for another chord.
+    pub fn is_chord_prefix(&self, pressed: &[Chord], ctx: &ConditionContext) -> bool {
+        if pressed.is_empty() {
+            return false;
+        }
+        self.bindings.iter().any(|binding| {
+            let sequence = binding.chord_sequence();
+            sequence.len() > pressed.len()
+                && sequence[..pressed.len()] == *pressed
+                && binding_enabled(binding, ctx)
+        })
     }
 
     /// 追加绑定。
@@ -261,13 +327,19 @@ impl Keymap {
         pressed: &str,
         ctx: &ConditionContext,
     ) -> Option<&'a Keybinding> {
-        self.resolve(pressed).into_iter().rev().find(|b| {
-            b.when_expr
-                .as_deref()
-                .map(|e| eval_condition(e, ctx))
-                .unwrap_or(true)
-        })
+        self.resolve(pressed)
+            .into_iter()
+            .rev()
+            .find(|binding| binding_enabled(binding, ctx))
     }
+}
+
+fn binding_enabled(binding: &Keybinding, ctx: &ConditionContext) -> bool {
+    binding
+        .when_expr
+        .as_deref()
+        .map(|expr| eval_condition(expr, ctx))
+        .unwrap_or(true)
 }
 
 /// `when` 表达式上下文。
@@ -541,6 +613,82 @@ mod tests {
         let error = Keymap::load_from_paths(&paths).unwrap_err();
         assert!(error.contains("second.json"), "error={error}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_chord_sequences_parse_prefix_and_resolve_with_when_context() {
+        let keymap = Keymap::from_jsonc(
+            r#"[
+                {"key":"ctrl+k ctrl+s","command":"chord.saveAll","when":"editorTextFocus"},
+                {"key":"ctrl+k ctrl+w","command":"chord.closeAll"},
+                {"key":"ctrl+k","command":"single.k"},
+                {"key":"ctrl+p","command":"single.p"}
+            ]"#,
+        )
+        .unwrap();
+        let context = ConditionContext::new().with("editorTextFocus", true);
+        let other = ConditionContext::new();
+        let sequence = |spec: &str| Chord::parse_sequence(spec);
+
+        assert_eq!(
+            sequence("ctrl+k ctrl+s")
+                .iter()
+                .map(Chord::label)
+                .collect::<Vec<_>>(),
+            vec!["ctrl+k".to_string(), "ctrl+s".to_string()]
+        );
+        assert_eq!(
+            keymap
+                .resolve_sequence_best(&sequence("ctrl+k ctrl+s"), &context)
+                .unwrap()
+                .command,
+            "chord.saveAll"
+        );
+        assert!(
+            keymap
+                .resolve_sequence_best(&sequence("ctrl+k ctrl+s"), &other)
+                .is_none(),
+            "when is evaluated for the completed sequence"
+        );
+        assert_eq!(
+            keymap
+                .resolve_sequence_best(&sequence("ctrl+k ctrl+w"), &other)
+                .unwrap()
+                .command,
+            "chord.closeAll"
+        );
+        assert_eq!(
+            keymap
+                .resolve_sequence_best(&sequence("ctrl+k"), &context)
+                .unwrap()
+                .command,
+            "single.k"
+        );
+        assert!(
+            keymap.resolve("ctrl+k ctrl+s").is_empty(),
+            "multi-chord bindings must not match a single key"
+        );
+        assert_eq!(
+            keymap.resolve_best("ctrl+p", &context).unwrap().command,
+            "single.p"
+        );
+        assert_eq!(
+            keymap
+                .resolve_sequence_best(&sequence("ctrl+k ctrl+s"), &context)
+                .map(|binding| binding.key.as_str()),
+            Some("ctrl+k ctrl+s")
+        );
+
+        // Prefix detection requires an enabled longer binding.
+        assert!(keymap.is_chord_prefix(&sequence("ctrl+k"), &context));
+        assert!(!keymap.is_chord_prefix(&sequence("ctrl+k ctrl+w"), &context));
+        assert!(!keymap.is_chord_prefix(&sequence("ctrl+shift+k"), &context));
+        let only_editor = Keymap::from_jsonc(
+            r#"[{"key":"ctrl+k ctrl+s","command":"x","when":"editorTextFocus"}]"#,
+        )
+        .unwrap();
+        assert!(only_editor.is_chord_prefix(&sequence("ctrl+k"), &context));
+        assert!(!only_editor.is_chord_prefix(&sequence("ctrl+k"), &other));
     }
 
     #[test]

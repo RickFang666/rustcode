@@ -26,6 +26,13 @@ use crate::snippet::{
     expand_snippet, indent_multiline_snippet, SnippetContext, SnippetMirror, SnippetStop,
 };
 
+/// Result of matching one key press against the keymap.
+enum KeybindingOutcome {
+    Command(String),
+    Pending,
+    NoMatch,
+}
+
 /// Cached character-level highlights for one aligned side-by-side diff row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct InlineDiffRow {
@@ -548,7 +555,7 @@ use rc_search::{list_files, SearchOptions};
 use rc_syntax::language_for_path;
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
-    load_task_inputs, load_tasks_with_registry, ConditionContext, FileOperations, Keymap,
+    load_task_inputs, load_tasks_with_registry, Chord, ConditionContext, FileOperations, Keymap,
     LanguageServerRegistry, ProblemMatcherRegistry, Settings, TaskDefinition, TaskGroup, TaskInput,
     TaskInputKind,
 };
@@ -1008,6 +1015,8 @@ pub struct EditorApp {
     show_line_numbers: bool,
     settings: Settings,
     keymap: Keymap,
+    /// First chord(s) of an in-progress multi-chord keybinding (`ctrl+k` ...).
+    pending_chord: Vec<Chord>,
     /// Currently active language server and its document language ID.
     lsp: LspManager,
     lsp_registry: LanguageServerRegistry,
@@ -1276,6 +1285,7 @@ impl EditorApp {
             palette_mode: PaletteMode::Commands,
             settings,
             keymap,
+            pending_chord: Vec::new(),
             lsp,
             lsp_registry,
             lsp_config_paths,
@@ -1959,6 +1969,40 @@ impl EditorApp {
         self.keymap
             .resolve_best(&chord, &context)
             .map(|binding| binding.command.clone())
+    }
+
+    /// Feed one key press into the keymap, handling multi-chord sequences
+    /// (`ctrl+k ctrl+s`). An exact command wins immediately, a strict enabled
+    /// prefix is buffered and reported as pending, and anything else clears the
+    /// buffer so the caller can fall back to the key's own single binding.
+    fn resolve_keybinding_input(
+        &mut self,
+        key: egui::Key,
+        modifiers: &egui::Modifiers,
+    ) -> KeybindingOutcome {
+        let Some(spec) = key_chord(key, modifiers) else {
+            self.pending_chord.clear();
+            return KeybindingOutcome::NoMatch;
+        };
+        let mut sequence = std::mem::take(&mut self.pending_chord);
+        sequence.push(Chord::parse(&spec));
+        let context = ConditionContext::new()
+            .with("editorTextFocus", true)
+            .with("inputFocus", false);
+        if let Some(binding) = self.keymap.resolve_sequence_best(&sequence, &context) {
+            return KeybindingOutcome::Command(binding.command.clone());
+        }
+        if self.keymap.is_chord_prefix(&sequence, &context) {
+            let labels = sequence
+                .iter()
+                .map(Chord::label)
+                .collect::<Vec<_>>()
+                .join(" ");
+            self.status = format!("快捷键前缀 {labels}，等待下一键（Esc 取消）");
+            self.pending_chord = sequence;
+            return KeybindingOutcome::Pending;
+        }
+        KeybindingOutcome::NoMatch
     }
 
     fn open_workspace_search(&mut self, replace: bool) {
@@ -4867,6 +4911,7 @@ impl EditorApp {
             Ok(keymap) => {
                 if keymap != self.keymap {
                     self.keymap = keymap;
+                    self.pending_chord.clear();
                     changed = true;
                 }
             }
@@ -6823,6 +6868,7 @@ impl EditorApp {
             "rustcode.reloadConfig" => {
                 self.apply_loaded_settings(Settings::load_for_workspace(&self.workspace_root));
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
+                self.pending_chord.clear();
                 self.debug.reload(Some(&self.document.path.clone()));
                 let lsp_reload_error = self.reload_lsp_configuration().err();
                 let (extensions, mut failures) = load_workspace_extensions(&self.workspace_root);
@@ -6965,6 +7011,9 @@ impl EditorApp {
     /// 处理键盘与输入法事件。
     fn handle_input(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
+        if ctx.input(|input| input.pointer.any_click()) {
+            self.pending_chord.clear();
+        }
 
         // 命令面板打开时只处理面板导航，避免按键同时写入缓冲区。
         if self.palette_open {
@@ -7287,10 +7336,25 @@ impl EditorApp {
                         || modifiers.alt
                         || (key as u32) >= (egui::Key::F1 as u32);
 
-                    if command_chord {
-                        if let Some(command) = self.keybinding_command(key, &modifiers) {
-                            self.execute_command(&command, ctx);
-                            continue;
+                    if command_chord || !self.pending_chord.is_empty() {
+                        let had_pending = !self.pending_chord.is_empty();
+                        match self.resolve_keybinding_input(key, &modifiers) {
+                            KeybindingOutcome::Command(command) => {
+                                self.execute_command(&command, ctx);
+                                continue;
+                            }
+                            KeybindingOutcome::Pending => continue,
+                            KeybindingOutcome::NoMatch => {
+                                // A pending prefix falls back to the key's own
+                                // single-chord binding when it does not continue.
+                                if had_pending {
+                                    if let Some(command) = self.keybinding_command(key, &modifiers)
+                                    {
+                                        self.execute_command(&command, ctx);
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -16361,6 +16425,114 @@ fn main() {
             "deleted config files did not restore defaults; status={}",
             app.status
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_chord_keybindings_dispatch_fallback_and_cancel() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-key-chords-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "fn main() {}\n").unwrap();
+        let mut app = EditorApp::new(path);
+        let mut keymap = Keymap::default_keymap();
+        keymap.bindings.extend(
+            Keymap::from_jsonc(
+                r#"[{"key":"ctrl+k ctrl+b","command":"workbench.action.toggleSidebar"}]"#,
+            )
+            .unwrap()
+            .bindings,
+        );
+        app.keymap = keymap;
+        assert!(app.explorer_open);
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Ctrl+K starts the chord: it is consumed (not typed) and shown as pending.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::K, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert!(app.explorer_open);
+        assert_eq!(app.pending_chord.len(), 1);
+        assert!(app.status.contains("等待下一键"), "status={}", app.status);
+        assert_eq!(app.document.buffer.to_string(), "fn main() {}\n");
+
+        // Ctrl+B completes ctrl+k ctrl+b and toggles the sidebar.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::B, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert!(!app.explorer_open, "chord command must execute");
+        assert!(app.pending_chord.is_empty());
+
+        // An unbound second chord falls back to the key's own single binding:
+        // Ctrl+K then Ctrl+P opens Quick Open.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::K, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.pending_chord.len(), 1);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::P, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert!(
+            app.palette_open,
+            "mismatched chord must fall back to Ctrl+P"
+        );
+        assert!(app.pending_chord.is_empty());
+
+        // Escape cancels a pending chord without typing or executing anything.
+        app.palette_open = false;
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::K, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.pending_chord.len(), 1);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![press(egui::Key::Escape, egui::Modifiers::NONE)]),
+            |ui| super::shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.pending_chord.is_empty());
+        assert!(!app.explorer_open);
+        assert_eq!(app.document.buffer.to_string(), "fn main() {}\n");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
