@@ -27,6 +27,8 @@ pub mod debug;
 #[cfg(feature = "gui")]
 pub mod document;
 #[cfg(feature = "gui")]
+mod enter_rules;
+#[cfg(feature = "gui")]
 pub mod explorer;
 #[cfg(feature = "gui")]
 pub mod file_monitor;

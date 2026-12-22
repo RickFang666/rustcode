@@ -23,7 +23,8 @@ pub use host::{
     StatusBarAlignment, StatusBarItem, WasmLog,
 };
 pub use language_config::{
-    AutoClosingConditions, AutoClosingPair, BeforeTextPattern, LanguageConfigurationContribution,
+    AutoClosingConditions, AutoClosingPair, BeforeTextPattern, EnterAction, IndentAction,
+    IndentationRules, LanguageConfigurationContribution, OnEnterRule, RegexPattern,
 };
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,

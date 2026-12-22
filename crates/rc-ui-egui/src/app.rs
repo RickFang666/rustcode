@@ -787,6 +787,7 @@ use crate::brackets::{
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
+use crate::enter_rules::plan_enter;
 use crate::explorer::{ExplorerSelection, WorkspaceFileTree};
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
@@ -3461,6 +3462,40 @@ impl EditorApp {
         if let (Some(ch), None) = (chars.next(), chars.next()) {
             self.maybe_schedule_signature_help(ch);
         }
+    }
+
+    /// Insert a language-aware newline for every active selection in one
+    /// undoable transaction; onEnterRules, bracket pairing and indentationRules
+    /// are evaluated independently per caret by the pure planner.
+    fn apply_enter(&mut self) {
+        let selections = self.line_op_selections();
+        let config = IndentConfig {
+            tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
+            tab_stop: self.tab_stop(),
+        };
+        let language_config = self
+            .document_language_id()
+            .and_then(|language| self.extensions.language_configuration(&language));
+        let plan = plan_enter(
+            &self.document.buffer,
+            &selections,
+            &config,
+            language_config.as_ref(),
+        );
+        if plan.transaction.is_empty() {
+            return;
+        }
+        let multiple_cursors = plan.extras.len() + 1 > 1;
+        self.document.buffer.apply(&plan.transaction);
+        let transaction =
+            self.update_snippet_session_after_transaction(plan.transaction, multiple_cursors);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        let primary = SelectionRange::caret(plan.primary);
+        let extras = plan.extras.into_iter().map(SelectionRange::caret).collect();
+        self.set_primary_aware_selections(primary, false, extras);
+        self.status = "换行".into();
+        self.refresh_view_with_transaction(&transaction);
     }
 
     /// 输入普通字符或配对符号；已有配对闭符号时只越过，不重复插入。
@@ -13340,15 +13375,7 @@ impl EditorApp {
                         egui::Key::End => self.move_to_line_edge(true, shift),
                         egui::Key::Backspace => self.backspace(),
                         egui::Key::Delete => self.delete_forward(),
-                        egui::Key::Enter => {
-                            let tab_stop = self.tab_stop();
-                            let indent = self
-                                .document
-                                .buffer
-                                .indent_for_newline(self.document.cursor.line as usize, &tab_stop);
-                            let text = format!("{}{}", self.document.buffer.newline(), indent);
-                            self.insert_text(&text);
-                        }
+                        egui::Key::Enter => self.apply_enter(),
                         egui::Key::Tab => {
                             if self.snippet_session.is_some() {
                                 self.advance_snippet(!shift);
@@ -29930,6 +29957,150 @@ fn main() {
             "{multi_cursor_pair}"
         );
 
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn language_enter_rules_indentation_and_multi_cursor_are_applied() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-enter-rules-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/rust-enter-rules");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "rust-enter-rules",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "rust",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{
+              "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
+              "indentationRules": {
+                "increaseIndentPattern": "^\\s*\\{\\s*$",
+                "decreaseIndentPattern": "^\\s*\\}",
+                "indentNextLinePattern": "^\\s*if\\b.*$",
+                "unIndentedLinePattern": "^\\s*#"
+              },
+              "onEnterRules": [
+                {
+                  "beforeText": "^\\s*/\\*\\*\\s*$",
+                  "afterText": "^\\s*\\*/\\s*$",
+                  "action": {"indent": "indentOutdent", "appendText": " * "}
+                },
+                {
+                  "beforeText": "^\\s*//\\s*\\S",
+                  "action": {"indent": "none", "appendText": "// "}
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let sample = root.join("sample.rs");
+        let original = "fn main() {\n    /** */\n    // note\n}\n";
+        std::fs::write(&sample, original).unwrap();
+        let mut app = EditorApp::new(sample);
+        let doc_comment = original.find("/**").unwrap() + 3;
+        let point = app.document.buffer.char_to_point(doc_comment);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.apply_enter();
+        let expanded = app.document.buffer.to_string();
+        assert!(
+            expanded.contains("fn main() {\n    /**\n     * \n     */\n"),
+            "{expanded}"
+        );
+        assert_eq!(app.document.cursor, Point::new(2, 7));
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        let comment_offset = original.find("// note").unwrap() + "// note".len();
+        let point = app.document.buffer.char_to_point(comment_offset);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.view.set_cursor(point);
+        app.apply_enter();
+        let continued = app.document.buffer.to_string();
+        assert!(
+            continued.contains("    // note\n    // \n}\n"),
+            "{continued}"
+        );
+        assert_eq!(app.document.cursor, Point::new(3, 7));
+        app.undo_once();
+
+        let indent_path = root.join("indent.rs");
+        let indent_original = "fn a() {\n    if ready\n}\n";
+        std::fs::write(&indent_path, indent_original).unwrap();
+        let mut indent_app = EditorApp::new(indent_path);
+        let if_end = indent_original.find("if ready").unwrap() + "if ready".len();
+        let point = indent_app.document.buffer.char_to_point(if_end);
+        indent_app.document.anchor = point;
+        indent_app.document.cursor = point;
+        indent_app.document.view.set_cursor(point);
+        indent_app.apply_enter();
+        assert_eq!(
+            indent_app.document.buffer.to_string(),
+            "fn a() {\n    if ready\n        \n}\n"
+        );
+        assert_eq!(indent_app.document.cursor, Point::new(2, 8));
+        indent_app.undo_once();
+        assert_eq!(indent_app.document.buffer.to_string(), indent_original);
+        drop(indent_app);
+
+        let multi_path = root.join("multi.rs");
+        let multi_original = "fn a() {\n    one\nfn b() {\n    two\n";
+        std::fs::write(&multi_path, multi_original).unwrap();
+        let mut multi = EditorApp::new(multi_path);
+        let primary = multi.document.buffer.point_to_char(Point::new(0, 8));
+        let extra = multi.document.buffer.point_to_char(Point::new(2, 8));
+        let point = multi.document.buffer.char_to_point(primary);
+        multi.document.anchor = point;
+        multi.document.cursor = point;
+        multi.document.extra_selections = vec![(extra, extra)];
+        multi.document.view.set_cursor(point);
+        multi.apply_enter();
+        assert_eq!(
+            multi.document.buffer.to_string(),
+            "fn a() {\n    \n    one\nfn b() {\n    \n    two\n"
+        );
+        assert_eq!(multi.document.cursor, Point::new(1, 4));
+        assert_eq!(
+            multi.all_selection_offsets(),
+            vec![
+                (
+                    multi.document.buffer.point_to_char(Point::new(1, 4)),
+                    multi.document.buffer.point_to_char(Point::new(1, 4))
+                ),
+                (
+                    multi.document.buffer.point_to_char(Point::new(4, 4)),
+                    multi.document.buffer.point_to_char(Point::new(4, 4))
+                ),
+            ]
+        );
+        multi.undo_once();
+        assert_eq!(multi.document.buffer.to_string(), multi_original);
+
+        drop(multi);
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }

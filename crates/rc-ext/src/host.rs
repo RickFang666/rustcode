@@ -1492,7 +1492,7 @@ mod tests {
         .unwrap();
         fs::write(
             first.join("shell-config.json"),
-            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}","notIn":["comment"]}],"surroundingPairs":[["[","]"]]}"##,
+            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}","notIn":["comment"]}],"surroundingPairs":[["[","]"]],"indentationRules":{"increaseIndentPattern":"^ *[{]$","decreaseIndentPattern":"^ *[}]"},"onEnterRules":[{"beforeText":"^ *//","action":{"indent":"none","appendText":"// "}}]}"##,
         )
         .unwrap();
         fs::write(
@@ -1570,6 +1570,18 @@ mod tests {
             }]
         );
         assert_eq!(config.surrounding_pairs, vec![('[', ']')]);
+        let indentation = config
+            .indentation_rules
+            .as_ref()
+            .expect("indentation rules");
+        assert!(indentation.increase_indent_pattern.is_match("    {"));
+        assert!(indentation.decrease_indent_pattern.is_match("    }"));
+        assert_eq!(config.on_enter_rules.len(), 1);
+        assert!(config.on_enter_rules[0].before_text.is_match("    // note"));
+        assert_eq!(
+            config.on_enter_rules[0].action.append_text.as_deref(),
+            Some("// ")
+        );
         assert!(host.language_configuration("archive").is_none());
         assert!(host.language_configuration("bad-config").is_none());
         assert!(host.language_configuration("  ").is_none());

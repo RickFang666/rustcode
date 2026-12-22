@@ -1,8 +1,8 @@
 //! Parsing for the safe subset of `contributes.languages.configuration` files.
 //!
-//! The editor currently consumes `comments.lineComment`, `comments.blockComment`,
-//! single-character `brackets`, `autoClosingPairs` and `surroundingPairs`. Other
-//! fields accepted by VS Code are ignored without rejecting the file.
+//! The editor currently consumes `comments`, single-character `brackets`,
+//! `autoClosingPairs`, `surroundingPairs`, `indentationRules` and `onEnterRules`.
+//! Other fields accepted by VS Code are ignored without rejecting the file.
 
 use std::path::Path;
 
@@ -21,6 +21,12 @@ pub const MAX_AUTO_PAIRS: usize = 64;
 pub const MAX_BEFORE_TEXT_PATTERN_CHARS: usize = 1_024;
 /// Maximum characters in one `autoClosingPairs` open or close token.
 pub const MAX_AUTO_PAIR_TOKEN_CHARS: usize = 16;
+/// Maximum `onEnterRules` entries retained from one configuration.
+pub const MAX_ON_ENTER_RULES: usize = 64;
+/// Maximum `onEnterRules[].action.appendText` length in Unicode scalar values.
+pub const MAX_ENTER_APPEND_CHARS: usize = 256;
+/// Maximum supported `removeText` value in characters.
+pub const MAX_ENTER_REMOVE_CHARS: usize = 1_024;
 
 /// Standard token classes that can disable an `autoClosingPairs` entry via `notIn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,26 +39,30 @@ pub struct AutoClosingConditions {
     pub not_in_regex: bool,
 }
 
-/// Validated `beforeText` regex for `autoClosingPairs` (Rust `regex` syntax).
+/// Validated configuration regex (Rust `regex` syntax).
 ///
 /// The original pattern/flags are retained for diagnostics/equality while the
-/// compiled regex makes per-keystroke checks allocation-free after loading.
+/// compiled regex makes reuse allocation-free after loading.
 #[derive(Debug, Clone)]
-pub struct BeforeTextPattern {
+pub struct RegexPattern {
     pattern: String,
     flags: String,
     regex: Regex,
 }
 
-impl PartialEq for BeforeTextPattern {
+/// Backwards-compatible name for the regex type originally introduced for
+/// `autoClosingPairs[].beforeText`.
+pub type BeforeTextPattern = RegexPattern;
+
+impl PartialEq for RegexPattern {
     fn eq(&self, other: &Self) -> bool {
         self.pattern == other.pattern && self.flags == other.flags
     }
 }
 
-impl Eq for BeforeTextPattern {}
+impl Eq for RegexPattern {}
 
-impl BeforeTextPattern {
+impl RegexPattern {
     /// Compile a pattern with VS Code-style flags. `i`/`m`/`s` map to Rust
     /// inline flags, `u` is Rust's Unicode default and `g` is a no-op for a
     /// stateless boolean test. Unsupported, duplicate or invalid flags return
@@ -112,7 +122,7 @@ pub struct AutoClosingPair {
     pub open: String,
     pub close: String,
     pub conditions: AutoClosingConditions,
-    pub before_text: Option<BeforeTextPattern>,
+    pub before_text: Option<RegexPattern>,
 }
 
 impl AutoClosingPair {
@@ -130,6 +140,41 @@ impl AutoClosingPair {
     }
 }
 
+/// Action performed when inserting a newline, matching VS Code `IndentAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndentAction {
+    None,
+    Indent,
+    IndentOutdent,
+    Outdent,
+}
+
+/// Resolved action for one `onEnterRules` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnterAction {
+    pub indent_action: IndentAction,
+    pub append_text: Option<String>,
+    pub remove_text: usize,
+}
+
+/// One conditional rule evaluated before default bracket/indentation behavior.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnEnterRule {
+    pub before_text: RegexPattern,
+    pub after_text: Option<RegexPattern>,
+    pub previous_line_text: Option<RegexPattern>,
+    pub action: EnterAction,
+}
+
+/// Language-specific indentation patterns used when editing lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndentationRules {
+    pub increase_indent_pattern: RegexPattern,
+    pub decrease_indent_pattern: RegexPattern,
+    pub indent_next_line_pattern: Option<RegexPattern>,
+    pub un_indented_line_pattern: Option<RegexPattern>,
+}
+
 /// The subset of a language configuration consumed by the workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanguageConfigurationContribution {
@@ -143,6 +188,10 @@ pub struct LanguageConfigurationContribution {
     pub auto_closing_pairs: Vec<AutoClosingPair>,
     /// Single-character `surroundingPairs` used when typing over a selection.
     pub surrounding_pairs: Vec<(char, char)>,
+    /// Optional pattern-driven indentation rules.
+    pub indentation_rules: Option<IndentationRules>,
+    /// Ordered `onEnterRules` (up to `MAX_ON_ENTER_RULES`).
+    pub on_enter_rules: Vec<OnEnterRule>,
 }
 
 /// Parse one language-configuration JSON document. Returns `None` only when the
@@ -172,12 +221,16 @@ pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationC
     let brackets = parse_brackets(root.get("brackets"));
     let auto_closing_pairs = parse_auto_closing_pairs(root.get("autoClosingPairs"), MAX_AUTO_PAIRS);
     let surrounding_pairs = parse_character_pairs(root.get("surroundingPairs"), MAX_AUTO_PAIRS);
+    let indentation_rules = parse_indentation_rules(root.get("indentationRules"));
+    let on_enter_rules = parse_on_enter_rules(root.get("onEnterRules"));
     Some(LanguageConfigurationContribution {
         line_comment,
         block_comment,
         brackets,
         auto_closing_pairs,
         surrounding_pairs,
+        indentation_rules,
+        on_enter_rules,
     })
 }
 
@@ -260,7 +313,7 @@ fn parse_auto_closing_pairs(value: Option<&Value>, limit: usize) -> Vec<AutoClos
         }
         let before_text = match object.and_then(|object| object.get("beforeText")) {
             None => None,
-            Some(value) => match parse_before_text(value) {
+            Some(value) => match parse_regex_pattern(value) {
                 Some(pattern) => Some(pattern),
                 // VS Code drops the whole entry when beforeText cannot be compiled.
                 None => continue,
@@ -311,9 +364,9 @@ fn auto_closing_token(value: &str) -> Option<String> {
         .then(|| value.to_string())
 }
 
-fn parse_before_text(value: &Value) -> Option<BeforeTextPattern> {
+fn parse_regex_pattern(value: &Value) -> Option<RegexPattern> {
     match value {
-        Value::String(pattern) => BeforeTextPattern::new(pattern, ""),
+        Value::String(pattern) => RegexPattern::new(pattern, ""),
         Value::Object(object) => {
             let pattern = object.get("pattern")?.as_str()?;
             let flags = match object.get("flags") {
@@ -321,10 +374,88 @@ fn parse_before_text(value: &Value) -> Option<BeforeTextPattern> {
                 Some(Value::String(flags)) => flags.as_str(),
                 Some(_) => return None,
             };
-            BeforeTextPattern::new(pattern, flags)
+            RegexPattern::new(pattern, flags)
         }
         _ => None,
     }
+}
+
+fn parse_indentation_rules(value: Option<&Value>) -> Option<IndentationRules> {
+    let object = value?.as_object()?;
+    let increase_indent_pattern = parse_regex_pattern(object.get("increaseIndentPattern")?)?;
+    let decrease_indent_pattern = parse_regex_pattern(object.get("decreaseIndentPattern")?)?;
+    let indent_next_line_pattern = object
+        .get("indentNextLinePattern")
+        .and_then(parse_regex_pattern);
+    let un_indented_line_pattern = object
+        .get("unIndentedLinePattern")
+        .and_then(parse_regex_pattern);
+    Some(IndentationRules {
+        increase_indent_pattern,
+        decrease_indent_pattern,
+        indent_next_line_pattern,
+        un_indented_line_pattern,
+    })
+}
+
+fn parse_on_enter_rules(value: Option<&Value>) -> Vec<OnEnterRule> {
+    let mut out = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        if out.len() >= MAX_ON_ENTER_RULES {
+            break;
+        }
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let Some(action_object) = object.get("action").and_then(Value::as_object) else {
+            continue;
+        };
+        let Some(indent_action) = action_object
+            .get("indent")
+            .and_then(Value::as_str)
+            .and_then(|indent| match indent {
+                "none" => Some(IndentAction::None),
+                "indent" => Some(IndentAction::Indent),
+                "indentOutdent" => Some(IndentAction::IndentOutdent),
+                "outdent" => Some(IndentAction::Outdent),
+                _ => None,
+            })
+        else {
+            continue;
+        };
+        let Some(before_text) = object.get("beforeText").and_then(parse_regex_pattern) else {
+            continue;
+        };
+        let after_text = object.get("afterText").and_then(parse_regex_pattern);
+        let previous_line_text = object.get("previousLineText").and_then(parse_regex_pattern);
+        let append_text = match action_object.get("appendText") {
+            Some(Value::String(text))
+                if !text.is_empty() && text.chars().count() <= MAX_ENTER_APPEND_CHARS =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        };
+        let remove_text = action_object
+            .get("removeText")
+            .and_then(Value::as_u64)
+            .map(|amount| (amount as usize).min(MAX_ENTER_REMOVE_CHARS))
+            .unwrap_or(0);
+        out.push(OnEnterRule {
+            before_text,
+            after_text,
+            previous_line_text,
+            action: EnterAction {
+                indent_action,
+                append_text,
+                remove_text,
+            },
+        });
+    }
+    out
 }
 
 fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char)> {
@@ -444,13 +575,13 @@ mod tests {
                         not_in_comment: true,
                         not_in_regex: true,
                     },
-                    before_text: Some(BeforeTextPattern::new("^\\s*\\{$", "").unwrap()),
+                    before_text: Some(RegexPattern::new("^\\s*\\{$", "").unwrap()),
                 },
                 AutoClosingPair {
                     open: "{".to_string(),
                     close: "}".to_string(),
                     conditions: AutoClosingConditions::default(),
-                    before_text: Some(BeforeTextPattern::new("^\\s*if\\s+\\{$", "i").unwrap()),
+                    before_text: Some(RegexPattern::new("^\\s*if\\s+\\{$", "i").unwrap()),
                 },
                 AutoClosingPair::unconditional("<", ">"),
                 AutoClosingPair::unconditional("<<", ">>"),
@@ -575,6 +706,99 @@ mod tests {
             ]
         );
         assert_eq!(bad_pairs.surrounding_pairs, vec![('<', '>')]);
+    }
+
+    #[test]
+    fn parses_indentation_and_on_enter_rules_with_safe_regex_subset() {
+        let config = parse_language_configuration(
+            r##"{
+              "indentationRules": {
+                "increaseIndentPattern": {"pattern": "\\{\\s*$", "flags": "i"},
+                "decreaseIndentPattern": "^\\s*\\}",
+                "indentNextLinePattern": "^\\s*if\\b",
+                "unIndentedLinePattern": "["
+              },
+              "onEnterRules": [
+                {
+                  "beforeText": "^\\s*//\\s*\\S",
+                  "afterText": "^\\S",
+                  "previousLineText": "^ok$",
+                  "action": {"indent": "none", "appendText": "// "}
+                },
+                {
+                  "beforeText": {"pattern": "^\\s*/\\*\\*$", "flags": "i"},
+                  "afterText": "(?=x)",
+                  "action": {"indent": "indentOutdent", "appendText": " * "}
+                },
+                {"beforeText": "x", "action": {"indent": "indent", "removeText": 2}},
+                {"beforeText": "bad[", "action": {"indent": "indent"}},
+                {"beforeText": "x", "action": {"indent": "weird"}},
+                {"beforeText": "x", "action": "bad"},
+                {"beforeText": "x", "action": {"indent": "outdent", "appendText": 1, "removeText": -1}}
+              ]
+            }"##,
+        )
+        .expect("valid config");
+        let indentation = config.indentation_rules.as_ref().expect("indent rules");
+        assert!(indentation.increase_indent_pattern.is_match("  {"));
+        assert!(indentation.decrease_indent_pattern.is_match("  }"));
+        assert!(indentation
+            .indent_next_line_pattern
+            .as_ref()
+            .unwrap()
+            .is_match("  if ready"));
+        assert!(indentation.un_indented_line_pattern.is_none());
+        assert_eq!(config.on_enter_rules.len(), 4);
+        let first = &config.on_enter_rules[0];
+        assert_eq!(
+            first.action,
+            EnterAction {
+                indent_action: IndentAction::None,
+                append_text: Some("// ".to_string()),
+                remove_text: 0,
+            }
+        );
+        assert!(first.after_text.as_ref().unwrap().is_match("body"));
+        assert!(first.previous_line_text.as_ref().unwrap().is_match("ok"));
+        let second = &config.on_enter_rules[1];
+        assert_eq!(second.action.indent_action, IndentAction::IndentOutdent);
+        assert_eq!(second.action.append_text.as_deref(), Some(" * "));
+        // Rust regex does not support JS lookahead; VS Code ignores invalid optional conditions.
+        assert!(second.after_text.is_none());
+        assert_eq!(
+            config.on_enter_rules[2].action,
+            EnterAction {
+                indent_action: IndentAction::Indent,
+                append_text: None,
+                remove_text: 2,
+            }
+        );
+        assert_eq!(
+            config.on_enter_rules[3].action,
+            EnterAction {
+                indent_action: IndentAction::Outdent,
+                append_text: None,
+                remove_text: 0,
+            }
+        );
+
+        let missing_decrease =
+            parse_language_configuration(r#"{"indentationRules":{"increaseIndentPattern":"x"}}"#)
+                .unwrap();
+        assert!(missing_decrease.indentation_rules.is_none());
+        let capped = serde_json::json!({
+            "onEnterRules": (0..(MAX_ON_ENTER_RULES + 3))
+                .map(|_| serde_json::json!({"beforeText":"x","action":{"indent":"none"}}))
+                .collect::<Vec<_>>()
+        })
+        .to_string();
+        assert_eq!(
+            parse_language_configuration(&capped)
+                .unwrap()
+                .on_enter_rules
+                .len(),
+            MAX_ON_ENTER_RULES
+        );
     }
 
     #[test]
