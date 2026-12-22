@@ -40,6 +40,8 @@ pub mod panels;
 #[cfg(feature = "gui")]
 pub mod quick_diff;
 #[cfg(feature = "gui")]
+pub mod settings_ui;
+#[cfg(feature = "gui")]
 pub mod snippet;
 #[cfg(feature = "gui")]
 pub mod tabs;

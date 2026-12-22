@@ -26,6 +26,14 @@ use crate::snippet::{
     expand_snippet, indent_multiline_snippet, SnippetContext, SnippetMirror, SnippetStop,
 };
 
+/// State of the interactive Settings window.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SettingsUiState {
+    pub query: String,
+    pub focus_search: bool,
+    pub error: Option<String>,
+}
+
 /// Result of matching one key press against the keymap.
 enum KeybindingOutcome {
     Command(String),
@@ -711,8 +719,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("edit.toggleComment", "切换行注释"),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
     ("editor.action.toggleMinimap", "切换缩略图 (Minimap)"),
+    ("workbench.action.openSettings", "首选项: 打开设置"),
     (
-        "workbench.action.openSettings",
+        "workbench.action.openSettingsJson",
         "首选项: 打开用户设置 (JSON)",
     ),
     (
@@ -1021,6 +1030,8 @@ pub struct EditorApp {
     status: String,
     /// 是否显示命令面板。
     palette_open: bool,
+    /// Interactive Settings window state (search query and transient error).
+    pub(super) settings_ui: Option<SettingsUiState>,
     /// 命令面板的过滤关键字。
     palette_query: String,
     /// 命令面板当前选中项。
@@ -1330,6 +1341,7 @@ impl EditorApp {
             preedit: String::new(),
             last_cursor_rect: None,
             palette_open: false,
+            settings_ui: None,
             palette_query: String::new(),
             palette_selected: 0,
             show_line_numbers,
@@ -6177,6 +6189,42 @@ impl EditorApp {
         self.status = format!("已打开 {label}（保存后自动热重载）");
     }
 
+    /// Open the interactive Settings window with a focused empty search box.
+    fn open_settings_ui(&mut self) {
+        self.settings_ui = Some(SettingsUiState {
+            query: String::new(),
+            focus_search: true,
+            error: None,
+        });
+        self.palette_open = false;
+        self.find.close();
+        self.status = "已打开设置".into();
+    }
+
+    /// Write one flat VS Code-style setting into the user settings layer and
+    /// apply it immediately. Invalid existing JSON is never overwritten.
+    fn write_user_setting(&mut self, key: &str, value: serde_json::Value) -> Result<(), String> {
+        let Some(path) = self.config_paths.settings.first().cloned() else {
+            return Err("未配置用户级设置文件路径".into());
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(format!("无法读取 {}: {error}", path.display())),
+        };
+        let mut root = crate::settings_ui::parse_editable_settings(&text)?;
+        crate::settings_ui::set_setting_value(&mut root, key, value);
+        let pretty = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        std::fs::write(&path, format!("{pretty}\n")).map_err(|error| error.to_string())?;
+        self.config_monitor.acknowledge(&path, file_stamp(&path));
+        let settings = Settings::load_strict(&self.config_paths.settings)?;
+        self.apply_loaded_settings(settings);
+        Ok(())
+    }
+
     /// Hash of session-relevant layout state: focused side, split ratio and
     /// the tabs/active indices of both physical groups.
     fn layout_fingerprint(&self) -> u64 {
@@ -7133,7 +7181,8 @@ impl EditorApp {
             "workbench.action.tasks.terminate" => self.terminate_active_task(),
             "workbench.action.output.toggleOutput" => self.toggle_output_panel(),
             "workbench.action.problems.focus" => self.toggle_problems_panel(),
-            "workbench.action.openSettings" => self.open_user_config_layer(false),
+            "workbench.action.openSettings" => self.open_settings_ui(),
+            "workbench.action.openSettingsJson" => self.open_user_config_layer(false),
             "workbench.action.openGlobalKeybindings" => self.open_user_config_layer(true),
             "rustcode.reloadConfig" => {
                 self.apply_loaded_settings(Settings::load_for_workspace(&self.workspace_root));
@@ -16858,12 +16907,24 @@ fn main() {
             modifiers,
         };
 
-        // Ctrl+, creates and opens the user settings JSON.
+        // Ctrl+, opens the interactive Settings window without creating a file.
         ctx.memory_mut(|memory| memory.request_focus(editor_id()));
         let mut output = ctx.run_ui(frame(vec![press(egui::Key::Comma, ctrl)]), |ui| {
             super::shell::render_workbench(&mut app, ui)
         });
         output.textures_delta.clear();
+        assert!(
+            app.settings_ui.is_some(),
+            "Ctrl+, must open the Settings UI"
+        );
+        assert!(
+            !settings_path.exists(),
+            "opening the Settings UI must not create settings.json yet"
+        );
+        app.settings_ui = None;
+
+        // The JSON command still creates and opens the user settings file.
+        app.execute_command("workbench.action.openSettingsJson", &ctx);
         assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}\n");
         assert_eq!(
             app.document.path,
@@ -16940,6 +17001,9 @@ fn main() {
         assert!(palette_ids
             .iter()
             .any(|id| id == "workbench.action.openSettings"));
+        assert!(palette_ids
+            .iter()
+            .any(|id| id == "workbench.action.openSettingsJson"));
         assert!(palette_ids
             .iter()
             .any(|id| id == "workbench.action.openGlobalKeybindings"));
@@ -17124,6 +17188,164 @@ fn main() {
 
         drop(fresh);
         drop(restored);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_ui_renders_edits_flat_user_settings_and_closes_on_escape() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-settings-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let config_dir = root.join("user-config");
+        let settings_path = config_dir.join("settings.json");
+        let keybindings_path = config_dir.join("keybindings.json");
+        let mut app = EditorApp::new_with_config_paths(
+            file,
+            vec![settings_path.clone()],
+            vec![keybindings_path],
+        );
+        app.keymap = Keymap::default_keymap();
+        app.execute_command("workbench.action.openSettings", &egui::Context::default());
+        assert!(app
+            .settings_ui
+            .as_ref()
+            .is_some_and(|state| state.focus_search));
+        assert!(!settings_path.exists());
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        // The first frame sizes the window and focuses the search box; inspect
+        // the settled second frame.
+        let mut warmup = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("设置"), "Settings window title missing");
+        assert!(shapes.contains("字号"), "font-size row missing");
+        assert!(shapes.contains("显示缩略图"), "minimap row missing");
+        assert!(app.settings_ui.is_some());
+
+        // Typing a query filters the list: "gutter" surfaces the diff-decoration
+        // row from the Git group that lies below the fold when unfiltered.
+        app.settings_ui.as_mut().unwrap().query = "gutter".into();
+        let mut warmup = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        let filtered = format!("{:?}", output.shapes);
+        assert!(
+            filtered.contains("源代码管理差异装饰"),
+            "filtered diff decoration row missing"
+        );
+        assert!(
+            !filtered.contains("字号"),
+            "unrelated rows should be filtered out"
+        );
+        app.settings_ui.as_mut().unwrap().query.clear();
+
+        // The same helper used by the controls writes flat VS Code-style keys
+        // and applies them immediately.
+        app.write_user_setting("editor.fontSize", serde_json::json!(19.5))
+            .unwrap();
+        app.write_user_setting("editor.lineNumbers", serde_json::json!(false))
+            .unwrap();
+        app.write_user_setting("scm.diffDecorations", serde_json::json!("gutter"))
+            .unwrap();
+        assert_eq!(app.settings.editor.font_size, Some(19.5));
+        assert!(!app.show_line_numbers);
+        assert_eq!(app.settings.extra["scm.diffDecorations"], "gutter");
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(written["editor.fontSize"], 19.5);
+        assert_eq!(written["editor.lineNumbers"], false);
+        assert_eq!(written["scm.diffDecorations"], "gutter");
+        assert_eq!(app.settings.extra["editor.fontSize"], 19.5);
+
+        // The rendered controls reflect the persisted values on the next frame.
+        let mut warmup = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("19.5"), "updated font size missing from UI");
+        app.settings_ui.as_mut().unwrap().query = "scm.diff".into();
+        let mut warmup = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        warmup.textures_delta.clear();
+        let mut output = ctx.run_ui(frame(vec![]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        let filtered = format!("{:?}", output.shapes);
+        assert!(
+            filtered.contains("gutter"),
+            "updated diff decoration choice missing from UI"
+        );
+        app.settings_ui.as_mut().unwrap().query.clear();
+
+        // Invalid existing JSON is never overwritten; the effective settings
+        // stay at the last known-good values.
+        std::fs::write(&settings_path, "{ invalid json").unwrap();
+        let error = app
+            .write_user_setting("editor.fontSize", serde_json::json!(22.0))
+            .unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&settings_path).unwrap(),
+            "{ invalid json"
+        );
+        assert_eq!(app.settings.editor.font_size, Some(19.5));
+
+        // Escape closes the window and editor focus is restored next frame.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| super::shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(
+            app.settings_ui.is_none(),
+            "Escape must close the Settings window"
+        );
+
+        drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
 }

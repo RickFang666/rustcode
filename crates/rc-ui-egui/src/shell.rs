@@ -210,6 +210,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let replace_id = egui::Id::new("vscode-search-replace");
     let overlay_open = app.palette_open
         || app.find.visible
+        || app.settings_ui.is_some()
         || app.file_prompt.is_some()
         || app.rename_prompt.is_some()
         || app.close_tab_prompt.is_some()
@@ -246,6 +247,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.git_inline_peek.is_none()
         && app.conflict_compare.is_none()
         && app.task_close_prompt.is_none()
+        && app.settings_ui.is_none()
     {
         app.handle_input(&ctx);
         if app.lsp.resolve_selected_completion() {
@@ -296,6 +298,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
 
     render_find_widget(app, &ctx);
     render_palette(app, &ctx);
+    render_settings_window(app, &ctx);
     render_lsp_popups(app, &ctx);
     render_git_inline_peek(app, &ctx);
     render_git_diff_window(app, &ctx);
@@ -6657,6 +6660,211 @@ fn paint_inline_diff_highlights(
             egui::pos2(x1, row_rect.bottom() - 1.5),
         );
         clipped.rect_filled(highlight, CornerRadius::same(2), color);
+    }
+}
+
+/// Interactive Settings window: search, grouped controls and immediate writes
+/// to the user settings.json layer (which the config watcher also observes).
+fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(state) = app.settings_ui.clone() else {
+        return;
+    };
+    let settings = app.settings.clone();
+    let mut open = true;
+    let mut query = state.query.clone();
+    let mut focus_search = state.focus_search;
+    let mut error = state.error.clone();
+    let mut edits: Vec<(&'static str, serde_json::Value)> = Vec::new();
+    let categories = crate::settings_ui::setting_categories();
+    egui::Window::new("设置")
+        .id(egui::Id::new("vscode-settings-ui"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([700.0, 560.0])
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let response = ui.add(
+                TextEdit::singleline(&mut query)
+                    .id(egui::Id::new("settings-ui-query"))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5))
+                    .background_color(bg_input())
+                    .text_color(fg_primary())
+                    .hint_text("搜索设置（例如：字号、行号、git、fontSize）"),
+            );
+            if focus_search {
+                response.request_focus();
+                focus_search = false;
+            }
+            if let Some(message) = &error {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(message)
+                        .size(12.0)
+                        .color(Color32::from_rgb(0xf4, 0x87, 0x71)),
+                );
+            }
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let mut shown = 0usize;
+                    for category in &categories {
+                        let specs: Vec<&crate::settings_ui::SettingSpec> =
+                            crate::settings_ui::SETTINGS_SPECS
+                                .iter()
+                                .filter(|spec| {
+                                    spec.category == *category
+                                        && crate::settings_ui::setting_matches_query(spec, &query)
+                                })
+                                .collect();
+                        if specs.is_empty() {
+                            continue;
+                        }
+                        shown += specs.len();
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(*category)
+                                .size(13.0)
+                                .strong()
+                                .color(accent_light()),
+                        );
+                        for spec in specs {
+                            let value = spec.effective_value(&settings);
+                            egui::Frame::NONE
+                                .fill(rgb(0x252526))
+                                .corner_radius(CornerRadius::same(4))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(spec.label)
+                                                    .size(13.0)
+                                                    .color(fg_bright()),
+                                            );
+                                            ui.label(
+                                                RichText::new(spec.description)
+                                                    .size(11.0)
+                                                    .color(fg_muted()),
+                                            );
+                                            ui.label(
+                                                RichText::new(spec.key)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(fg_muted()),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| match spec.kind {
+                                                crate::settings_ui::SettingKind::Bool => {
+                                                    let mut checked =
+                                                        value.as_bool().unwrap_or(false);
+                                                    if ui.checkbox(&mut checked, "").changed() {
+                                                        edits.push((
+                                                            spec.key,
+                                                            serde_json::Value::Bool(checked),
+                                                        ));
+                                                    }
+                                                }
+                                                crate::settings_ui::SettingKind::Integer {
+                                                    min,
+                                                    max,
+                                                } => {
+                                                    let mut number = value.as_i64().unwrap_or(min);
+                                                    let response = ui.add(
+                                                        egui::DragValue::new(&mut number)
+                                                            .range(min..=max)
+                                                            .speed(1),
+                                                    );
+                                                    if response.changed() {
+                                                        edits.push((
+                                                            spec.key,
+                                                            serde_json::Value::from(number),
+                                                        ));
+                                                    }
+                                                }
+                                                crate::settings_ui::SettingKind::Float {
+                                                    min,
+                                                    max,
+                                                    step,
+                                                } => {
+                                                    let mut number = value.as_f64().unwrap_or(min);
+                                                    let response = ui.add(
+                                                        egui::DragValue::new(&mut number)
+                                                            .range(min..=max)
+                                                            .speed(step)
+                                                            .fixed_decimals(1),
+                                                    );
+                                                    if response.changed() {
+                                                        if let Some(number) =
+                                                            serde_json::Number::from_f64(number)
+                                                        {
+                                                            edits.push((
+                                                                spec.key,
+                                                                serde_json::Value::Number(number),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                                crate::settings_ui::SettingKind::Choices(
+                                                    choices,
+                                                ) => {
+                                                    let current =
+                                                        value.as_str().unwrap_or(choices[0]);
+                                                    let mut selected = current.to_string();
+                                                    egui::ComboBox::from_id_salt((
+                                                        "settings-ui-choice",
+                                                        spec.key,
+                                                    ))
+                                                    .selected_text(current)
+                                                    .show_ui(ui, |ui| {
+                                                        for choice in choices {
+                                                            ui.selectable_value(
+                                                                &mut selected,
+                                                                choice.to_string(),
+                                                                *choice,
+                                                            );
+                                                        }
+                                                    });
+                                                    if selected != current {
+                                                        edits.push((
+                                                            spec.key,
+                                                            serde_json::Value::String(selected),
+                                                        ));
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                    if shown == 0 {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new("没有匹配的设置").size(12.0).color(fg_muted()));
+                    }
+                });
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+        });
+    for (key, value) in edits {
+        match app.write_user_setting(key, value) {
+            Ok(()) => error = None,
+            Err(message) => error = Some(format!("写入设置失败: {message}")),
+        }
+    }
+    if open {
+        app.settings_ui = Some(SettingsUiState {
+            query,
+            focus_search,
+            error,
+        });
+    } else {
+        app.settings_ui = None;
     }
 }
 

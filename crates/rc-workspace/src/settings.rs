@@ -81,7 +81,66 @@ impl Settings {
             map.remove("editor");
             map.remove("workbench");
         }
+        settings.apply_flat_aliases();
         Ok(settings)
+    }
+
+    /// 把 VS Code 常用的扁平点号键（如 `editor.fontSize`）映射到结构化字段；
+    /// 同一层里显式嵌套对象优先。扁平键仍保留在 `extra` 中，供只读取 extra 的
+    /// 设置（`scm.diffDecorations`、`editor.minimap.enabled` 等）使用。
+    fn apply_flat_aliases(&mut self) {
+        let Some(map) = self.extra.as_object() else {
+            return;
+        };
+        let bool_at = |key: &str| map.get(key).and_then(Value::as_bool);
+        let string_at = |key: &str| map.get(key).and_then(Value::as_str).map(str::to_string);
+        let u32_at = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+        };
+        let f32_at = |key: &str| {
+            map.get(key)
+                .and_then(Value::as_f64)
+                .map(|value| value as f32)
+        };
+        macro_rules! fill {
+            ($field:expr, $value:expr) => {
+                if $field.is_none() {
+                    $field = $value;
+                }
+            };
+        }
+        fill!(self.editor.font_family, string_at("editor.fontFamily"));
+        fill!(self.editor.font_size, f32_at("editor.fontSize"));
+        fill!(self.editor.tab_size, u32_at("editor.tabSize"));
+        fill!(self.editor.insert_spaces, bool_at("editor.insertSpaces"));
+        fill!(
+            self.editor.render_whitespace,
+            string_at("editor.renderWhitespace")
+        );
+        fill!(self.editor.word_wrap, string_at("editor.wordWrap"));
+        fill!(
+            self.editor.minimap_enabled,
+            bool_at("editor.minimap.enabled")
+        );
+        fill!(self.editor.line_height, f32_at("editor.lineHeight"));
+        fill!(self.editor.format_on_save, bool_at("editor.formatOnSave"));
+        fill!(self.editor.auto_indent, string_at("editor.autoIndent"));
+        fill!(self.editor.line_numbers, bool_at("editor.lineNumbers"));
+        fill!(
+            self.workbench.color_theme,
+            string_at("workbench.colorTheme")
+        );
+        fill!(self.workbench.icon_theme, string_at("workbench.iconTheme"));
+        fill!(
+            self.workbench.startup_editor,
+            string_at("workbench.startupEditor")
+        );
+        fill!(
+            self.workbench.enable_experiments,
+            bool_at("workbench.enableExperiments")
+        );
     }
 
     /// 从文件加载；文件不存在时返回默认值。
@@ -243,6 +302,62 @@ mod tests {
         assert_eq!(settings.editor.tab_size, Some(2));
         assert_eq!(settings.workbench.color_theme.as_deref(), Some("Light"));
         assert_eq!(settings.extra["unknown.key"], Value::Bool(true));
+    }
+
+    #[test]
+    fn parses_flat_vscode_dotted_settings_into_structured_fields() {
+        let settings = Settings::from_jsonc(
+            r#"{
+            "editor.fontSize": 18,
+            "editor.lineHeight": 1.8,
+            "editor.tabSize": 2,
+            "editor.insertSpaces": false,
+            "editor.lineNumbers": false,
+            "editor.minimap.enabled": false,
+            "editor.formatOnSave": true,
+            "workbench.colorTheme": "Light",
+            "scm.diffDecorations": "all"
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.editor.font_size, Some(18.0));
+        assert_eq!(settings.editor.line_height, Some(1.8));
+        assert_eq!(settings.editor.tab_size, Some(2));
+        assert_eq!(settings.editor.insert_spaces, Some(false));
+        assert_eq!(settings.editor.line_numbers, Some(false));
+        assert_eq!(settings.editor.minimap_enabled, Some(false));
+        assert_eq!(settings.editor.format_on_save, Some(true));
+        assert_eq!(settings.workbench.color_theme.as_deref(), Some("Light"));
+        // Flat keys stay available to consumers that only read `extra`.
+        assert_eq!(settings.extra["scm.diffDecorations"], "all");
+        assert_eq!(settings.extra["editor.minimap.enabled"], false);
+        assert_eq!(settings.extra["editor.fontSize"], 18);
+
+        // An explicit nested object wins over a conflicting flat alias.
+        let both =
+            Settings::from_jsonc(r#"{"editor":{"fontSize":16},"editor.fontSize":20}"#).unwrap();
+        assert_eq!(both.editor.font_size, Some(16.0));
+    }
+
+    #[test]
+    fn flat_settings_layers_override_in_order() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-settings-flat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let user = root.join("user.json");
+        let workspace = root.join("workspace.json");
+        std::fs::write(&user, r#"{"editor.tabSize": 2, "editor.fontSize": 15}"#).unwrap();
+        std::fs::write(&workspace, r#"{"editor.tabSize": 8}"#).unwrap();
+        let merged = Settings::load_strict(&[user, workspace]).unwrap();
+        assert_eq!(merged.editor.tab_size, Some(8));
+        assert_eq!(merged.editor.font_size, Some(15.0));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

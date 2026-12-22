@@ -1,0 +1,323 @@
+//! Model for the interactive Settings window: declared specs, effective
+//! values and safe read/modify/write helpers for the user `settings.json`.
+
+use rc_workspace::Settings;
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingKind {
+    Bool,
+    Integer { min: i64, max: i64 },
+    Float { min: f64, max: f64, step: f64 },
+    Choices(&'static [&'static str]),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SettingSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub category: &'static str,
+    pub kind: SettingKind,
+}
+
+pub const DIFF_DECORATION_CHOICES: &[&str] = &["all", "gutter", "overview", "none"];
+
+/// Every entry here maps to a setting that the workbench actually consumes.
+pub const SETTINGS_SPECS: &[SettingSpec] = &[
+    SettingSpec {
+        key: "editor.fontSize",
+        label: "字号",
+        description: "编辑器字体大小（8–48 像素）",
+        category: "编辑器",
+        kind: SettingKind::Float {
+            min: 8.0,
+            max: 48.0,
+            step: 0.5,
+        },
+    },
+    SettingSpec {
+        key: "editor.lineHeight",
+        label: "行高",
+        description: "行高倍数（1.0–3.0）",
+        category: "编辑器",
+        kind: SettingKind::Float {
+            min: 1.0,
+            max: 3.0,
+            step: 0.05,
+        },
+    },
+    SettingSpec {
+        key: "editor.tabSize",
+        label: "Tab 宽度",
+        description: "制表符等价的空格数（1–16）",
+        category: "编辑器",
+        kind: SettingKind::Integer { min: 1, max: 16 },
+    },
+    SettingSpec {
+        key: "editor.insertSpaces",
+        label: "插入空格",
+        description: "按 Tab 时插入空格而不是制表符",
+        category: "编辑器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "editor.lineNumbers",
+        label: "显示行号",
+        description: "在编辑器左侧显示行号",
+        category: "编辑器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "editor.minimap.enabled",
+        label: "显示缩略图",
+        description: "显示编辑器 Minimap 概览",
+        category: "编辑器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "editor.formatOnSave",
+        label: "保存时格式化",
+        description: "保存前向语言服务器请求格式化",
+        category: "编辑器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "scm.diffDecorations",
+        label: "源代码管理差异装饰",
+        description: "Git Quick Diff 在 gutter / 行内 / 概览标尺中的显示范围",
+        category: "Git 与差异",
+        kind: SettingKind::Choices(DIFF_DECORATION_CHOICES),
+    },
+    SettingSpec {
+        key: "diffEditor.renderSideBySide",
+        label: "差异编辑器并排显示",
+        description: "完整差异窗口默认使用并排布局",
+        category: "Git 与差异",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
+        key: "merge-conflict.autoNavigateNextConflict.enabled",
+        label: "自动跳到下一处冲突",
+        description: "解决当前冲突后自动定位下一个冲突块",
+        category: "Git 与差异",
+        kind: SettingKind::Bool,
+    },
+];
+
+impl SettingSpec {
+    /// Current effective value using the same defaults as the consumers.
+    pub fn effective_value(&self, settings: &Settings) -> Value {
+        let extra = &settings.extra;
+        match self.key {
+            "editor.fontSize" => json_f64(settings.editor.font_size.unwrap_or(14.0) as f64),
+            "editor.lineHeight" => json_f64(settings.editor.line_height.unwrap_or(1.5) as f64),
+            "editor.tabSize" => Value::from(settings.editor.tab_size.unwrap_or(4)),
+            "editor.insertSpaces" => Value::Bool(settings.editor.insert_spaces.unwrap_or(true)),
+            "editor.lineNumbers" => Value::Bool(settings.editor.line_numbers.unwrap_or(true)),
+            "editor.minimap.enabled" => Value::Bool(
+                extra
+                    .get("editor.minimap.enabled")
+                    .and_then(Value::as_bool)
+                    .or(settings.editor.minimap_enabled)
+                    .unwrap_or(true),
+            ),
+            "editor.formatOnSave" => Value::Bool(settings.editor.format_on_save.unwrap_or(false)),
+            "scm.diffDecorations" => Value::String(
+                extra
+                    .get("scm.diffDecorations")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all")
+                    .to_string(),
+            ),
+            "diffEditor.renderSideBySide" => Value::Bool(
+                extra
+                    .get("diffEditor.renderSideBySide")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            ),
+            "merge-conflict.autoNavigateNextConflict.enabled" => Value::Bool(
+                extra
+                    .get("merge-conflict.autoNavigateNextConflict.enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            _ => Value::Null,
+        }
+    }
+}
+
+fn json_f64(value: f64) -> Value {
+    serde_json::Number::from_f64(value).map_or(Value::Null, Value::Number)
+}
+
+/// Case-insensitive multi-term search across key, label, description, category.
+pub fn setting_matches_query(spec: &SettingSpec, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    query.split_whitespace().all(|term| {
+        spec.key.to_lowercase().contains(term)
+            || spec.label.to_lowercase().contains(term)
+            || spec.description.to_lowercase().contains(term)
+            || spec.category.to_lowercase().contains(term)
+    })
+}
+
+/// Categories in declaration order.
+pub fn setting_categories() -> Vec<&'static str> {
+    let mut categories: Vec<&'static str> = Vec::new();
+    for spec in SETTINGS_SPECS {
+        if !categories.contains(&spec.category) {
+            categories.push(spec.category);
+        }
+    }
+    categories
+}
+
+/// Parse a user settings file for editing. Empty/missing text yields an empty
+/// object; invalid JSONC or a non-object root is reported so callers never
+/// overwrite a file they cannot understand.
+pub fn parse_editable_settings(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    let value = rc_workspace::jsonc::parse(text).map_err(|error| error.to_string())?;
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err("设置文件根必须是 JSON 对象".into())
+    }
+}
+
+/// Set a top-level VS Code-style dotted key in the user settings object.
+pub fn set_setting_value(root: &mut Value, key: &str, value: Value) {
+    if !root.is_object() {
+        *root = Value::Object(Map::new());
+    }
+    if let Some(map) = root.as_object_mut() {
+        map.insert(key.to_string(), value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(key: &str) -> &'static SettingSpec {
+        SETTINGS_SPECS
+            .iter()
+            .find(|spec| spec.key == key)
+            .expect("declared setting spec")
+    }
+
+    #[test]
+    fn specs_expose_effective_values_and_consumer_defaults() {
+        let defaults = Settings::default_settings();
+        assert_eq!(spec("editor.fontSize").effective_value(&defaults), 14.0);
+        assert_eq!(spec("editor.lineHeight").effective_value(&defaults), 1.5);
+        assert_eq!(spec("editor.tabSize").effective_value(&defaults), 4);
+        assert_eq!(
+            spec("editor.insertSpaces").effective_value(&defaults),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec("editor.lineNumbers").effective_value(&defaults),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec("editor.minimap.enabled").effective_value(&defaults),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec("editor.formatOnSave").effective_value(&defaults),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            spec("scm.diffDecorations").effective_value(&defaults),
+            Value::String("all".into())
+        );
+        assert_eq!(
+            spec("diffEditor.renderSideBySide").effective_value(&defaults),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            spec("merge-conflict.autoNavigateNextConflict.enabled").effective_value(&defaults),
+            Value::Bool(false)
+        );
+
+        let custom = Settings::from_jsonc(
+            r#"{
+                "editor.fontSize": 20,
+                "editor.lineNumbers": false,
+                "editor.minimap.enabled": false,
+                "scm.diffDecorations": "none",
+                "diffEditor.renderSideBySide": false,
+                "merge-conflict.autoNavigateNextConflict.enabled": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(spec("editor.fontSize").effective_value(&custom), 20.0);
+        assert_eq!(
+            spec("editor.lineNumbers").effective_value(&custom),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            spec("editor.minimap.enabled").effective_value(&custom),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            spec("scm.diffDecorations").effective_value(&custom),
+            Value::String("none".into())
+        );
+        assert_eq!(
+            spec("diffEditor.renderSideBySide").effective_value(&custom),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            spec("merge-conflict.autoNavigateNextConflict.enabled").effective_value(&custom),
+            Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn query_matches_keys_labels_descriptions_and_categories() {
+        let font = spec("editor.fontSize");
+        assert!(setting_matches_query(font, ""));
+        assert!(setting_matches_query(font, "字号"));
+        assert!(setting_matches_query(font, "FONTSIZE"));
+        assert!(setting_matches_query(font, "编辑器 字体"));
+        assert!(!setting_matches_query(font, "git"));
+
+        let decorations = spec("scm.diffDecorations");
+        assert!(setting_matches_query(decorations, "git"));
+        assert!(setting_matches_query(decorations, "差异"));
+        assert!(setting_matches_query(decorations, "gutter"));
+        assert_eq!(setting_categories(), vec!["编辑器", "Git 与差异"]);
+    }
+
+    #[test]
+    fn editable_settings_preserve_unknown_keys_and_reject_invalid_json() {
+        let mut root = parse_editable_settings(
+            r#"{
+                // keep comments-tolerant parsing but preserve unknown keys
+                "editor.fontSize": 12,
+                "custom.flag": true,
+            }"#,
+        )
+        .unwrap();
+        set_setting_value(&mut root, "editor.tabSize", Value::from(2));
+        set_setting_value(&mut root, "editor.fontSize", Value::from(18));
+        assert_eq!(root["custom.flag"], Value::Bool(true));
+        assert_eq!(root["editor.fontSize"], 18);
+        assert_eq!(root["editor.tabSize"], 2);
+
+        assert_eq!(
+            parse_editable_settings("").unwrap(),
+            Value::Object(Map::new())
+        );
+        assert!(parse_editable_settings("[1, 2]").is_err());
+        assert!(parse_editable_settings("{ broken").is_err());
+    }
+}
