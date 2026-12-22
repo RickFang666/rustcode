@@ -194,6 +194,11 @@ impl QuickDiffState {
         }
     }
 
+    /// 当前文档所属工作区根。
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
     pub fn set_document(&mut self, workspace: &Path, path: &Path) {
         self.workspace = workspace.to_path_buf();
         self.path = path.to_path_buf();

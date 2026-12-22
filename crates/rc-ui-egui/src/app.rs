@@ -1626,8 +1626,40 @@ impl EditorApp {
         }
         if !self.debug.is_active() && self.debug.workspace_root() != target.as_path() {
             self.debug
-                .set_workspace_root(target, Some(&self.document.path));
+                .set_workspace_root(target.clone(), Some(&self.document.path));
         }
+        // SCM/Git 操作跟随活动文档所属文件夹；网络/储藏动作执行期间保持当前
+        // 仓库，待动作结束后下一次同步再切换。
+        if !self.git.action_loading && self.git.workspace != target {
+            self.bind_git_workspace(target.clone());
+        }
+        let document_root = self.active_folder_root();
+        if self.git_blame.workspace() != document_root {
+            self.git_blame
+                .set_document(&document_root, &self.document.path);
+        }
+        if self.quick_diff.workspace() != document_root {
+            self.quick_diff
+                .set_document(&document_root, &self.document.path);
+        }
+    }
+
+    fn bind_git_workspace(&mut self, root: PathBuf) {
+        if self.git.workspace == root {
+            return;
+        }
+        let mut git = GitState::default();
+        git.set_workspace(root);
+        self.git = git;
+        self.git_diff = None;
+        self.git_inline_peek = None;
+        self.git_commit_view = None;
+        self.git_commit_request = None;
+        self.conflict_compare = None;
+        self.merge_editor = None;
+        self.git_stash_prompt = None;
+        self.pending_git_action = None;
+        self.palette_stashes.clear();
     }
 
     fn rebind_active_folder_context(&mut self, root: PathBuf) {
@@ -4684,10 +4716,15 @@ impl EditorApp {
         self.merge_editor = None;
         self.git_stash_prompt = None;
         self.pending_git_action = None;
-        self.git_blame =
-            GitBlameState::new(new_root.clone(), self.document.path.clone(), &self.settings);
+        let document_root =
+            workspace_root_for(&self.workspace_roots, &new_root, &self.document.path).to_path_buf();
+        self.git_blame = GitBlameState::new(
+            document_root.clone(),
+            self.document.path.clone(),
+            &self.settings,
+        );
         self.quick_diff =
-            QuickDiffState::new(new_root.clone(), self.document.path.clone(), &self.settings);
+            QuickDiffState::new(document_root, self.document.path.clone(), &self.settings);
         self.lsp_config_paths = LanguageServerRegistry::default_paths(&new_root);
         self.lsp_config_monitor = FileMonitor::new();
         for path in [&self.lsp_config_paths.0, &self.lsp_config_paths.1] {
@@ -4734,10 +4771,16 @@ impl EditorApp {
             self.lsp_active_key = None;
             self.lsp_inactive.clear();
         }
+        let document_root = workspace_root_for(
+            &self.workspace_roots,
+            &self.workspace_root,
+            &self.document.path,
+        )
+        .to_path_buf();
         self.git_blame
-            .set_document(&self.workspace_root, &self.document.path);
+            .set_document(&document_root, &self.document.path);
         self.quick_diff
-            .set_document(&self.workspace_root, &self.document.path);
+            .set_document(&document_root, &self.document.path);
         self.sync_lsp_document();
         self.sync_file_monitor_with_open_tabs();
     }
@@ -10040,10 +10083,16 @@ impl EditorApp {
         self.bracket_cache = BracketHighlightCache::default();
         self.pending_editor_scroll = None;
         self.minimap.invalidate();
+        let document_root = workspace_root_for(
+            &self.workspace_roots,
+            &self.workspace_root,
+            &self.document.path,
+        )
+        .to_path_buf();
         self.git_blame
-            .set_document(&self.workspace_root, &self.document.path);
+            .set_document(&document_root, &self.document.path);
         self.quick_diff
-            .set_document(&self.workspace_root, &self.document.path);
+            .set_document(&document_root, &self.document.path);
         self.rebuild_folding_now();
     }
 
@@ -27220,6 +27269,129 @@ fn main() {
         app.open_path(std::fs::canonicalize(&workspace_file).unwrap());
         app.sync_active_folder_context();
         assert_eq!(app.context_root, frontend);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn wait_for_git_status(app: &mut EditorApp) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            app.git.poll();
+            if !app.git.loading {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "git status timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn git_ok_in(dir: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn multi_root_git_context_follows_active_folder_for_scm_blame_and_quick_diff() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-git-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        for (repo, file, content) in [
+            (&frontend, "src/front.txt", "front one\n"),
+            (&backend, "src/back.txt", "back one\n"),
+        ] {
+            std::fs::create_dir_all(repo.join("src")).unwrap();
+            git_ok_in(repo, &["init"]);
+            git_ok_in(repo, &["checkout", "-b", "main"]);
+            git_ok_in(repo, &["config", "user.name", "Git Context Test"]);
+            git_ok_in(repo, &["config", "user.email", "context@example.com"]);
+            git_ok_in(repo, &["config", "core.autocrlf", "false"]);
+            std::fs::write(repo.join(file), content).unwrap();
+            git_ok_in(repo, &["add", "."]);
+            git_ok_in(repo, &["commit", "-m", "initial"]);
+        }
+        std::fs::write(frontend.join("src/front.txt"), "front two\n").unwrap();
+        std::fs::write(backend.join("src/back.txt"), "back two\n").unwrap();
+        let workspace_file = root.join("workspace/demo.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{"folders":[{"path":"../frontend","name":"Frontend"},{"path":"../backend","name":"Backend"}]}"#,
+        )
+        .unwrap();
+        let mut app = EditorApp::new(std::fs::canonicalize(&workspace_file).unwrap());
+
+        // The manifest is outside both roots: SCM falls back to the primary repo.
+        app.sync_active_folder_context();
+        assert_eq!(app.git.workspace, frontend);
+        wait_for_git_status(&mut app);
+        assert!(app.git.status.is_repo);
+        assert!(app
+            .git
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("front.txt")));
+        assert!(!app
+            .git
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("back.txt")));
+
+        // Opening a backend file rebinds SCM, Blame and Quick Diff to the backend repo.
+        app.open_path(backend.join("src/back.txt"));
+        app.sync_active_folder_context();
+        assert_eq!(app.git.workspace, backend);
+        assert_eq!(app.git_blame.workspace(), backend);
+        assert_eq!(app.quick_diff.workspace(), backend);
+        wait_for_git_status(&mut app);
+        assert!(app.git.status.is_repo);
+        assert!(app.git.status.branch.is_some());
+        assert!(app
+            .git
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("back.txt")));
+        assert!(!app
+            .git
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("front.txt")));
+
+        // Switching back restores the frontend repository as the active Git context.
+        app.open_path(frontend.join("src/front.txt"));
+        app.sync_active_folder_context();
+        assert_eq!(app.git.workspace, frontend);
+        assert_eq!(app.git_blame.workspace(), frontend);
+        assert_eq!(app.quick_diff.workspace(), frontend);
+        wait_for_git_status(&mut app);
+        assert!(app.git.status.is_repo);
+        assert!(app
+            .git
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("front.txt")));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

@@ -307,7 +307,14 @@ impl GitState {
         self.generation += 1;
         let generation = self.generation;
         self.error = None;
-        if !self.workspace.join(".git").exists() {
+        // A workspace folder may be a subdirectory of a repository; probe
+        // ancestor directories before deciding there is no repository. The
+        // worker thread below resolves the actual top-level repository.
+        let in_repository = self
+            .workspace
+            .ancestors()
+            .any(|ancestor| ancestor.join(".git").exists());
+        if !in_repository {
             self.loading = false;
             self.status = GitStatus::default();
             return;
@@ -1612,6 +1619,50 @@ mod tests {
         assert!(!state.status.is_repo);
         assert!(state.error.is_none());
         assert!(!state.poll());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn git_state_discovers_ancestor_repository_for_nested_workspace_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-nested-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("packages/web");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        git_ok(&root, &["init"]);
+        git_ok(&root, &["checkout", "-b", "main"]);
+        git_ok(&root, &["config", "user.name", "Nested Test"]);
+        git_ok(&root, &["config", "user.email", "nested@example.com"]);
+        git_ok(&root, &["config", "core.autocrlf", "false"]);
+        std::fs::write(folder.join("src/main.txt"), "one\n").unwrap();
+        git_ok(&root, &["add", "."]);
+        git_ok(&root, &["commit", "-m", "initial"]);
+        std::fs::write(folder.join("src/main.txt"), "two\n").unwrap();
+
+        let mut state = GitState::default();
+        state.set_workspace(folder);
+        assert!(
+            state.loading,
+            "nested folder inside a repo must start probing"
+        );
+        wait_state_refresh(&mut state, std::time::Duration::from_secs(15));
+        assert!(
+            state.status.is_repo,
+            "ancestor repository was not discovered"
+        );
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(state.status.branch.is_some());
+        assert!(state
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("main.txt")));
         let _ = std::fs::remove_dir_all(root);
     }
 
