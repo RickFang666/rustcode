@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use regex::{Captures, Regex};
+
 const MAX_SNIPPET_DEPTH: usize = 32;
 
 /// Context used to resolve snippet variables.
@@ -138,6 +140,13 @@ impl SnippetContext {
     }
 }
 
+/// A secondary occurrence of a tabstop that mirrors the editable one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnippetMirror {
+    pub start: usize,
+    pub end: usize,
+}
+
 /// One navigable tab stop in expanded snippet text, in character offsets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnippetStop {
@@ -146,6 +155,9 @@ pub struct SnippetStop {
     pub end: usize,
     /// Whether entering this stop should select its placeholder text.
     pub select_text: bool,
+    /// Other occurrences of the same tabstop index, in text order. They are
+    /// kept in sync with the primary range while the snippet stays active.
+    pub mirrors: Vec<SnippetMirror>,
 }
 
 /// Expanded snippet text plus ordered tab stops (`$0` is always last).
@@ -214,11 +226,25 @@ pub fn indent_multiline_snippet(expanded: &ExpandedSnippet, base_indent: &str) -
         .map(|stop| {
             let start = mapping.get(stop.start).copied().unwrap_or(new_len);
             let end = mapping.get(stop.end).copied().unwrap_or(new_len).max(start);
+            let mirrors = stop
+                .mirrors
+                .iter()
+                .map(|mirror| {
+                    let start = mapping.get(mirror.start).copied().unwrap_or(new_len);
+                    let end = mapping
+                        .get(mirror.end)
+                        .copied()
+                        .unwrap_or(new_len)
+                        .max(start);
+                    SnippetMirror { start, end }
+                })
+                .collect();
             SnippetStop {
                 index: stop.index,
                 start,
                 end,
                 select_text: stop.select_text,
+                mirrors,
             }
         })
         .collect();
@@ -230,6 +256,270 @@ struct RawStop {
     index: u32,
     start: usize,
     end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseMode {
+    None,
+    Upcase,
+    Downcase,
+    Capitalize,
+    Pascal,
+    Camel,
+    Kebab,
+    Snake,
+}
+
+impl CaseMode {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "upcase" => Self::Upcase,
+            "downcase" => Self::Downcase,
+            "capitalize" => Self::Capitalize,
+            "pascalcase" => Self::Pascal,
+            "camelcase" => Self::Camel,
+            "kebabcase" => Self::Kebab,
+            "snakecase" => Self::Snake,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FormatNode {
+    Text(String),
+    Group {
+        index: usize,
+        case: CaseMode,
+    },
+    Conditional {
+        index: usize,
+        if_value: Option<String>,
+        else_value: Option<String>,
+    },
+}
+
+/// Compiled `${VAR/regex/format/options}` variable transformation.
+#[derive(Debug, Clone)]
+struct SnippetTransform {
+    regex: Regex,
+    nodes: Vec<FormatNode>,
+    global: bool,
+}
+
+impl SnippetTransform {
+    fn apply(&self, value: &str) -> String {
+        let mut output = String::with_capacity(value.len());
+        let mut matched = false;
+        if self.global {
+            let mut last_end = 0usize;
+            for captures in self.regex.captures_iter(value) {
+                let Some(whole) = captures.get(0) else {
+                    continue;
+                };
+                output.push_str(&value[last_end..whole.start()]);
+                output.push_str(&self.expand(Some(&captures)));
+                last_end = whole.end();
+                matched = true;
+            }
+            output.push_str(&value[last_end..]);
+        } else if let Some(captures) = self.regex.captures(value) {
+            if let Some(whole) = captures.get(0) {
+                output.push_str(&value[..whole.start()]);
+                output.push_str(&self.expand(Some(&captures)));
+                output.push_str(&value[whole.end()..]);
+                matched = true;
+            }
+        } else {
+            output.push_str(value);
+        }
+        // VS Code runs the else branches with empty captures only when the
+        // regex did not match at all and some format node has an else value.
+        if !matched && self.has_else_branch() {
+            return self.expand(None);
+        }
+        output
+    }
+
+    fn has_else_branch(&self) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(
+                node,
+                FormatNode::Conditional {
+                    else_value: Some(value),
+                    ..
+                } if !value.is_empty()
+            )
+        })
+    }
+
+    fn expand(&self, captures: Option<&Captures<'_>>) -> String {
+        let mut output = String::new();
+        for node in &self.nodes {
+            match node {
+                FormatNode::Text(text) => output.push_str(text),
+                FormatNode::Group { index, case } => {
+                    let value = capture_text(captures, *index);
+                    output.push_str(&apply_case(*case, &value));
+                }
+                FormatNode::Conditional {
+                    index,
+                    if_value,
+                    else_value,
+                } => {
+                    let value = capture_text(captures, *index);
+                    if !value.is_empty() {
+                        match if_value {
+                            Some(if_value) => output.push_str(if_value),
+                            None => output.push_str(&value),
+                        }
+                    } else if let Some(else_value) = else_value {
+                        output.push_str(else_value);
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+fn capture_text(captures: Option<&Captures<'_>>, index: usize) -> String {
+    captures
+        .and_then(|captures| captures.get(index))
+        .map(|matched| matched.as_str().to_string())
+        .unwrap_or_default()
+}
+
+fn apply_case(mode: CaseMode, value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    match mode {
+        CaseMode::None => value.to_string(),
+        CaseMode::Upcase => value.to_uppercase(),
+        CaseMode::Downcase => value.to_lowercase(),
+        CaseMode::Capitalize => uppercase_first(value),
+        CaseMode::Pascal => unicode_words(value)
+            .into_iter()
+            .map(|word| uppercase_first(&word))
+            .collect(),
+        CaseMode::Camel => unicode_words(value)
+            .into_iter()
+            .enumerate()
+            .map(|(index, word)| {
+                if index == 0 {
+                    lowercase_first(&word)
+                } else {
+                    uppercase_first(&word)
+                }
+            })
+            .collect(),
+        CaseMode::Kebab => kebab_case(value),
+        CaseMode::Snake => snake_case(value),
+    }
+}
+
+fn unicode_words(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for ch in value.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+fn uppercase_first(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut output: String = first.to_uppercase().collect();
+    output.push_str(chars.as_str());
+    output
+}
+
+fn lowercase_first(word: &str) -> String {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut output: String = first.to_lowercase().collect();
+    output.push_str(chars.as_str());
+    output
+}
+
+fn kebab_case(value: &str) -> String {
+    let trimmed = value.trim().trim_matches('_');
+    let mut words = Vec::new();
+    let mut cluster_start = 0usize;
+    let chars: Vec<char> = trimmed.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            split_camel_cluster(&chars[cluster_start..index], &mut words);
+            cluster_start = index + 1;
+        }
+    }
+    split_camel_cluster(&chars[cluster_start..], &mut words);
+    if words.is_empty() {
+        return trimmed.to_lowercase();
+    }
+    words
+        .iter()
+        .map(|word| word.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn split_camel_cluster(cluster: &[char], words: &mut Vec<String>) {
+    if cluster.is_empty() {
+        return;
+    }
+    let mut start = 0usize;
+    for index in 1..cluster.len() {
+        let previous = cluster[index - 1];
+        let current = cluster[index];
+        let next = cluster.get(index + 1).copied();
+        let boundary = (current.is_uppercase()
+            && (previous.is_lowercase() || previous.is_numeric()))
+            || (current.is_uppercase()
+                && previous.is_uppercase()
+                && next.is_some_and(char::is_lowercase));
+        if boundary {
+            words.push(cluster[start..index].iter().collect());
+            start = index;
+        }
+    }
+    words.push(cluster[start..].iter().collect());
+}
+
+fn snake_case(value: &str) -> String {
+    let mut output = String::new();
+    let mut previous: Option<char> = None;
+    let mut separator = false;
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch == '-' {
+            if !separator {
+                output.push('_');
+                separator = true;
+            }
+            previous = Some(ch);
+            continue;
+        }
+        separator = false;
+        if previous.is_some_and(|previous| previous.is_lowercase()) && ch.is_uppercase() {
+            output.push('_');
+        }
+        output.extend(ch.to_lowercase());
+        previous = Some(ch);
+    }
+    output
 }
 
 #[derive(Debug, Clone)]
@@ -437,10 +727,13 @@ impl<'a> SnippetParser<'a> {
                 }
                 Some('/') => {
                     self.pos += 1;
-                    self.skip_transformation();
-                    if let Some(value) = self.context.variable_value(&name) {
-                        self.push_str(&value);
-                    }
+                    let transform = self.parse_transformation();
+                    let value = self.context.variable_value(&name).unwrap_or_default();
+                    let output = match transform {
+                        Some(transform) => transform.apply(&value),
+                        None => value,
+                    };
+                    self.push_str(&output);
                 }
                 _ => {
                     self.push_str("${");
@@ -501,17 +794,251 @@ impl<'a> SnippetParser<'a> {
         options.into_iter().next()
     }
 
-    fn skip_transformation(&mut self) {
-        let mut nested_braces = 0usize;
-        while let Some(ch) = self.next() {
-            match ch {
-                '\\' => {
-                    let _ = self.next();
+    /// Parse `/regex/format/options}` after the leading slash. Malformed or
+    /// uncompilable transformations degrade to the untransformed variable.
+    fn parse_transformation(&mut self) -> Option<SnippetTransform> {
+        let pattern = self.consume_transform_regex()?;
+        let nodes = self.consume_transform_format()?;
+        let options = self.consume_transform_options()?;
+        let mut builder = regex::RegexBuilder::new(&pattern);
+        builder
+            .case_insensitive(options.contains('i'))
+            .multi_line(options.contains('m'))
+            .dot_matches_new_line(options.contains('s'));
+        let regex = builder.build().ok()?;
+        Some(SnippetTransform {
+            regex,
+            nodes,
+            global: options.contains('g'),
+        })
+    }
+
+    fn consume_transform_regex(&mut self) -> Option<String> {
+        let mut pattern = String::new();
+        loop {
+            match self.next()? {
+                '/' => return Some(pattern),
+                '\\' => match self.next()? {
+                    '/' => pattern.push('/'),
+                    other => {
+                        pattern.push('\\');
+                        pattern.push(other);
+                    }
+                },
+                other => pattern.push(other),
+            }
+        }
+    }
+
+    fn consume_transform_format(&mut self) -> Option<Vec<FormatNode>> {
+        let mut nodes = Vec::new();
+        let mut literal = String::new();
+        loop {
+            match self.next()? {
+                '/' => {
+                    flush_format_literal(&mut nodes, &mut literal);
+                    return Some(nodes);
                 }
-                '{' => nested_braces += 1,
-                '}' if nested_braces == 0 => break,
-                '}' => nested_braces -= 1,
-                _ => {}
+                '\\' => match self.next()? {
+                    '\\' => literal.push('\\'),
+                    '/' => literal.push('/'),
+                    other => {
+                        literal.push('\\');
+                        literal.push(other);
+                    }
+                },
+                '$' => {
+                    if !self.try_parse_format_node(&mut nodes, &mut literal) {
+                        literal.push('$');
+                    }
+                }
+                other => literal.push(other),
+            }
+        }
+    }
+
+    fn try_parse_format_node(&mut self, nodes: &mut Vec<FormatNode>, literal: &mut String) -> bool {
+        match self.peek() {
+            Some(ch) if ch.is_ascii_digit() => {
+                let digits = self.consume_digits();
+                let Ok(index) = digits.parse::<usize>() else {
+                    return false;
+                };
+                flush_format_literal(nodes, literal);
+                nodes.push(FormatNode::Group {
+                    index,
+                    case: CaseMode::None,
+                });
+                true
+            }
+            Some('{') => {
+                let saved = self.pos;
+                self.pos += 1;
+                let digits = self.consume_digits();
+                if digits.is_empty() {
+                    self.pos = saved;
+                    return false;
+                }
+                let Ok(index) = digits.parse::<usize>() else {
+                    self.pos = saved;
+                    return false;
+                };
+                match self.peek() {
+                    Some('}') => {
+                        self.pos += 1;
+                        flush_format_literal(nodes, literal);
+                        nodes.push(FormatNode::Group {
+                            index,
+                            case: CaseMode::None,
+                        });
+                        true
+                    }
+                    Some(':') => {
+                        self.pos += 1;
+                        self.parse_format_expression(index, saved, nodes, literal)
+                    }
+                    _ => {
+                        self.pos = saved;
+                        false
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn parse_format_expression(
+        &mut self,
+        index: usize,
+        saved: usize,
+        nodes: &mut Vec<FormatNode>,
+        literal: &mut String,
+    ) -> bool {
+        match self.peek() {
+            Some('/') => {
+                self.pos += 1;
+                let name_start = self.pos;
+                while self
+                    .peek()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                {
+                    self.pos += 1;
+                }
+                let name: String = self.source[name_start..self.pos].iter().collect();
+                if name.is_empty() || self.peek() != Some('}') {
+                    self.pos = saved;
+                    return false;
+                }
+                self.pos += 1;
+                flush_format_literal(nodes, literal);
+                nodes.push(FormatNode::Group {
+                    index,
+                    case: CaseMode::from_name(&name),
+                });
+                true
+            }
+            Some('+') => {
+                self.pos += 1;
+                let Some(if_value) = self.consume_format_until('}') else {
+                    self.pos = saved;
+                    return false;
+                };
+                if if_value.is_empty() {
+                    self.pos = saved;
+                    return false;
+                }
+                flush_format_literal(nodes, literal);
+                nodes.push(FormatNode::Conditional {
+                    index,
+                    if_value: Some(if_value),
+                    else_value: None,
+                });
+                true
+            }
+            Some('-') => {
+                self.pos += 1;
+                let Some(else_value) = self.consume_format_until('}') else {
+                    self.pos = saved;
+                    return false;
+                };
+                if else_value.is_empty() {
+                    self.pos = saved;
+                    return false;
+                }
+                flush_format_literal(nodes, literal);
+                nodes.push(FormatNode::Conditional {
+                    index,
+                    if_value: None,
+                    else_value: Some(else_value),
+                });
+                true
+            }
+            Some('?') => {
+                self.pos += 1;
+                let Some(if_value) = self.consume_format_until(':') else {
+                    self.pos = saved;
+                    return false;
+                };
+                let Some(else_value) = self.consume_format_until('}') else {
+                    self.pos = saved;
+                    return false;
+                };
+                if if_value.is_empty() || else_value.is_empty() {
+                    self.pos = saved;
+                    return false;
+                }
+                flush_format_literal(nodes, literal);
+                nodes.push(FormatNode::Conditional {
+                    index,
+                    if_value: Some(if_value),
+                    else_value: Some(else_value),
+                });
+                true
+            }
+            Some(_) => {
+                let Some(else_value) = self.consume_format_until('}') else {
+                    self.pos = saved;
+                    return false;
+                };
+                if else_value.is_empty() {
+                    self.pos = saved;
+                    return false;
+                }
+                flush_format_literal(nodes, literal);
+                nodes.push(FormatNode::Conditional {
+                    index,
+                    if_value: None,
+                    else_value: Some(else_value),
+                });
+                true
+            }
+            None => {
+                self.pos = saved;
+                false
+            }
+        }
+    }
+
+    fn consume_format_until(&mut self, terminator: char) -> Option<String> {
+        let mut value = String::new();
+        loop {
+            let ch = self.next()?;
+            if ch == terminator {
+                return Some(value);
+            }
+            if ch == '}' || ch == '/' {
+                return None;
+            }
+            value.push(ch);
+        }
+    }
+
+    fn consume_transform_options(&mut self) -> Option<String> {
+        let mut options = String::new();
+        loop {
+            match self.next()? {
+                '}' => return Some(options),
+                other => options.push(other),
             }
         }
     }
@@ -525,40 +1052,55 @@ impl<'a> SnippetParser<'a> {
             });
         }
 
-        let mut first_by_index: BTreeMap<u32, RawStop> = BTreeMap::new();
+        let mut occurrences: BTreeMap<u32, Vec<RawStop>> = BTreeMap::new();
         for stop in &self.stops {
-            first_by_index.entry(stop.index).or_insert(*stop);
+            occurrences.entry(stop.index).or_default().push(*stop);
         }
-        let final_stop = first_by_index.remove(&0);
-        let mut ordered: Vec<RawStop> = first_by_index.into_values().collect();
-        ordered.sort_by_key(|stop| stop.index);
-        if let Some(final_stop) = final_stop {
-            ordered.push(final_stop);
+        let final_occurrences = occurrences.remove(&0).unwrap_or_default();
+        let mut stops = Vec::new();
+        for (index, group) in occurrences {
+            stops.push(self.build_stop(index, group));
         }
-
-        let all_stops = ordered.clone();
-        let stops = ordered
-            .into_iter()
-            .map(|stop| {
-                let contains_nested = all_stops.iter().any(|other| {
-                    other.index != 0
-                        && other.index != stop.index
-                        && other.start >= stop.start
-                        && other.end <= stop.end
-                        && (other.start > stop.start || other.end < stop.end)
-                });
-                SnippetStop {
-                    index: stop.index,
-                    start: stop.start,
-                    end: stop.end,
-                    select_text: stop.end > stop.start && !contains_nested,
-                }
-            })
-            .collect();
+        if !final_occurrences.is_empty() {
+            stops.push(self.build_stop(0, final_occurrences));
+        }
         ExpandedSnippet {
             text: self.text,
             stops,
         }
+    }
+
+    fn build_stop(&self, index: u32, mut occurrences: Vec<RawStop>) -> SnippetStop {
+        occurrences.sort_by_key(|stop| (stop.start, stop.end));
+        let primary = occurrences.remove(0);
+        let contains_nested = self.stops.iter().any(|other| {
+            other.index != 0
+                && other.index != index
+                && other.start >= primary.start
+                && other.end <= primary.end
+                && (other.start > primary.start || other.end < primary.end)
+        });
+        let mut mirrors: Vec<SnippetMirror> = occurrences
+            .into_iter()
+            .map(|stop| SnippetMirror {
+                start: stop.start,
+                end: stop.end,
+            })
+            .collect();
+        mirrors.sort_by_key(|mirror| (mirror.start, mirror.end));
+        SnippetStop {
+            index,
+            start: primary.start,
+            end: primary.end,
+            select_text: primary.end > primary.start && !contains_nested,
+            mirrors,
+        }
+    }
+}
+
+fn flush_format_literal(nodes: &mut Vec<FormatNode>, literal: &mut String) {
+    if !literal.is_empty() {
+        nodes.push(FormatNode::Text(std::mem::take(literal)));
     }
 }
 
@@ -794,5 +1336,176 @@ mod tests {
         assert!(expanded.stops.iter().any(|stop| stop.index == 2));
         let nested = format!("{}${{1:inner", "${".repeat(MAX_SNIPPET_DEPTH + 5));
         let _ = expand_snippet(&nested, &fixed_context());
+    }
+
+    fn named_context(file_name: &str) -> SnippetContext {
+        let workspace = PathBuf::from("repo");
+        SnippetContext {
+            file_path: Some(workspace.join("src").join(file_name)),
+            workspace_root: Some(workspace),
+            line_index: 0,
+            language_id: Some("rust".into()),
+            unix_seconds: 0,
+        }
+    }
+
+    #[test]
+    fn applies_regex_variable_transforms_with_groups_and_case_modes() {
+        let ctx = fixed_context();
+        // main.rs -> stem / upper / capitalized forms.
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(.*)\.(.*)/$1/}", &ctx).text,
+            "main"
+        );
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(.*)/${1:/upcase}/}", &ctx).text,
+            "MAIN.RS"
+        );
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(.*)/${1:/downcase}/}", &ctx).text,
+            "main.rs"
+        );
+        let words = named_context("my_file_name.rs");
+        let cases = [
+            ("pascalcase", "MyFileName"),
+            ("camelcase", "myFileName"),
+            ("kebabcase", "my-file-name"),
+            ("snakecase", "my_file_name"),
+            ("capitalize", "My_file_name"),
+        ];
+        for (mode, expected) in cases {
+            let template = format!("${{TM_FILENAME_BASE/(.*)/${{1:/{mode}}}/}}");
+            assert_eq!(expand_snippet(&template, &words).text, expected, "{mode}");
+        }
+        // Acronym and digit boundaries for kebab-case.
+        let acronym = named_context("HTTPServer2.rs");
+        assert_eq!(
+            expand_snippet("${TM_FILENAME_BASE/(.*)/${1:/kebabcase}/}", &acronym).text,
+            "http-server2"
+        );
+        // CamelCase -> snake_case boundary insertion then lowercase.
+        let camel = named_context("myFileName.rs");
+        assert_eq!(
+            expand_snippet("${TM_FILENAME_BASE/(.*)/${1:/snakecase}/}", &camel).text,
+            "my_file_name"
+        );
+    }
+
+    #[test]
+    fn applies_global_ignore_case_and_conditional_format_branches() {
+        let banana = named_context("banana.rs");
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/a/A/}", &banana).text,
+            "bAnana.rs",
+            "without /g only the first match is replaced"
+        );
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/a/A/g}", &banana).text,
+            "bAnAnA.rs"
+        );
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/RS/rs/i}", &banana).text,
+            "banana.rs"
+        );
+        let main = fixed_context();
+        // $1 with surrounding literal text plus conditional branches.
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(main)/[$1]/}", &main).text,
+            "[main].rs"
+        );
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(main)/${1:?yes:no}/}", &main).text,
+            "yes.rs"
+        );
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(zzz)/${1:?yes:no}/}", &main).text,
+            "no",
+            "a no-match transform with an else branch evaluates the else branch"
+        );
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(zzz)/[$1]/}", &main).text,
+            "main.rs",
+            "no match without any else branch keeps the variable value"
+        );
+        // No match + an else branch re-evaluates the format with empty captures.
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/zzz/pre${1:-else}post/}", &main).text,
+            "preelsepost"
+        );
+        // A matching regex with an unmatched optional group uses the else branch.
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(main)(x)?/${2:-none}/}", &main).text,
+            "none.rs"
+        );
+        // + branch prints only on a non-empty capture; plain else prints on empty.
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(main)/${1:+present}${2:-absent}/}", &main).text,
+            "presentabsent.rs"
+        );
+        // Escaped slash in the format string and literal dollars.
+        assert_eq!(
+            expand_snippet(r"${TM_FILENAME/(main)/a\/b $$ $1/}", &main).text,
+            "a/b $$ main.rs"
+        );
+    }
+
+    #[test]
+    fn malformed_or_invalid_transforms_degrade_to_the_variable_value() {
+        let ctx = fixed_context();
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/([/replacement/}", &ctx).text,
+            "main.rs"
+        );
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/unterminated", &ctx).text,
+            "main.rs"
+        );
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/(main)/${1:/unknowncase}/}", &ctx).text,
+            "main.rs"
+        );
+        assert_eq!(
+            expand_snippet("${TM_FILENAME/(main)/$1/${1:bad/}", &ctx).text,
+            "main.rs"
+        );
+    }
+
+    #[test]
+    fn mirrors_record_every_occurrence_of_a_tabstop() {
+        let expanded = expand_snippet("let ${1:value} = $1; // $1$0", &fixed_context());
+        assert_eq!(expanded.text, "let value = value; // value");
+        assert_eq!(expanded.stops.len(), 2);
+        let stop = &expanded.stops[0];
+        assert_eq!(stop.index, 1);
+        assert_eq!((stop.start, stop.end), (4, 9));
+        assert!(stop.select_text);
+        assert_eq!(
+            stop.mirrors,
+            vec![
+                SnippetMirror { start: 12, end: 17 },
+                SnippetMirror { start: 22, end: 27 }
+            ]
+        );
+        assert_eq!(
+            (expanded.stops[1].start, expanded.stops[1].end),
+            (27, 27),
+            "implicit $0 follows the last mirrored placeholder"
+        );
+
+        let indented = indent_multiline_snippet(
+            &expand_snippet("fn f() {\n  let ${1:x} = $1;\n}", &fixed_context()),
+            "    ",
+        );
+        assert_eq!(indented.stops[0].mirrors.len(), 1);
+        let mirror = indented.stops[0].mirrors[0];
+        assert_eq!(
+            indented
+                .text
+                .chars()
+                .skip(mirror.start)
+                .take(mirror.end - mirror.start)
+                .collect::<String>(),
+            "x"
+        );
     }
 }

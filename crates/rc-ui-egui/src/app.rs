@@ -22,7 +22,9 @@ use rc_tasks::{
 };
 
 use crate::minimap::{scroll_target_for_fraction, MinimapConfig, MinimapState};
-use crate::snippet::{expand_snippet, indent_multiline_snippet, SnippetContext, SnippetStop};
+use crate::snippet::{
+    expand_snippet, indent_multiline_snippet, SnippetContext, SnippetMirror, SnippetStop,
+};
 
 /// Git diff 查看器状态。
 #[derive(Debug, Clone)]
@@ -1290,8 +1292,8 @@ impl EditorApp {
         if result.transaction.is_empty() {
             return;
         }
-        let transaction = result.transaction;
-        self.update_snippet_session_after_transaction(&transaction, multiple_cursors);
+        let transaction =
+            self.update_snippet_session_after_transaction(result.transaction, multiple_cursors);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
@@ -1386,7 +1388,7 @@ impl EditorApp {
             let selected = self.document.buffer.text_range(start..end);
             let wrapped = format!("{open}{selected}{close}");
             let tx = self.document.buffer.replace_range(start..end, &wrapped);
-            self.update_snippet_session_after_transaction(&tx, false);
+            let tx = self.update_snippet_session_after_transaction(tx, false);
             self.document.history.push(tx.clone(), Merge::None);
             self.document.anchor = self.document.buffer.char_to_point(start + 1);
             self.document.cursor = self
@@ -1417,8 +1419,8 @@ impl EditorApp {
         if result.transaction.is_empty() {
             return;
         }
-        let transaction = result.transaction;
-        self.update_snippet_session_after_transaction(&transaction, multiple_cursors);
+        let transaction =
+            self.update_snippet_session_after_transaction(result.transaction, multiple_cursors);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
@@ -1434,8 +1436,8 @@ impl EditorApp {
         if result.transaction.is_empty() {
             return;
         }
-        let transaction = result.transaction;
-        self.update_snippet_session_after_transaction(&transaction, multiple_cursors);
+        let transaction =
+            self.update_snippet_session_after_transaction(result.transaction, multiple_cursors);
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
@@ -5369,31 +5371,145 @@ impl EditorApp {
         }
     }
 
+    /// Remap snippet stops across a user transaction. When the edit lands in
+    /// the active placeholder, every mirror of that tabstop is updated in the
+    /// same transaction so undo, LSP sync and incremental syntax stay atomic.
     fn update_snippet_session_after_transaction(
         &mut self,
-        transaction: &Transaction,
+        transaction: Transaction,
         multiple_cursors: bool,
-    ) {
+    ) -> Transaction {
         if multiple_cursors {
             self.snippet_session = None;
-            return;
+            return transaction;
         }
         let document_path = self.document.path.clone();
-        let Some(session) = self.snippet_session.as_mut() else {
-            return;
+        let Some(session) = self.snippet_session.as_ref() else {
+            return transaction;
         };
         if session.path != document_path {
             self.snippet_session = None;
-            return;
+            return transaction;
         }
-        let max = self.document.buffer.len_chars();
-        for stop in &mut session.stops {
-            stop.start = translate_snippet_offset(stop.start, false, &transaction.edits).min(max);
-            stop.end = translate_snippet_offset(stop.end, true, &transaction.edits).min(max);
-            if stop.end < stop.start {
-                std::mem::swap(&mut stop.start, &mut stop.end);
+        let buffer_len = self.document.buffer.len_chars();
+        let (active_index, active_old, active_range) = {
+            let session = self
+                .snippet_session
+                .as_ref()
+                .expect("snippet session checked above");
+            let Some(stop) = session.stops.get(session.current) else {
+                return transaction;
+            };
+            (
+                session.current,
+                (stop.start, stop.end),
+                map_snippet_range(stop.start, stop.end, &transaction.edits, buffer_len),
+            )
+        };
+        let desired = self
+            .document
+            .buffer
+            .text_range(active_range.0..active_range.1);
+
+        // Plan mirror replacements in post-edit coordinates. Mirrors and other
+        // stops are external to the active edit, so an edit touching their
+        // boundary shifts them rather than expanding them.
+        let mut mirror_edits = Vec::new();
+        let mut edited_post_ranges = Vec::new();
+        {
+            let session = self
+                .snippet_session
+                .as_ref()
+                .expect("snippet session checked above");
+            let Some(stop) = session.stops.get(active_index) else {
+                return transaction;
+            };
+            for mirror in &stop.mirrors {
+                let (start, end) = map_external_snippet_range(
+                    mirror.start,
+                    mirror.end,
+                    &transaction.edits,
+                    buffer_len,
+                );
+                let overlaps_primary = start < active_range.1 && active_range.0 < end;
+                let zero_inside_primary =
+                    start == end && start > active_range.0 && start < active_range.1;
+                if overlaps_primary || zero_inside_primary {
+                    continue;
+                }
+                let old_text = self.document.buffer.text_range(start..end);
+                if old_text == desired {
+                    continue;
+                }
+                mirror_edits.push(Edit::replace(start, end, old_text, desired.clone()));
+                edited_post_ranges.push((start, end));
             }
         }
+
+        let mirror_transaction = Transaction::from_edits(mirror_edits.clone());
+        let mut combined = transaction.clone();
+        if !mirror_edits.is_empty() {
+            // Fold mirror edits back into pre-transaction coordinates so
+            // history, incremental syntax and shared-document sync see one
+            // atomic transaction.
+            for edit in &mirror_edits {
+                let start = translate_post_snippet_offset(edit.start, false, &transaction.edits);
+                let end =
+                    translate_post_snippet_offset(edit.end, true, &transaction.edits).max(start);
+                combined.edits.push(Edit {
+                    start,
+                    end,
+                    old_text: edit.old_text.clone(),
+                    new_text: edit.new_text.clone(),
+                });
+            }
+            combined.edits.sort_by_key(|edit| (edit.start, edit.end));
+            if combined
+                .edits
+                .windows(2)
+                .any(|pair| pair[0].end > pair[1].start)
+            {
+                return transaction;
+            }
+            self.document.buffer.apply(&mirror_transaction);
+        }
+        let final_len = self.document.buffer.len_chars();
+
+        if let Some(session) = self.snippet_session.as_mut() {
+            for (index, stop) in session.stops.iter_mut().enumerate() {
+                let is_active = index == active_index;
+                let contains_active = !is_active
+                    && stop.start <= active_old.0
+                    && stop.end >= active_old.1
+                    && (stop.start < active_old.0 || stop.end > active_old.1);
+                let (start, end) = if is_active || contains_active {
+                    map_snippet_range(stop.start, stop.end, &transaction.edits, buffer_len)
+                } else {
+                    map_external_snippet_range(stop.start, stop.end, &transaction.edits, buffer_len)
+                };
+                let (start, end) =
+                    map_external_snippet_range(start, end, &mirror_transaction.edits, final_len);
+                stop.start = start;
+                stop.end = end;
+                for mirror in &mut stop.mirrors {
+                    let (start, end) = map_external_snippet_range(
+                        mirror.start,
+                        mirror.end,
+                        &transaction.edits,
+                        buffer_len,
+                    );
+                    let edited = edited_post_ranges.contains(&(start, end));
+                    let (start, end) = if edited {
+                        map_snippet_range(start, end, &mirror_transaction.edits, final_len)
+                    } else {
+                        map_external_snippet_range(start, end, &mirror_transaction.edits, final_len)
+                    };
+                    mirror.start = start;
+                    mirror.end = end;
+                }
+            }
+        }
+        combined
     }
 
     fn accept_completion(&mut self) {
@@ -5469,11 +5585,26 @@ impl EditorApp {
                     .iter()
                     .map(|stop| {
                         let start = insertion_start.saturating_add(stop.start).min(max);
+                        let mirrors = stop
+                            .mirrors
+                            .iter()
+                            .map(|mirror| {
+                                let start = insertion_start.saturating_add(mirror.start).min(max);
+                                SnippetMirror {
+                                    start,
+                                    end: insertion_start
+                                        .saturating_add(mirror.end)
+                                        .min(max)
+                                        .max(start),
+                                }
+                            })
+                            .collect();
                         SnippetStop {
                             index: stop.index,
                             start,
                             end: insertion_start.saturating_add(stop.end).min(max).max(start),
                             select_text: stop.select_text,
+                            mirrors,
                         }
                     })
                     .collect()
@@ -8195,12 +8326,105 @@ fn translate_snippet_offset(position: usize, is_end: bool, edits: &[Edit]) -> us
             return mapped.max(0) as usize;
         }
         if position == edit.end {
-            let mapped = position as isize + delta_before + if is_end { delta } else { new_len };
+            // `edit.end` is the right boundary of the replaced range: both
+            // start and end affinities land after the inserted text.
+            let mapped = position as isize + delta_before + delta;
             return mapped.max(0) as usize;
         }
         return (edit.start as isize + delta_before + new_len).max(0) as usize;
     }
     (position as isize + delta_before).max(0) as usize
+}
+
+/// Map a half-open snippet range through one transaction, clamping both ends
+/// to the post-transaction buffer and normalizing inverted ranges.
+fn map_snippet_range(start: usize, end: usize, edits: &[Edit], max: usize) -> (usize, usize) {
+    let mapped_start = translate_snippet_offset(start, false, edits).min(max);
+    let mapped_end = translate_snippet_offset(end, true, edits).min(max);
+    if mapped_end < mapped_start {
+        (mapped_end, mapped_start)
+    } else {
+        (mapped_start, mapped_end)
+    }
+}
+
+/// Map a range that is disjoint from the edits (a sibling tabstop, a mirror,
+/// or a caret). Text inserted at a range's end stays outside it while text
+/// inserted at its start pushes the range right.
+fn map_external_snippet_range(
+    start: usize,
+    end: usize,
+    edits: &[Edit],
+    max: usize,
+) -> (usize, usize) {
+    let clamp = |value: isize| value.clamp(0, max as isize) as usize;
+    let mut prior = 0isize;
+    for edit in edits {
+        let delta = edit.delta();
+        let new_len = edit.new_text.chars().count() as isize;
+        if start == end {
+            if start < edit.start {
+                let mapped = clamp(start as isize + prior);
+                return (mapped, mapped);
+            }
+            if start >= edit.end {
+                prior += delta;
+                continue;
+            }
+            let mapped = clamp(edit.start as isize + prior + new_len);
+            return (mapped, mapped);
+        }
+        if end <= edit.start {
+            return (clamp(start as isize + prior), clamp(end as isize + prior));
+        }
+        if start >= edit.end {
+            prior += delta;
+            continue;
+        }
+        // Ranges that overlap an edit are expected to use the affinity mapper;
+        // this branch keeps the result monotonic for defensive callers.
+        let new_start = if start <= edit.start {
+            clamp(start as isize + prior)
+        } else {
+            clamp(edit.start as isize + prior + new_len)
+        };
+        let new_end = if end >= edit.end {
+            clamp(end as isize + prior + delta)
+        } else {
+            clamp(edit.start as isize + prior + new_len)
+        };
+        return (new_start, new_end.max(new_start));
+    }
+    (clamp(start as isize + prior), clamp(end as isize + prior))
+}
+
+/// Translate an offset from post-edit coordinates back to pre-edit
+/// coordinates. Used to fold mirrored placeholder edits into one transaction.
+fn translate_post_snippet_offset(position: usize, is_end: bool, edits: &[Edit]) -> usize {
+    let mut shift = 0isize;
+    for edit in edits {
+        let new_start = (edit.start as isize + shift).max(0) as usize;
+        let new_len = edit.new_text.chars().count();
+        let new_end = new_start + new_len;
+        if position < new_start {
+            return (position as isize - shift).max(0) as usize;
+        }
+        if position > new_end {
+            shift += edit.delta();
+            continue;
+        }
+        if new_start == new_end {
+            return if is_end { edit.end } else { edit.start };
+        }
+        if position == new_start {
+            return edit.start;
+        }
+        if position == new_end {
+            return edit.end;
+        }
+        return if is_end { edit.end } else { edit.start };
+    }
+    (position as isize - shift).max(0) as usize
 }
 
 /// Build one atomic transaction for the primary completion replacement plus
@@ -10359,6 +10583,199 @@ mod tests {
     }
 
     #[test]
+    fn snippet_mirrors_follow_placeholder_edits_and_undo_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-snippet-mirrors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "pl\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("pair", "let ${1:value} = $1;");
+        item.insert_text_format = 2;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 2,
+        });
+        app.accept_completion();
+        assert_eq!(app.document.buffer.to_string(), "let value = value;\n");
+        {
+            let session = app.snippet_session.as_ref().unwrap();
+            assert_eq!(session.stops.len(), 2);
+            assert_eq!((session.stops[0].start, session.stops[0].end), (4, 9));
+            assert_eq!(
+                session.stops[0].mirrors,
+                vec![SnippetMirror { start: 12, end: 17 }]
+            );
+            assert_eq!((session.stops[1].start, session.stops[1].end), (18, 18));
+        }
+
+        // Replacing the selected placeholder updates the mirror in one step.
+        app.insert_text("answer");
+        assert_eq!(app.document.buffer.to_string(), "let answer = answer;\n");
+        {
+            let session = app.snippet_session.as_ref().unwrap();
+            assert_eq!((session.stops[0].start, session.stops[0].end), (4, 10));
+            assert_eq!(
+                session.stops[0].mirrors,
+                vec![SnippetMirror { start: 13, end: 19 }]
+            );
+            assert_eq!((session.stops[1].start, session.stops[1].end), (20, 20));
+        }
+
+        // Collapsed-caret insertion extends both copies as the user types.
+        app.insert_text("!");
+        assert_eq!(app.document.buffer.to_string(), "let answer! = answer!;\n");
+        assert_eq!(
+            app.snippet_session.as_ref().unwrap().stops[0].mirrors,
+            vec![SnippetMirror { start: 14, end: 21 }]
+        );
+
+        // Backspace shrinks the active placeholder and its mirror together.
+        app.backspace();
+        assert_eq!(app.document.buffer.to_string(), "let answer = answer;\n");
+        app.insert_text("!");
+        assert_eq!(app.document.buffer.to_string(), "let answer! = answer!;\n");
+
+        // Each keystroke/backspace and its mirror edit undo as one step. Undo
+        // order: retyped "!", backspace, first "!", then placeholder replacement.
+        let ctx = egui::Context::default();
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "let answer = answer;\n");
+        assert!(app.snippet_session.is_none());
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "let answer! = answer!;\n");
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "let answer = answer;\n");
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "let value = value;\n");
+        for expected in [
+            "let answer = answer;\n",
+            "let answer! = answer!;\n",
+            "let answer = answer;\n",
+            "let answer! = answer!;\n",
+        ] {
+            app.execute_command("edit.redo", &ctx);
+            assert_eq!(app.document.buffer.to_string(), expected);
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multiple_mirrored_tabstops_sync_independently_across_tab_navigation() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-snippet-multi-mirrors-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "pl\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("pair", "${1:left}|${2:right}|$1|$2");
+        item.insert_text_format = 2;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 2,
+        });
+        app.accept_completion();
+        assert_eq!(app.document.buffer.to_string(), "left|right|left|right\n");
+
+        app.insert_text("A");
+        assert_eq!(app.document.buffer.to_string(), "A|right|A|right\n");
+        app.advance_snippet(true);
+        assert_eq!(app.selection_offsets(), Some((2, 7)));
+        assert_eq!(app.document.buffer.text_range(2..7), "right");
+        app.insert_text("B");
+        assert_eq!(app.document.buffer.to_string(), "A|B|A|B\n");
+        {
+            let session = app.snippet_session.as_ref().unwrap();
+            assert_eq!((session.stops[0].start, session.stops[0].end), (0, 1));
+            assert_eq!(
+                session.stops[0].mirrors,
+                vec![SnippetMirror { start: 4, end: 5 }]
+            );
+            assert_eq!((session.stops[1].start, session.stops[1].end), (2, 3));
+            assert_eq!(
+                session.stops[1].mirrors,
+                vec![SnippetMirror { start: 6, end: 7 }]
+            );
+        }
+
+        // Advancing to $0 and typing must not disturb earlier mirrors.
+        app.advance_snippet(true);
+        assert_eq!(app.selection_offsets(), None);
+        app.insert_text("!");
+        assert_eq!(app.document.buffer.to_string(), "A|B|A|B!\n");
+        assert_eq!(
+            app.snippet_session.as_ref().unwrap().stops[1].mirrors,
+            vec![SnippetMirror { start: 6, end: 7 }]
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn adjacent_snippet_tabstops_keep_their_ranges_after_editing_the_first() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-snippet-adjacent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "pl\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        let mut item = test_completion_item("pair", "${1:a}${2:b}$0");
+        item.insert_text_format = 2;
+        app.lsp.completions = Some(crate::lsp_client::CompletionState {
+            items: vec![item],
+            selected: 0,
+            prefix_chars: 2,
+        });
+        app.accept_completion();
+        assert_eq!(app.document.buffer.to_string(), "ab\n");
+        app.insert_text("first");
+        assert_eq!(app.document.buffer.to_string(), "firstb\n");
+        {
+            let session = app.snippet_session.as_ref().unwrap();
+            assert_eq!((session.stops[0].start, session.stops[0].end), (0, 5));
+            assert_eq!((session.stops[1].start, session.stops[1].end), (5, 6));
+            assert_eq!((session.stops[2].start, session.stops[2].end), (6, 6));
+        }
+        app.advance_snippet(true);
+        assert_eq!(app.selection_offsets(), Some((5, 6)));
+        assert_eq!(app.document.buffer.text_range(5..6), "b");
+        app.insert_text("second");
+        assert_eq!(app.document.buffer.to_string(), "firstsecond\n");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn snippet_stops_account_for_additional_edits_and_plain_text_keeps_dollar_literals() {
         let root = std::env::temp_dir().join(format!(
             "rc-gui-snippet-additional-{}-{}",
@@ -10502,10 +10919,45 @@ mod tests {
         assert_eq!(translate_snippet_offset(5, false, &edits), 5);
         assert_eq!(translate_snippet_offset(5, true, &edits), 7);
         assert_eq!(translate_snippet_offset(10, true, &edits), 7);
+        assert_eq!(
+            translate_snippet_offset(10, false, &edits),
+            7,
+            "a range starting at the replaced range's end maps after the inserted text"
+        );
         assert_eq!(translate_snippet_offset(8, false, &edits), 7);
         assert_eq!(translate_snippet_offset(12, false, &edits), 9);
         assert_eq!(translate_snippet_offset(12, true, &edits), 10);
         assert_eq!(translate_snippet_offset(13, false, &edits), 11);
+
+        // Sibling ranges stay outside text inserted at their boundary while
+        // zero-length stops move past it.
+        let insertion = vec![Edit::insert(7, "!")];
+        assert_eq!(
+            map_external_snippet_range(6, 7, &insertion, 8),
+            (6, 7),
+            "a mirror ending at the insertion point must not absorb typed text"
+        );
+        assert_eq!(
+            map_external_snippet_range(7, 7, &insertion, 8),
+            (8, 8),
+            "a caret at the insertion point moves after the typed text"
+        );
+        assert_eq!(
+            map_external_snippet_range(7, 12, &insertion, 13),
+            (8, 13),
+            "a sibling starting at the insertion point shifts right"
+        );
+        assert_eq!(
+            map_external_snippet_range(3, 6, &insertion, 8),
+            (3, 6),
+            "a sibling before the insertion point is unchanged"
+        );
+        let at_one = vec![Edit::insert(1, "!")];
+        assert_eq!(
+            map_snippet_range(1, 1, &at_one, 8),
+            (1, 2),
+            "the active empty placeholder expands over typed text"
+        );
     }
 
     #[test]
