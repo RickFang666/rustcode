@@ -85,13 +85,22 @@ impl LanguageServerRegistry {
     /// A repository cannot opt itself into launching commands: the trust flag
     /// is read exclusively from the user-level config.
     pub fn load_for_workspace(root: &Path) -> Result<Self, LspConfigError> {
-        Self::load_with_workspace_gate(
-            &user_config_dir().join("lsp.json"),
-            &root.join(".rustcode").join("lsp.json"),
+        let (user_path, workspace_path) = Self::default_paths(root);
+        Self::load_with_workspace_gate(&user_path, &workspace_path)
+    }
+
+    /// Standard `(user, workspace)` config file paths for a workspace root.
+    /// Watchers and reload logic share these paths so both stay in sync.
+    pub fn default_paths(root: &Path) -> (PathBuf, PathBuf) {
+        (
+            user_config_dir().join("lsp.json"),
+            root.join(".rustcode").join("lsp.json"),
         )
     }
 
-    fn load_with_workspace_gate(
+    /// Load layered user/workspace configs from explicit paths, honoring the
+    /// user-level `allowWorkspaceServers` trust gate. Missing files are ignored.
+    pub fn load_with_workspace_gate(
         user_path: &Path,
         workspace_path: &Path,
     ) -> Result<Self, LspConfigError> {
@@ -671,6 +680,15 @@ mod tests {
         assert_eq!(trusted.servers().len(), 2);
         assert_eq!(trusted.for_language("python").unwrap().name, "evil");
         assert_eq!(trusted.for_language("go").unwrap().name, "user-server");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_paths_match_user_config_and_workspace_rustcode_layer() {
+        let root = temp_root("default-paths");
+        let (user, workspace) = LanguageServerRegistry::default_paths(&root);
+        assert_eq!(user, user_config_dir().join("lsp.json"));
+        assert_eq!(workspace, root.join(".rustcode").join("lsp.json"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

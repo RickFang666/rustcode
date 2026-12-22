@@ -69,12 +69,13 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
 - Each server key owns an independent `LspManager`. Switching among Python, TypeScript and other tabs keeps initialized servers in a pool; returning to a previous language reuses its process instead of restarting it.
 - The active server powers diagnostics, hover, completion (including lazy `completionItem/resolve`, `additionalTextEdits` and `command`), definition, references, formatting, rename, code actions and signature help.
 - Inactive servers are polled at roughly 500 ms to collect background indexing/diagnostics without a permanent 25 Hz wakeup. Problems and status-bar counts aggregate diagnostics from all server managers plus tasks.
+- A background file monitor watches both the user-level and workspace-level `lsp.json` (create, modify and delete; ~400 ms polling of mtime + byte length that wakes the UI). After re-reading, only a changed effective registry clears stale pools, hot-swaps and starts the new selection; whitespace/comment-only saves leave running servers untouched; invalid JSON keeps existing servers alive with a status-bar warning and recovers automatically on the next successful save; revoking `allowWorkspaceServers` drops workspace servers immediately. `rustcode.reloadConfig` remains available as a manual full reload.
 - Non-blocking request multiplexing, timeouts, `$/cancelRequest`, stale-version dropping and exponential backoff restart apply to configured servers. Provider capabilities come from the `initialize` response, and env/initializationOptions remain in effect across retries and restarts.
 
 ## Current limits
 
-- TCP/socket transports and auto-install are not implemented yet; `lsp.json` changes currently require `rustcode.reloadConfig` for hot reload.
-- Run `rustcode.reloadConfig` after editing `lsp.json` to reload the registry, clear stale server pools and start the new selection without restarting the editor; invalid config keeps existing servers running. Automatic file-watch reload remains pending.
+- TCP/socket transports and auto-install are not implemented yet; `lsp.json` changes hot-reload automatically through the background file monitor, and `rustcode.reloadConfig` remains available for a manual full reload.
+- Automatic watching covers only the `lsp.json` registry hot swap; `settings.json`, shortcuts, extension contributions and tasks still reload through `rustcode.reloadConfig`. The monitor polls mtime + byte length roughly every 400 ms rather than subscribing to OS file events.
 - Rich Tree-sitter syntax coverage for non-Rust languages is still in progress; LSP semantic features do not depend on it.
 - This is not VS Code extension/marketplace discovery; it is RustCode's explicit native stdio configuration layer.
 

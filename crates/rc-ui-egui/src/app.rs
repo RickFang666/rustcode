@@ -780,6 +780,10 @@ pub struct EditorApp {
     /// Currently active language server and its document language ID.
     lsp: LspManager,
     lsp_registry: LanguageServerRegistry,
+    /// `(user, workspace)` files backing `lsp_registry`; watched for hot reload.
+    lsp_config_paths: (PathBuf, PathBuf),
+    /// Watches both `lsp.json` layers and wakes the UI on disk changes.
+    pub(super) lsp_config_monitor: FileMonitor,
     /// Managers for other languages stay initialized while their tab is inactive.
     lsp_inactive: BTreeMap<String, LspManager>,
     lsp_active_key: Option<String>,
@@ -858,6 +862,23 @@ impl EditorApp {
         Self::new_loaded(path, workspace_root, lsp_registry, None)
     }
 
+    /// Test-only constructor that loads and watches explicit config paths so
+    /// hot-reload tests never touch the real user profile.
+    #[cfg(test)]
+    fn new_with_lsp_config(path: PathBuf, user_config: PathBuf, workspace_config: PathBuf) -> Self {
+        let registry =
+            LanguageServerRegistry::load_with_workspace_gate(&user_config, &workspace_config)
+                .unwrap_or_default();
+        let mut app = Self::new_with_lsp_registry(path, registry);
+        app.lsp_config_paths = (user_config.clone(), workspace_config.clone());
+        app.lsp_config_monitor = FileMonitor::new();
+        for config_path in [&user_config, &workspace_config] {
+            app.lsp_config_monitor
+                .watch(config_path, file_stamp(config_path));
+        }
+        app
+    }
+
     fn new_loaded(
         path: PathBuf,
         workspace_root: PathBuf,
@@ -910,6 +931,11 @@ impl EditorApp {
         let debug = DebugManager::new(workspace_root.clone());
         let file_monitor = FileMonitor::new();
         file_monitor.watch(&document.path, document.disk_stamp);
+        let lsp_config_paths = LanguageServerRegistry::default_paths(&workspace_root);
+        let lsp_config_monitor = FileMonitor::new();
+        for config_path in [&lsp_config_paths.0, &lsp_config_paths.1] {
+            lsp_config_monitor.watch(config_path, file_stamp(config_path));
+        }
         let outline_language = language_for_path(&document.path).unwrap_or("plain");
         let outline_symbols =
             rc_syntax::document_symbols(&document.buffer.to_string(), outline_language);
@@ -985,6 +1011,8 @@ impl EditorApp {
             keymap,
             lsp,
             lsp_registry,
+            lsp_config_paths,
+            lsp_config_monitor,
             lsp_inactive: BTreeMap::new(),
             lsp_active_key,
             lsp_language_id,
@@ -4498,11 +4526,41 @@ impl EditorApp {
         self.sync_lsp_document();
     }
 
-    fn reload_lsp_configuration(&mut self) -> Result<(), String> {
-        let registry = LanguageServerRegistry::load_for_workspace(&self.workspace_root)
-            .map_err(|error| error.to_string())?;
+    /// Re-read both `lsp.json` layers. Returns `Ok(false)` when the effective
+    /// registry is unchanged so formatting-only saves do not restart servers.
+    fn reload_lsp_configuration(&mut self) -> Result<bool, String> {
+        let (user_path, workspace_path) = self.lsp_config_paths.clone();
+        let registry =
+            LanguageServerRegistry::load_with_workspace_gate(&user_path, &workspace_path)
+                .map_err(|error| error.to_string())?;
+        if registry == self.lsp_registry {
+            return Ok(false);
+        }
         self.apply_lsp_registry(registry);
-        Ok(())
+        Ok(true)
+    }
+
+    /// Consume pending user/workspace `lsp.json` watcher events and hot-reload.
+    /// An invalid save keeps the previous servers alive; fixing the file changes
+    /// its stamp again and triggers another reload automatically.
+    pub(super) fn poll_lsp_config_changes(&mut self) {
+        let changes = self.lsp_config_monitor.poll_changes();
+        if changes.is_empty() {
+            return;
+        }
+        for change in changes {
+            self.lsp_config_monitor
+                .acknowledge(&change.path, change.stamp);
+        }
+        match self.reload_lsp_configuration() {
+            Ok(true) => {
+                self.status = "LSP 配置已变化，已自动重载并重启受影响的服务器".to_string();
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.status = format!("LSP 配置自动重载失败（保留旧服务器）: {error}");
+            }
+        }
     }
 
     pub(super) fn any_lsp_busy(&self) -> bool {
@@ -15014,6 +15072,137 @@ fn main() {
         assert!(key.starts_with("config:new-python@"), "key={key}");
         assert!(key.contains(&project.display().to_string()), "key={key}");
         assert!(app.lsp.status.contains("启动") || app.lsp.status.contains("失败"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn wait_for_lsp_config(
+        app: &mut EditorApp,
+        timeout: Duration,
+        mut done: impl FnMut(&EditorApp) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            app.poll_lsp_config_changes();
+            if done(app) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn lsp_config_file_changes_hot_reload_without_manual_command() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-autoreload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("user-config")).unwrap();
+        std::fs::create_dir_all(root.join(".rustcode")).unwrap();
+        let file = root.join("main.py");
+        std::fs::write(
+            &file,
+            "print('autoreload')
+",
+        )
+        .unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let user_config = root.join("user-config").join("lsp.json");
+        let workspace_config = root.join(".rustcode").join("lsp.json");
+        let alpha = r#"{"allowWorkspaceServers":false,"servers":{"alpha":{"command":"definitely-missing-alpha-ls","languageIds":["python"]}}}"#;
+        std::fs::write(&user_config, alpha).unwrap();
+
+        let mut app =
+            EditorApp::new_with_lsp_config(file, user_config.clone(), workspace_config.clone());
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:alpha"));
+
+        // Saving a different effective config hot-swaps the registry and clears
+        // the old server pool without requiring `rustcode.reloadConfig`.
+        let beta = r#"{"allowWorkspaceServers":false,"servers":{"beta-expanded":{"command":"definitely-missing-beta-language-server","args":["--stdio"],"languageIds":["python"]}}}"#;
+        std::fs::write(&user_config, beta).unwrap();
+        assert!(
+            wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
+                app.lsp_active_key.as_deref() == Some("config:beta-expanded")
+            }),
+            "new server key was not applied; status={}",
+            app.status
+        );
+        assert!(app.lsp_inactive.is_empty());
+        assert!(app.status.contains("自动重载"), "status={}", app.status);
+
+        // A broken in-progress save must keep the previous server alive and
+        // surface the parse error instead of tearing down working features.
+        std::fs::write(&user_config, r#"{"servers": ["#).unwrap();
+        assert!(
+            wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
+                app.status.contains("自动重载失败")
+            }),
+            "invalid config was not reported; status={}",
+            app.status
+        );
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:beta-expanded"));
+
+        // Fixing the file changes its stamp again: recovery needs no command.
+        let gamma = r#"{"allowWorkspaceServers":true,"servers":{}}"#;
+        std::fs::write(&user_config, gamma).unwrap();
+        let workspace_delta = r#"{"servers":{"delta":{"command":"definitely-missing-delta-ls","languageIds":["python"]}}}"#;
+        std::fs::write(&workspace_config, workspace_delta).unwrap();
+        assert!(
+            wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
+                app.lsp_active_key.as_deref() == Some("config:delta")
+            }),
+            "trusted workspace layer was not applied; status={}",
+            app.status
+        );
+
+        // Trust gate: revoking user consent ignores workspace servers and
+        // falls back to the user-level definition.
+        let user_only = r#"{"allowWorkspaceServers":false,"servers":{"epsilon":{"command":"definitely-missing-epsilon-ls","languageIds":["python"]}}}"#;
+        std::fs::write(&user_config, user_only).unwrap();
+        assert!(
+            wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
+                app.lsp_active_key.as_deref() == Some("config:epsilon")
+            }),
+            "revoking workspace trust did not fall back to user config; status={}",
+            app.status
+        );
+
+        // Formatting-only edits keep the same effective registry: reload must
+        // report "unchanged" so running servers are not restarted.
+        app.status = "sentinel".into();
+        let pretty = format!(
+            "{}
+
+// trailing comment changes bytes only
+",
+            user_only
+        );
+        std::fs::write(&user_config, &pretty).unwrap();
+        app.lsp_config_monitor
+            .acknowledge(&user_config, file_stamp(&user_config));
+        let changed = app.reload_lsp_configuration().unwrap();
+        assert!(!changed, "equivalent registry must not restart servers");
+        assert_eq!(app.status, "sentinel");
+
+        // Deleting the config clears the registry and stops the selection.
+        std::fs::remove_file(&user_config).unwrap();
+        std::fs::remove_file(&workspace_config).unwrap();
+        assert!(
+            wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
+                app.lsp_active_key.is_none()
+            }),
+            "deleted config did not clear the active server; status={}",
+            app.status
+        );
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
