@@ -6824,7 +6824,10 @@ impl EditorApp {
         if index >= self.tabs.len() {
             return;
         }
-        if self.tabs.len() <= 1 {
+        let closing_last_in_split = self.tabs.len() == 1
+            && self.inactive_tabs.is_some()
+            && self.inactive_document.is_some();
+        if self.tabs.len() <= 1 && !closing_last_in_split {
             self.status = "至少保留一个标签页".into();
             return;
         }
@@ -6836,6 +6839,43 @@ impl EditorApp {
     }
 
     fn close_tab_now(&mut self, index: usize, force: bool) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        // Closing the last tab of one side of a split closes that editor
+        // group and focuses the surviving group, matching VS Code.
+        if self.tabs.len() == 1 && self.inactive_tabs.is_some() && self.inactive_document.is_some()
+        {
+            if self.tabs.is_dirty(index, &self.document) && !force {
+                self.status = "标签页有未保存修改".into();
+                return;
+            }
+            let closing_path = self.tabs.path(index).map(Path::to_path_buf);
+            let Some(tabs) = self.inactive_tabs.take() else {
+                return;
+            };
+            let Some(document) = self.inactive_document.take() else {
+                self.inactive_tabs = Some(tabs);
+                return;
+            };
+            self.tabs = tabs;
+            self.document = document;
+            self.active_editor_group = self.active_editor_group.other();
+            if let Some(path) = closing_path {
+                if !self.is_path_open_any_group(&path) {
+                    self.file_monitor.unwatch(&path);
+                }
+            }
+            self.editor_split_ratio = self.editor_split_ratio.clamp(0.25, 0.75);
+            self.inactive_scroll_offset = 0.0;
+            self.pending_editor_scroll = Some(0.0);
+            self.pending_inactive_scroll = None;
+            self.reset_document_ui();
+            self.sync_lsp_document();
+            self.sync_file_monitor_with_open_tabs();
+            self.status = "已关闭最后一个标签并收起编辑器组".into();
+            return;
+        }
         let closing_path = self.tabs.path(index).map(Path::to_path_buf);
         let closed = if force {
             self.tabs.force_close(index, &mut self.document)
@@ -17623,6 +17663,82 @@ fn main() {
         assert_eq!(app.document.buffer.to_string(), "b\r\na\r\n");
 
         drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn closing_last_tab_of_split_group_collapses_group_and_handles_dirty_prompt() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-close-group-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+
+        // Clean last tab in the focused split group: closing it collapses the
+        // group and focuses the surviving group without a prompt.
+        let mut app = EditorApp::new(a.clone());
+        app.open_path(b.clone());
+        app.split_editor();
+        app.focus_editor_group(EditorGroupSide::Right, None, None);
+        assert_eq!(app.active_editor_group, EditorGroupSide::Right);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.document.path, b);
+        app.close_tab(0);
+        assert!(app.close_tab_prompt.is_none());
+        assert!(!app.has_split_editor());
+        assert!(app.inactive_tabs.is_none() && app.inactive_document.is_none());
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        assert_eq!(app.document.path, b);
+        assert_eq!(app.tabs.paths(), vec![a.clone(), b.clone()]);
+        assert!(app.status.contains("收起"), "status={}", app.status);
+
+        // A dirty last tab prompts first: Cancel keeps the split, Discard
+        // collapses it and focuses the clean surviving group. The right group
+        // holds only c.rs while the left group keeps the clean a.rs.
+        let c = root.join("c.rs");
+        std::fs::write(&c, "fn c() {}\n").unwrap();
+        let c = std::fs::canonicalize(c).unwrap();
+        let mut app = EditorApp::new(a.clone());
+        app.split_editor();
+        app.focus_editor_group(EditorGroupSide::Right, None, None);
+        app.open_path(c.clone());
+        app.activate_tab(0);
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.document.path, c);
+        app.insert_text("// dirty\n");
+        assert!(app.document.dirty);
+        app.close_tab(0);
+        assert_eq!(app.close_tab_prompt, Some(0));
+        assert!(app.has_split_editor());
+        app.resolve_close_tab_prompt(CloseTabDecision::Cancel);
+        assert!(app.has_split_editor());
+        app.close_tab(0);
+        app.resolve_close_tab_prompt(CloseTabDecision::Discard);
+        assert!(!app.has_split_editor());
+        assert_eq!(app.active_editor_group, EditorGroupSide::Left);
+        assert_eq!(app.document.path, a);
+        assert_eq!(app.tabs.paths(), vec![a.clone()]);
+        assert!(!app.document.dirty);
+
+        // Without a split the final tab is still protected.
+        let mut single = EditorApp::new(a.clone());
+        single.close_tab(0);
+        assert_eq!(single.tabs.len(), 1);
+        assert!(single.status.contains("至少保留一个标签页"));
+
+        drop(app);
+        drop(single);
         let _ = std::fs::remove_dir_all(root);
     }
 }
