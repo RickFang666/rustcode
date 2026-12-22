@@ -185,6 +185,16 @@ impl Keymap {
                 "editor.action.removeBrackets",
                 Some("editorTextFocus"),
             ),
+            (
+                "ctrl+alt+up",
+                "editor.action.insertCursorAbove",
+                Some("editorTextFocus"),
+            ),
+            (
+                "ctrl+alt+down",
+                "editor.action.insertCursorBelow",
+                Some("editorTextFocus"),
+            ),
             ("ctrl+left", "cursorWordLeft", Some("editorTextFocus")),
             (
                 "ctrl+shift+left",
@@ -810,6 +820,8 @@ mod tests {
             "editor.action.removeBrackets"
         );
         for (key, command) in [
+            ("ctrl+alt+up", "editor.action.insertCursorAbove"),
+            ("ctrl+alt+down", "editor.action.insertCursorBelow"),
             ("ctrl+left", "cursorWordLeft"),
             ("ctrl+shift+left", "cursorWordLeftSelect"),
             ("ctrl+right", "cursorWordRight"),

@@ -746,6 +746,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     ("deleteWordLeft", "删除左侧词 (Ctrl+Backspace)"),
     ("deleteWordRight", "删除右侧词 (Ctrl+Delete)"),
+    (
+        "editor.action.insertCursorAbove",
+        "在上方添加光标 (Ctrl+Alt+Up)",
+    ),
+    (
+        "editor.action.insertCursorBelow",
+        "在下方添加光标 (Ctrl+Alt+Down)",
+    ),
     ("edit.toggleComment", "切换行注释"),
     (
         "editor.action.jumpToBracket",
@@ -2374,6 +2382,10 @@ impl EditorApp {
             }
         }
         self.cancel_snippet_session();
+        if self.has_extra_cursors() {
+            self.move_multiple_cursors(dc, dl, extend);
+            return;
+        }
         let last_line = self.document.buffer.len_lines().saturating_sub(1) as i32;
         let mut line = ((self.document.cursor.line as i32) + dl).clamp(0, last_line) as u32;
         let mut col = self.document.cursor.column as i32;
@@ -2426,6 +2438,237 @@ impl EditorApp {
             self.document.cursor,
             if extend { "（选区）" } else { "" }
         );
+    }
+
+    /// Move every selection/active caret one step. This path is only used when
+    /// extra selections exist; single-cursor movement keeps its established
+    /// implementation above.
+    fn move_multiple_cursors(&mut self, dc: i32, dl: i32, extend: bool) {
+        let buffer = &self.document.buffer;
+        let last_line = buffer.len_lines().saturating_sub(1) as i32;
+        let step = |point: Point| -> Point {
+            let mut line = point.line as i32;
+            let mut column = point.column as i32;
+            let max_column =
+                |line: i32| buffer.line_text(line.max(0) as usize).chars().count() as i32;
+            if dl != 0 {
+                line = (line + dl).clamp(0, last_line);
+                column = column.min(max_column(line));
+            } else if dc < 0 {
+                if column == 0 && line > 0 {
+                    line -= 1;
+                    column = max_column(line);
+                } else {
+                    column = (column + dc).max(0);
+                }
+            } else if dc > 0 {
+                let current_length = max_column(line);
+                if column >= current_length && line < last_line {
+                    line += 1;
+                    column = 0;
+                } else {
+                    column = (column + dc).min(current_length);
+                }
+            }
+            Point::new(line as u32, column.max(0) as u32)
+        };
+
+        let anchor_offset = buffer.point_to_char(self.document.anchor);
+        let active_offset = buffer.point_to_char(self.document.cursor);
+        let primary_range = SelectionRange::new(anchor_offset, active_offset);
+        let mut requests = vec![(
+            self.document.cursor,
+            buffer.char_to_point(primary_range.start),
+            true,
+        )];
+        for &(start, end) in &self.document.extra_selections {
+            let (start, end) = (start.min(end), start.max(end));
+            requests.push((
+                buffer.char_to_point(end),
+                buffer.char_to_point(start),
+                false,
+            ));
+        }
+
+        let mut primary = SelectionRange::caret(primary_range.start);
+        let mut primary_reverse = false;
+        let mut extras = Vec::new();
+        for (active, normalized_start, is_primary) in requests {
+            let target = step(active);
+            let (range, reverse) = if extend {
+                let range = SelectionRange::new(
+                    buffer.point_to_char(normalized_start),
+                    buffer.point_to_char(target),
+                );
+                (range, target < normalized_start)
+            } else {
+                let offset = buffer.point_to_char(target);
+                (SelectionRange::caret(offset), false)
+            };
+            if is_primary {
+                primary = range;
+                primary_reverse = reverse;
+            } else {
+                extras.push(range);
+            }
+        }
+        self.set_primary_aware_selections(primary, primary_reverse, extras);
+        self.lsp.hover = None;
+        self.status = format!("{} 个光标", self.all_selection_offsets().len());
+    }
+
+    /// Home/End for every cursor. Extending keeps the normalized selection
+    /// start as anchor; non-extending moves collapse each selection to its
+    /// target line edge.
+    fn move_to_line_edge(&mut self, end: bool, extend: bool) {
+        self.cancel_snippet_session();
+        let buffer = &self.document.buffer;
+        let anchor_offset = buffer.point_to_char(self.document.anchor);
+        let active_offset = buffer.point_to_char(self.document.cursor);
+        let primary_range = SelectionRange::new(anchor_offset, active_offset);
+        let mut requests = vec![(
+            self.document.cursor,
+            buffer.char_to_point(primary_range.start),
+            true,
+        )];
+        for &(start, end_offset) in &self.document.extra_selections {
+            let (start, end_offset) = (start.min(end_offset), start.max(end_offset));
+            requests.push((
+                buffer.char_to_point(end_offset),
+                buffer.char_to_point(start),
+                false,
+            ));
+        }
+        let mut primary = SelectionRange::caret(0);
+        let mut primary_reverse = false;
+        let mut extras = Vec::new();
+        for (active, normalized_start, is_primary) in requests {
+            let line = active.line.min(buffer.len_lines().saturating_sub(1) as u32);
+            let column = if end {
+                buffer.line_text(line as usize).chars().count() as u32
+            } else {
+                0
+            };
+            let target = Point::new(line, column);
+            let (range, reverse) = if extend {
+                (
+                    SelectionRange::new(
+                        buffer.point_to_char(normalized_start),
+                        buffer.point_to_char(target),
+                    ),
+                    target < normalized_start,
+                )
+            } else {
+                (SelectionRange::caret(buffer.point_to_char(target)), false)
+            };
+            if is_primary {
+                primary = range;
+                primary_reverse = reverse;
+            } else {
+                extras.push(range);
+            }
+        }
+        self.set_primary_aware_selections(primary, primary_reverse, extras);
+        self.lsp.hover = None;
+        self.status = if end {
+            "移动到行尾"
+        } else {
+            "移动到行首"
+        }
+        .into();
+    }
+
+    /// Add translated copies of every current selection one line above/below,
+    /// as VS Code's insertCursorAbove/Below actions do. Each copy is a new
+    /// caret or selection in `extras`; the primary selection stays in place.
+    fn add_cursor_vertical(&mut self, direction: i32) {
+        self.snippet_session = None;
+        let before_count = self.all_selection_offsets().len();
+        if before_count >= 10_000 {
+            self.status = "光标数量已达到上限".into();
+            return;
+        }
+        let buffer = &self.document.buffer;
+        let raw_lines = buffer.len_lines().max(1) as i32;
+        let anchor_offset = buffer.point_to_char(self.document.anchor);
+        let active_offset = buffer.point_to_char(self.document.cursor);
+        let primary_range = SelectionRange::new(anchor_offset, active_offset);
+        let primary_reverse = anchor_offset > active_offset;
+        let mut extras: Vec<SelectionRange> = self
+            .document
+            .extra_selections
+            .iter()
+            .map(|&(start, end)| SelectionRange::new(start, end))
+            .collect();
+        let mut requests = vec![primary_range];
+        requests.extend(extras.iter().copied());
+        for range in requests {
+            let start = buffer.char_to_point(range.start);
+            let end = buffer.char_to_point(range.end);
+            let start_line = start.line as i32 + direction;
+            let end_line = end.line as i32 + direction;
+            if start_line < 0 || end_line < 0 || start_line >= raw_lines || end_line >= raw_lines {
+                continue;
+            }
+            let clamp_column = |line: i32, column: u32| {
+                column.min(buffer.line_text(line as usize).chars().count() as u32)
+            };
+            let translated_start =
+                Point::new(start_line as u32, clamp_column(start_line, start.column));
+            let translated_end = Point::new(end_line as u32, clamp_column(end_line, end.column));
+            extras.push(SelectionRange::new(
+                buffer.point_to_char(translated_start),
+                buffer.point_to_char(translated_end),
+            ));
+        }
+        self.set_primary_aware_selections(primary_range, primary_reverse, extras);
+        self.lsp.hover = None;
+        let after_count = self.all_selection_offsets().len();
+        self.status = if after_count > before_count {
+            format!("已添加 {} 个光标", after_count - before_count)
+        } else {
+            "已到达行边界，未添加光标".into()
+        };
+    }
+
+    /// Add one caret at an Alt+Click position without disturbing an existing
+    /// selection or the primary cursor.
+    fn add_cursor_at_point(&mut self, point: Point) {
+        self.snippet_session = None;
+        let before_count = self.all_selection_offsets().len();
+        let anchor_offset = self.document.buffer.point_to_char(self.document.anchor);
+        let active_offset = self.document.buffer.point_to_char(self.document.cursor);
+        let primary_range = SelectionRange::new(anchor_offset, active_offset);
+        let primary_reverse = anchor_offset > active_offset;
+        let offset = self.document.buffer.point_to_char(point);
+        let point = self.document.buffer.char_to_point(offset);
+        let mut extras: Vec<SelectionRange> = self
+            .document
+            .extra_selections
+            .iter()
+            .map(|&(start, end)| SelectionRange::new(start, end))
+            .collect();
+        extras.push(SelectionRange::caret(offset));
+        self.set_primary_aware_selections(primary_range, primary_reverse, extras);
+        self.lsp.hover = None;
+        let after_count = self.all_selection_offsets().len();
+        self.status = if after_count > before_count {
+            format!("已添加光标 {point}")
+        } else {
+            "该位置已有光标".into()
+        };
+    }
+
+    /// Escape first exits an active snippet, otherwise removes secondary
+    /// cursors while preserving the primary selection and caret.
+    fn escape_editor(&mut self) {
+        if self.snippet_session.is_some() {
+            self.cancel_snippet_session();
+        } else if !self.document.extra_selections.is_empty() {
+            self.document.extra_selections.clear();
+            self.document.view.set_cursor(self.document.cursor);
+            self.status = "已收起额外光标".into();
+        }
     }
 
     /// Move every cursor/selection by one word in `left` or `right`
@@ -8106,6 +8349,8 @@ impl EditorApp {
                 self.refresh_view_with_transaction(&tx);
             }
             "view.toggleLineNumbers" => self.show_line_numbers = !self.show_line_numbers,
+            "editor.action.insertCursorAbove" => self.add_cursor_vertical(-1),
+            "editor.action.insertCursorBelow" => self.add_cursor_vertical(1),
             "cursorWordLeft" => self.move_by_word(true, false),
             "cursorWordLeftSelect" => self.move_by_word(true, true),
             "cursorWordRight" => self.move_by_word(false, false),
@@ -8525,7 +8770,7 @@ impl EditorApp {
                     }
 
                     match key {
-                        egui::Key::Escape => self.cancel_snippet_session(),
+                        egui::Key::Escape => self.escape_editor(),
                         egui::Key::F1 => self.request_hover(),
                         egui::Key::F12 => self.request_definition(),
                         egui::Key::F3 if shift => self.find_previous(),
@@ -8536,26 +8781,8 @@ impl EditorApp {
                         egui::Key::ArrowRight => self.move_cursor(1, 0, shift),
                         egui::Key::PageUp => self.move_cursor(0, -20, shift),
                         egui::Key::PageDown => self.move_cursor(0, 20, shift),
-                        egui::Key::Home => {
-                            self.cancel_snippet_session();
-                            self.document.cursor.column = 0;
-                            if !shift {
-                                self.document.anchor = self.document.cursor;
-                            }
-                            self.ensure_cursor_visible = true;
-                            self.document.view.set_cursor(self.document.cursor);
-                        }
-                        egui::Key::End => {
-                            self.cancel_snippet_session();
-                            let line = self.document.cursor.line as usize;
-                            self.document.cursor.column =
-                                self.document.buffer.line_text(line).chars().count() as u32;
-                            if !shift {
-                                self.document.anchor = self.document.cursor;
-                            }
-                            self.ensure_cursor_visible = true;
-                            self.document.view.set_cursor(self.document.cursor);
-                        }
+                        egui::Key::Home => self.move_to_line_edge(false, shift),
+                        egui::Key::End => self.move_to_line_edge(true, shift),
                         egui::Key::Backspace => self.backspace(),
                         egui::Key::Delete => self.delete_forward(),
                         egui::Key::Enter => {
@@ -8944,7 +9171,12 @@ impl EditorApp {
             } else if let Some(pos) = pointer {
                 let text_x = pos.x - rect.left() - self.text_x_offset();
                 let col = column_at_x(ui, &line.text(), text_x, font_size);
-                self.pending_cursor = Some(Point::new(index as u32, col));
+                let point = Point::new(index as u32, col);
+                if ui.input(|input| input.modifiers.alt) {
+                    self.add_cursor_at_point(point);
+                } else {
+                    self.pending_cursor = Some(point);
+                }
             }
             self.terminal_keyboard_active = false;
             ui.ctx().memory_mut(|m| m.request_focus(editor_id()));
@@ -19417,6 +19649,236 @@ fn main() {
         assert_eq!(app.document.buffer.to_string(), "alpha  ");
         assert_eq!(app.document.cursor, Point::new(0, 6));
         assert_eq!(app.selection_offsets(), None);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_cursor_vertical_commands_clone_carets_and_selections() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-add-cursor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = egui::Context::default();
+
+        let path = root.join("lines.txt");
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.insertCursorBelow", &ctx);
+        assert_eq!(app.document.cursor, Point::new(0, 2));
+        assert_eq!(app.document.extra_selections, vec![(8, 8)]);
+        assert_eq!(app.all_selection_offsets(), vec![(2, 2), (8, 8)]);
+        assert!(app.status.contains("已添加 1 个光标"));
+
+        // Running again translates both existing cursors, yielding a three-line
+        // column while deduplicating the overlapping middle position.
+        app.execute_command("editor.action.insertCursorBelow", &ctx);
+        assert_eq!(app.all_selection_offsets(), vec![(2, 2), (8, 8), (13, 13)]);
+        assert_eq!(app.document.cursor, Point::new(0, 2));
+        app.execute_command("editor.action.insertCursorAbove", &ctx);
+        assert_eq!(app.all_selection_offsets(), vec![(2, 2), (8, 8), (13, 13)]);
+        assert!(app.status.contains("已到达行边界"));
+        app.escape_editor();
+        assert!(app.document.extra_selections.is_empty());
+        assert_eq!(app.document.cursor, Point::new(0, 2));
+
+        // A selection translated down becomes a second selection below.
+        let path = root.join("selection.txt");
+        std::fs::write(&path, "abc\ndef\nghi\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.anchor = Point::new(0, 0);
+        app.document.cursor = Point::new(0, 3);
+        app.execute_command("editor.action.insertCursorBelow", &ctx);
+        assert_eq!(app.document.anchor, Point::new(0, 0));
+        assert_eq!(app.document.cursor, Point::new(0, 3));
+        assert_eq!(app.document.extra_selections, vec![(4, 7)]);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 3), (4, 7)]);
+
+        // Shorter target lines clamp the copied column.
+        let path = root.join("clamp.txt");
+        std::fs::write(&path, "longline\nx\nmedium\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(2, 6);
+        app.document.anchor = app.document.cursor;
+        app.execute_command("editor.action.insertCursorAbove", &ctx);
+        assert_eq!(app.document.cursor, Point::new(2, 6));
+        assert_eq!(app.document.extra_selections, vec![(10, 10)]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_cursor_arrows_home_end_and_direct_alt_click_update_all_cursors() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-move-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("movement.txt");
+        std::fs::write(&path, "abcd\nefgh\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(8, 8)];
+
+        app.move_cursor(1, 0, false);
+        assert_eq!(app.document.cursor, Point::new(0, 3));
+        assert_eq!(app.document.extra_selections, vec![(9, 9)]);
+        app.move_cursor(0, 1, false);
+        assert_eq!(app.document.cursor, Point::new(1, 3));
+        assert_eq!(app.document.extra_selections, vec![(10, 10)]);
+
+        // Shift+Home extends every selection from its active end; End without
+        // Shift collapses every cursor at its line end.
+        let path = root.join("edges.txt");
+        std::fs::write(&path, "abcd\nefgh\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 4);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![(8, 8)];
+        app.move_to_line_edge(false, true);
+        assert_eq!(app.document.anchor, Point::new(0, 4));
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+        assert_eq!(app.document.extra_selections, vec![(5, 8)]);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 4), (5, 8)]);
+        app.move_to_line_edge(true, false);
+        assert_eq!(app.document.anchor, Point::new(0, 4));
+        assert_eq!(app.document.cursor, Point::new(0, 4));
+        assert_eq!(app.document.extra_selections, vec![(9, 9)]);
+
+        // Alt+click insertion helper adds a caret independently of main state.
+        app.add_cursor_at_point(Point::new(1, 1));
+        assert_eq!(app.document.cursor, Point::new(0, 4));
+        assert_eq!(app.document.extra_selections, vec![(6, 6), (9, 9)]);
+        assert!(app.status.contains("已添加光标"));
+        app.escape_editor();
+        assert!(app.document.extra_selections.is_empty());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn add_cursor_shortcuts_escape_and_alt_click_render_headlessly() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-add-cursor-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("ui.txt");
+        std::fs::write(&path, "alpha\nbeta\ngamma\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.keymap = Keymap::default_keymap();
+        app.document.cursor = Point::new(0, 2);
+        app.document.anchor = app.document.cursor;
+
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut warmup = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        let mut settled = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        settled.textures_delta.clear();
+
+        // Ctrl+Alt+Down adds a cursor one line below at the same column.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    ..Default::default()
+                },
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert_eq!(app.document.extra_selections, vec![(8, 8)]);
+
+        // Escape clears secondary cursors while preserving the primary.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ui| shell::render_workbench(&mut app, ui),
+        );
+        output.textures_delta.clear();
+        assert!(app.document.extra_selections.is_empty());
+        assert_eq!(app.document.cursor, Point::new(0, 2));
+
+        // Alt+click on the primary line adds a caret at the clicked column.
+        let rect = app.last_cursor_rect.expect("editor line rect");
+        let click_pos = egui::pos2(rect.left() + app.text_x_offset() + 70.0, rect.center().y);
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let press = frame(vec![
+            egui::Event::ModifiersChanged(alt),
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: alt,
+            },
+        ]);
+        let mut output = ctx.run_ui(press, |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        let release = frame(vec![
+            egui::Event::ModifiersChanged(alt),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: alt,
+            },
+        ]);
+        let mut output = ctx.run_ui(release, |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.document.extra_selections, vec![(5, 5)]);
+        assert_eq!(app.document.cursor, Point::new(0, 2));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
