@@ -34,6 +34,7 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
       "args": ["--stdio"],                    // optional string array
       "languageIds": ["python"],              // required: one or more LSP languageIds
       "env": { "PYRIGHT_LOG_LEVEL": "debug" },// optional child env overlay
+      "rootMarkers": ["pyproject.toml"],       // optional nearest-root markers
       "initializationOptions": {              // optional JSON sent to initialize
         "python": { "analysis": { "typeCheckingMode": "strict" } }
       }
@@ -56,6 +57,7 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
 - `command` must be a non-empty string. For a Windows path with spaces, provide the complete path without mixing arguments into the string.
 - `args` defaults to an empty array and may contain only strings.
 - `env` is optional and must be an object of string values overlaid on the inherited process environment; empty keys and non-string values are rejected.
+- `rootMarkers` is optional and must be an array of non-empty strings; the nearest ancestor containing any marker wins, falling back to the workspace root. Nested roots receive independent manager-pool keys.
 - `initializationOptions` is optional and may be any non-null JSON value, forwarded verbatim in `initialize` and retained across crash restarts.
 - `languageIds` or `languageId` is required and must be non-empty; duplicate IDs within one server are rejected.
 - Each language ID belongs to at most one server key. To override an existing mapping, layer the same server key rather than defining a second key for that language.
@@ -63,7 +65,7 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
 
 ## Runtime behavior
 
-- A matching server starts lazily only when its document becomes active; its working directory is the workspace root.
+- A matching server starts lazily only when its document becomes active; its working directory/`rootUri` is the nearest project root chosen by `rootMarkers`, or the workspace root when none matches.
 - Each server key owns an independent `LspManager`. Switching among Python, TypeScript and other tabs keeps initialized servers in a pool; returning to a previous language reuses its process instead of restarting it.
 - The active server powers diagnostics, hover, completion (including lazy `completionItem/resolve`, `additionalTextEdits` and `command`), definition, references, formatting, rename, code actions and signature help.
 - Inactive servers are polled at roughly 500 ms to collect background indexing/diagnostics without a permanent 25 Hz wakeup. Problems and status-bar counts aggregate diagnostics from all server managers plus tasks.
@@ -71,8 +73,8 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
 
 ## Current limits
 
-- Every server receives the workspace root as its LSP root. Per-server `rootMarkers`, TCP/socket transports and auto-install are not implemented yet.
-- Restart RustCode after editing `lsp.json`; live reload is still pending.
+- TCP/socket transports and auto-install are not implemented yet; `lsp.json` changes currently require `rustcode.reloadConfig` for hot reload.
+- Run `rustcode.reloadConfig` after editing `lsp.json` to reload the registry, clear stale server pools and start the new selection without restarting the editor; invalid config keeps existing servers running. Automatic file-watch reload remains pending.
 - Rich Tree-sitter syntax coverage for non-Rust languages is still in progress; LSP semantic features do not depend on it.
 - This is not VS Code extension/marketplace discovery; it is RustCode's explicit native stdio configuration layer.
 
@@ -82,4 +84,4 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
 cargo run -p rc-ui-egui --features gui --offline --example configured_lsp_smoke
 ```
 
-The example enables the user-level trust flag in a temporary directory, writes a workspace `lsp.json`, launches an external stdio process (the same example executable acts as a minimal server under `--fake-lsp`), and validates child environment variables, nested `initializationOptions`, `initialize`, document open and `publishDiagnostics` round-trips. A unit test also verifies that workspace config is ignored without user-level opt-in.
+The example enables the user-level trust flag in a temporary directory, writes a workspace `lsp.json`, launches an external stdio process (the same example executable acts as a minimal server under `--fake-lsp`), and validates nested `rootMarkers` project root selection, child environment variables, nested `initializationOptions`, `initialize`, document open and `publishDiagnostics` round-trips. A unit test also verifies that workspace config is ignored without user-level opt-in.

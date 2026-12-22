@@ -119,6 +119,13 @@ fn run_fake_server() {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         match method {
             "initialize" => {
+                assert!(
+                    std::env::current_dir()
+                        .expect("server cwd")
+                        .join("pyproject.toml")
+                        .is_file(),
+                    "rootMarkers should select the nested project as server cwd"
+                );
                 assert_eq!(
                     std::env::var("RUSTCODE_FAKE_ENV").as_deref(),
                     Ok("configured-env"),
@@ -394,7 +401,8 @@ fn main() {
                 "args": ["--fake-lsp"],
                 "languageIds": ["python"],
                 "env": { "RUSTCODE_FAKE_ENV": "configured-env" },
-                "initializationOptions": { "smoke": { "enabled": true }, "count": 7 }
+                "initializationOptions": { "smoke": { "enabled": true }, "count": 7 },
+                "rootMarkers": ["pyproject.toml"]
             }
         }
     });
@@ -403,7 +411,14 @@ fn main() {
         serde_json::to_string_pretty(&config).unwrap(),
     )
     .unwrap();
-    let sample = root.join("sample.py");
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("pyproject.toml"),
+        "[project]\nname='configured'\n",
+    )
+    .unwrap();
+    let sample = project.join("sample.py");
     let source = "print('configured lsp')\n";
     std::fs::write(&sample, source).unwrap();
     let sample = std::fs::canonicalize(sample).unwrap();
@@ -413,8 +428,10 @@ fn main() {
         .for_language("python")
         .expect("configured python server");
     assert_eq!(server.name, "configured-fake");
+    let server_root = server.root_for_path(&root, &sample);
+    assert_eq!(server_root, std::fs::canonicalize(&project).unwrap());
     let mut manager = LspManager::start_command_with_options(
-        &root,
+        &server_root,
         server.name.clone(),
         server.command.clone(),
         server.args.clone(),
@@ -585,7 +602,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

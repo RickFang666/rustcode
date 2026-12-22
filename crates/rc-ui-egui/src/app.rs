@@ -1,4 +1,4 @@
-﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -4483,6 +4483,28 @@ impl EditorApp {
         self.lsp_language_id = new_language;
     }
 
+    /// Hot-swap the LSP registry without restarting the editor process.
+    /// Existing server processes are intentionally stopped so edited command,
+    /// env, initializationOptions, rootMarkers or language mappings take
+    /// effect on the next initialize handshake.
+    fn apply_lsp_registry(&mut self, registry: LanguageServerRegistry) {
+        self.lsp_registry = registry;
+        self.lsp_inactive.clear();
+        self.lsp = LspManager::disabled("语言服务器配置已重载，正在重新启动…");
+        self.lsp_active_key = None;
+        self.lsp_language_id = None;
+        self.lsp_sync_due = None;
+        self.signature_help_due = None;
+        self.sync_lsp_document();
+    }
+
+    fn reload_lsp_configuration(&mut self) -> Result<(), String> {
+        let registry = LanguageServerRegistry::load_for_workspace(&self.workspace_root)
+            .map_err(|error| error.to_string())?;
+        self.apply_lsp_registry(registry);
+        Ok(())
+    }
+
     pub(super) fn any_lsp_busy(&self) -> bool {
         self.lsp.busy()
             || self
@@ -6300,6 +6322,7 @@ impl EditorApp {
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.debug.reload(Some(&self.document.path.clone()));
                 self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
+                let lsp_reload_error = self.reload_lsp_configuration().err();
                 let (extensions, mut failures) = load_workspace_extensions(&self.workspace_root);
                 self.extensions = extensions;
                 let (registry, matcher_failures) =
@@ -6311,14 +6334,18 @@ impl EditorApp {
                 self.explorer.refresh();
                 self.workspace_files =
                     list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
-                self.status = if self.extension_load_failures.is_empty() {
-                    "已重新加载设置、快捷键与扩展".into()
+                let mut message = if self.extension_load_failures.is_empty() {
+                    "已重新加载设置、快捷键、扩展与 LSP 配置".to_string()
                 } else {
                     format!(
-                        "已重新加载设置、快捷键与扩展（{} 个扩展或贡献项加载失败）",
+                        "已重新加载设置、快捷键、扩展与 LSP 配置（{} 个扩展或贡献项加载失败）",
                         self.extension_load_failures.len()
                     )
                 };
+                if let Some(error) = lsp_reload_error {
+                    message.push_str(&format!("；LSP 配置错误（保留旧服务器）: {error}"));
+                }
+                self.status = message;
             }
             "workbench.action.terminal.toggle" => self.toggle_terminal(),
             "workbench.action.terminal.new" => self.new_terminal(),
@@ -8169,6 +8196,7 @@ struct LspSelection {
     args: Vec<String>,
     env: BTreeMap<String, String>,
     initialization_options: Option<serde_json::Value>,
+    root: PathBuf,
 }
 
 fn resolve_lsp_selection(
@@ -8178,14 +8206,24 @@ fn resolve_lsp_selection(
 ) -> Option<LspSelection> {
     let language_id = language_for_path(path)?.to_string();
     if let Some(server) = registry.for_language(&language_id) {
+        let workspace = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        let root = server.root_for_path(&workspace, path);
+        let cache_key = if root == workspace {
+            format!("config:{}", server.name)
+        } else {
+            format!("config:{}@{}", server.name, root.display())
+        };
         return Some(LspSelection {
-            cache_key: format!("config:{}", server.name),
+            cache_key,
             language_id,
             name: server.name.clone(),
             command: Some(server.command.clone()),
             args: server.args.clone(),
             env: server.env.clone(),
             initialization_options: server.initialization_options.clone(),
+            root,
         });
     }
     if language_id.eq_ignore_ascii_case("rust") && workspace_root.join("Cargo.toml").is_file() {
@@ -8197,6 +8235,9 @@ fn resolve_lsp_selection(
             args: Vec::new(),
             env: BTreeMap::new(),
             initialization_options: None,
+            root: workspace_root
+                .canonicalize()
+                .unwrap_or_else(|_| workspace_root.to_path_buf()),
         });
     }
     None
@@ -8209,7 +8250,7 @@ fn start_lsp_manager(
 ) -> LspManager {
     if let Some(command) = &selection.command {
         LspManager::start_command_with_options(
-            workspace_root,
+            &selection.root,
             selection.name.clone(),
             command.clone(),
             selection.args.clone(),
@@ -8750,6 +8791,7 @@ mod tests {
         );
         let python_selection = resolve_lsp_selection(&root, &python, &configured).unwrap();
         assert_eq!(python_selection.cache_key, "config:pyright");
+        assert_eq!(python_selection.root, std::fs::canonicalize(&root).unwrap());
         assert_eq!(python_selection.language_id, "python");
         assert_eq!(
             python_selection.command,
@@ -14887,6 +14929,91 @@ fn main() {
         });
         assert!(app.status.contains("解析工作区符号失败: no location"));
         assert!(app.workspace_symbols.resolving.is_none());
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn root_markers_select_nearest_lsp_root_and_scope_pool_key() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-root-marker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = root.join("service");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("pyproject.toml"),
+            "[project]\nname='service'\n",
+        )
+        .unwrap();
+        let nested = project.join("src/main.py");
+        let outside = root.join("top.py");
+        std::fs::write(&nested, "print('nested')\n").unwrap();
+        std::fs::write(&outside, "print('top')\n").unwrap();
+        let registry = test_lsp_registry(
+            r#"{"servers":{"pyright":{"command":"pyright-langserver","languageIds":["python"],"rootMarkers":["pyproject.toml"]}}}"#,
+        );
+
+        let nested_selection = resolve_lsp_selection(&root, &nested, &registry).unwrap();
+        let project_root = std::fs::canonicalize(&project).unwrap();
+        let workspace_root = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(nested_selection.root, project_root);
+        assert_eq!(
+            nested_selection.cache_key,
+            format!("config:pyright@{}", project_root.display())
+        );
+        let outside_selection = resolve_lsp_selection(&root, &outside, &registry).unwrap();
+        assert_eq!(outside_selection.root, workspace_root);
+        assert_eq!(outside_selection.cache_key, "config:pyright");
+
+        drop(registry);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reload_lsp_registry_clears_pool_and_applies_new_root_selection() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = root.join("project");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("pyproject.toml"), "[project]\n").unwrap();
+        let file = project.join("main.py");
+        std::fs::write(&file, "print('reload')\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+
+        let old_registry = test_lsp_registry(
+            r#"{"servers":{"old-python":{"command":"definitely-missing-old-lsp","languageIds":["python"]}}}"#,
+        );
+        let mut app = EditorApp::new_with_lsp_registry(file, old_registry);
+        assert_eq!(app.lsp_active_key.as_deref(), Some("config:old-python"));
+        app.lsp_inactive
+            .insert("stale-python".into(), LspManager::disabled("stale"));
+
+        let new_registry = test_lsp_registry(
+            r#"{"servers":{"new-python":{"command":"definitely-missing-new-lsp","languageIds":["python"],"rootMarkers":["pyproject.toml"],"env":{"RELOAD_TEST":"1"},"initializationOptions":{"reloaded":true}}}}"#,
+        );
+        app.apply_lsp_registry(new_registry);
+        assert!(
+            app.lsp_inactive.is_empty(),
+            "old pool entries must be dropped"
+        );
+        let key = app.lsp_active_key.as_deref().expect("new LSP selection");
+        assert!(key.starts_with("config:new-python@"), "key={key}");
+        assert!(key.contains(&project.display().to_string()), "key={key}");
+        assert!(app.lsp.status.contains("启动") || app.lsp.status.contains("失败"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

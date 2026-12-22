@@ -25,6 +25,51 @@ pub struct LanguageServerConfig {
     pub env: BTreeMap<String, String>,
     /// Optional JSON value passed as LSP `initialize.params.initializationOptions`.
     pub initialization_options: Option<Value>,
+    /// Files/directories searched from the document directory upward to pick
+    /// the nearest server root; empty falls back to the workspace root.
+    pub root_markers: Vec<String>,
+}
+
+impl LanguageServerConfig {
+    pub fn root_for_path(&self, workspace_root: &Path, path: &Path) -> PathBuf {
+        let workspace = workspace_root
+            .canonicalize()
+            .unwrap_or_else(|_| workspace_root.to_path_buf());
+        if self.root_markers.is_empty() {
+            return workspace;
+        }
+        let raw_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            workspace.join(path)
+        };
+        let absolute = raw_path.canonicalize().unwrap_or(raw_path);
+        let mut current = if absolute.is_dir() {
+            absolute.as_path()
+        } else {
+            absolute.parent().unwrap_or(workspace.as_path())
+        };
+        loop {
+            if !current.starts_with(&workspace) {
+                break;
+            }
+            if self
+                .root_markers
+                .iter()
+                .any(|marker| current.join(marker).exists())
+            {
+                return current.to_path_buf();
+            }
+            if current == workspace {
+                break;
+            }
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            current = parent;
+        }
+        workspace
+    }
 }
 
 /// Layered language-server configs from user and workspace `lsp.json` files.
@@ -256,6 +301,36 @@ fn parse_server(
         .get("initializationOptions")
         .filter(|value| !value.is_null())
         .cloned();
+    let root_markers = match object.get("rootMarkers") {
+        None => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut markers = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(marker) = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|marker| !marker.is_empty())
+                else {
+                    return Err(LspConfigError::Invalid {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "server `{name}` `rootMarkers` must contain only non-empty strings"
+                        ),
+                    });
+                };
+                if !markers.iter().any(|existing| existing == marker) {
+                    markers.push(marker.to_string());
+                }
+            }
+            markers
+        }
+        Some(_) => {
+            return Err(LspConfigError::Invalid {
+                path: path.to_path_buf(),
+                message: format!("server `{name}` `rootMarkers` must be an array of strings"),
+            });
+        }
+    };
     Ok(LanguageServerConfig {
         name: name.to_string(),
         command: PathBuf::from(command),
@@ -263,6 +338,7 @@ fn parse_server(
         language_ids,
         env,
         initialization_options,
+        root_markers,
     })
 }
 
@@ -415,7 +491,8 @@ mod tests {
                         "initializationOptions": {
                             "python": { "analysis": { "typeCheckingMode": "strict" } },
                             "featureFlag": true
-                        }
+                        },
+                        "rootMarkers": ["pyproject.toml", "requirements.txt", "pyproject.toml"]
                     }
                 }
             }"#
@@ -437,6 +514,7 @@ mod tests {
             Some(&Value::String("strict".into()))
         );
         assert_eq!(options.get("featureFlag"), Some(&Value::Bool(true)));
+        assert_eq!(server.root_markers, ["pyproject.toml", "requirements.txt"]);
 
         for bad in [
             r#"{"servers":{"py":{"command":"x","languageIds":["python"],"env":[]}}}"#,
@@ -447,6 +525,57 @@ mod tests {
                 LanguageServerRegistry::parse_layers(&[(PathBuf::from("lsp.json"), bad.into())])
                     .unwrap_err();
             assert!(error.to_string().contains("environment"), "{error}");
+        }
+    }
+
+    #[test]
+    fn root_markers_pick_the_nearest_project_and_validate_config() {
+        let workspace = temp_root("root-markers");
+        let project_a = workspace.join("project-a");
+        let project_b = workspace.join("project-b");
+        std::fs::create_dir_all(project_a.join("src")).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        std::fs::write(project_a.join("pyproject.toml"), "[project]\nname='a'\n").unwrap();
+        std::fs::write(project_b.join("requirements.txt"), "requests\n").unwrap();
+        let registry = LanguageServerRegistry::parse_layers(&[(
+            PathBuf::from("lsp.json"),
+            r#"{"servers":{"python":{"command":"pyright-langserver","languageIds":["python"],"rootMarkers":["pyproject.toml","requirements.txt"]}}}"#
+                .into(),
+        )])
+        .unwrap();
+        let server = registry.for_language("python").unwrap();
+        let nested = std::fs::canonicalize(workspace.join("project-a/src/main.py"))
+            .unwrap_or_else(|_| workspace.join("project-a/src/main.py"));
+        std::fs::write(&nested, "print('a')\n").unwrap();
+        assert_eq!(
+            server.root_for_path(&workspace, &nested),
+            std::fs::canonicalize(&project_a).unwrap()
+        );
+        let other = project_b.join("main.py");
+        std::fs::write(&other, "print('b')\n").unwrap();
+        assert_eq!(
+            server.root_for_path(&workspace, &other),
+            std::fs::canonicalize(&project_b).unwrap()
+        );
+        let outside = workspace.join("top.py");
+        std::fs::write(&outside, "print('top')\n").unwrap();
+        assert_eq!(
+            server.root_for_path(&workspace, &outside),
+            std::fs::canonicalize(&workspace).unwrap()
+        );
+        assert!(server
+            .root_for_path(&project_b, Path::new("missing.py"))
+            .ends_with("project-b"));
+
+        for bad in [
+            r#"{"servers":{"py":{"command":"x","languageIds":["python"],"rootMarkers":"pyproject.toml"}}}"#,
+            r#"{"servers":{"py":{"command":"x","languageIds":["python"],"rootMarkers":[1]}}}"#,
+            r#"{"servers":{"py":{"command":"x","languageIds":["python"],"rootMarkers":[" "]}}}"#,
+        ] {
+            let error =
+                LanguageServerRegistry::parse_layers(&[(PathBuf::from("lsp.json"), bad.into())])
+                    .unwrap_err();
+            assert!(error.to_string().contains("rootMarkers"), "{error}");
         }
     }
 
