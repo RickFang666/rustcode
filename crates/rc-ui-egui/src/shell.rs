@@ -124,6 +124,20 @@ pub(super) fn configure_style(ctx: &egui::Context) {
         egui::FontFamily::Name(codicons::FONT_FAMILY.into()),
         vec![codicons::FONT_FAMILY.to_string()],
     );
+    // 官方 Codicons 不含中文；追加系统 CJK 字体作为正文字体与等宽字体的
+    // 回退（不打包分发任何系统字体），避免中文界面与中文源码显示成方框。
+    if let Some(font) = system_cjk_font() {
+        let name = SYSTEM_CJK_FONT_NAME.to_string();
+        fonts
+            .font_data
+            .insert(name.clone(), std::sync::Arc::clone(font));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let fallbacks = fonts.families.entry(family).or_default();
+            if !fallbacks.contains(&name) {
+                fallbacks.push(name.clone());
+            }
+        }
+    }
     ctx.set_fonts(fonts);
 
     let mut visuals = egui::Visuals::dark();
@@ -163,6 +177,69 @@ pub(super) fn configure_style(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(6.0, 4.0);
         style.spacing.button_padding = vec2(6.0, 3.0);
     });
+}
+
+const SYSTEM_CJK_FONT_NAME: &str = "system-cjk";
+
+/// 从操作系统按平台候选顺序读取一份 CJK 字体，进程内只读一次并共享字节。
+/// `RUSTCODE_UI_FONT` 可覆盖候选路径（自定义字体文件）。系统没有可用 CJK
+/// 字体时返回 `None`，egui 仍使用内置拉丁字体回退。
+fn system_cjk_font() -> Option<&'static std::sync::Arc<egui::FontData>> {
+    use std::path::PathBuf;
+    use std::sync::{Arc, OnceLock};
+    static FONT: OnceLock<Option<Arc<egui::FontData>>> = OnceLock::new();
+    FONT.get_or_init(|| {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(path) = std::env::var_os("RUSTCODE_UI_FONT") {
+            candidates.push(PathBuf::from(path));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let fonts_dir = std::env::var_os("WINDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("Fonts");
+            for name in [
+                "msyh.ttc",
+                "msyh.ttf",
+                "simhei.ttf",
+                "Deng.ttf",
+                "simsun.ttc",
+                "msjh.ttc",
+            ] {
+                candidates.push(fonts_dir.join(name));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for path in [
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ] {
+                candidates.push(PathBuf::from(path));
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for path in [
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ] {
+                candidates.push(PathBuf::from(path));
+            }
+        }
+        candidates.into_iter().find_map(|path| {
+            std::fs::read(&path)
+                .ok()
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| Arc::new(egui::FontData::from_owned(bytes)))
+        })
+    })
+    .as_ref()
 }
 
 fn frame_fill(fill: Color32) -> egui::Frame {
@@ -9128,5 +9205,41 @@ fn completion_codicon(kind: i64) -> &'static str {
         24 => "symbol-operator",
         25 => "symbol-type-parameter",
         _ => "symbol-misc",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_fonts_render_cjk_ui_text_without_tofu() {
+        let ctx = egui::Context::default();
+        configure_style(&ctx);
+        assert!(
+            ctx.fonts_mut(
+                |fonts| fonts.has_glyphs(&FontId::proportional(13.0), "资源管理器搜索替换调试终端")
+            ),
+            "proportional family must cover the Chinese UI labels"
+        );
+        assert!(
+            ctx.fonts_mut(|fonts| fonts.has_glyphs(&FontId::monospace(13.0), "中文源码注释")),
+            "monospace family must cover CJK source text"
+        );
+        // Latin UI text still uses the bundled default fonts and Codicons
+        // stay addressable through their dedicated family.
+        assert!(ctx.fonts_mut(|fonts| fonts.has_glyph(&FontId::proportional(13.0), 'A')));
+        assert!(ctx.fonts_mut(|fonts| fonts.has_glyph(
+            &FontId::new(13.0, egui::FontFamily::Name(codicons::FONT_FAMILY.into())),
+            '\u{eac5}'
+        )));
+        let fallback_installed = ctx.fonts(|fonts| {
+            fonts
+                .definitions()
+                .families
+                .get(&egui::FontFamily::Proportional)
+                .is_some_and(|family| family.iter().any(|name| name == SYSTEM_CJK_FONT_NAME))
+        });
+        assert_eq!(fallback_installed, system_cjk_font().is_some());
     }
 }
