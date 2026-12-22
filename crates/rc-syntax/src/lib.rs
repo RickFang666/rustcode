@@ -37,6 +37,13 @@ pub struct SourceEdit {
     pub new_end_column: usize,
 }
 
+/// Inclusive 0-based line range reported by a language folding provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SyntaxFoldRange {
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
 impl SourceEdit {
     /// Convert a single applied transaction edit into a syntax-tree edit.
     ///
@@ -111,6 +118,13 @@ pub trait SyntaxEngine {
     fn apply_edit(&mut self, edit: &SourceEdit, source: &str) -> ParsedDocument {
         let _ = edit;
         self.parse(source)
+    }
+
+    /// Inclusive 0-based line ranges suitable for the editor folding model.
+    /// Engines without a structural provider return an empty list; the UI
+    /// merges this with region markers, indentation and LSP folding ranges.
+    fn folding_ranges(&self) -> Vec<SyntaxFoldRange> {
+        Vec::new()
     }
 }
 

@@ -151,6 +151,7 @@ fn run_fake_server() {
                                 "documentRangeFormattingProvider": true,
                                 "codeActionProvider": true,
                                 "workspaceSymbolProvider": { "resolveProvider": true },
+                                "foldingRangeProvider": true,
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -209,6 +210,20 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write diagnostics");
+            }
+            "textDocument/foldingRange" => {
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [
+                            {"startLine": 0, "endLine": 1, "kind": "region"},
+                            {"startLine": 1, "endLine": 3, "kind": "comment", "collapsedText": "..."}
+                        ]
+                    }),
+                )
+                .expect("write foldingRange response");
             }
             "workspace/symbol" => {
                 let uri = documents
@@ -491,6 +506,24 @@ fn main() {
     }
     assert_eq!(manager.incremental_changes_sent(), 1);
     assert_eq!(manager.full_changes_sent(), 0);
+    assert!(manager.supports_folding_ranges());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(ranges) = manager.folding_ranges_for(&sample) {
+            assert_eq!(ranges.len(), 2);
+            assert_eq!((ranges[0].start_line, ranges[0].end_line), (0, 1));
+            assert_eq!(ranges[0].kind.as_deref(), Some("region"));
+            assert_eq!((ranges[1].start_line, ranges[1].end_line), (1, 3));
+            assert_eq!(ranges[1].kind.as_deref(), Some("comment"));
+            break;
+        }
+        let _ = manager.recv_timeout(Duration::from_millis(200));
+        assert!(
+            Instant::now() < deadline,
+            "configured server foldingRange timed out: {}",
+            manager.status
+        );
+    }
     assert!(manager.supports_prepare_rename());
     assert!(manager.request_prepare_rename(&sample, 0, 7));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -602,7 +635,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

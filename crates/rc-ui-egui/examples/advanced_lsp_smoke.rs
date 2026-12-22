@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use rc_syntax::SymbolKind;
 use rc_ui_egui::lsp_client::{
-    CodeActionItem, CompletionItem, LspAction, LspDocumentSymbol, LspLocation, LspManager,
-    LspTextEdit, LspWorkspaceSymbol,
+    CodeActionItem, CompletionItem, LspAction, LspDocumentSymbol, LspFoldingRange, LspLocation,
+    LspManager, LspTextEdit, LspWorkspaceSymbol,
 };
 use rc_ui_egui::snippet::{expand_snippet, SnippetContext};
 
@@ -145,6 +145,27 @@ fn wait_for_document_symbols(
     }
 }
 
+fn wait_for_folding_ranges(
+    lsp: &mut LspManager,
+    path: &Path,
+    timeout: Duration,
+) -> Vec<LspFoldingRange> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(ranges) = lsp.folding_ranges_for(path) {
+            if !ranges.is_empty() {
+                return ranges.to_vec();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "folding ranges timed out; status={}",
+            lsp.status
+        );
+        let _ = lsp.recv_timeout(Duration::from_millis(200));
+    }
+}
+
 fn wait_for_workspace_symbols(
     lsp: &mut LspManager,
     query: &str,
@@ -230,6 +251,11 @@ fn main() {
     lsp.did_open(&main_rs, "rust", &source);
 
     let document_symbols = wait_for_document_symbols(&mut lsp, &main_rs, Duration::from_secs(30));
+    let mut folding_ranges = wait_for_folding_ranges(&mut lsp, &main_rs, Duration::from_secs(30));
+    assert!(lsp.supports_folding_ranges());
+    assert!(folding_ranges
+        .iter()
+        .any(|range| range.end_line > range.start_line));
     assert!(
         document_symbols.iter().any(|symbol| {
             symbol.name == "replace_selections" && symbol.kind == SymbolKind::Function
@@ -535,6 +561,10 @@ fn main() {
     );
     let semantic_count = wait_for_semantic_tokens(&mut lsp, &main_rs, Duration::from_secs(15));
     assert!(semantic_count > 0);
+    let refreshed_folding_ranges =
+        wait_for_folding_ranges(&mut lsp, &main_rs, Duration::from_secs(15));
+    assert!(!refreshed_folding_ranges.is_empty());
+    folding_ranges = refreshed_folding_ranges;
     assert!(
         lsp.semantic_tokens_delta_updates() > delta_before,
         "expected a semantic token delta update, fallbacks={}, status={}",
@@ -589,13 +619,14 @@ fn main() {
     }
 
     println!(
-        "advanced LSP smoke OK: prepareRename range, {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions ({} preferred, sorted)",
+        "advanced LSP smoke OK: prepareRename range, {} references, {} rename edits across {} files, {} format edits, {} signature(s) with content-change retrigger, {} document symbols, {} folding ranges (refreshed after didChange), {} workspace symbols, {} semantic tokens ({} delta update(s)), documented completion `smoke_documented_helper` ({}), auto-import edit for `{}` ({}), {} code actions ({} preferred, sorted)",
         locations.len(),
         edit_count,
         renamed.len(),
         format_edits,
         signature_count,
         document_symbols.len(),
+        folding_ranges.len(),
         workspace_symbols.len(),
         semantic_count,
         lsp.semantic_tokens_delta_updates(),

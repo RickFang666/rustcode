@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use rc_core::{History, Merge, Point, TextBuffer, Transaction};
 use rc_syntax::{
     engine_for, language_for_path, ParsedDocument, PlainEngine, SourceEdit, SyntaxEngine,
+    SyntaxFoldRange,
 };
 use rc_ui::EditorView;
 
@@ -95,6 +96,10 @@ impl SyntaxSession {
 
     pub(crate) fn incremental_reparses(&self) -> usize {
         self.engine.incremental_reparses()
+    }
+
+    pub(crate) fn folding_ranges(&self) -> Vec<SyntaxFoldRange> {
+        self.engine.folding_ranges()
     }
 }
 

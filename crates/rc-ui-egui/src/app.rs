@@ -1300,6 +1300,8 @@ pub struct EditorApp {
     outline_applied_generation: u64,
     /// Last `LspManager` document-symbol generation applied to the Outline.
     lsp_outline_generation: u64,
+    /// Last `LspManager` folding-range generation applied to `FoldingState`.
+    lsp_folding_generation: u64,
     /// 正在后台运行的 Outline 扫描结果通道。
     outline_worker: Option<std::sync::mpsc::Receiver<(u64, Vec<rc_syntax::DocumentSymbol>)>>,
     /// Benchmark-only switch forcing a full syntax parse for A/B latency runs.
@@ -1563,6 +1565,7 @@ impl EditorApp {
             outline_generation: 0,
             outline_applied_generation: 0,
             lsp_outline_generation: 0,
+            lsp_folding_generation: 0,
             outline_worker: None,
             benchmark_full_syntax_reparse: false,
             status,
@@ -6257,9 +6260,36 @@ impl EditorApp {
     fn rebuild_folding_now(&mut self) {
         let tab_size = self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize;
         let enabled = self.folding_enabled();
-        self.document
-            .folding
-            .rebuild(&self.document.buffer, tab_size, enabled);
+        let mut providers: Vec<FoldRange> = if enabled {
+            self.document
+                .syntax
+                .folding_ranges()
+                .into_iter()
+                .filter(|range| range.end_line > range.start_line)
+                .map(|range| FoldRange {
+                    start: range.start_line,
+                    end: range.end_line,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if enabled {
+            if let Some(ranges) = self.lsp.folding_ranges_for(&self.document.path) {
+                providers.extend(ranges.iter().filter_map(|range| {
+                    let start = range.start_line as usize;
+                    let end = range.end_line as usize;
+                    (end > start).then_some(FoldRange { start, end })
+                }));
+            }
+        }
+        self.document.folding.rebuild_with_providers(
+            &self.document.buffer,
+            tab_size,
+            enabled,
+            &providers,
+        );
+        self.lsp_folding_generation = self.lsp.folding_ranges_generation();
         self.fold_display_layout = None;
         self.fold_display_key = None;
         self.fold_refresh_due = None;
@@ -6577,6 +6607,10 @@ impl EditorApp {
         }
         self.lsp_active_key = new_key;
         self.lsp_language_id = new_language;
+        // A pooled manager may already hold folding ranges for this document;
+        // rebuild immediately after switching managers rather than waiting for
+        // a new LSP response.
+        self.rebuild_folding_now();
     }
 
     /// Hot-swap the LSP registry without restarting the editor process.
@@ -7809,6 +7843,13 @@ impl EditorApp {
                     .flat_map(rc_syntax::DocumentSymbol::flatten)
                     .cloned()
                     .collect();
+            }
+        }
+        let folding_generation = self.lsp.folding_ranges_generation();
+        if folding_generation != self.lsp_folding_generation {
+            self.lsp_folding_generation = folding_generation;
+            if self.folding_enabled() {
+                self.rebuild_folding_now();
             }
         }
     }
@@ -20770,10 +20811,12 @@ fn main() {
         assert!(app.document.folding.is_collapsed_start(0));
         assert_eq!(app.document.cursor, Point::new(0, 6));
         app.ensure_inline_diff_layout();
-        assert_eq!(app.editor_row_count(), 6);
-        assert_eq!(app.visible_buffer_lines_for_rows(1..2), 5..6);
+        // Tree-sitter folds the closing brace into the range, matching
+        // rust-analyzer's inclusive `textDocument/foldingRange` convention.
+        assert_eq!(app.editor_row_count(), 5);
+        assert_eq!(app.visible_buffer_lines_for_rows(1..2), 6..7);
         assert_eq!(app.visible_buffer_lines_for_rows(0..1), 0..1);
-        assert_eq!(app.visible_buffer_lines_for_rows(5..6), 9..10);
+        assert_eq!(app.visible_buffer_lines_for_rows(4..5), 9..10);
 
         // Unfold at the header restores the body and keeps the caret there.
         app.execute_command("editor.unfold", &ctx);
@@ -20785,9 +20828,9 @@ fn main() {
         // Gutter toggling collapses and expands the secondary function.
         app.toggle_fold_at_line(7);
         assert!(app.document.folding.is_collapsed_start(7));
-        assert!(app.status.contains("已折叠 1 行"));
+        assert!(app.status.contains("已折叠 2 行"));
         app.ensure_inline_diff_layout();
-        assert_eq!(app.editor_row_count(), 9);
+        assert_eq!(app.editor_row_count(), 8);
         app.toggle_fold_at_line(7);
         assert!(!app.document.folding.is_collapsed_start(7));
         assert!(app.status.contains("已展开"));
@@ -20803,7 +20846,7 @@ fn main() {
         app.execute_command("editor.foldAll", &ctx);
         app.ensure_inline_diff_layout();
         assert_eq!(app.document.folding.collapsed_ranges().len(), 2);
-        assert_eq!(app.editor_row_count(), 5);
+        assert_eq!(app.editor_row_count(), 3);
         assert_eq!(app.document.cursor, Point::new(0, 7));
         assert_eq!(
             app.document.extra_selections,
@@ -21535,6 +21578,146 @@ fn main() {
         output.textures_delta.clear();
         assert_eq!(scrolled_hit.unwrap().0, 1);
 
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rust_tree_sitter_folding_provider_covers_items_arrays_and_updates_incrementally() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-syntax-folding-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("syntax.rs");
+        let source = "fn outer() {\n    let values = [\n        1,\n        2,\n    ];\n    if true {\n        work();\n    }\n}\n\nstruct Demo {\n    first: i32,\n    second: i32,\n}\n";
+        std::fs::write(&path, source).unwrap();
+        let mut app = EditorApp::new(path);
+        assert!(
+            !app.lsp.ready,
+            "local tree-sitter provider must work without LSP"
+        );
+        assert_eq!(
+            app.document.folding.ranges(),
+            &[
+                FoldRange { start: 0, end: 8 },
+                FoldRange { start: 1, end: 4 },
+                FoldRange { start: 5, end: 7 },
+                FoldRange { start: 10, end: 13 },
+            ]
+        );
+        let full_rows = app.editor_row_count();
+        app.toggle_fold_at_line(0);
+        app.ensure_inline_diff_layout();
+        assert!(app.document.folding.is_collapsed_start(0));
+        assert_eq!(app.editor_row_count(), full_rows - 8);
+        assert_eq!(app.visible_buffer_lines_for_rows(1..2), 9..10);
+        app.toggle_fold_at_line(0);
+
+        // The persistent tree-sitter engine is updated by the single edit and
+        // the debounced folding refresh sees the shifted item/array ranges.
+        app.document.cursor = Point::new(3, 10);
+        app.document.anchor = app.document.cursor;
+        app.insert_text("\n        3,");
+        assert!(app.document.folding.is_dirty());
+        app.fold_refresh_due = Some(Instant::now() - Duration::from_millis(1));
+        app.flush_folding_refresh_if_due();
+        assert!(!app.document.folding.is_dirty());
+        assert_eq!(
+            app.document.folding.range_starting_at(0),
+            Some(FoldRange { start: 0, end: 9 })
+        );
+        assert_eq!(
+            app.document.folding.range_starting_at(1),
+            Some(FoldRange { start: 1, end: 5 })
+        );
+        assert_eq!(
+            app.document.folding.range_starting_at(11),
+            Some(FoldRange { start: 11, end: 14 })
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lsp_folding_ranges_merge_with_regions_and_rebuild_on_manager_generation() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-lsp-folding-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("script.py");
+        std::fs::write(
+            &path,
+            "# region sample\nalpha = 1\nbeta = 2\n# endregion\n\ndef run():\n    return 1\n",
+        )
+        .unwrap();
+        let mut app = EditorApp::new(path);
+        let document_path = app.document.path.clone();
+        assert_eq!(
+            app.document.folding.ranges(),
+            &[
+                FoldRange { start: 0, end: 3 },
+                FoldRange { start: 5, end: 6 },
+            ]
+        );
+        let provider_ranges = vec![crate::lsp_client::LspFoldingRange {
+            start_line: 1,
+            end_line: 2,
+            kind: Some("region".into()),
+            collapsed_text: None,
+        }];
+        app.lsp
+            .set_folding_ranges_for_test(&document_path, provider_ranges.clone());
+        let generation = app.lsp.folding_ranges_generation();
+        assert_ne!(generation, app.lsp_folding_generation);
+        app.poll_lsp();
+        assert_eq!(app.lsp_folding_generation, generation);
+        assert_eq!(
+            app.document.folding.range_starting_at(1),
+            Some(FoldRange { start: 1, end: 2 })
+        );
+        assert_eq!(
+            app.document.folding.range_starting_at(0),
+            Some(FoldRange { start: 0, end: 3 })
+        );
+
+        app.settings.extra = serde_json::json!({"editor.folding": false});
+        app.rebuild_folding_now();
+        assert!(app.document.folding.ranges().is_empty());
+        app.settings.extra = serde_json::json!({"editor.folding": true});
+        app.rebuild_folding_now();
+        assert_eq!(
+            app.document.folding.range_starting_at(1),
+            Some(FoldRange { start: 1, end: 2 })
+        );
+        assert_eq!(
+            app.document.folding.range_starting_at(0),
+            Some(FoldRange { start: 0, end: 3 })
+        );
+
+        // An empty provider response still advances the generation and falls
+        // back to region/indentation ranges without retaining stale LSP folds.
+        app.lsp
+            .set_folding_ranges_for_test(&document_path, Vec::new());
+        app.poll_lsp();
+        assert!(app.document.folding.range_starting_at(1).is_none());
+        assert_eq!(
+            app.document.folding.range_starting_at(0),
+            Some(FoldRange { start: 0, end: 3 })
+        );
+        assert_eq!(
+            app.document.folding.range_starting_at(5),
+            Some(FoldRange { start: 5, end: 6 })
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }

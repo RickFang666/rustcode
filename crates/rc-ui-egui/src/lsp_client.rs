@@ -173,6 +173,15 @@ pub struct LspDocumentSymbol {
     pub children: Vec<LspDocumentSymbol>,
 }
 
+/// One `textDocument/foldingRange` item (0-based inclusive line range).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspFoldingRange {
+    pub start_line: u32,
+    pub end_line: u32,
+    pub kind: Option<String>,
+    pub collapsed_text: Option<String>,
+}
+
 /// One `workspace/symbol` result with a resolved file location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspWorkspaceSymbol {
@@ -288,6 +297,7 @@ enum RequestFamily {
     Completion,
     CompletionResolve,
     DocumentSymbols,
+    FoldingRanges,
     WorkspaceSymbols,
     SemanticTokens,
     SemanticTokensRange,
@@ -312,6 +322,7 @@ enum PendingKind {
         generation: u64,
     },
     DocumentSymbols,
+    FoldingRanges,
     WorkspaceSymbols {
         generation: u64,
         query: String,
@@ -348,6 +359,7 @@ impl PendingKind {
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
             PendingKind::DocumentSymbols => RequestFamily::DocumentSymbols,
+            PendingKind::FoldingRanges => RequestFamily::FoldingRanges,
             PendingKind::WorkspaceSymbols { .. } | PendingKind::WorkspaceSymbolResolve { .. } => {
                 RequestFamily::WorkspaceSymbols
             }
@@ -412,6 +424,9 @@ pub struct LspManager {
     document_symbol_provider: bool,
     document_symbols: HashMap<PathBuf, Vec<LspDocumentSymbol>>,
     document_symbols_generation: u64,
+    folding_range_provider: bool,
+    folding_ranges: HashMap<PathBuf, Vec<LspFoldingRange>>,
+    folding_ranges_generation: u64,
     workspace_symbol_provider: bool,
     workspace_symbol_resolve_provider: bool,
     workspace_symbol_generation: u64,
@@ -478,6 +493,9 @@ impl LspManager {
             document_symbol_provider: false,
             document_symbols: HashMap::new(),
             document_symbols_generation: 0,
+            folding_range_provider: false,
+            folding_ranges: HashMap::new(),
+            folding_ranges_generation: 0,
             workspace_symbol_provider: false,
             workspace_symbol_resolve_provider: false,
             workspace_symbol_generation: 0,
@@ -636,6 +654,9 @@ impl LspManager {
         self.document_symbol_provider = false;
         self.document_symbols.clear();
         self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
+        self.folding_range_provider = false;
+        self.folding_ranges.clear();
+        self.folding_ranges_generation = self.folding_ranges_generation.wrapping_add(1);
         self.workspace_symbol_provider = false;
         self.workspace_symbol_resolve_provider = false;
         self.workspace_symbol_generation = self.workspace_symbol_generation.wrapping_add(1);
@@ -649,6 +670,28 @@ impl LspManager {
 
     pub fn document_symbols_generation(&self) -> u64 {
         self.document_symbols_generation
+    }
+
+    pub fn supports_folding_ranges(&self) -> bool {
+        self.folding_range_provider
+    }
+
+    pub fn folding_ranges_for(&self, path: &Path) -> Option<&[LspFoldingRange]> {
+        self.folding_ranges.get(path).map(Vec::as_slice)
+    }
+
+    pub fn folding_ranges_generation(&self) -> u64 {
+        self.folding_ranges_generation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_folding_ranges_for_test(
+        &mut self,
+        path: &Path,
+        ranges: Vec<LspFoldingRange>,
+    ) {
+        self.folding_ranges.insert(path.to_path_buf(), ranges);
+        self.folding_ranges_generation = self.folding_ranges_generation.wrapping_add(1);
     }
 
     pub fn supports_workspace_symbols(&self) -> bool {
@@ -894,10 +937,12 @@ impl LspManager {
         }
         let use_ranges = self.configure_semantic_token_mode(path, text, false);
         self.document_symbols.remove(path);
+        self.folding_ranges.remove(path);
         if !use_ranges {
             self.request_semantic_tokens(path);
         }
         self.request_document_symbols(path);
+        self.request_folding_ranges(path);
     }
 
     /// Synchronize the current document text; opens the document on first use
@@ -916,6 +961,7 @@ impl LspManager {
         self.clear_completions();
         self.signature_help = None;
         self.document_symbols.remove(path);
+        self.folding_ranges.remove(path);
         let previous = self
             .synced_text
             .insert(path.to_path_buf(), text.to_string());
@@ -968,6 +1014,7 @@ impl LspManager {
             self.request_semantic_tokens(path);
         }
         self.request_document_symbols(path);
+        self.request_folding_ranges(path);
     }
 
     /// Record a local edit immediately: bump the expected version and cancel
@@ -992,6 +1039,7 @@ impl LspManager {
             self.semantic_tokens_stale.insert(path.to_path_buf());
         }
         self.document_symbols.remove(path);
+        self.folding_ranges.remove(path);
     }
 
     fn cancel_pending_for(&mut self, path: &Path) {
@@ -1275,6 +1323,21 @@ impl LspManager {
             json!({ "textDocument": { "uri": path_to_uri(path) } }),
             path,
             PendingKind::DocumentSymbols,
+        )
+    }
+
+    /// Request line folding ranges when the initialized server advertises
+    /// `foldingRangeProvider`. Older requests for the same document are dropped
+    /// by `cancel_pending_for` before a debounced sync.
+    pub fn request_folding_ranges(&mut self, path: &Path) -> bool {
+        if !self.folding_range_provider || !self.ready || self.service.is_none() {
+            return false;
+        }
+        self.send_request(
+            "textDocument/foldingRange",
+            json!({ "textDocument": { "uri": path_to_uri(path) } }),
+            path,
+            PendingKind::FoldingRanges,
         )
     }
 
@@ -1575,6 +1638,9 @@ impl LspManager {
                 self.document_symbol_provider = capabilities
                     .get("documentSymbolProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.folding_range_provider = capabilities
+                    .get("foldingRangeProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.workspace_symbol_provider = capabilities
                     .get("workspaceSymbolProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
@@ -1760,6 +1826,18 @@ impl LspManager {
                         self.document_symbols.remove(&path);
                     }
                 }
+                None
+            }
+            PendingKind::FoldingRanges => {
+                match result.ok().and_then(|value| parse_folding_ranges(&value)) {
+                    Some(ranges) => {
+                        self.folding_ranges.insert(path, ranges);
+                    }
+                    None => {
+                        self.folding_ranges.remove(&path);
+                    }
+                }
+                self.folding_ranges_generation = self.folding_ranges_generation.wrapping_add(1);
                 None
             }
             PendingKind::WorkspaceSymbols { generation, query } => {
@@ -2424,6 +2502,51 @@ fn parse_workspace_symbol_candidates(
             })
         })
         .collect()
+}
+
+fn parse_folding_ranges(value: &Value) -> Option<Vec<LspFoldingRange>> {
+    let items = value.as_array()?;
+    let mut ranges = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(start_line) = item
+            .get("startLine")
+            .and_then(Value::as_u64)
+            .and_then(|line| u32::try_from(line).ok())
+        else {
+            continue;
+        };
+        let Some(end_line) = item
+            .get("endLine")
+            .and_then(Value::as_u64)
+            .and_then(|line| u32::try_from(line).ok())
+        else {
+            continue;
+        };
+        // Folding a single line has no visible effect and is invalid per the
+        // LSP shape used by VS Code; ignore it and keep valid siblings.
+        if end_line <= start_line {
+            continue;
+        }
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|kind| !kind.is_empty())
+            .map(str::to_string);
+        let collapsed_text = item
+            .get("collapsedText")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .map(|text| text.chars().take(256).collect());
+        ranges.push(LspFoldingRange {
+            start_line,
+            end_line,
+            kind,
+            collapsed_text,
+        });
+    }
+    ranges.sort_by_key(|range| (range.start_line, range.end_line));
+    ranges.dedup();
+    Some(ranges)
 }
 
 fn parse_semantic_tokens_legend(capabilities: &Value) -> Option<SemanticTokensLegend> {
@@ -4748,5 +4871,118 @@ mod tests {
         assert!(action.is_none());
         assert_eq!(manager.stale_responses_dropped(), 1);
         assert!(manager.pending.is_empty());
+    }
+
+    #[test]
+    fn parses_folding_ranges_and_filters_invalid_items() {
+        let parsed = parse_folding_ranges(&json!([
+            {
+                "startLine": 4,
+                "endLine": 8,
+                "kind": "region",
+                "collapsedText": "collapsed"
+            },
+            {"startLine": 1, "endLine": 3},
+            {"startLine": 2, "endLine": 2},
+            {"startLine": 9, "endLine": 7},
+            {"startLine": -1, "endLine": 3},
+            {
+                "startLine": 4,
+                "endLine": 8,
+                "kind": "region",
+                "collapsedText": "collapsed"
+            }
+        ]))
+        .expect("folding range array");
+        assert_eq!(
+            parsed,
+            vec![
+                LspFoldingRange {
+                    start_line: 1,
+                    end_line: 3,
+                    kind: None,
+                    collapsed_text: None,
+                },
+                LspFoldingRange {
+                    start_line: 4,
+                    end_line: 8,
+                    kind: Some("region".into()),
+                    collapsed_text: Some("collapsed".into()),
+                },
+            ]
+        );
+        assert!(parse_folding_ranges(&json!({"startLine": 0})).is_none());
+    }
+
+    #[test]
+    fn manager_records_folding_range_capability_and_version_guarded_responses() {
+        let document = PathBuf::from("folding-manager-test.py");
+        let mut manager = LspManager::disabled("test");
+        assert!(!manager.supports_folding_ranges());
+        let action = manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "foldingRangeProvider": true
+        }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(manager.supports_folding_ranges());
+        let generation_before = manager.folding_ranges_generation();
+        manager.versions.insert(document.clone(), 3);
+        manager.pending.insert(
+            201,
+            PendingRequest {
+                kind: PendingKind::FoldingRanges,
+                path: document.clone(),
+                version: 3,
+            },
+        );
+        let action = manager.handle_event(ServiceEvent::Response {
+            id: 201,
+            result: Ok(json!([
+                {"startLine": 0, "endLine": 2, "kind": "region"},
+                {"startLine": 4, "endLine": 6, "kind": "comment"}
+            ])),
+        });
+        assert!(action.is_none());
+        assert!(manager.folding_ranges_generation() > generation_before);
+        let ranges = manager.folding_ranges_for(&document).expect("cached folds");
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(ranges[0].start_line, 0);
+        assert_eq!(ranges[0].end_line, 2);
+        assert_eq!(ranges[0].kind.as_deref(), Some("region"));
+        assert_eq!(ranges[1].start_line, 4);
+
+        let stale_before = manager.stale_responses_dropped();
+        manager.pending.insert(
+            202,
+            PendingRequest {
+                kind: PendingKind::FoldingRanges,
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 202,
+            result: Ok(json!([{"startLine": 0, "endLine": 99}])),
+        });
+        assert!(manager.stale_responses_dropped() > stale_before);
+        assert_eq!(
+            manager.folding_ranges_for(&document).unwrap()[0].end_line,
+            2
+        );
+
+        let generation_before_error = manager.folding_ranges_generation();
+        manager.pending.insert(
+            203,
+            PendingRequest {
+                kind: PendingKind::FoldingRanges,
+                path: document.clone(),
+                version: 3,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 203,
+            result: Err("folding request failed".into()),
+        });
+        assert!(manager.folding_ranges_generation() > generation_before_error);
+        assert!(manager.folding_ranges_for(&document).is_none());
     }
 }

@@ -10,7 +10,7 @@ use rc_core::Point;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::highlight::{byte_column_to_char_column, Highlight, HighlightKind, ParsedDocument};
-use crate::SyntaxEngine;
+use crate::{SyntaxEngine, SyntaxFoldRange};
 
 /// 内置 Rust 语法。
 pub const TS_RUST: &str = "rust";
@@ -207,6 +207,13 @@ impl SyntaxEngine for TreeSitterEngine {
 
     fn reparse(&mut self, source: &str) -> ParsedDocument {
         self.parse_fresh(source)
+    }
+
+    fn folding_ranges(&self) -> Vec<SyntaxFoldRange> {
+        self.tree
+            .as_ref()
+            .map(|tree| compute_tree_folding_ranges(tree.root_node()))
+            .unwrap_or_default()
     }
 
     fn apply_edit(&mut self, edit: &crate::SourceEdit, source: &str) -> ParsedDocument {
@@ -442,6 +449,113 @@ fn byte_to_point(byte_offset: usize, source: &str, lines: &LineTable) -> Point {
         byte_column_to_char_column(&source[line_start..line_end], byte_column) as usize
     };
     Point::new(row as u32, column as u32)
+}
+
+const MAX_SYNTAX_FOLD_RANGES: usize = 5_000;
+
+fn is_foldable_rust_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "impl_item"
+            | "trait_item"
+            | "mod_item"
+            | "foreign_mod_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "macro_definition"
+            | "enum_variant"
+            | "block"
+            | "match_expression"
+            | "closure_expression"
+            | "array_expression"
+            | "struct_expression"
+            | "field_initializer_list"
+            | "token_tree"
+            | "use_list"
+            | "parameters"
+            | "arguments"
+            | "type_parameters"
+            | "type_arguments"
+            | "block_comment"
+    )
+}
+
+fn normalize_syntax_folds(mut ranges: Vec<SyntaxFoldRange>) -> Vec<SyntaxFoldRange> {
+    ranges.retain(|range| range.end_line > range.start_line);
+    ranges.sort_by(|left, right| {
+        left.start_line
+            .cmp(&right.start_line)
+            .then_with(|| right.end_line.cmp(&left.end_line))
+    });
+    let mut previous_start = None;
+    ranges.retain(|range| {
+        if previous_start == Some(range.start_line) {
+            false
+        } else {
+            previous_start = Some(range.start_line);
+            true
+        }
+    });
+    ranges.truncate(MAX_SYNTAX_FOLD_RANGES);
+    ranges
+}
+
+/// Derive VS Code-style line folds from the Rust tree-sitter tree. Item nodes
+/// fold from their declaration line through the closing delimiter, while nested
+/// blocks/arrays/argument lists/comments supply inner fold points. Repeated
+/// start lines (for example a function and its body block) keep the widest range.
+fn compute_tree_folding_ranges(root: Node<'_>) -> Vec<SyntaxFoldRange> {
+    let mut ranges = Vec::new();
+    let mut line_comment_rows = Vec::new();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let kind = node.kind();
+        if !node.is_error() && !node.is_missing() {
+            let start_line = node.start_position().row;
+            let end_line = node.end_position().row;
+            if kind == "line_comment" {
+                line_comment_rows.push(start_line);
+            } else if is_foldable_rust_node(kind) && end_line > start_line {
+                ranges.push(SyntaxFoldRange {
+                    start_line,
+                    end_line,
+                });
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+
+    // Rust-analyzer groups adjacent line comments into a comment fold; mirror
+    // that locally so rustdoc/comment blocks fold without an LSP round trip.
+    line_comment_rows.sort_unstable();
+    line_comment_rows.dedup();
+    let mut cursor = 0usize;
+    while cursor < line_comment_rows.len() {
+        let start_line = line_comment_rows[cursor];
+        let mut end_line = start_line;
+        while cursor + 1 < line_comment_rows.len()
+            && line_comment_rows[cursor + 1] == end_line.saturating_add(1)
+        {
+            cursor += 1;
+            end_line = line_comment_rows[cursor];
+        }
+        if end_line > start_line {
+            ranges.push(SyntaxFoldRange {
+                start_line,
+                end_line,
+            });
+        }
+        cursor += 1;
+    }
+    normalize_syntax_folds(ranges)
 }
 
 fn walk_intersecting(
@@ -777,5 +891,56 @@ mod tests {
         let mut engine = TreeSitterEngine::rust();
         let doc = engine.parse("fn main( { let = ; }");
         assert!(doc.error_count > 0);
+    }
+
+    #[test]
+    fn folding_ranges_cover_rust_items_blocks_comments_and_incremental_edits() {
+        use crate::SourceEdit;
+        use rc_core::TextBuffer;
+
+        let source = "//! first\n//! second\n//! third\n\nfn outer() {\n    let values = [\n        1,\n        2,\n    ];\n    if true {\n        work();\n    }\n}\n\nstruct Demo {\n    first: i32,\n    second: i32,\n}\n\nimpl Demo {\n    fn method(&self) {\n        match 1 {\n            1 => {\n                println!(\"one\");\n            }\n            _ => {}\n        }\n    }\n}\n\n/* block\n   comment\n   body */\n";
+        let mut engine = TreeSitterEngine::rust();
+        engine.parse(source);
+        let ranges = engine.folding_ranges();
+        let fold = |start_line, end_line| SyntaxFoldRange {
+            start_line,
+            end_line,
+        };
+        assert!(
+            ranges.contains(&fold(0, 2)),
+            "line-comment fold: {ranges:?}"
+        );
+        assert!(ranges.contains(&fold(4, 12)), "function fold: {ranges:?}");
+        assert!(ranges.contains(&fold(5, 8)), "array fold: {ranges:?}");
+        assert!(ranges.contains(&fold(9, 11)), "block fold: {ranges:?}");
+        assert!(ranges.contains(&fold(14, 17)), "struct fold: {ranges:?}");
+        assert!(ranges.contains(&fold(19, 28)), "impl fold: {ranges:?}");
+        assert!(ranges.contains(&fold(20, 27)), "method fold: {ranges:?}");
+        assert!(ranges.contains(&fold(21, 26)), "match fold: {ranges:?}");
+        assert!(ranges.contains(&fold(22, 24)), "arm block fold: {ranges:?}");
+        assert!(ranges.contains(&fold(30, 32)), "comment fold: {ranges:?}");
+        let starts: Vec<_> = ranges.iter().map(|range| range.start_line).collect();
+        assert!(starts.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(ranges.len() <= MAX_SYNTAX_FOLD_RANGES);
+
+        let mut buffer = TextBuffer::from_str(source);
+        let insert_at = buffer.line_to_char(6);
+        let transaction = buffer.insert(insert_at, "        // inserted\n");
+        let edit = SourceEdit::from_transaction(&buffer, &transaction).expect("single edit");
+        let _ = engine.apply_edit(&edit, &buffer.to_string());
+        let edited = engine.folding_ranges();
+        let outer = edited
+            .iter()
+            .find(|range| range.start_line == 4)
+            .expect("outer function after incremental edit");
+        assert_eq!(outer.end_line, 13, "incremental tree folding: {edited:?}");
+        assert!(
+            edited.contains(&fold(5, 9)),
+            "shifted array fold: {edited:?}"
+        );
+        assert!(
+            edited.contains(&fold(10, 12)),
+            "shifted block fold: {edited:?}"
+        );
     }
 }

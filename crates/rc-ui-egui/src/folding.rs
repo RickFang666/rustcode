@@ -1,11 +1,12 @@
-//! Indentation-based code folding model.
+//! Multi-provider code folding model.
 //!
-//! The state lives with each `DocumentState`, so tabs and split groups keep
-//! their own collapsed ranges. Candidate computation is pure and unit-tested;
-//! `EditorApp` renders folded rows without materializing a second text model.
+//! Ranges come from tree-sitter/LSP providers, `#region` comment markers and
+//! indentation fallback, then merge into one line-indexed model. The state lives
+//! with each `DocumentState`, so tabs and split groups keep their own collapsed
+//! ranges. `EditorApp` renders folded rows without materializing a second model.
 
 use std::cmp::Reverse;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rc_core::TextBuffer;
 
@@ -20,6 +21,104 @@ impl FoldRange {
     pub(crate) fn span_lines(self) -> usize {
         self.end.saturating_sub(self.start)
     }
+}
+
+/// VS Code's current default upper bound for foldable regions.
+pub(crate) const MAX_FOLD_RANGES: usize = 5_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionMarker {
+    Start,
+    End,
+}
+
+/// Recognize `region` / `endregion` markers inside common line-comment forms:
+/// `// #region`, `# region`, `-- #region`, `<!-- #region -->` and `/* #region */`.
+fn region_marker(line: &str) -> Option<RegionMarker> {
+    let trimmed = line.trim_start();
+    let body = trimmed
+        .strip_prefix("//")
+        .or_else(|| trimmed.strip_prefix("<!--"))
+        .or_else(|| trimmed.strip_prefix("/*"))
+        .or_else(|| trimmed.strip_prefix('#'))
+        .or_else(|| trimmed.strip_prefix("--"))?;
+    let body = body.trim_start();
+    let body = body.strip_prefix('#').unwrap_or(body).trim_start();
+    let lower = body.to_ascii_lowercase();
+    let (marker, length) = if lower.starts_with("endregion") {
+        (RegionMarker::End, "endregion".len())
+    } else if lower.starts_with("region") {
+        (RegionMarker::Start, "region".len())
+    } else {
+        return None;
+    };
+    if lower
+        .as_bytes()
+        .get(length)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        return None;
+    }
+    Some(marker)
+}
+
+/// Compute nested marker folds; the closing `#endregion` line is part of the
+/// fold range, matching VS Code's `FoldingRangeKind.Region` convention.
+pub(crate) fn compute_region_folds(buffer: &TextBuffer) -> Vec<FoldRange> {
+    let line_count = buffer.len_lines().max(1);
+    let mut stack = Vec::new();
+    let mut ranges = Vec::new();
+    for line in 0..line_count {
+        match region_marker(&buffer.line_text(line)) {
+            Some(RegionMarker::Start) => stack.push(line),
+            Some(RegionMarker::End) => {
+                if let Some(start) = stack.pop() {
+                    if line > start {
+                        ranges.push(FoldRange { start, end: line });
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    ranges.sort_by_key(|range| (range.start, Reverse(range.end)));
+    ranges.dedup();
+    ranges
+}
+
+/// Merge provider, region and indentation candidates. Duplicate start lines
+/// keep the widest range; overlapping providers stay nested and valid ranges
+/// are capped to `MAX_FOLD_RANGES` while preferring spans that hide more lines.
+pub(crate) fn merge_fold_ranges(
+    line_count: usize,
+    indentation: Vec<FoldRange>,
+    regions: Vec<FoldRange>,
+    providers: &[FoldRange],
+) -> Vec<FoldRange> {
+    let mut by_start: BTreeMap<usize, usize> = BTreeMap::new();
+    for range in providers.iter().copied().chain(regions).chain(indentation) {
+        if range.start < range.end && range.end < line_count {
+            by_start
+                .entry(range.start)
+                .and_modify(|end| *end = (*end).max(range.end))
+                .or_insert(range.end);
+        }
+    }
+    let mut ranges: Vec<_> = by_start
+        .into_iter()
+        .map(|(start, end)| FoldRange { start, end })
+        .collect();
+    if ranges.len() > MAX_FOLD_RANGES {
+        ranges.sort_by(|left, right| {
+            right
+                .span_lines()
+                .cmp(&left.span_lines())
+                .then_with(|| left.start.cmp(&right.start))
+        });
+        ranges.truncate(MAX_FOLD_RANGES);
+        ranges.sort_by_key(|range| (range.start, Reverse(range.end)));
+    }
+    ranges
 }
 
 /// Compute foldable indentation blocks with a single stack pass over the
@@ -93,10 +192,23 @@ pub(crate) struct FoldingState {
 }
 
 impl FoldingState {
+    #[cfg(test)]
     pub(crate) fn rebuild(&mut self, buffer: &TextBuffer, tab_size: usize, enabled: bool) {
+        self.rebuild_with_providers(buffer, tab_size, enabled, &[]);
+    }
+
+    pub(crate) fn rebuild_with_providers(
+        &mut self,
+        buffer: &TextBuffer,
+        tab_size: usize,
+        enabled: bool,
+        providers: &[FoldRange],
+    ) {
         self.line_count = buffer.len_lines().max(1);
         self.ranges = if enabled {
-            compute_indentation_folds(buffer, tab_size)
+            let indentation = compute_indentation_folds(buffer, tab_size);
+            let regions = compute_region_folds(buffer);
+            merge_fold_ranges(self.line_count, indentation, regions, providers)
         } else {
             Vec::new()
         };
@@ -366,5 +478,64 @@ mod tests {
         state.rebuild(&buffer, 2, false);
         assert!(state.ranges().is_empty());
         assert!(state.collapsed_ranges().is_empty());
+    }
+
+    #[test]
+    fn region_markers_fold_nested_blocks_and_ignore_unmatched_markers() {
+        let buffer = TextBuffer::from_str(
+            "# region outer\nfirst\n// #region inner\nsecond\n// #endregion\nlast\n# endregion\n# endregion\n",
+        );
+        assert_eq!(
+            compute_region_folds(&buffer),
+            vec![
+                FoldRange { start: 0, end: 6 },
+                FoldRange { start: 2, end: 4 },
+            ]
+        );
+        let buffer = TextBuffer::from_str(
+            "// #region css\n/* #region block */\na\n/* endregion */\n-- #endregion\n#region_name\n#region\nunclosed\n",
+        );
+        assert_eq!(
+            compute_region_folds(&buffer),
+            vec![
+                FoldRange { start: 0, end: 4 },
+                FoldRange { start: 1, end: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn providers_merge_with_regions_indentation_and_dedupe_by_start() {
+        let buffer =
+            TextBuffer::from_str("fn demo() {\n    if ready {\n        work();\n    }\n}\n");
+        let providers = [
+            FoldRange { start: 0, end: 4 },
+            FoldRange { start: 1, end: 3 },
+            FoldRange {
+                start: 99,
+                end: 120,
+            },
+        ];
+        let mut state = FoldingState::default();
+        state.rebuild_with_providers(&buffer, 4, true, &providers);
+        assert_eq!(
+            state.ranges(),
+            &[
+                FoldRange { start: 0, end: 4 },
+                FoldRange { start: 1, end: 3 }
+            ]
+        );
+        state.fold_at(0, false);
+        assert!(state.is_collapsed_start(0));
+        assert_eq!(state.mapped_visible_line(4), 0);
+        assert!(state.collapsed_ranges().len() == 1);
+    }
+
+    #[test]
+    fn region_markers_do_not_match_identifiers_or_non_comment_code() {
+        let buffer = TextBuffer::from_str(
+            "let region = 1;\nregion_is_open();\n// regions are not markers\n// #endregion\n",
+        );
+        assert!(compute_region_folds(&buffer).is_empty());
     }
 }
