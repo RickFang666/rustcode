@@ -711,6 +711,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("edit.toggleComment", "切换行注释"),
     ("view.toggleLineNumbers", "显示/隐藏行号"),
     ("editor.action.toggleMinimap", "切换缩略图 (Minimap)"),
+    (
+        "workbench.action.openSettings",
+        "首选项: 打开用户设置 (JSON)",
+    ),
+    (
+        "workbench.action.openGlobalKeybindings",
+        "首选项: 打开键盘快捷方式 (JSON)",
+    ),
     ("rustcode.reloadConfig", "重新加载设置与快捷键"),
     ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
     ("rustcode.lsp.definition", "LSP: 转到定义"),
@@ -6123,6 +6131,41 @@ impl EditorApp {
             .set_document(&self.workspace_root, &self.document.path);
     }
 
+    /// Create (when missing) and open the user-level settings or keybindings
+    /// file. The path comes from the watched config layers, so saving the tab
+    /// feeds directly into the automatic configuration hot reload.
+    fn open_user_config_layer(&mut self, keybindings: bool) {
+        let (path, default_contents, label) = if keybindings {
+            (
+                self.config_paths.keybindings.first().cloned(),
+                "[]\n",
+                "keybindings.json",
+            )
+        } else {
+            (
+                self.config_paths.settings.first().cloned(),
+                "{}\n",
+                "settings.json",
+            )
+        };
+        let Some(path) = path else {
+            self.status = "未配置用户级配置文件路径".into();
+            return;
+        };
+        if !path.is_file() {
+            let created = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, default_contents));
+            if let Err(error) = created {
+                self.status = format!("无法创建 {}: {error}", path.display());
+                return;
+            }
+        }
+        self.open_path(path);
+        self.status = format!("已打开 {label}（保存后自动热重载）");
+    }
+
     fn open_path(&mut self, path: PathBuf) {
         self.open_path_mode(path, false);
     }
@@ -6865,6 +6908,8 @@ impl EditorApp {
             "workbench.action.tasks.terminate" => self.terminate_active_task(),
             "workbench.action.output.toggleOutput" => self.toggle_output_panel(),
             "workbench.action.problems.focus" => self.toggle_problems_panel(),
+            "workbench.action.openSettings" => self.open_user_config_layer(false),
+            "workbench.action.openGlobalKeybindings" => self.open_user_config_layer(true),
             "rustcode.reloadConfig" => {
                 self.apply_loaded_settings(Settings::load_for_workspace(&self.workspace_root));
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
@@ -16533,6 +16578,144 @@ fn main() {
         assert!(app.pending_chord.is_empty());
         assert!(!app.explorer_open);
         assert_eq!(app.document.buffer.to_string(), "fn main() {}\n");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_config_shortcuts_open_user_files_and_feed_hot_reload() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-config-shortcuts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let config_dir = root.join("user-config");
+        let settings_path = config_dir.join("settings.json");
+        let keybindings_path = config_dir.join("keybindings.json");
+        let mut app = EditorApp::new_with_config_paths(
+            file,
+            vec![settings_path.clone()],
+            vec![keybindings_path.clone()],
+        );
+        app.keymap = Keymap::default_keymap();
+        assert!(!settings_path.exists());
+        assert!(!keybindings_path.exists());
+
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+
+        // Ctrl+, creates and opens the user settings JSON.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::Comma, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), "{}\n");
+        assert_eq!(
+            app.document.path,
+            std::fs::canonicalize(&settings_path).unwrap()
+        );
+        assert!(
+            app.status.contains("settings.json"),
+            "status={}",
+            app.status
+        );
+
+        // Editing and saving the opened JSON feeds the config hot reload.
+        std::fs::write(
+            &settings_path,
+            r#"{"editor":{"fontSize":17.5,"lineNumbers":false}}"#,
+        )
+        .unwrap();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.settings.editor.font_size == Some(17.5) && !app.show_line_numbers
+            }),
+            "opened settings file was not hot-reloaded; status={}",
+            app.status
+        );
+
+        // Ctrl+K Ctrl+S creates and opens the user keybindings JSON.
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::K, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.pending_chord.len(), 1);
+        assert!(app.status.contains("等待下一键"), "status={}", app.status);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![press(egui::Key::S, ctrl)]), |ui| {
+            super::shell::render_workbench(&mut app, ui)
+        });
+        output.textures_delta.clear();
+        assert_eq!(std::fs::read_to_string(&keybindings_path).unwrap(), "[]\n");
+        assert_eq!(
+            app.document.path,
+            std::fs::canonicalize(&keybindings_path).unwrap()
+        );
+        assert!(
+            app.status.contains("keybindings.json"),
+            "status={}",
+            app.status
+        );
+        assert!(app.pending_chord.is_empty());
+
+        // Saving the chord binding into the opened file enables it live.
+        std::fs::write(
+            &keybindings_path,
+            r#"[{"key":"ctrl+alt+j","command":"workbench.action.toggleSidebar"}]"#,
+        )
+        .unwrap();
+        let context = ConditionContext::new();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.keymap
+                    .resolve_best("ctrl+alt+j", &context)
+                    .is_some_and(|binding| binding.command == "workbench.action.toggleSidebar")
+            }),
+            "opened keybindings file was not hot-reloaded; status={}",
+            app.status
+        );
+
+        // Both commands are discoverable from the command palette.
+        let palette_ids: Vec<String> = app
+            .command_palette_entries()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(palette_ids
+            .iter()
+            .any(|id| id == "workbench.action.openSettings"));
+        assert!(palette_ids
+            .iter()
+            .any(|id| id == "workbench.action.openGlobalKeybindings"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

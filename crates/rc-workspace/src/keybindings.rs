@@ -105,6 +105,12 @@ impl Keymap {
         let bindings = [
             ("ctrl+shift+p", "workbench.action.showCommands", None),
             ("ctrl+p", "workbench.action.quickOpen", None),
+            ("ctrl+,", "workbench.action.openSettings", None),
+            (
+                "ctrl+k ctrl+s",
+                "workbench.action.openGlobalKeybindings",
+                None,
+            ),
             ("ctrl+t", "workbench.action.showAllSymbols", None),
             ("ctrl+g", "workbench.action.gotoLine", None),
             ("ctrl+shift+f", "workbench.action.search", None),
@@ -689,6 +695,22 @@ mod tests {
         .unwrap();
         assert!(only_editor.is_chord_prefix(&sequence("ctrl+k"), &context));
         assert!(!only_editor.is_chord_prefix(&sequence("ctrl+k"), &other));
+
+        // Built-in VS Code-compatible defaults: Ctrl+, opens settings and
+        // Ctrl+K Ctrl+S opens the keyboard shortcuts file.
+        let defaults = Keymap::default_keymap();
+        assert_eq!(
+            defaults.resolve_best("ctrl+,", &context).unwrap().command,
+            "workbench.action.openSettings"
+        );
+        assert!(defaults.is_chord_prefix(&sequence("ctrl+k"), &context));
+        assert_eq!(
+            defaults
+                .resolve_sequence_best(&sequence("ctrl+k ctrl+s"), &context)
+                .unwrap()
+                .command,
+            "workbench.action.openGlobalKeybindings"
+        );
     }
 
     #[test]
