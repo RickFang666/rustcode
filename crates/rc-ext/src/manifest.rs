@@ -56,6 +56,14 @@ impl CommandContribution {
     }
 }
 
+/// `contributes.menus.<menuId>` 中的一项菜单贡献。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuEntryContribution {
+    pub command: String,
+    pub when_expr: Option<String>,
+    pub group: Option<String>,
+}
+
 /// `contributes.keybindings` 中按当前平台解析后的默认快捷键。
 #[derive(Debug, Clone, PartialEq)]
 pub struct KeybindingContribution {
@@ -157,6 +165,47 @@ impl ExtensionManifest {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// 解析某个菜单 id 下的 `contributes.menus` 项；缺少命令的条目忽略。
+    pub fn menu_contributions(&self, menu_id: &str) -> Vec<MenuEntryContribution> {
+        let mut out = Vec::new();
+        let Some(items) = self
+            .contributes
+            .get("menus")
+            .and_then(|menus| menus.get(menu_id))
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for item in items {
+            let Some(command) = item
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+            else {
+                continue;
+            };
+            let when_expr = item
+                .get("when")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|when| !when.is_empty())
+                .map(ToOwned::to_owned);
+            let group = item
+                .get("group")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|group| !group.is_empty())
+                .map(ToOwned::to_owned);
+            out.push(MenuEntryContribution {
+                command: command.to_string(),
+                when_expr,
+                group,
+            });
+        }
+        out
     }
 
     /// 解析 `contributes.keybindings`，按平台覆盖（`win`/`mac`/`linux`）
@@ -433,6 +482,41 @@ mod tests {
         assert_eq!(bindings[1].command, "keys.second");
         assert!(bindings[1].when_expr.is_none());
         assert!(bindings[1].args.is_none());
+    }
+
+    #[test]
+    fn parses_menu_contributions_per_menu_id() {
+        let manifest = ExtensionManifest::from_json(
+            r#"{
+              "name": "menus", "version": "0.1.0",
+              "contributes": {
+                "menus": {
+                  "commandPalette": [
+                    {"command": "menus.run", "when": "editorTextFocus"},
+                    {"when": "editorTextFocus"},
+                    {"command": "menus.always"}
+                  ],
+                  "explorer/context": [
+                    {"command": "menus.explorer", "when": "resourceIsFile", "group": "1_actions"}
+                  ],
+                  "view/title": [{"command": "menus.view"}]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let palette = manifest.menu_contributions("commandPalette");
+        assert_eq!(palette.len(), 2);
+        assert_eq!(palette[0].command, "menus.run");
+        assert_eq!(palette[0].when_expr.as_deref(), Some("editorTextFocus"));
+        assert!(palette[0].group.is_none());
+        assert_eq!(palette[1].command, "menus.always");
+        assert!(palette[1].when_expr.is_none());
+
+        let explorer = manifest.menu_contributions("explorer/context");
+        assert_eq!(explorer.len(), 1);
+        assert_eq!(explorer[0].group.as_deref(), Some("1_actions"));
+        assert!(manifest.menu_contributions("missing/menu").is_empty());
     }
 
     #[test]

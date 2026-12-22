@@ -17,7 +17,7 @@ pub use activation::{manifest_matches, workspace_contains_matches, ActivationTri
 pub use command::{CommandEntry, CommandRegistry};
 pub use host::{
     ExtensionCommandExecution, ExtensionCommandOutcome, ExtensionCommandPoll, ExtensionHost,
-    ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, WasmLog,
+    ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, MenuContribution, WasmLog,
 };
 pub use manifest::{CommandContribution, ExtensionManifest, KeybindingContribution, Permission};
 pub use state::{load_extension_state, persist_extension_state, StateError};

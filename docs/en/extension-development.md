@@ -63,6 +63,7 @@ Parsed fields:
 | `activationEvents` | VS Code grammar: `*`, `onStartupFinished`, `onCommand:<id>` (including `onCommand:*`), `onLanguage:<id>`, `workspaceContains:<glob>`, `onView:<viewId>`, `onDebug`, `onDebug:<type>` and `onDebugResolve:<type>`. `onView` fires when the matching built-in sidebar/bottom-panel view becomes visible; `onDebug` fires before a debug configuration launches (before `preLaunchTask`), with compound configurations firing each member's real debug type. Commands wait until the owning extension is activated by a matching event; legacy manifests with an empty list keep VS Code's implicit command activation. The legacy `activation_events` alias is accepted |
 | `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
 | `contributes.keybindings` | Extension default shortcuts: `key`, platform overrides `win`/`mac`/`linux` (used instead of `key` when present), `command`, optional `when` and `args`; layered between built-in defaults and user/workspace `keybindings.json`, user-overridable, with binding `args` forwarded to extension commands |
+| `contributes.menus` | Menu contributions: `commandPalette` entries gate built-in/extension command visibility by `when`; `explorer/context` entries use `when` (e.g. `resourceIsFile`, `resourceIsFolder`), sort by `group` and append to Explorer file/folder context menus with `{scheme,path,fsPath,selectedPaths}` resource arguments; unsupported advanced `when` syntax hides entries conservatively |
 | `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
 | `permissions` | Capability declarations; `fs.read` and `fs.write` are exposed. `process.spawn` and `net` are parsed but have no host APIs yet |
@@ -333,4 +334,4 @@ Troubleshooting:
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.
-6. Add menus, configuration and status-bar contributions (keybinding contributions are implemented); packaging/update and signature verification.
+6. Add configuration and status-bar contributions (keybinding and menu contributions are implemented); packaging/update and signature verification.

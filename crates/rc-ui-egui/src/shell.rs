@@ -39,6 +39,10 @@ enum ExplorerContextAction {
     NewFolder(PathBuf),
     RevealActiveFile,
     RemoveRootFolder(PathBuf),
+    ExtensionCommand {
+        command: String,
+        args: serde_json::Value,
+    },
 }
 
 type TerminalRunStyle = (Color32, Option<Color32>, bool, bool);
@@ -2459,6 +2463,40 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
     refresh
 }
 
+fn explorer_resource_menu_args(path: &Path, action_paths: &[PathBuf]) -> serde_json::Value {
+    serde_json::json!({
+        "scheme": "file",
+        "path": path.to_string_lossy(),
+        "fsPath": path.to_string_lossy(),
+        "selectedPaths": action_paths
+            .iter()
+            .map(|selected| selected.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn render_explorer_extension_entries(
+    ui: &mut egui::Ui,
+    entries: &[(String, String)],
+    path: &Path,
+    action_paths: &[PathBuf],
+    actions: &mut Vec<ExplorerContextAction>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    ui.separator();
+    for (command, title) in entries {
+        if ui.button(title).clicked() {
+            actions.push(ExplorerContextAction::ExtensionCommand {
+                command: command.clone(),
+                args: explorer_resource_menu_args(path, action_paths),
+            });
+            ui.close();
+        }
+    }
+}
+
 fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut open_file: Option<(PathBuf, bool)> = None;
     let mut toggle_dir: Option<PathBuf> = None;
@@ -2481,6 +2519,8 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     let selected_before = app.explorer_selection.clone();
     let selected_paths_before = selected_before.paths_in_order(&visible_paths);
     let selected_count = selected_paths_before.len();
+    let extension_file_menu = app.extension_explorer_menu_entries(true);
+    let extension_folder_menu = app.extension_explorer_menu_entries(false);
     #[cfg(test)]
     let mut entry_rects = Vec::new();
 
@@ -2681,6 +2721,13 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                         ui.close();
                                     }
                                 }
+                                render_explorer_extension_entries(
+                                    ui,
+                                    &extension_folder_menu,
+                                    &root_path,
+                                    std::slice::from_ref(&root_path),
+                                    &mut context_actions,
+                                );
                             });
                             continue;
                         }
@@ -2827,6 +2874,18 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                         .push(ExplorerContextAction::Delete(action_paths.clone()));
                                     ui.close();
                                 }
+                                let extension_entries = if row.is_dir {
+                                    &extension_folder_menu
+                                } else {
+                                    &extension_file_menu
+                                };
+                                render_explorer_extension_entries(
+                                    ui,
+                                    extension_entries,
+                                    &path,
+                                    &action_paths,
+                                    &mut context_actions,
+                                );
                             });
                         }
                     }
@@ -2946,6 +3005,9 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             }
             ExplorerContextAction::RemoveRootFolder(root) => {
                 app.remove_workspace_folder(&root);
+            }
+            ExplorerContextAction::ExtensionCommand { command, args } => {
+                app.execute_command_with_args(&command, args, ctx);
             }
         }
     }

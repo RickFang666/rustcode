@@ -11203,16 +11203,83 @@ impl EditorApp {
     }
 
     /// 命令面板中可见的全部命令：内置命令在前，扩展贡献命令在后。
+    fn extension_menu_visible(
+        &self,
+        menu_id: &str,
+        command: &str,
+        context: &ConditionContext,
+    ) -> bool {
+        let entries: Vec<_> = self
+            .extensions
+            .menu_contributions(menu_id)
+            .into_iter()
+            .filter(|entry| entry.command == command)
+            .collect();
+        if entries.is_empty() {
+            return true;
+        }
+        entries.iter().any(|entry| {
+            entry
+                .when_expr
+                .as_deref()
+                .map(|expr| rc_workspace::keybindings::condition::eval(expr, context))
+                .unwrap_or(true)
+        })
+    }
+
+    /// Resolve `menus.explorer/context` entries for a file or folder resource.
+    /// Unsupported `when` syntax evaluates false (conservative hiding).
+    pub(super) fn extension_explorer_menu_entries(&self, is_file: bool) -> Vec<(String, String)> {
+        let context = ConditionContext::new()
+            .with("explorerViewletVisible", true)
+            .with("resourceIsFile", is_file)
+            .with("resourceIsFolder", !is_file);
+        let mut entries: Vec<_> = self
+            .extensions
+            .menu_contributions("explorer/context")
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .when_expr
+                    .as_deref()
+                    .map(|expr| rc_workspace::keybindings::condition::eval(expr, &context))
+                    .unwrap_or(true)
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a.group
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.group.as_deref().unwrap_or(""))
+        });
+        let mut seen = HashSet::new();
+        entries
+            .into_iter()
+            .filter(|entry| seen.insert(entry.command.clone()))
+            .map(|entry| (entry.command, entry.title))
+            .collect()
+    }
+
+    /// 命令面板中可见的全部命令：内置命令在前，扩展贡献命令在后。
     fn command_palette_entries(&self) -> Vec<(String, String)> {
         let query = self.palette_query.trim().to_lowercase();
+        let palette_context = ConditionContext::new()
+            .with("editorTextFocus", true)
+            .with("inputFocus", false);
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
         for (id, title) in filtered_commands(&self.palette_query) {
+            if !self.extension_menu_visible("commandPalette", id, &palette_context) {
+                continue;
+            }
             seen.insert(id);
             entries.push((id.to_string(), title.to_string()));
         }
         for (id, title) in self.extensions.palette_commands() {
             if seen.contains(id.as_str()) {
+                continue;
+            }
+            if !self.extension_menu_visible("commandPalette", &id, &palette_context) {
                 continue;
             }
             if command_matches(&query, &id, &title) {
@@ -27812,6 +27879,166 @@ fn main() {
         app.continue_or_start_debug();
         assert!(app.extensions.is_activated("debug-ext"));
         assert!(app.extensions.is_activated("debug-any"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_menu_contributions_filter_palette_and_render_explorer_context() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-menus-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let ext = root.join(".rustcode/extensions/menu-ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        let sample = root.join("sample.txt");
+        std::fs::write(&sample, "menu target\n").unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "menu-ext",
+              "displayName": "Menu Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "activationEvents": ["onCommand:menu-ext.run", "onCommand:menu-ext.hidden"],
+              "contributes": {
+                "commands": [
+                  {"command": "menu-ext.run", "title": "Run Menu Action", "category": "Menu Extension"},
+                  {"command": "menu-ext.hidden", "title": "Hidden Action"}
+                ],
+                "menus": {
+                  "commandPalette": [
+                    {"command": "menu-ext.hidden", "when": "false"},
+                    {"command": "workbench.action.openSettings", "when": "false"}
+                  ],
+                  "explorer/context": [
+                    {"command": "menu-ext.run", "when": "resourceIsFile", "group": "1_actions"}
+                  ]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new(sample.clone());
+        let palette = app.command_palette_entries();
+        assert!(palette.iter().any(|(id, _)| id == "menu-ext.run"));
+        assert!(!palette.iter().any(|(id, _)| id == "menu-ext.hidden"));
+        assert!(!palette
+            .iter()
+            .any(|(id, _)| id == "workbench.action.openSettings"));
+        app.palette_query = "hidden".into();
+        assert!(!app
+            .command_palette_entries()
+            .iter()
+            .any(|(id, _)| id == "menu-ext.hidden"));
+        app.palette_query.clear();
+
+        let file_entries = app.extension_explorer_menu_entries(true);
+        assert_eq!(
+            file_entries,
+            vec![(
+                "menu-ext.run".to_string(),
+                "Menu Extension: Run Menu Action".to_string()
+            )]
+        );
+        assert!(app.extension_explorer_menu_entries(false).is_empty());
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            }
+        }
+        fn render(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let mut output = ctx.run_ui(raw_input(events), |ui| shell::render_workbench(app, ui));
+            output.textures_delta.clear();
+            output
+        }
+        render(&ctx, &mut app, Vec::new());
+        render(&ctx, &mut app, Vec::new());
+        let rect = app
+            .last_explorer_entry_rects
+            .iter()
+            .find(|(path, _)| path == &sample)
+            .map(|(_, rect)| *rect)
+            .expect("sample Explorer row");
+        let pos = rect.center();
+        render(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..2 {
+            render(&ctx, &mut app, Vec::new());
+        }
+        let shapes = format!("{:?}", render(&ctx, &mut app, Vec::new()).shapes);
+        assert!(
+            shapes.contains("Menu Extension: Run Menu Action"),
+            "extension explorer context item missing"
+        );
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        assert!(!app.extensions.is_activated("menu-ext"));
+        app.execute_command_with_args(
+            "menu-ext.run",
+            serde_json::json!({"scheme": "file", "fsPath": sample}),
+            &ctx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(Instant::now() < deadline, "menu command timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.extensions.is_activated("menu-ext"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

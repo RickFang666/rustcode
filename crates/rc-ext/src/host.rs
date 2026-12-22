@@ -62,6 +62,16 @@ pub struct ExtensionLoadReport {
     pub failures: Vec<ExtensionLoadFailure>,
 }
 
+/// One resolved menu item contributed by an extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuContribution {
+    pub extension: String,
+    pub command: String,
+    pub title: String,
+    pub when_expr: Option<String>,
+    pub group: Option<String>,
+}
+
 /// One completed extension command, including only the logs produced by that call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtensionCommandOutcome {
@@ -287,6 +297,27 @@ impl ExtensionHost {
             }
         }
         commands.into_iter().collect()
+    }
+
+    /// 已加载扩展为指定菜单贡献的条目（保持扩展加载顺序，标题为命令面板展示标题）。
+    pub fn menu_contributions(&self, menu_id: &str) -> Vec<MenuContribution> {
+        let mut out = Vec::new();
+        for extension in &self.extensions {
+            for entry in extension.manifest.menu_contributions(menu_id) {
+                let title = extension
+                    .manifest
+                    .command_display_title(&entry.command)
+                    .unwrap_or_else(|| entry.command.clone());
+                out.push(MenuContribution {
+                    extension: extension.manifest.name.clone(),
+                    command: entry.command,
+                    title,
+                    when_expr: entry.when_expr,
+                    group: entry.group,
+                });
+            }
+        }
+        out
     }
 
     /// 已加载扩展贡献的默认快捷键（按当前平台解析，保持加载顺序）。
