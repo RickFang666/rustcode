@@ -3724,9 +3724,7 @@ impl EditorApp {
             .as_deref()
             .and_then(|config| config.indentation_rules.as_ref())
         {
-            if self.document.anchor == self.document.cursor
-                && self.cursor_is_in_leading_whitespace()
-            {
+            if self.document.anchor == self.document.cursor {
                 let selections = self.line_op_selections();
                 let indent = IndentConfig {
                     tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
@@ -3774,16 +3772,6 @@ impl EditorApp {
         DEFAULT_AUTO_CLOSING_PAIRS.iter().any(|&(_, close)| {
             close == ch && self.document.buffer.rope().get_char(offset) == Some(ch)
         })
-    }
-
-    fn cursor_is_in_leading_whitespace(&self) -> bool {
-        let cursor = self.document.buffer.point_to_char(self.document.cursor);
-        let line_start = self
-            .document
-            .buffer
-            .line_to_char(self.document.cursor.line as usize);
-        let rope = self.document.buffer.rope();
-        (line_start..cursor).all(|offset| matches!(rope.get_char(offset), Some(' ' | '\t')))
     }
 
     fn apply_type_indent_plan(&mut self, plan: TypeIndentPlan, typed: char) {
@@ -31525,8 +31513,8 @@ fn main() {
             r#"{
               "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
               "indentationRules": {
-                "increaseIndentPattern": "^\\s*\\{\\s*$",
-                "decreaseIndentPattern": "^\\s*\\}",
+                "increaseIndentPattern": "^.*\\{[^}]*$|^begin$",
+                "decreaseIndentPattern": "^\\s*(?:\\}|foo.*bar)$",
                 "indentNextLinePattern": "^\\s*if\\b.*$",
                 "unIndentedLinePattern": "^\\s*#"
               },
@@ -31609,8 +31597,8 @@ fn main() {
         decrease.document.cursor = point;
         decrease.document.view.set_cursor(point);
         decrease.type_char('}');
-        assert_eq!(decrease.document.buffer.to_string(), "fn a() {\n    }\n}\n");
-        assert_eq!(decrease.document.cursor, Point::new(1, 5));
+        assert_eq!(decrease.document.buffer.to_string(), "fn a() {\n}\n}\n");
+        assert_eq!(decrease.document.cursor, Point::new(1, 1));
         assert!(decrease.status.contains("自动减少缩进"));
         decrease.undo_once();
         assert_eq!(decrease.document.buffer.to_string(), decrease_original);
@@ -31635,14 +31623,14 @@ fn main() {
         decrease_multi.type_char('}');
         assert_eq!(
             decrease_multi.document.buffer.to_string(),
-            "fn a() {\n    }\nfn b() {\n        }\n"
+            "fn a() {\n}\nfn b() {\n}\n"
         );
-        assert_eq!(decrease_multi.document.cursor, Point::new(1, 5));
+        assert_eq!(decrease_multi.document.cursor, Point::new(1, 1));
         assert_eq!(decrease_multi.document.extra_selections.len(), 1);
         let extra_offset = decrease_multi.document.extra_selections[0].0;
         assert_eq!(
             decrease_multi.document.buffer.char_to_point(extra_offset),
-            Point::new(3, 9)
+            Point::new(3, 1)
         );
         decrease_multi.undo_once();
         assert_eq!(
@@ -31651,6 +31639,44 @@ fn main() {
         );
         drop(decrease_multi);
         drop(decrease);
+
+        let chain_path = root.join("chain.rs");
+        let chain_original = "fn a() {\n    if ready\n        body\n}\n";
+        std::fs::write(&chain_path, chain_original).unwrap();
+        let mut chain = EditorApp::new(chain_path);
+        let chain_offset = chain_original.find("body").unwrap() + "body".len();
+        let point = chain.document.buffer.char_to_point(chain_offset);
+        chain.document.anchor = point;
+        chain.document.cursor = point;
+        chain.document.extra_selections.clear();
+        chain.document.view.set_cursor(point);
+        chain.apply_enter();
+        assert_eq!(
+            chain.document.buffer.to_string(),
+            "fn a() {\n    if ready\n        body\n    \n}\n"
+        );
+        assert_eq!(chain.document.cursor, Point::new(3, 4));
+        chain.undo_once();
+        assert_eq!(chain.document.buffer.to_string(), chain_original);
+        drop(chain);
+
+        let mid_path = root.join("mid-line.rs");
+        let mid_original = "begin\n        fobar\n";
+        std::fs::write(&mid_path, mid_original).unwrap();
+        let mut mid = EditorApp::new(mid_path);
+        let mid_offset = mid.document.buffer.point_to_char(Point::new(1, 10));
+        let point = mid.document.buffer.char_to_point(mid_offset);
+        mid.document.anchor = point;
+        mid.document.cursor = point;
+        mid.document.extra_selections.clear();
+        mid.document.view.set_cursor(point);
+        mid.type_char('o');
+        assert_eq!(mid.document.buffer.to_string(), "begin\nfoobar\n");
+        assert_eq!(mid.document.cursor, Point::new(1, 3));
+        assert!(mid.status.contains("自动减少缩进"));
+        mid.undo_once();
+        assert_eq!(mid.document.buffer.to_string(), mid_original);
+        drop(mid);
 
         let multi_path = root.join("multi.rs");
         let multi_original = "fn a() {\n    one\nfn b() {\n    two\n";

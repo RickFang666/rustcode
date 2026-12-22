@@ -5,6 +5,8 @@
 //! `indentationRules` (or the legacy `:`/`=>` heuristic) without mutating the
 //! buffer. All edits for every selection are returned as one transaction.
 
+use std::borrow::Cow;
+
 use rc_core::{Edit, TextBuffer, Transaction};
 use rc_ext::{
     CharacterPair, EnterAction, IndentAction, IndentationRules, LanguageConfigurationContribution,
@@ -104,8 +106,8 @@ pub(super) fn plan_enter(
     }
 }
 
-/// Plan indentation adjustment plus character insertion when typing a closing
-/// token makes a leading-whitespace line newly match `decreaseIndentPattern`.
+/// Plan indentation adjustment plus character insertion when typing a token
+/// newly makes a line match `decreaseIndentPattern`.
 #[derive(Debug, Clone)]
 pub(super) struct TypeIndentPlan {
     pub transaction: Transaction,
@@ -114,7 +116,10 @@ pub(super) struct TypeIndentPlan {
 }
 
 /// Return `None` when any caret does not qualify so the caller can take the
-/// normal literal insertion path. All qualifying carets share one transaction.
+/// normal literal insertion path, matching VS Code's all-or-nothing
+/// `AutoIndentOperation`. Every qualifying caret shares one transaction and
+/// has its leading indentation replaced while preserving text before the
+/// caret and any suffix after it.
 pub(super) fn plan_decrease_indent_on_type(
     buffer: &TextBuffer,
     selections: &[LineSelection],
@@ -137,22 +142,10 @@ pub(super) fn plan_decrease_indent_on_type(
             return None;
         }
         let line_text = buffer.line_text(line);
-        let before: String = line_text.chars().take(point.column as usize).collect();
-        if !before.chars().all(|ch| matches!(ch, ' ' | '\t')) {
-            return None;
-        }
-        let after: String = line_text.chars().skip(point.column as usize).collect();
-        // Typing in the middle of leading whitespace is left to the regular
-        // insertion path; the common case types at the end of the indentation.
-        if after
-            .chars()
-            .next()
-            .is_some_and(|ch| matches!(ch, ' ' | '\t'))
-        {
-            return None;
-        }
-        let old_context = format!("{before}{after}");
-        if rules.decrease_indent_pattern.is_match(&old_context) {
+        let column = point.column as usize;
+        let before: String = line_text.chars().take(column).collect();
+        let after: String = line_text.chars().skip(column).collect();
+        if rules.decrease_indent_pattern.is_match(&line_text) {
             return None;
         }
         let mut new_context = before.clone();
@@ -161,7 +154,36 @@ pub(super) fn plan_decrease_indent_on_type(
         if !rules.decrease_indent_pattern.is_match(&new_context) {
             return None;
         }
-        let mut replacement = outdent_indent(&before, indent);
+
+        let inherited = inherit_indent_for_line(buffer, line, rules, false, None)?;
+        let mut new_indent = inherited.indentation;
+        if inherited.action != IndentAction::Indent {
+            new_indent = outdent_indent(&new_indent, indent);
+        }
+
+        // VS Code aborts the whole auto-indent typing operation when the
+        // computed indentation is already equal to the indentation at the
+        // caret; the regular typing command then inserts the character.
+        let leading_len = leading_whitespace(&line_text).chars().count();
+        let current_indent: String = line_text.chars().take(leading_len.min(column)).collect();
+        if new_indent == current_indent {
+            return None;
+        }
+
+        // Replace from the line start through the caret. Text between the
+        // leading whitespace and a mid-line caret is preserved, as is any
+        // suffix after the caret.
+        let middle: String = if column > leading_len {
+            line_text
+                .chars()
+                .skip(leading_len)
+                .take(column - leading_len)
+                .collect()
+        } else {
+            String::new()
+        };
+        let mut replacement = new_indent;
+        replacement.push_str(&middle);
         replacement.push(typed);
         lines.push(line);
         edits.push((
@@ -243,46 +265,42 @@ fn enter_replacement(
     } else {
         String::new()
     };
-    let base_indent: String = before_enter_text
-        .chars()
-        .take_while(|ch| matches!(ch, ' ' | '\t'))
-        .collect();
-    let action = resolve_action(
-        configuration,
-        brackets,
-        &previous_line_text,
-        &before_enter_text,
-        &after_enter_text,
-        &start_line_text,
-    );
-    build_replacement(buffer.newline(), &base_indent, action, indent)
-}
-
-fn resolve_action(
-    configuration: Option<&LanguageConfigurationContribution>,
-    brackets: &[CharacterPair],
-    previous_line_text: &str,
-    before_enter_text: &str,
-    after_enter_text: &str,
-    current_line_text: &str,
-) -> EnterAction {
+    let base_indent = leading_whitespace(&before_enter_text);
+    let newline = buffer.newline();
     if let Some(config) = configuration {
         if let Some(action) = match_on_enter_rules(
             &config.on_enter_rules,
-            previous_line_text,
-            before_enter_text,
-            after_enter_text,
+            &previous_line_text,
+            &before_enter_text,
+            &after_enter_text,
         ) {
-            return action;
+            return build_replacement(newline, base_indent, action, indent);
         }
     }
-    if let Some(action) = bracket_enter_action(brackets, before_enter_text, after_enter_text) {
-        return action;
+    if let Some(action) = bracket_enter_action(brackets, &before_enter_text, &after_enter_text) {
+        return build_replacement(newline, base_indent, action, indent);
     }
     if let Some(rules) = configuration.and_then(|config| config.indentation_rules.as_ref()) {
-        return indentation_rule_action(rules, current_line_text);
+        let computed_indent = indentation_rule_enter_indent(
+            buffer,
+            start_line,
+            &before_enter_text,
+            &after_enter_text,
+            rules,
+            indent,
+        );
+        return build_replacement(
+            newline,
+            &computed_indent,
+            EnterAction {
+                indent_action: IndentAction::None,
+                append_text: None,
+                remove_text: 0,
+            },
+            indent,
+        );
     }
-    if legacy_indent(current_line_text) {
+    let action = if legacy_indent(&start_line_text) {
         EnterAction {
             indent_action: IndentAction::Indent,
             append_text: None,
@@ -294,7 +312,8 @@ fn resolve_action(
             append_text: None,
             remove_text: 0,
         }
-    }
+    };
+    build_replacement(newline, base_indent, action, indent)
 }
 
 fn match_on_enter_rules(
@@ -357,41 +376,213 @@ fn bracket_enter_action(
     None
 }
 
-fn indentation_rule_action(rules: &IndentationRules, current_line_text: &str) -> EnterAction {
-    if rules
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InheritedIndent {
+    indentation: String,
+    action: IndentAction,
+}
+
+fn indentation_rule_enter_indent(
+    buffer: &TextBuffer,
+    start_line: usize,
+    before_enter_text: &str,
+    after_enter_text: &str,
+    rules: &IndentationRules,
+    indent: &IndentConfig,
+) -> String {
+    let Some(inherited) = inherit_indent_for_line(
+        buffer,
+        start_line + 1,
+        rules,
+        true,
+        Some((start_line, before_enter_text)),
+    ) else {
+        return leading_whitespace(before_enter_text).to_string();
+    };
+    let mut computed = inherited.indentation;
+    if inherited.action == IndentAction::Indent {
+        computed = shift_indent(&computed, indent);
+    }
+    if rules.decrease_indent_pattern.is_match(after_enter_text) {
+        computed = outdent_indent(&computed, indent);
+    }
+    computed
+}
+
+/// Mirrors VS Code's `getInheritIndentForLine` for the line immediately above
+/// `target_line`. `override_line` substitutes the pre-Enter virtual content of
+/// the edited line without allocating a temporary text model.
+fn inherit_indent_for_line(
+    buffer: &TextBuffer,
+    target_line: usize,
+    rules: &IndentationRules,
+    honor_intentional_indent: bool,
+    override_line: Option<(usize, &str)>,
+) -> Option<InheritedIndent> {
+    if target_line == 0 {
+        return Some(InheritedIndent {
+            indentation: String::new(),
+            action: IndentAction::None,
+        });
+    }
+
+    // If every line above the target is truly empty (not merely whitespace),
+    // the first non-blank line starts at column zero.
+    for line in (0..target_line).rev() {
+        let text = inheritance_line_text(buffer, line, override_line);
+        if !text.is_empty() {
+            break;
+        }
+        if line == 0 {
+            return Some(InheritedIndent {
+                indentation: String::new(),
+                action: IndentAction::None,
+            });
+        }
+    }
+
+    let preceding = (0..target_line).rev().find(|&line| {
+        let text = inheritance_line_text(buffer, line, override_line);
+        !is_unindented_line(rules, &text) && !is_whitespace_only(&text)
+    })?;
+
+    let preceding_text = inheritance_line_text(buffer, preceding, override_line);
+    let indentation = leading_whitespace(&preceding_text).to_string();
+    if rules.increase_indent_pattern.is_match(&preceding_text)
+        || is_indent_next_line(rules, &preceding_text)
+    {
+        return Some(InheritedIndent {
+            indentation,
+            action: IndentAction::Indent,
+        });
+    }
+    if rules.decrease_indent_pattern.is_match(&preceding_text) {
+        return Some(InheritedIndent {
+            indentation,
+            action: IndentAction::None,
+        });
+    }
+    if preceding == 0 {
+        return Some(InheritedIndent {
+            indentation,
+            action: IndentAction::None,
+        });
+    }
+
+    let previous_line = preceding - 1;
+    let previous_text = inheritance_line_text(buffer, previous_line, override_line);
+    let previous_increases = rules.increase_indent_pattern.is_match(&previous_text);
+    let previous_decreases = rules.decrease_indent_pattern.is_match(&previous_text);
+    let previous_indents_next = is_indent_next_line(rules, &previous_text);
+
+    // The nearest valid line is the one-off body of an `indentNextLinePattern`
+    // header. Its indentation is temporary, so collapse back to the header's
+    // own inherited level once Enter is pressed after that body line.
+    if !previous_increases && !previous_decreases && previous_indents_next {
+        let stop_line = temporary_indent_base_line(buffer, previous_line, rules, override_line);
+        let stop_text = inheritance_line_text(buffer, stop_line, override_line);
+        return Some(InheritedIndent {
+            indentation: leading_whitespace(&stop_text).to_string(),
+            action: IndentAction::None,
+        });
+    }
+
+    if honor_intentional_indent {
+        return Some(InheritedIndent {
+            indentation,
+            action: IndentAction::None,
+        });
+    }
+
+    // Honor the computed structure rather than manual whitespace: walk upward
+    // until a structural line supplies the real base indentation.
+    for line in (0..=preceding).rev() {
+        let text = inheritance_line_text(buffer, line, override_line);
+        if rules.increase_indent_pattern.is_match(&text) {
+            return Some(InheritedIndent {
+                indentation: leading_whitespace(&text).to_string(),
+                action: IndentAction::Indent,
+            });
+        }
+        if is_indent_next_line(rules, &text) {
+            let stop_line = temporary_indent_base_line(buffer, line, rules, override_line);
+            let stop_text = inheritance_line_text(buffer, stop_line, override_line);
+            return Some(InheritedIndent {
+                indentation: leading_whitespace(&stop_text).to_string(),
+                action: IndentAction::None,
+            });
+        }
+        if rules.decrease_indent_pattern.is_match(&text) {
+            return Some(InheritedIndent {
+                indentation: leading_whitespace(&text).to_string(),
+                action: IndentAction::None,
+            });
+        }
+    }
+    let first_line = inheritance_line_text(buffer, 0, override_line);
+    Some(InheritedIndent {
+        indentation: leading_whitespace(&first_line).to_string(),
+        action: IndentAction::None,
+    })
+}
+
+fn inheritance_line_text<'a>(
+    buffer: &'a TextBuffer,
+    line: usize,
+    override_line: Option<(usize, &'a str)>,
+) -> Cow<'a, str> {
+    if let Some((overridden, text)) = override_line {
+        if line == overridden {
+            return Cow::Borrowed(text);
+        }
+    }
+    Cow::Owned(buffer.line_text(line))
+}
+
+fn temporary_indent_base_line(
+    buffer: &TextBuffer,
+    header_line: usize,
+    rules: &IndentationRules,
+    override_line: Option<(usize, &str)>,
+) -> usize {
+    for line in (0..header_line).rev() {
+        let text = inheritance_line_text(buffer, line, override_line);
+        if is_indent_next_line(rules, &text) {
+            continue;
+        }
+        return line + 1;
+    }
+    0
+}
+
+fn is_indent_next_line(rules: &IndentationRules, text: &str) -> bool {
+    rules
+        .indent_next_line_pattern
+        .as_ref()
+        .is_some_and(|pattern| pattern.is_match(text))
+}
+
+fn is_unindented_line(rules: &IndentationRules, text: &str) -> bool {
+    rules
         .un_indented_line_pattern
         .as_ref()
-        .is_some_and(|pattern| pattern.is_match(current_line_text))
-    {
-        return EnterAction {
-            indent_action: IndentAction::None,
-            append_text: None,
-            remove_text: 0,
-        };
-    }
-    if rules.increase_indent_pattern.is_match(current_line_text)
-        || rules
-            .indent_next_line_pattern
-            .as_ref()
-            .is_some_and(|pattern| pattern.is_match(current_line_text))
-    {
-        return EnterAction {
-            indent_action: IndentAction::Indent,
-            append_text: None,
-            remove_text: 0,
-        };
-    }
-    // A matching decrease line already carries its actual outdented indent;
-    // keep that level (rather than adding an indentation unit) for the next line.
-    // Lines matching both decrease and increase (for example `} else {`) already
-    // returned above so an opening block still indents. Typing a token that
-    // newly matches decrease is handled before this function by
-    // `plan_decrease_indent_on_type`.
-    EnterAction {
-        indent_action: IndentAction::None,
-        append_text: None,
-        remove_text: 0,
-    }
+        .is_some_and(|pattern| pattern.is_match(text))
+}
+
+fn is_whitespace_only(text: &str) -> bool {
+    text.chars().all(char::is_whitespace)
+}
+
+fn leading_whitespace(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .find_map(|(index, ch)| (!matches!(ch, ' ' | '\t')).then_some(index))
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn shift_indent(base: &str, indent: &IndentConfig) -> String {
+    format!("{base}{}", indent.tab_stop)
 }
 
 fn legacy_indent(current_line_text: &str) -> bool {
@@ -702,11 +893,114 @@ mod tests {
     }
 
     #[test]
-    fn typing_decrease_token_outdents_leading_whitespace_line() {
+    fn indentation_rules_inherit_across_lines_and_skip_unindented() {
         let cfg = config(
             r#"{
               "indentationRules": {
-                "increaseIndentPattern": "^\\s*\\{[^}]*$",
+                "increaseIndentPattern": "^.*\\{[^}]*$",
+                "decreaseIndentPattern": "^\\s*\\}",
+                "indentNextLinePattern": "^\\s*(?:if|while|for)\\b.*$",
+                "unIndentedLinePattern": "^\\s*#"
+              }
+            }"#,
+        );
+        for (text, expected, cursor_in_replacement) in [
+            ("fn f() {\n    if ready\n        foo|", "\n    ", 5),
+            (
+                "    if outer\n        if inner\n            body|",
+                "\n    ",
+                5,
+            ),
+            ("fn f() {\n    if ready\n\n        |", "\n        ", 9),
+            ("fn f() {\n        #directive|", "\n    ", 5),
+            ("fn f() {\n        #directive\n    |", "\n    ", 5),
+            ("fn f() {\n    foo|", "\n    ", 5),
+            ("fn f() {\n    }|", "\n    ", 5),
+        ] {
+            let (buffer, caret) = marked(text);
+            let plan = plan_enter(&buffer, &single(caret), &indent(), Some(&cfg));
+            assert_eq!(plan.transaction.edits[0].new_text, expected, "{text}");
+            assert_eq!(
+                plan.primary,
+                caret + cursor_in_replacement,
+                "primary caret for {text}"
+            );
+        }
+
+        let (buffer, caret) = marked("fn f() {\r\n    if ready\r\n        foo|");
+        let plan = plan_enter(&buffer, &single(caret), &indent(), Some(&cfg));
+        assert_eq!(plan.transaction.edits[0].new_text, "\r\n    ");
+        assert_eq!(plan.primary, caret + "\r\n    ".chars().count());
+    }
+
+    #[test]
+    fn typing_decrease_token_inherits_indent_and_preserves_mid_line_context() {
+        let cfg = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^begin$",
+                "decreaseIndentPattern": "^\\s*foo.*bar$"
+              }
+            }"#,
+        );
+        let rules = cfg.indentation_rules.as_ref().unwrap();
+        let (buffer, caret) = marked("begin\n        fo|bar");
+        let plan = plan_decrease_indent_on_type(&buffer, &single(caret), 'o', &indent(), rules)
+            .expect("mid-line typing should replace leading indentation");
+        assert_eq!(plan.transaction.edits[0].old_text, "        fo");
+        assert_eq!(plan.transaction.edits[0].new_text, "foo");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "begin\nfoobar");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 3));
+
+        let nested = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^.*\\{$",
+                "decreaseIndentPattern": "^\\s*end$"
+              }
+            }"#,
+        );
+        let nested_rules = nested.indentation_rules.as_ref().unwrap();
+        let (buffer, caret) = marked("fn f() {\n    if x {\n            en|\n    }\n}");
+        let plan =
+            plan_decrease_indent_on_type(&buffer, &single(caret), 'd', &indent(), nested_rules)
+                .expect("nested end token should align with its opening block");
+        assert_eq!(plan.transaction.edits[0].old_text, "            en");
+        assert_eq!(plan.transaction.edits[0].new_text, "    end");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "fn f() {\n    if x {\n    end\n    }\n}");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(2, 7));
+
+        let upward = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^begin$",
+                "decreaseIndentPattern": "^\\s*end$"
+              }
+            }"#,
+        );
+        let upward_rules = upward.indentation_rules.as_ref().unwrap();
+        let (buffer, caret) = marked("begin\n    manual\n        en|");
+        let plan =
+            plan_decrease_indent_on_type(&buffer, &single(caret), 'd', &indent(), upward_rules)
+                .expect("honor_intentional_indent=false should find the structural ancestor");
+        assert_eq!(plan.transaction.edits[0].old_text, "        en");
+        assert_eq!(plan.transaction.edits[0].new_text, "end");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "begin\n    manual\nend");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(2, 3));
+    }
+
+    #[test]
+    fn typing_decrease_token_outdents_with_inherited_hierarchy() {
+        let cfg = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^.*\\{[^}]*$",
                 "decreaseIndentPattern": "^\\s*\\}"
               }
             }"#,
@@ -715,11 +1009,11 @@ mod tests {
         let (buffer, caret) = marked("fn f() {\n        |\n}");
         let plan = plan_decrease_indent_on_type(&buffer, &single(caret), '}', &indent(), rules)
             .expect("closing brace should outdent");
-        assert_eq!(plan.transaction.edits[0].new_text, "    }");
+        assert_eq!(plan.transaction.edits[0].new_text, "}");
         let mut post = buffer.clone();
         post.apply(&plan.transaction);
-        assert_eq!(post.to_string(), "fn f() {\n    }\n}");
-        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 5));
+        assert_eq!(post.to_string(), "fn f() {\n}\n}");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 1));
 
         assert!(
             plan_decrease_indent_on_type(&buffer, &single(caret), 'x', &indent(), rules).is_none()
@@ -746,13 +1040,13 @@ mod tests {
         let cfg = config(
             r#"{
               "indentationRules": {
-                "increaseIndentPattern": "^\\s*\\{",
+                "increaseIndentPattern": "^.*\\{[^}]*$",
                 "decreaseIndentPattern": "^\\s*\\}"
               }
             }"#,
         );
         let rules = cfg.indentation_rules.as_ref().unwrap();
-        let source = "fn f() {\n        \nfn g() {\n            \n";
+        let source = "fn f() {\n        \n    if ready {\n            \n";
         let buffer = TextBuffer::from_str(source);
         let primary = buffer.point_to_char(rc_core::Point::new(1, 8));
         let extra = buffer.point_to_char(rc_core::Point::new(3, 12));
@@ -771,15 +1065,15 @@ mod tests {
             },
         ];
         let plan = plan_decrease_indent_on_type(&buffer, &selections, '}', &indent(), rules)
-            .expect("both lines should outdent");
+            .expect("both lines should outdent to their inherited levels");
         let mut post = buffer.clone();
         post.apply(&plan.transaction);
-        assert_eq!(post.to_string(), "fn f() {\n    }\nfn g() {\n        }\n");
-        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 5));
+        assert_eq!(post.to_string(), "fn f() {\n}\n    if ready {\n    }\n");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 1));
         assert_eq!(plan.extras.len(), 1);
         assert_eq!(
             post.char_to_point(plan.extras[0]),
-            rc_core::Point::new(3, 9)
+            rc_core::Point::new(3, 5)
         );
     }
 }
