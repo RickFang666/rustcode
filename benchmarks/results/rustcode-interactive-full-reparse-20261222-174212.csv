@@ -1,0 +1,4 @@
+﻿"name","medianOfRunMeanMs","medianOfRunP50Ms","medianOfRunP95Ms","medianOfRunP99Ms","medianOfRunOpsPerSec"
+"ui/type-key-to-frame-2k-lines","2.91793916666667","2.9115","3.1319","3.3288","342.707624416433"
+"ui/type-key-to-frame-rust-2k-functions","28.5301841666667","28.4901","29.4048","30.1239","35.0505974359729"
+"ui/wheel-scroll-frame-10k-lines","0.377245833333333","0.3838","0.4605","0.5642","2650.79137167409"

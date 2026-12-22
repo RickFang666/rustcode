@@ -1,14 +1,15 @@
 # RustCode Benchmark Report
 
 > Date: 2026-12-22.
-> Conclusion: a pinned same-machine Windows comparison of **startup and idle process-tree memory** is complete for the current GUI + tree-sitter build `ac868b7` (version `0.1.0+ac868b7`, including the system CJK font fallback, workspace-search filters and cross-root file operations) against RSCode `1.151.0.5` and VS Code `1.151.1`. RustCode’s median 5-second process-tree Working Set is **102.84 MB**, 67.0% lower than RSCode (311.41 MB, about 3.03× lower) and 94.1% lower than VS Code (1736.97 MB, about 16.89× lower); Private Bytes are **185.57 MB** versus RSCode 460.06 MB (59.7% lower) and VS Code 1465.47 MB (87.3% lower). Time to first window is **343.56 ms**, effectively tied with RSCode (346.01 ms; 0.7% lower, within sample noise) and 21.6% slower than VS Code (282.56 ms); P95 is 389.34 ms, 4.7% lower than RSCode’s 408.55 ms and 24.3% higher than VS Code’s 313.25 ms. Compared with the previous `071e50c` run (84.17 MB / 166.97 MB / 376.43 ms), Working Set rose by about 18.7 MB, matching the 18.8 MB one-time `msyh.ttc` read for CJK fallback; this build confirms a large memory advantage and startup parity with RSCode, but not a startup lead over VS Code or an overall performance lead. The previous `071e50c` run and the historical plain-text glow baseline `8000cc1` (75.93 MB / 362.57 ms) are retained for traceability. A 3-round real `rust-analyzer` UI-side round-trip benchmark (90 measured samples per operation) measured P50/P99 of 15.55/16.40 ms for hover, 15.14/18.09 ms for completion, 15.69/16.51 ms for definition, 15.54/16.54 ms for references, 15.58/16.73 ms for signature help and 47.59/64.78 ms for formatting; it includes IPC and response parsing, excludes OS input/GPU presentation and is not a cross-editor comparison. A separate same-binary, current-release, GUI + tree-sitter headless CPU-side A/B reduced 2,000-function Rust typing mean/P50/P99 from 26.322/24.297/44.039 ms with a full reparse per key to 4.814/4.734/5.639 ms with single-edit incremental updates plus line-indexed highlights (P50 -80.5%, P99 -87.2%, 5.47× throughput); plain-text typing is 1.948/2.233 ms P50/P99 and 10k-line scrolling is 0.305/0.381 ms. The interactive A/B remains CPU-side only and excludes OS wakeup and GPU presentation.
+> Conclusion: a pinned same-machine Windows comparison of **startup and idle process-tree memory** is complete for current GUI + tree-sitter build `337aa9e` (version `0.1.0+337aa9e`, eframe + glow OpenGL backend, GUI + tree-sitter, system CJK font fallback and language/Enter rules) against RSCode `1.151.0.5` and VS Code `1.151.1`. RustCode's median 5-second process-tree Working Set is **103.11 MB**, 67.2% lower than RSCode (314.59 MB, about 3.05× lower) and 94.2% lower than VS Code (1769.31 MB, about 17.16× lower); Private Bytes are **185.70 MB** versus RSCode 466.10 MB (60.2% lower) and VS Code 1488.35 MB (87.5% lower). Median time to first window is **344.66 ms**, 0.6% faster than RSCode (346.84 ms, within sample noise) and 16.0% slower than VS Code (297.17 ms); P95 is 394.70 ms, 8.8% above RSCode's 362.77 ms and 15.1% above VS Code's 342.93 ms. The run confirms a large idle-memory advantage and median startup parity with RSCode, but not a P95 lead over RSCode, not a startup lead over VS Code and not an overall performance lead. The previous `ac868b7` run (102.84 MB / 185.57 MB / 343.56 ms), `071e50c` and historical plain-text glow `8000cc1` baselines remain in the report. A 3-round real `rust-analyzer` UI-side round-trip benchmark (90 measured samples per operation, earlier `ac868b7` build) measured P50/P99 of 15.55/16.40 ms for hover, 15.14/18.09 ms for completion, 15.69/16.51 ms for definition, 15.54/16.54 ms for references, 15.58/16.73 ms for signature help and 47.59/64.78 ms for formatting; this includes IPC and response parsing but excludes OS input and GPU presentation. On current release `337aa9e`, a same-binary headless CPU-side benchmark (3 runs × 120 samples, GUI + tree-sitter) measured 2.986/3.342 ms P50/P99 for key-to-frame on 2,000 plain-text lines and 0.392/0.575 ms for wheel-scroll on 10,000 lines; for 2,000 Rust functions, single-edit incremental updates plus line-indexed highlights achieved 8.937/8.879/9.998 ms mean/P50/P99 versus 28.530/28.490/30.124 ms with full reparsing per key (P50 -68.8%, P99 -66.8%, 3.19× throughput). These absolute numbers regressed from the earlier `ac868b7` interactive baseline (1.948/4.814/0.305 ms) and are the next optimization priority; the CPU-side measurement excludes OS wakeup and GPU presentation.
 
 ## 1. Pinned versions and environment
 
 - CPU: Intel Core i5-14600K; host: DESKTOP-D1KIGFE
 - OS: Windows 11, NT 10.0.26200, x64
 - Rust: `rustc 1.100.1 (20ddd0171 2026-11-25)`, release profile
-- RustCode (current run): commit `ac868b7` (version `0.1.0+ac868b7`, eframe + glow OpenGL backend, GUI + tree-sitter, system CJK font fallback), release executable about 14.03 MB
+- RustCode (current run): commit `337aa9e` (version `0.1.0+337aa9e`, eframe + glow OpenGL backend, GUI + tree-sitter, system CJK font fallback and language/Enter rules), release executable `15,298,560 bytes` (about 14.59 MiB / 15.30 MB)
+- RustCode (previous current build): commit `ac868b7` (version `0.1.0+ac868b7`), release executable about 14.03 MB; retained as historical startup/memory and interactive baseline
 - RustCode (historical run): commit `071e50c` (version `0.1.0+071e50c`), release executable about 13.95 MB
 - RSCode: `1.151.0.5` official Windows x64 ZIP, SHA-256 `bda955378a8b51e3e4481ce4b23425f1699152d5098457753d9d64132aff39f8`
 - VS Code: `1.151.1` official Windows x64 archive, SHA-256 `4e6ab3d7468ea9c0aeb743c81a38af44031605be9e410f62d6f830ed5e46d75a`
@@ -24,37 +25,43 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-editor-startu
   -RscodeExecutable D:\rust\benchmark-tools\rscode-1.151.0.5\rscode.exe `
   -VsCodeExecutable D:\rust\benchmark-tools\vscode-1.151.1\Code.exe `
   -WorkspaceFile D:\ep-work\rustcode-benchmark-workspace\main.txt `
-  -WarmupSamples 1 -Samples 5 -ObservationSeconds 5 -Rounds 3
+  -OutputDirectory D:\ep-work\rustcode\benchmarks\results `
+  -ProfileRoot D:\rust\benchmark-profiles `
+  -WarmupSamples 1 -Samples 5 -ObservationSeconds 5 -Rounds 3 -TimeoutSeconds 60
 ```
 
 - Workspace: `D:\ep-work\rustcode-benchmark-workspace\main.txt` outside any Git/Cargo repository (400 lines, 29.6 KB), with no extensions, language server or Git indexer.
 - RSCode and VS Code use isolated `--user-data-dir` / `--extensions-dir`, `--disable-extensions`, `--skip-welcome`, `--skip-release-notes` and `--disable-workspace-trust`; RustCode uses an isolated `RUSTCODE_CONFIG_DIR`.
 - Sampling: 3 rounds with rotating editor order; per editor per round, 1 warmup + 5 measured launches, for **15 measured samples per editor**, all successful. Warm file cache; process-tree memory captured after 5 seconds.
 
-| Median metric | RustCode `ac868b7` | RSCode `1.151.0.5` | VS Code `1.151.1` |
+| Median metric | RustCode `337aa9e` | RSCode `1.151.0.5` | VS Code `1.151.1` |
 |---|---:|---:|---:|
-| Time to first window | 343.56 ms | 346.01 ms | 282.56 ms |
-| Time to first window P95 | 389.34 ms | 408.55 ms | 313.25 ms |
-| Process-tree Working Set at window | 105.16 MB | 341.19 MB | 573.60 MB |
-| Process-tree Working Set after 5 s | **102.84 MB** | 311.41 MB | 1736.97 MB |
-| Process-tree Private Bytes after 5 s | **185.57 MB** | 460.06 MB | 1465.47 MB |
+| Time to first window | 344.66 ms | 346.84 ms | 297.17 ms |
+| Time to first window P95 | 394.70 ms | 362.77 ms | 342.93 ms |
+| Process-tree Working Set at window | 105.36 MB | 347.19 MB | 581.56 MB |
+| Process-tree Working Set after 5 s | **103.11 MB** | 314.59 MB | 1769.31 MB |
+| Process-tree Private Bytes after 5 s | **185.70 MB** | 466.10 MB | 1488.35 MB |
 | Process count after 5 s | **1** | 3 | 11 |
 | Successful samples | 15 / 15 | 15 / 15 | 15 / 15 |
 
 Interpretation and backend tradeoff:
 
-- RustCode's 5-second process-tree Working Set is about **33.0%** of RSCode (67.0% lower) and **5.9%** of VS Code (94.1% lower); Private Bytes are 59.7% and 87.3% lower respectively. Process-tree Working Set at window creation is 69.2% and 81.7% lower. Time to first window is effectively tied with RSCode (343.56 vs 346.01 ms, -0.7%, within sample noise) and 21.6% slower than VS Code; P95 is 4.7% below RSCode and 24.3% above VS Code.
-- The current `ac868b7` build (system CJK font fallback, search filters and cross-root file operations, release executable about 14.03 MB) uses about 18.7 MB more Working Set and 18.6 MB more Private Bytes than the previous `071e50c` run (84.17 MB / 166.97 MB / 376.43 ms), matching the one-time 18.8 MB `msyh.ttc` read for CJK fallback; first window was about 32.9 ms faster, while competitors also fluctuated between time windows (RSCode 342.60→346.01 ms, VS Code 301.46→282.56 ms), so no single-feature attribution is made for timing deltas. Glow remains selected for its large memory/private-bytes/size advantage; first-window startup is now at parity with RSCode but still behind VS Code, and ready-time plus real desktop input-to-present remain optimization targets.
+- RustCode\'s 5-second process-tree Working Set is about **32.8%** of RSCode (67.2% lower, 3.05×) and **5.8%** of VS Code (94.2% lower, 17.16×); Private Bytes are 60.2% and 87.5% lower respectively. Process-tree Working Set at window creation is 69.7% and 81.9% lower.
+- Median time to first window is effectively tied with RSCode (344.66 vs 346.84 ms, 0.6% faster, within sample noise) and 16.0% slower than VS Code. P95 is 8.8% slower than RSCode (394.70 vs 362.77 ms) and 15.1% slower than VS Code (342.93 ms): this run therefore does not establish a median-or-P95 startup lead over RSCode and no startup lead over VS Code.
+- Compared with the previous current build `ac868b7` (102.84 MB WS / 185.57 MB Private / 343.56 ms), adding language configuration, auto-pairs and Enter rules changed median Working Set by +0.27 MB, Private Bytes by +0.13 MB and median first-window time by +1.10 ms (+0.3%). The earlier `071e50c` run (84.17 MB / 166.97 MB / 376.43 ms) and historical plain-text glow `8000cc1` (75.93 MB / 362.57 ms) remain for traceability; the earlier +18.7 MB step matches the one-time 18.8 MB `msyh.ttc` read for CJK fallback.
 - Time to first window measures native window creation, not workspace-ready time, typing latency, frame time or LSP/Git latency. P95 and run-to-run variance come from 15 samples and still need longer time-series and isolated-environment repetition.
 
-Raw data (current, historical glow and wgpu rounds retained):
+Raw data (current and historical rounds retained):
 
-- Current tree-sitter GUI `ac868b7` (with system CJK font fallback): `benchmarks/results/desktop-compare-20261222-133557/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
-- Previous tree-sitter GUI `071e50c`: `benchmarks/results/desktop-compare-20261222-124338/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
+- Current tree-sitter GUI `337aa9e`: `benchmarks/results/desktop-compare-20261222-173348/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
+- Previous tree-sitter GUI `ac868b7` (with system CJK font fallback): `benchmarks/results/desktop-compare-20261222-133557/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
+- Earlier tree-sitter GUI `071e50c`: `benchmarks/results/desktop-compare-20261222-124338/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
 - Historical plain-text glow `8000cc1`: `benchmarks/results/desktop-compare-20261222-020312/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
 - Earlier wgpu: `benchmarks/results/desktop-compare-20261222-014806/`
 
 ## 3. RustCode microbenchmarks (median of 3 runs)
+
+> Historical `ac868b7` measurements retained for traceability; microbenchmarks were not rerun for `337aa9e` in this refresh.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-micro.ps1 -Runs 3
@@ -73,41 +80,44 @@ Raw data: `benchmarks/results/rustcode-micro-20261222-020903.json` / `.csv`. The
 ## 4. RustCode headless interactive render latency and incremental syntax A/B (median of 3 runs)
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks/run-interactive.ps1 -Runs 3 -Iterations 120 -SyntaxMode incremental
-powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks/run-interactive.ps1 -Runs 3 -Iterations 120 -SyntaxMode full
+powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.ps1 -Runs 3 -Iterations 120 -SyntaxMode incremental
+powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-interactive.ps1 -Runs 3 -Iterations 120 -SyntaxMode full
 ```
 
-- Both modes run the same current-release `interactive_perf.exe` from the `gui` feature (which enables tree-sitter). Each run uses 4 warmup inputs + 120 measured samples per scenario, for 360 measured samples/scenario across 3 runs. The script enforces `syntaxEngine=tree-sitter`, exactly `Iterations + 4 = 124` incremental reparses in incremental mode, and zero incremental reparses in the full baseline.
+- Both modes run the same current-release (`337aa9e`) `interactive_perf.exe` from the `gui` feature (which enables tree-sitter). Each run uses 4 warmup inputs + 120 measured samples per scenario, for 360 measured samples/scenario across 3 runs. The script enforces `syntaxEngine=tree-sitter`, exactly `Iterations + 4 = 124` incremental reparses in incremental mode, and zero incremental reparses in the full baseline; all 120 synthetic edits reached the buffer and the post-run Outline refresh restored 2,000 Rust symbols.
 - `incremental-edit`: each `DocumentState` keeps a persistent `SyntaxSession` and UTF-8 source mirror. A single-edit transaction produces a `SourceEdit` passed to `Tree::edit` and `Parser::parse(Some(&tree))`. The engine expands affected areas from `changed_ranges` plus the edited line, shifts/drops only cached byte highlights overlapping those ranges, rescanning just affected nodes before one byte-to-character conversion; `EditorView` then uses a per-line index to fetch only requested-line tokens.
 - `full-reparse-baseline`: the same binary uses a benchmark-only switch that forces a fresh full tree-sitter parse and full highlight extraction on every key, keeping the A/B comparison on identical hardware and binary.
 
 | Scenario | Scale and mode | Median run mean | P50 | P95 | P99 | Throughput |
 |---|---|---:|---:|---:|---:|---:|
-| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` | 1.967 ms | 1.948 ms | 2.129 ms | 2.233 ms | 508 ops/s |
-| `ui/type-key-to-frame-rust-2k-functions` | 2,000 Rust functions; incremental parse + line-indexed highlights + background Outline | **4.814 ms** | **4.734 ms** | **5.336 ms** | **5.639 ms** | **208 ops/s** |
-| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 0.296 ms | 0.305 ms | 0.342 ms | 0.381 ms | 3,374 ops/s |
+| `ui/type-key-to-frame-2k-lines` | 2,000-line `.txt`; 120 synthetic `Key(X)` | 2.982 ms | 2.987 ms | 3.199 ms | 3.342 ms | 335 ops/s |
+| `ui/type-key-to-frame-rust-2k-functions` | 2,000 Rust functions; incremental parse + line-indexed highlights + background Outline | **8.937 ms** | **8.879 ms** | **9.615 ms** | **9.998 ms** | **112 ops/s** |
+| `ui/wheel-scroll-frame-10k-lines` | 10,000-line `.txt`; alternating wheel scroll | 0.387 ms | 0.392 ms | 0.498 ms | 0.575 ms | 2,587 ops/s |
 
 ### 4.1 Same-binary Rust full-reparse vs incremental-update A/B
 
 | Metric (2,000 functions, 120 key events) | Full reparse per key | Single-edit incremental + line index | Change |
 |---|---:|---:|---:|
-| Median run mean | 26.322 ms | **4.814 ms** | **-81.7%** |
-| P50 | 24.297 ms | **4.734 ms** | **-80.5%** |
-| P95 | 41.846 ms | **5.336 ms** | **-87.2%** |
-| P99 | 44.039 ms | **5.639 ms** | **-87.2%** |
-| Throughput | 38.0 ops/s | **207.7 ops/s** | **5.47× (+446.8%)** |
+| Median run mean | 28.530 ms | **8.937 ms** | **-68.7%** |
+| P50 | 28.490 ms | **8.879 ms** | **-68.8%** |
+| P95 | 29.405 ms | **9.615 ms** | **-67.3%** |
+| P99 | 30.124 ms | **9.998 ms** | **-66.8%** |
+| Throughput | 35.05 ops/s | **111.89 ops/s** | **3.19× (+219.2%)** |
 
 - Correctness: both typing scenarios verify all 120 synthetic `Key(X)` events reached the buffer; incremental mode reused the tree for all 124 edits (4 warmup + 120 measured), and the post-run Outline debounce still restored 2,000 Rust symbols. `rc-syntax` also checks incremental results equal a fresh parse across insertions, deletions, replacements, mixed CJK/ASCII lines and structural edits.
 - Boundary: Intel Core i5-14600K, Windows 11 NT 10.0.26200 x64, `rustc 1.100.1`, release profile, 1280×800 viewport. Synthetic `RawInput` enters the real `handle_input` and renders a complete headless egui workbench frame; the wheel scenario drives the real row-virtualized `ScrollArea` with a 745.77 px maximum offset. This is **CPU-side only**, excluding OS event-loop wakeup, GPU submission/presentation and display refresh, and is not desktop end-to-end latency or a cross-editor ranking.
-- Interpretation: the current GUI's real tree-sitter highlighting reaches a CPU-side P99 of 5.639 ms, 87.2% below the same-binary full-reparse baseline, but remains slower than the plain-text path. Real-window presentation, first full parse of very large files, concurrent LSP/Git load and long sessions still need measurement.
+- Regression context: the earlier `ac868b7` run measured P50/P99 1.948/2.233 ms for plain-text typing, 4.734/5.639 ms for incremental Rust typing and 0.305/0.381 ms for wheel scroll. The current `337aa9e` absolute numbers are slower (plain P50 +53.3%, Rust P50 +87.6%, scroll P50 +28.5%), while the incremental-vs-full advantage remains substantial (P50 -68.8%). The cause is not yet isolated and is tracked as the next optimization item; two independent incremental invocations on `337aa9e` (`174150` and `174232`) produced consistent results.
+- Interpretation: the current GUI's tree-sitter incremental path still beats full reparsing by 3.19× at P50, but CPU-side typing absolute latency regressed from `ac868b7`; real-window presentation, first full parse of very large files, concurrent LSP/Git load and long sessions still need measurement.
 
 ### 4.2 Historical Outline background-worker path (retained)
 
 An earlier plain-highlighter GUI build (before tree-sitter was enabled for GUI) first optimized Outline: 2,000-function Rust typing improved from synchronous per-key rebuild P50/P99 4.611/5.402 ms to a 120 ms debounce plus generation-guarded background worker at 2.730/3.138 ms, with a 2.029 ms due UI frame and 2.053 ms worker completion. Raw results remain in `benchmarks/results/rustcode-interactive-20261222-031529.json` / `.csv` (with `030659` synchronous and `031043` debounced-synchronous intermediates). These historical numbers are not included in the current tree-sitter A/B figures above.
 
 Raw data:
-- Current incremental mode: `benchmarks/results/rustcode-interactive-20261222-035330.json` / `.csv`
-- Current full-reparse baseline: `benchmarks/results/rustcode-interactive-full-reparse-20261222-035345.json` / `.csv`
+- Current `337aa9e` incremental mode (latest repeat): `benchmarks/results/rustcode-interactive-20261222-174232.json` / `.csv` (first repeat: `rustcode-interactive-20261222-174150.json` / `.csv`)
+- Current `337aa9e` full-reparse baseline: `benchmarks/results/rustcode-interactive-full-reparse-20261222-174212.json` / `.csv`
+- Previous `ac868b7` incremental baseline: `benchmarks/results/rustcode-interactive-20261222-035330.json` / `.csv`
+- Previous `ac868b7` full-reparse baseline: `benchmarks/results/rustcode-interactive-full-reparse-20261222-035345.json` / `.csv`
 - Historical Outline worker: `benchmarks/results/rustcode-interactive-20261222-031529.json` / `.csv`
 
 ## 5. Real rust-analyzer LSP round-trip latency (3 rounds)
@@ -116,6 +126,7 @@ Raw data:
 cargo run --release -p rc-ui-egui --features gui --offline --example lsp_latency_bench -- benchmarks/results/rustcode-lsp-latency-20261222-r1.json
 ```
 
+- These measurements were recorded on the earlier `ac868b7` build and were not rerun for `337aa9e` in this refresh.
 - Three independent release processes; each round runs 5 warmups + 30 measured samples per operation, giving 90 measured samples per operation. Requests go through the real `LspManager` and stdio JSON-RPC to `rust-analyzer`; the UI thread records wall time from request to renderable response/action.
 - Initialization handshake (`initialize` response only, not full workspace readiness) was 101.64 / 62.34 / 34.42 ms across rounds, median 62.34 ms; variation is dominated by warm OS cache and scheduling.
 - Result sizes matched in all rounds: 132 completion items, 1 definition, 4 references, 4 formatting edits, 201 hover characters and 1 signature.
@@ -134,7 +145,7 @@ cargo run --release -p rc-ui-egui --features gui --offline --example lsp_latency
 
 ## 6. Metrics still required for a full performance claim
 
-1. Cold and warm starts separately, a ready-to-work timestamp instead of only the window handle, and at least 20 samples.
+1. Cold starts and a ready-to-work timestamp instead of only the window handle, with at least 20 samples (the warm-cache window comparison currently has 15).
 2. Real-window input-to-present latency, GPU/display-side scroll frame P99, large-file open/highlight/save (including 50k+-line initial full tree-sitter parse and incremental scaling), search first-result and throughput; only headless CPU-side typing/scroll and same-binary incremental A/B data exist so far.
 3. Git status/diff latency, terminal throughput and long-session memory (LSP round-trip latency is recorded above, but cross-editor and OS-input-to-present comparisons remain missing).
 4. 90-second or longer steady-state and peak memory, plus package/installer size.
@@ -142,8 +153,8 @@ cargo run --release -p rc-ui-egui --features gui --offline --example lsp_latency
 
 ## 7. Known performance risks
 
-- The pinned run's first-window time remains behind RSCode (~9.6%) and VS Code (~22.3%), and that round used an earlier plain-text build; the current tree-sitter-enabled GUI needs fresh startup sampling and profiling of glutin/OpenGL context creation and first-frame work.
-- The current headless interactive baseline (plain-text P50/P99 1.948/2.233 ms; incremental tree-sitter Rust 4.734/5.639 ms) covers CPU-side work only and does not include real OpenGL/display presentation or RSCode/VS Code interaction comparisons yet.
+- Current `337aa9e` median time to first window is tied with RSCode (-0.6%, within noise) but P95 is 8.8% behind RSCode and 15.1% behind VS Code; median is 16.0% behind VS Code. Continue profiling glutin/OpenGL context creation and first-frame work and measure ready-to-work time.
+- Current `337aa9e` headless interactive latency (plain-text P50/P99 2.987/3.342 ms; incremental tree-sitter Rust 8.879/9.998 ms; wheel scroll 0.392/0.575 ms) regressed from the earlier `ac868b7` baseline (1.948/4.814/0.305 ms P50). Profile per-key language-configuration lookups, snippet scans and frame work; this covers CPU-side work only and does not include real OpenGL/display presentation or RSCode/VS Code interaction comparisons yet.
 - Single edits now reuse the syntax tree and rescan only changed ranges; multi-cursor, replace-all, multi-edit LSP changes or cache mismatches still fall back to full parsing, as do open/reload and first parse of large files. Forced Outline refresh on symbol-picker open and cancellable scans for very large files remain open.
 - Immediate-mode layout/color runs need further caching; terminal history builds up to 2,000 `LayoutJob`s per frame.
 - Disabling `accesskit` by default saves startup/memory cost, but accessibility needs a lazy or separately enabled implementation later.
