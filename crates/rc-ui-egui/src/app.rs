@@ -843,7 +843,8 @@ use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
 use crate::enter_rules::{
-    plan_decrease_indent_on_type, plan_enter, plan_indent_next_line_on_type, TypeIndentPlan,
+    plan_decrease_indent_on_type_with_syntax, plan_enter_with_syntax,
+    plan_indent_next_line_on_type_with_syntax, IndentationSyntax, TypeIndentPlan,
 };
 use crate::explorer::{ExplorerSelection, WorkspaceFileTree};
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
@@ -3605,12 +3606,16 @@ impl EditorApp {
             tab_stop: self.tab_stop(),
         };
         let language_config = self.document_language_configuration();
-        let plan = plan_enter(
-            &self.document.buffer,
-            &selections,
-            &config,
-            language_config.as_deref(),
-        );
+        let plan = {
+            let syntax = ViewIndentationSyntax(&self.document.view);
+            plan_enter_with_syntax(
+                &self.document.buffer,
+                &selections,
+                &config,
+                language_config.as_deref(),
+                &syntax,
+            )
+        };
         if plan.transaction.is_empty() {
             return;
         }
@@ -3759,13 +3764,20 @@ impl EditorApp {
                     tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
                     tab_stop: self.tab_stop(),
                 };
-                if let Some(plan) = plan_decrease_indent_on_type(
-                    &self.document.buffer,
-                    &selections,
-                    ch,
-                    &indent,
-                    rules,
-                ) {
+                let brackets = bracket_pairs_for_config(language_config.as_deref());
+                let plan = {
+                    let syntax = ViewIndentationSyntax(&self.document.view);
+                    plan_decrease_indent_on_type_with_syntax(
+                        &self.document.buffer,
+                        &selections,
+                        ch,
+                        &indent,
+                        rules,
+                        brackets,
+                        &syntax,
+                    )
+                };
+                if let Some(plan) = plan {
                     self.apply_type_indent_plan(plan, ch, None);
                     return;
                 }
@@ -3819,14 +3831,21 @@ impl EditorApp {
             tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
             tab_stop: self.tab_stop(),
         };
-        let Some(plan) = plan_indent_next_line_on_type(
-            &self.document.buffer,
-            &selections,
-            typed,
-            &indent,
-            rules,
-            auto_close,
-        ) else {
+        let brackets = bracket_pairs_for_config(language_config);
+        let plan = {
+            let syntax = ViewIndentationSyntax(&self.document.view);
+            plan_indent_next_line_on_type_with_syntax(
+                &self.document.buffer,
+                &selections,
+                typed,
+                &indent,
+                rules,
+                auto_close,
+                brackets,
+                &syntax,
+            )
+        };
+        let Some(plan) = plan else {
             return false;
         };
         self.apply_type_indent_plan(plan, typed, auto_close.map(|close| (open, close)));
@@ -14764,6 +14783,18 @@ fn closing_token_overtype_matches(
         }
     }
     false
+}
+
+struct ViewIndentationSyntax<'a>(&'a EditorView);
+
+impl IndentationSyntax for ViewIndentationSyntax<'_> {
+    fn highlight_kinds_for_line(
+        &self,
+        line: usize,
+        line_char_count: usize,
+    ) -> Vec<Option<HighlightKind>> {
+        self.0.highlight_kinds_for_line(line, line_char_count)
+    }
 }
 
 fn bracket_pairs_for_config(
@@ -31922,6 +31953,141 @@ fn main() {
         allowed.undo_once();
         assert_eq!(allowed.document.buffer.to_string(), allowed_original);
         drop(allowed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indentation_rules_ignore_brackets_inside_real_syntax_tokens() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-syntax-cleaned-indent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/syntax-cleaned-indent");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "syntax-cleaned-indent",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "javascript",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "\\{\\s*$",
+                "decreaseIndentPattern": "^\\s*\\}",
+                "indentNextLinePattern": "^\\s*if\\b.*$"
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let comment_path = root.join("comment.js");
+        let comment_original = "    // comment {\nconst x = 1;\n";
+        std::fs::write(&comment_path, comment_original).unwrap();
+        let mut comment = EditorApp::new(comment_path);
+        let brace_offset = comment_original.find("{\n").unwrap();
+        let brace_point = comment.document.buffer.char_to_point(brace_offset);
+        assert_eq!(
+            comment.document.view.highlight_kind_at(brace_point),
+            Some(HighlightKind::Comment)
+        );
+        let caret = comment_original.find("{\n").unwrap() + 1;
+        let point = comment.document.buffer.char_to_point(caret);
+        comment.document.anchor = point;
+        comment.document.cursor = point;
+        comment.document.view.set_cursor(point);
+        comment.apply_enter();
+        assert_eq!(
+            comment.document.buffer.to_string(),
+            "    // comment {\n    \nconst x = 1;\n"
+        );
+        assert_eq!(comment.document.cursor, Point::new(1, 4));
+        comment.undo_once();
+        assert_eq!(comment.document.buffer.to_string(), comment_original);
+        drop(comment);
+
+        let code_path = root.join("code.js");
+        let code_original = "    if (ready) {\nconst x = 1;\n";
+        std::fs::write(&code_path, code_original).unwrap();
+        let mut code = EditorApp::new(code_path);
+        let caret = code_original.find("{\n").unwrap() + 1;
+        let point = code.document.buffer.char_to_point(caret);
+        code.document.anchor = point;
+        code.document.cursor = point;
+        code.document.view.set_cursor(point);
+        code.apply_enter();
+        assert_eq!(
+            code.document.buffer.to_string(),
+            "    if (ready) {\n        \nconst x = 1;\n"
+        );
+        assert_eq!(code.document.cursor, Point::new(1, 8));
+        code.undo_once();
+        assert_eq!(code.document.buffer.to_string(), code_original);
+        drop(code);
+
+        let pair_path = root.join("pair.js");
+        let pair_original = "const pair = \"{}\";\n";
+        std::fs::write(&pair_path, pair_original).unwrap();
+        let mut pair = EditorApp::new(pair_path);
+        let brace_byte = pair_original.find("{}").unwrap();
+        let brace_point = pair.document.buffer.char_to_point(brace_byte);
+        assert_eq!(
+            pair.document.view.highlight_kind_at(brace_point),
+            Some(HighlightKind::String)
+        );
+        let caret = brace_byte + 1;
+        let point = pair.document.buffer.char_to_point(caret);
+        pair.document.anchor = point;
+        pair.document.cursor = point;
+        pair.document.view.set_cursor(point);
+        pair.apply_enter();
+        assert_eq!(pair.document.buffer.to_string(), "const pair = \"{\n}\";\n");
+        assert_eq!(pair.document.cursor, Point::new(1, 0));
+        pair.undo_once();
+        assert_eq!(pair.document.buffer.to_string(), pair_original);
+        drop(pair);
+
+        let template_path = root.join("template.js");
+        let template_original = "const text = `first\n    template {\nlast`;\n";
+        std::fs::write(&template_path, template_original).unwrap();
+        let mut template = EditorApp::new(template_path);
+        let brace_byte = template_original.find("template {").unwrap() + "template ".len();
+        let brace_point = template.document.buffer.char_to_point(brace_byte);
+        assert_eq!(
+            template.document.view.highlight_kind_at(brace_point),
+            Some(HighlightKind::String)
+        );
+        let caret = brace_byte + 1;
+        let point = template.document.buffer.char_to_point(caret);
+        template.document.anchor = point;
+        template.document.cursor = point;
+        template.document.view.set_cursor(point);
+        template.apply_enter();
+        assert_eq!(
+            template.document.buffer.to_string(),
+            "const text = `first\n    template {\n    \nlast`;\n"
+        );
+        assert_eq!(template.document.cursor, Point::new(2, 4));
+        template.undo_once();
+        assert_eq!(template.document.buffer.to_string(), template_original);
+        drop(template);
 
         let _ = std::fs::remove_dir_all(&root);
     }

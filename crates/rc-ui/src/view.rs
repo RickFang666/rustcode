@@ -2,6 +2,7 @@
 //!
 //! 这里不依赖任何窗口系统，因此可以被 CLI、测试、GPUI 后端共用。
 
+use std::cmp::Reverse;
 use std::ops::Range;
 
 use rc_core::{BufferSnapshot, Point, Selections};
@@ -315,6 +316,71 @@ impl EditorView {
         best.map(|(_, kind)| kind)
     }
 
+    /// Resolve per-character highlight kinds for one line. Smaller spans win
+    /// over wider containers; equal-width spans keep the later source order,
+    /// matching `highlight_kind_at`.
+    pub fn highlight_kinds_for_line(
+        &self,
+        line: usize,
+        line_char_count: usize,
+    ) -> Vec<Option<HighlightKind>> {
+        let mut kinds = vec![None; line_char_count];
+        if line >= self.line_count() || line_char_count == 0 {
+            return kinds;
+        }
+        let line_no = line as u32;
+        let mut intervals: Vec<(usize, usize, u32, HighlightKind)> = Vec::new();
+        if let (Some(&start_index), Some(&end_index)) = (
+            self.highlight_index.line_offsets.get(line),
+            self.highlight_index.line_offsets.get(line + 1),
+        ) {
+            for &index in &self.highlight_index.single[start_index..end_index] {
+                let highlight = self.document.highlights[index];
+                if highlight.start.line != line_no {
+                    continue;
+                }
+                let start = (highlight.start.column as usize).min(line_char_count);
+                let end = (highlight.end.column as usize).min(line_char_count);
+                if end > start {
+                    let width = highlight.end.column.saturating_sub(highlight.start.column);
+                    intervals.push((start, end, width, highlight.kind));
+                }
+            }
+        }
+        for &index in &self.highlight_index.multiline {
+            let highlight = self.document.highlights[index];
+            if highlight.end.line < line_no || highlight.start.line > line_no {
+                continue;
+            }
+            let start = if highlight.start.line == line_no {
+                (highlight.start.column as usize).min(line_char_count)
+            } else {
+                0
+            };
+            let end = if highlight.end.line == line_no {
+                (highlight.end.column as usize).min(line_char_count)
+            } else {
+                line_char_count
+            };
+            if end > start {
+                let width = highlight
+                    .end
+                    .line
+                    .saturating_sub(highlight.start.line)
+                    .saturating_mul(1_000_000)
+                    .saturating_add(highlight.end.column.saturating_sub(highlight.start.column));
+                intervals.push((start, end, width, highlight.kind));
+            }
+        }
+        intervals.sort_by_key(|&(_, _, width, _)| Reverse(width));
+        for (start, end, _, kind) in intervals {
+            for slot in &mut kinds[start..end] {
+                *slot = Some(kind);
+            }
+        }
+        kinds
+    }
+
     /// 语法统计（节点数, 错误数）。
     pub fn document_stats(&self) -> (usize, usize) {
         (self.document.node_count, self.document.error_count)
@@ -487,6 +553,37 @@ mod tests {
         assert!(out.contains("\x1b[0m"));
         assert!(out.contains("fn"));
     }
+    #[test]
+    fn highlight_kinds_for_line_track_strings_comments_and_plain_code() {
+        let source = "fn main() { let s = \"(\"; // (\n}\n";
+        let (snap, parsed) = doc(source);
+        let view = EditorView::new(snap, parsed);
+        let line = source.lines().next().unwrap();
+        let kinds = view.highlight_kinds_for_line(0, line.chars().count());
+        let string_quote = line.find("\"(").unwrap();
+        let string_paren = string_quote + 1;
+        let comment_paren = line.rfind('(').unwrap();
+        let code_paren = line.find('(').unwrap();
+        assert_eq!(kinds[string_quote], Some(HighlightKind::String));
+        assert_eq!(kinds[string_paren], Some(HighlightKind::String));
+        assert_eq!(kinds[comment_paren], Some(HighlightKind::Comment));
+        assert_eq!(kinds[code_paren], None);
+
+        let multiline = "/* (\n still ( */\nlet s = \"(\"; // (\n";
+        let (snap, parsed) = doc(multiline);
+        let view = EditorView::new(snap, parsed);
+        for (line, text) in multiline.lines().enumerate() {
+            let kinds = view.highlight_kinds_for_line(line, text.chars().count());
+            for (column, kind) in kinds.iter().enumerate() {
+                assert_eq!(
+                    *kind,
+                    view.highlight_kind_at(Point::new(line as u32, column as u32)),
+                    "line {line} column {column}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn highlight_kind_at_identifies_strings_comments_and_plain_code() {
         let source = "fn main() { let s = \"(\"; // (\n}\n";
