@@ -12,8 +12,8 @@ use rc_core::{
     apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
     delete_forward, delete_word_left_range, delete_word_right_range, find_conflicts,
     next_word_boundary, normalize_selections, prev_word_boundary, replace_selections, word_range,
-    BufferSearchOptions, ConflictChoice, Edit, Merge, Point, SelectionRange, TextBuffer,
-    Transaction,
+    BufferSearchOptions, ConflictChoice, Edit, Merge, Point, Selection, SelectionRange,
+    SelectionState, TextBuffer, Transaction,
 };
 use rc_ext::ExtensionHost;
 use rc_git::{GitCommitDetails, GitState};
@@ -1782,8 +1782,8 @@ impl EditorApp {
             .collect();
         let transaction = Transaction::from_edits(edits);
         self.cancel_snippet_session();
+        let before_selections = self.capture_selection_state();
         self.document.buffer.apply(&transaction);
-        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         let shift_after_deletions =
             |offset: usize| offset - removed_offsets.partition_point(|&removed| removed < offset);
@@ -1795,16 +1795,18 @@ impl EditorApp {
             .collect();
         let normalized = normalize_selections(&shifted, self.document.buffer.len_chars());
         if let Some((last, rest)) = normalized.split_last() {
-            self.document.extra_selections =
-                rest.iter().map(|range| (range.start, range.end)).collect();
-            self.document.anchor = self.document.buffer.char_to_point(last.start);
-            self.document.cursor = self.document.buffer.char_to_point(last.end);
-            self.document.view.set_cursor(self.document.cursor);
+            self.set_primary_aware_selections(*last, false, rest.to_vec());
         }
-        self.ensure_cursor_visible = true;
-        self.terminal_keyboard_active = false;
+        let after_selections = self.capture_selection_state();
+        self.document.history.push_with_selection_states(
+            transaction.clone(),
+            Merge::None,
+            before_selections,
+            after_selections,
+        );
         self.status = format!("已移除 {} 对匹配括号", pairs.len());
         self.refresh_view_with_transaction(&transaction);
+        self.document.view.set_cursor(self.document.cursor);
     }
 
     /// 全量刷新视图；用于打开、重载或多编辑回退。
@@ -1948,6 +1950,37 @@ impl EditorApp {
         selections
     }
 
+    /// Capture primary direction plus ordered extra selections as character
+    /// offsets for undo/redo metadata.
+    fn capture_selection_state(&self) -> SelectionState {
+        let anchor = self.document.buffer.point_to_char(self.document.anchor);
+        let active = self.document.buffer.point_to_char(self.document.cursor);
+        let extras = self
+            .document
+            .extra_selections
+            .iter()
+            .map(|&(start, end)| Selection::new(start, end))
+            .collect();
+        SelectionState {
+            primary: Selection::new(anchor, active),
+            extras,
+        }
+    }
+
+    /// Restore a history selection snapshot after its corresponding buffer
+    /// transaction has been applied. Offsets are clamped through the normal
+    /// primary-aware selection writer.
+    fn restore_selection_state(&mut self, state: &SelectionState) {
+        let primary = SelectionRange::new(state.primary.start(), state.primary.end());
+        let reverse = state.primary.active < state.primary.anchor;
+        let extras = state
+            .extras
+            .iter()
+            .map(|selection| SelectionRange::new(selection.start(), selection.end()))
+            .collect();
+        self.set_primary_aware_selections(primary, reverse, extras);
+    }
+
     /// Apply a primary selection plus normalized secondary selections while
     /// preserving the primary selection's direction. Used by navigation and
     /// line operations after computing post-edit coordinates.
@@ -2003,10 +2036,10 @@ impl EditorApp {
         }
         let transaction = plan.transaction;
         let buffer_changed = !transaction.is_empty();
+        let before_selections = self.capture_selection_state();
         self.snippet_session = None;
         if buffer_changed {
             self.document.buffer.apply(&transaction);
-            self.document.history.push(transaction.clone(), Merge::None);
             self.document.dirty = true;
         }
 
@@ -2049,7 +2082,15 @@ impl EditorApp {
             extras,
         );
         if buffer_changed {
+            let after_selections = self.capture_selection_state();
+            self.document.history.push_with_selection_states(
+                transaction.clone(),
+                Merge::None,
+                before_selections,
+                after_selections,
+            );
             self.refresh_view_with_transaction(&transaction);
+            self.document.view.set_cursor(self.document.cursor);
         }
         true
     }
@@ -2499,8 +2540,8 @@ impl EditorApp {
             })
             .collect();
         let transaction = Transaction::from_edits(edits);
+        let before_selections = self.capture_selection_state();
         self.document.buffer.apply(&transaction);
-        self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
 
         let map_position = |position: usize| {
@@ -2525,7 +2566,15 @@ impl EditorApp {
             }
         }
         self.set_primary_aware_selections(primary, false, extras);
+        let after_selections = self.capture_selection_state();
+        self.document.history.push_with_selection_states(
+            transaction.clone(),
+            Merge::None,
+            before_selections,
+            after_selections,
+        );
         self.refresh_view_with_transaction(&transaction);
+        self.document.view.set_cursor(self.document.cursor);
         self.status = if left {
             "已删除左侧词"
         } else {
@@ -2546,6 +2595,58 @@ impl EditorApp {
         );
         self.document.view.set_cursor(self.document.cursor);
         self.status = "全选".into();
+    }
+
+    /// Undo one history entry. Entries with selection metadata restore the
+    /// exact primary direction and all extra selections; regular edits keep
+    /// the legacy cursor placement at the first/last edit boundary.
+    fn undo_once(&mut self) {
+        self.snippet_session = None;
+        let Some((tx, selections)) = self
+            .document
+            .history
+            .undo_with_selection_states(&mut self.document.buffer)
+        else {
+            return;
+        };
+        if let Some((before, _after)) = selections {
+            self.restore_selection_state(&before);
+        } else {
+            let point = self.cursor_after_undo(&tx);
+            self.document.cursor = point;
+            self.document.anchor = point;
+            self.document.extra_selections.clear();
+            self.document.view.set_cursor(point);
+        }
+        self.document.dirty = true;
+        self.ensure_cursor_visible = true;
+        let applied = tx.invert();
+        self.refresh_view_with_transaction(&applied);
+        self.document.view.set_cursor(self.document.cursor);
+    }
+
+    fn redo_once(&mut self) {
+        self.snippet_session = None;
+        let Some((tx, selections)) = self
+            .document
+            .history
+            .redo_with_selection_states(&mut self.document.buffer)
+        else {
+            return;
+        };
+        if let Some((_before, after)) = selections {
+            self.restore_selection_state(&after);
+        } else {
+            let point = self.cursor_after_redo(&tx);
+            self.document.cursor = point;
+            self.document.anchor = point;
+            self.document.extra_selections.clear();
+            self.document.view.set_cursor(point);
+        }
+        self.document.dirty = true;
+        self.ensure_cursor_visible = true;
+        self.refresh_view_with_transaction(&tx);
+        self.document.view.set_cursor(self.document.cursor);
     }
 
     /// 撤销后把光标放到被撤销编辑的起点。
@@ -7964,27 +8065,8 @@ impl EditorApp {
             }
             "workbench.action.nextTab" => self.tabs.next(&mut self.document),
             "workbench.action.previousTab" => self.tabs.previous(&mut self.document),
-            "edit.undo" => {
-                self.snippet_session = None;
-                if let Some(tx) = self.document.history.undo(&mut self.document.buffer) {
-                    self.document.cursor = self.cursor_after_undo(&tx);
-                    self.document.anchor = self.document.cursor;
-                    self.document.extra_selections.clear();
-                    self.document.dirty = true;
-                    let applied = tx.invert();
-                    self.refresh_view_with_transaction(&applied);
-                }
-            }
-            "edit.redo" => {
-                self.snippet_session = None;
-                if let Some(tx) = self.document.history.redo(&mut self.document.buffer) {
-                    self.document.cursor = self.cursor_after_redo(&tx);
-                    self.document.anchor = self.document.cursor;
-                    self.document.extra_selections.clear();
-                    self.document.dirty = true;
-                    self.refresh_view_with_transaction(&tx);
-                }
-            }
+            "edit.undo" => self.undo_once(),
+            "edit.redo" => self.redo_once(),
             "edit.selectAll" => self.select_all(),
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
@@ -8414,31 +8496,8 @@ impl EditorApp {
                             egui::Key::Tab => self.tabs.next(&mut self.document),
                             egui::Key::PageDown => self.tabs.next(&mut self.document),
                             egui::Key::PageUp => self.tabs.previous(&mut self.document),
-                            egui::Key::Z => {
-                                self.snippet_session = None;
-                                if let Some(tx) =
-                                    self.document.history.undo(&mut self.document.buffer)
-                                {
-                                    self.document.cursor = self.cursor_after_undo(&tx);
-                                    self.document.anchor = self.document.cursor;
-                                    self.document.dirty = true;
-                                    self.ensure_cursor_visible = true;
-                                    let applied = tx.invert();
-                                    self.refresh_view_with_transaction(&applied);
-                                }
-                            }
-                            egui::Key::Y => {
-                                self.snippet_session = None;
-                                if let Some(tx) =
-                                    self.document.history.redo(&mut self.document.buffer)
-                                {
-                                    self.document.cursor = self.cursor_after_redo(&tx);
-                                    self.document.anchor = self.document.cursor;
-                                    self.document.dirty = true;
-                                    self.ensure_cursor_visible = true;
-                                    self.refresh_view_with_transaction(&tx);
-                                }
-                            }
+                            egui::Key::Z => self.undo_once(),
+                            egui::Key::Y => self.redo_once(),
                             egui::Key::A => self.select_all(),
                             egui::Key::Space => self.request_completion(),
                             egui::Key::F => self.open_find(false),
@@ -18615,6 +18674,12 @@ fn main() {
         );
         multi.execute_command("edit.undo", &ctx);
         assert_eq!(multi.document.buffer.to_string(), multi_source);
+        assert_eq!(multi.document.cursor, Point::new(0, 10));
+        assert_eq!(multi.document.extra_selections, vec![(2, 2), (6, 6)]);
+        multi.execute_command("edit.redo", &ctx);
+        assert_eq!(multi.document.buffer.to_string(), "a b c\n");
+        assert_eq!(multi.document.cursor, Point::new(0, 5));
+        assert_eq!(multi.document.extra_selections, vec![(1, 1), (3, 3)]);
 
         drop(app);
         drop(multi);
@@ -18823,6 +18888,12 @@ fn main() {
         assert_eq!(app.document.history.undo_len(), 1);
         app.execute_command("edit.undo", &ctx);
         assert_eq!(app.document.buffer.to_string(), "a\nb\nc\nd\n");
+        assert_eq!(app.document.cursor, Point::new(2, 0));
+        assert_eq!(app.document.extra_selections, vec![(0, 0)]);
+        app.execute_command("edit.redo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "a\na\nb\nc\nc\nd\n");
+        assert_eq!(app.document.cursor, Point::new(4, 0));
+        assert_eq!(app.document.extra_selections, vec![(2, 2)]);
 
         // Reverse selections keep their direction while following the block.
         let path = write("reverse.rs", "one\ntwo\nthree\n");
@@ -18830,6 +18901,14 @@ fn main() {
         app.document.anchor = Point::new(1, 2);
         app.document.cursor = Point::new(0, 1);
         app.execute_command("editor.action.moveLinesDownAction", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "three\none\ntwo\n");
+        assert_eq!(app.document.anchor, Point::new(2, 2));
+        assert_eq!(app.document.cursor, Point::new(1, 1));
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "one\ntwo\nthree\n");
+        assert_eq!(app.document.anchor, Point::new(1, 2));
+        assert_eq!(app.document.cursor, Point::new(0, 1));
+        app.execute_command("edit.redo", &ctx);
         assert_eq!(app.document.buffer.to_string(), "three\none\ntwo\n");
         assert_eq!(app.document.anchor, Point::new(2, 2));
         assert_eq!(app.document.cursor, Point::new(1, 1));
@@ -19190,6 +19269,14 @@ fn main() {
         assert_eq!(app.document.history.undo_len(), 1);
         app.execute_command("edit.undo", &ctx);
         assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+        assert_eq!(
+            app.document.extra_selections,
+            vec![(line1_indent_end, line1_indent_end)]
+        );
+        app.execute_command("edit.redo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), " two\r\n     four\r\n");
+        assert_eq!(app.document.extra_selections, vec![(10, 10)]);
 
         // At line start Delete Word Left removes CRLF first; after indentation
         // it removes only that indentation.
@@ -19242,6 +19329,20 @@ fn main() {
             shell::render_workbench(&mut app, ui);
         });
         warmup.textures_delta.clear();
+        let press = |app: &mut EditorApp, key: egui::Key, modifiers: egui::Modifiers| {
+            ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+            let mut output = ctx.run_ui(
+                frame(vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }]),
+                |ui| shell::render_workbench(app, ui),
+            );
+            output.textures_delta.clear();
+        };
 
         // Ctrl+Backspace deletes gamma.
         ctx.memory_mut(|memory| memory.request_focus(editor_id()));
@@ -19300,6 +19401,22 @@ fn main() {
         assert_eq!(app.document.anchor, Point::new(0, 6));
         assert_eq!(app.document.cursor, Point::new(0, 10));
         assert_eq!(app.selection_offsets(), Some((6, 10)));
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        press(&mut app, egui::Key::Delete, ctrl);
+        assert_eq!(app.document.buffer.to_string(), "alpha  ");
+        assert_eq!(app.document.cursor, Point::new(0, 6));
+        press(&mut app, egui::Key::Z, ctrl);
+        assert_eq!(app.document.buffer.to_string(), "alpha beta ");
+        assert_eq!(app.document.anchor, Point::new(0, 6));
+        assert_eq!(app.document.cursor, Point::new(0, 10));
+        press(&mut app, egui::Key::Y, ctrl);
+        assert_eq!(app.document.buffer.to_string(), "alpha  ");
+        assert_eq!(app.document.cursor, Point::new(0, 6));
+        assert_eq!(app.selection_offsets(), None);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

@@ -21,7 +21,7 @@ pub use conflict::{
     resolve_conflict_choice, ConflictBlock, ConflictChoice,
 };
 pub use edit::{detect_line_ending, BufferSearchOptions, LineEnding};
-pub use history::{History, Merge};
+pub use history::{History, Merge, SelectionState};
 pub use motion::{
     char_kind, delete_word_left_range, delete_word_right_range, matching_bracket,
     next_word_boundary, prev_word_boundary, word_range, CharKind,
