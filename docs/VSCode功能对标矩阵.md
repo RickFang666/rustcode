@@ -66,7 +66,7 @@
 1. 无 Electron/Chromium/Node；Rust 原生 + egui/eframe + glow OpenGL 渲染（关闭默认 wgpu/accesskit 特性）。
 2. 搜索、Git、LSP、任务、工作区符号索引与 PTY 读取在后台线程/进程完成。
 3. Rope 不可变快照 + 虚拟化行渲染。
-4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：当前 GUI + tree-sitter 构建 `071e50c` 实测 RustCode 84.17 MB Working Set（RSCode 309.45 MB、VS Code 1742.57 MB；低 72.8% / 95.2%），Private Bytes 166.97 MB（RSCode 465.68 MB、VS Code 1469.53 MB），首窗口 376.43 ms（RSCode 342.60 ms、VS Code 301.46 ms，慢 9.9% / 24.9%；P95 412.12 ms 低于 RSCode 3.4%、高于 VS Code 1.1%）。当前固定版本采样继续确认内存优势，但启动尚未领先；历史纯文本 glow 构建 `8000cc1` 的 75.93 MB / 362.57 ms 保留于报告；当前 release 同二进制无窗口 CPU 侧 A/B（3 轮 × 120 样本）中，2k 行纯文本键入到整帧 P50/P99 1.948/2.233 ms，10k 行滚轮滚动帧 0.305/0.381 ms；2k 函数 Rust 单编辑增量 + 行索引为均值/P50/P99 4.814/4.734/5.639 ms，对比每键全量重解析 26.322/24.297/44.039 ms（P50 -80.5%、P99 -87.2%、吞吐 5.47 倍），不含 OS 唤醒/GPU 呈现。真实桌面输入到呈现、GPU 滚动、冷启动/就绪、LSP/Git 与长会话内存未完成，仍不能宣称“全面性能远超”。详见 [基准报告](./基准报告.md)。
+4. **已完成**固定版本的 Windows 同机启动/5 秒空闲进程树内存对比：当前 GUI + tree-sitter 构建 `ac868b7`（含系统 CJK 字体回退与跨根文件操作）实测 RustCode 102.84 MB Working Set（RSCode 311.41 MB、VS Code 1736.97 MB；低 67.0% / 94.1%），Private Bytes 185.57 MB（RSCode 460.06 MB、VS Code 1465.47 MB），首窗口 343.56 ms（RSCode 346.01 ms、VS Code 282.56 ms；与 RSCode 基本持平、比 VS Code 慢 21.6%；P95 389.34 ms 低于 RSCode 4.7%、高于 VS Code 24.3%）。内存优势显著、启动与 RSCode 持平但仍慢于 VS Code，仍不能宣称“全面性能远超”；上一轮 `071e50c`（84.17 MB / 376.43 ms）与历史纯文本 glow 构建 `8000cc1`（75.93 MB / 362.57 ms）保留于报告；当前 release 同二进制无窗口 CPU 侧 A/B（3 轮 × 120 样本）中，2k 行纯文本键入到整帧 P50/P99 1.948/2.233 ms，10k 行滚轮滚动帧 0.305/0.381 ms；2k 函数 Rust 单编辑增量 + 行索引为均值/P50/P99 4.814/4.734/5.639 ms，对比每键全量重解析 26.322/24.297/44.039 ms（P50 -80.5%、P99 -87.2%、吞吐 5.47 倍），不含 OS 唤醒/GPU 呈现。真实桌面输入到呈现、GPU 滚动、冷启动/就绪、LSP/Git 与长会话内存未完成。详见 [基准报告](./基准报告.md)。
 
 ## 持续推进顺序
 

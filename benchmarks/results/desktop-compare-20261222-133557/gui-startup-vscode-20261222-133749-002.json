@@ -1,0 +1,112 @@
+﻿{
+    "schemaVersion":  2,
+    "generatedAt":  "2026-12-22T13:37:48.9755109+08:00",
+    "target":  {
+                   "name":  "vscode",
+                   "executable":  "D:\\rust\\benchmark-tools\\vscode-1.151.1\\Code.exe",
+                   "fileVersion":  "1.151.1",
+                   "arguments":  [
+                                     "--user-data-dir=D:\\rust\\benchmark-profiles\\desktop-compare-20261222-133557\\round-1-vscode\\user-data",
+                                     "--extensions-dir=D:\\rust\\benchmark-profiles\\desktop-compare-20261222-133557\\round-1-vscode\\extensions",
+                                     "--disable-extensions",
+                                     "--skip-welcome",
+                                     "--skip-release-notes",
+                                     "--disable-workspace-trust",
+                                     "D:\\ep-work\\rustcode-benchmark-workspace\\main.txt"
+                                 ],
+                   "workingDirectory":  "D:\\ep-work\\rustcode-benchmark-workspace",
+                   "timeoutSeconds":  30,
+                   "warmupSamples":  1,
+                   "observationSeconds":  5
+               },
+    "host":  {
+                 "name":  "DESKTOP-D1KIGFE",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "arch":  "x64"
+             },
+    "measurement":  "elapsed from Start-Process to first non-zero MainWindowHandle; process-tree working set/private bytes at window creation and after ObservationSeconds",
+    "summary":  {
+                    "successfulSamples":  5,
+                    "totalSamples":  5,
+                    "medianInteractiveMs":  291.13,
+                    "p95InteractiveMs":  313.25,
+                    "medianWorkingSetMb":  203.75,
+                    "medianPrivateMemoryMb":  156.21,
+                    "medianWindowTreeWorkingSetMb":  572.13,
+                    "medianIdleTreeWorkingSetMb":  1745.86,
+                    "medianIdleTreePrivateMb":  1457.79,
+                    "medianIdleProcessCount":  11
+                },
+    "samples":  [
+                    {
+                        "sample":  1,
+                        "ok":  true,
+                        "interactiveMs":  311.12,
+                        "workingSetMb":  204.95,
+                        "privateMemoryMb":  155.34,
+                        "windowTreeWorkingSetMb":  572.13,
+                        "windowTreePrivateMb":  372.06,
+                        "windowProcessCount":  5,
+                        "idleTreeWorkingSetMb":  1648.35,
+                        "idleTreePrivateMb":  1424.86,
+                        "idleProcessCount":  9,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  2,
+                        "ok":  true,
+                        "interactiveMs":  313.25,
+                        "workingSetMb":  199.32,
+                        "privateMemoryMb":  156.8,
+                        "windowTreeWorkingSetMb":  631.75,
+                        "windowTreePrivateMb":  451.9,
+                        "windowProcessCount":  5,
+                        "idleTreeWorkingSetMb":  1703.38,
+                        "idleTreePrivateMb":  1492.74,
+                        "idleProcessCount":  9,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  3,
+                        "ok":  true,
+                        "interactiveMs":  282.56,
+                        "workingSetMb":  203.75,
+                        "privateMemoryMb":  157.71,
+                        "windowTreeWorkingSetMb":  572.68,
+                        "windowTreePrivateMb":  390.29,
+                        "windowProcessCount":  5,
+                        "idleTreeWorkingSetMb":  1747,
+                        "idleTreePrivateMb":  1457.79,
+                        "idleProcessCount":  11,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  4,
+                        "ok":  true,
+                        "interactiveMs":  291.13,
+                        "workingSetMb":  204.29,
+                        "privateMemoryMb":  153,
+                        "windowTreeWorkingSetMb":  571.41,
+                        "windowTreePrivateMb":  392.34,
+                        "windowProcessCount":  5,
+                        "idleTreeWorkingSetMb":  1745.86,
+                        "idleTreePrivateMb":  1453.88,
+                        "idleProcessCount":  11,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  5,
+                        "ok":  true,
+                        "interactiveMs":  282.05,
+                        "workingSetMb":  202.16,
+                        "privateMemoryMb":  156.21,
+                        "windowTreeWorkingSetMb":  571.73,
+                        "windowTreePrivateMb":  389.49,
+                        "windowProcessCount":  5,
+                        "idleTreeWorkingSetMb":  1767.44,
+                        "idleTreePrivateMb":  1486.16,
+                        "idleProcessCount":  11,
+                        "exitCode":  null
+                    }
+                ]
+}
