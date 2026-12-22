@@ -9,9 +9,16 @@ license.workspace = true
 # tree-sitter 需要本机有 C 编译器（Windows 上可用 MinGW-w64）。
 # 未启用时使用零依赖的简易高亮器，保证在任何环境都能构建。
 default = []
-tree-sitter = ["dep:tree-sitter", "dep:tree-sitter-rust"]
+tree-sitter = [
+    "dep:tree-sitter",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-javascript",
+    "dep:tree-sitter-typescript",
+]
 
 [dependencies]
 rc-core = { workspace = true }
 tree-sitter = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }

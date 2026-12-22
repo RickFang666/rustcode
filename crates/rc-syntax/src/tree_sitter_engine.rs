@@ -14,31 +14,124 @@ use crate::{SyntaxEngine, SyntaxFoldRange};
 
 /// 内置 Rust 语法。
 pub const TS_RUST: &str = "rust";
+/// Built-in JavaScript (including JSX) grammar.
+pub const TS_JAVASCRIPT: &str = "javascript";
+/// Built-in JavaScript React grammar (same JavaScript grammar, JSX enabled).
+pub const TS_JAVASCRIPT_REACT: &str = "javascriptreact";
+/// Built-in TypeScript grammar.
+pub const TS_TYPESCRIPT: &str = "typescript";
+/// Built-in TypeScript TSX grammar.
+pub const TS_TYPESCRIPT_REACT: &str = "typescriptreact";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeSitterProfile {
+    Rust,
+    JavaScript,
+    TypeScript,
+    Tsx,
+}
+
+impl TreeSitterProfile {
+    fn is_rust(self) -> bool {
+        self == Self::Rust
+    }
+
+    fn highlight_kind(self, kind: &str) -> Option<HighlightKind> {
+        match self {
+            Self::Rust => kind_to_highlight_rust(kind),
+            Self::JavaScript | Self::TypeScript | Self::Tsx => kind_to_highlight_js(kind),
+        }
+    }
+
+    fn is_foldable(self, kind: &str) -> bool {
+        match self {
+            Self::Rust => is_foldable_rust_node(kind),
+            Self::JavaScript | Self::TypeScript | Self::Tsx => is_foldable_js_node(kind),
+        }
+    }
+
+    fn is_single_line_comment(self, kind: &str, start_line: usize, end_line: usize) -> bool {
+        match self {
+            // Rust line_comment nodes may include the terminating newline.
+            Self::Rust => kind == "line_comment",
+            Self::JavaScript | Self::TypeScript | Self::Tsx => {
+                kind == "comment" && end_line == start_line
+            }
+        }
+    }
+}
+
+fn node_kind_id(language: &tree_sitter::Language, kind: &str) -> Option<u16> {
+    let id = language.id_for_node_kind(kind, true);
+    language
+        .node_kind_for_id(id)
+        .is_some_and(|name| name == kind)
+        .then_some(id)
+}
+
+fn node_kind_ids(language: &tree_sitter::Language, kinds: &[&str]) -> Vec<u16> {
+    kinds
+        .iter()
+        .filter_map(|kind| node_kind_id(language, kind))
+        .collect()
+}
 
 /// Precomputed numeric kind/field lookup tables for the bound grammar.
 struct SyntaxTables {
+    profile: TreeSitterProfile,
     kinds: Vec<Option<HighlightKind>>,
-    function_item_id: u16,
-    call_expression_id: u16,
+    function_name_parent_ids: Vec<u16>,
+    call_expression_id: Option<u16>,
     name_field_id: Option<u16>,
     function_field_id: Option<u16>,
+    property_field_id: Option<u16>,
+    jsx_tag_parent_ids: Vec<u16>,
+    jsx_attribute_id: Option<u16>,
 }
 
 impl SyntaxTables {
-    fn for_language(language: &tree_sitter::Language) -> Self {
+    fn for_language(language: &tree_sitter::Language, profile: TreeSitterProfile) -> Self {
         let kind_count = language.node_kind_count();
         let mut kinds = vec![None; kind_count];
         for (id, slot) in kinds.iter_mut().enumerate() {
             if let Some(name) = language.node_kind_for_id(id as u16) {
-                *slot = kind_to_highlight(name);
+                *slot = profile.highlight_kind(name);
             }
         }
+        let function_kinds: &[&str] = if profile.is_rust() {
+            &["function_item"]
+        } else {
+            &[
+                "function_declaration",
+                "function_expression",
+                "generator_function_declaration",
+                "generator_function",
+                "method_definition",
+            ]
+        };
+        let jsx_kinds: &[&str] = if profile.is_rust() {
+            &[]
+        } else {
+            &[
+                "jsx_opening_element",
+                "jsx_closing_element",
+                "jsx_self_closing_element",
+            ]
+        };
         Self {
+            profile,
             kinds,
-            function_item_id: language.id_for_node_kind("function_item", true),
-            call_expression_id: language.id_for_node_kind("call_expression", true),
+            function_name_parent_ids: node_kind_ids(language, function_kinds),
+            call_expression_id: node_kind_id(language, "call_expression"),
             name_field_id: language.field_id_for_name("name").map(|id| id.get()),
             function_field_id: language.field_id_for_name("function").map(|id| id.get()),
+            property_field_id: language.field_id_for_name("property").map(|id| id.get()),
+            jsx_tag_parent_ids: node_kind_ids(language, jsx_kinds),
+            jsx_attribute_id: if profile.is_rust() {
+                None
+            } else {
+                node_kind_id(language, "jsx_attribute")
+            },
         }
     }
 
@@ -87,10 +180,11 @@ struct TraversalCounts {
     errors: usize,
 }
 
-/// 基于 tree-sitter 的 Rust 语法引擎。
+/// Tree-sitter-backed syntax engine (Rust, JavaScript/JSX, TypeScript/TSX).
 pub struct TreeSitterEngine {
     parser: Parser,
     language: &'static str,
+    profile: TreeSitterProfile,
     tables: SyntaxTables,
     tree: Option<Tree>,
     source_len: usize,
@@ -109,18 +203,21 @@ impl std::fmt::Debug for TreeSitterEngine {
 }
 
 impl TreeSitterEngine {
-    /// 创建 Rust 语法引擎。
-    pub fn rust() -> Self {
+    fn from_grammar(
+        language: &'static str,
+        profile: TreeSitterProfile,
+        grammar: tree_sitter::Language,
+    ) -> Self {
         let mut parser = Parser::new();
-        let language: tree_sitter::Language = tree_sitter_rust::LANGUAGE.into();
-        let tables = SyntaxTables::for_language(&language);
-        // 编译期已绑定语法，失败只可能出现在 ABI 不匹配，属不可恢复错误。
+        let tables = SyntaxTables::for_language(&grammar, profile);
+        // Grammars are statically linked; a mismatch is an unrecoverable build/ABI bug.
         parser
-            .set_language(&language)
-            .expect("tree-sitter-rust language must match the tree-sitter ABI");
+            .set_language(&grammar)
+            .expect("tree-sitter grammar must match the tree-sitter ABI");
         Self {
             parser,
-            language: TS_RUST,
+            language,
+            profile,
             tables,
             tree: None,
             source_len: 0,
@@ -129,6 +226,51 @@ impl TreeSitterEngine {
             cached_node_count: 0,
             cached_error_count: 0,
         }
+    }
+
+    /// 创建 Rust 语法引擎。
+    pub fn rust() -> Self {
+        Self::from_grammar(
+            TS_RUST,
+            TreeSitterProfile::Rust,
+            tree_sitter_rust::LANGUAGE.into(),
+        )
+    }
+
+    /// Create a JavaScript/JSX syntax engine.
+    pub fn javascript() -> Self {
+        Self::from_grammar(
+            TS_JAVASCRIPT,
+            TreeSitterProfile::JavaScript,
+            tree_sitter_javascript::LANGUAGE.into(),
+        )
+    }
+
+    /// Create a JavaScript React syntax engine (JavaScript grammar with JSX).
+    pub fn javascript_react() -> Self {
+        Self::from_grammar(
+            TS_JAVASCRIPT_REACT,
+            TreeSitterProfile::JavaScript,
+            tree_sitter_javascript::LANGUAGE.into(),
+        )
+    }
+
+    /// Create a TypeScript syntax engine.
+    pub fn typescript() -> Self {
+        Self::from_grammar(
+            TS_TYPESCRIPT,
+            TreeSitterProfile::TypeScript,
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+        )
+    }
+
+    /// Create a TypeScript TSX syntax engine.
+    pub fn tsx() -> Self {
+        Self::from_grammar(
+            TS_TYPESCRIPT_REACT,
+            TreeSitterProfile::Tsx,
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+        )
     }
 
     /// Full parse used to seed a syntax tree or recover from a stale edit.
@@ -212,7 +354,7 @@ impl SyntaxEngine for TreeSitterEngine {
     fn folding_ranges(&self) -> Vec<SyntaxFoldRange> {
         self.tree
             .as_ref()
-            .map(|tree| compute_tree_folding_ranges(tree.root_node()))
+            .map(|tree| compute_tree_folding_ranges(tree.root_node(), self.profile))
             .unwrap_or_default()
     }
 
@@ -485,6 +627,31 @@ fn is_foldable_rust_node(kind: &str) -> bool {
     )
 }
 
+fn is_foldable_js_node(kind: &str) -> bool {
+    matches!(
+        kind,
+        "statement_block"
+            | "class_body"
+            | "object"
+            | "object_pattern"
+            | "array"
+            | "array_pattern"
+            | "arguments"
+            | "formal_parameters"
+            | "named_imports"
+            | "export_clause"
+            | "switch_body"
+            | "interface_body"
+            | "enum_body"
+            | "type_parameters"
+            | "type_arguments"
+            | "object_type"
+            | "comment"
+            | "jsx_element"
+            | "jsx_opening_element"
+    )
+}
+
 fn normalize_syntax_folds(mut ranges: Vec<SyntaxFoldRange>) -> Vec<SyntaxFoldRange> {
     ranges.retain(|range| range.end_line > range.start_line);
     ranges.sort_by(|left, right| {
@@ -505,11 +672,10 @@ fn normalize_syntax_folds(mut ranges: Vec<SyntaxFoldRange>) -> Vec<SyntaxFoldRan
     ranges
 }
 
-/// Derive VS Code-style line folds from the Rust tree-sitter tree. Item nodes
-/// fold from their declaration line through the closing delimiter, while nested
-/// blocks/arrays/argument lists/comments supply inner fold points. Repeated
-/// start lines (for example a function and its body block) keep the widest range.
-fn compute_tree_folding_ranges(root: Node<'_>) -> Vec<SyntaxFoldRange> {
+/// Derive VS Code-style line folds from a bound tree-sitter tree. Structural
+/// blocks/collections/comments supply fold points; adjacent single-line
+/// comments are grouped. Repeated start lines keep the widest range.
+fn compute_tree_folding_ranges(root: Node<'_>, profile: TreeSitterProfile) -> Vec<SyntaxFoldRange> {
     let mut ranges = Vec::new();
     let mut line_comment_rows = Vec::new();
     let mut stack = vec![root];
@@ -518,9 +684,9 @@ fn compute_tree_folding_ranges(root: Node<'_>) -> Vec<SyntaxFoldRange> {
         if !node.is_error() && !node.is_missing() {
             let start_line = node.start_position().row;
             let end_line = node.end_position().row;
-            if kind == "line_comment" {
+            if profile.is_single_line_comment(kind, start_line, end_line) {
                 line_comment_rows.push(start_line);
-            } else if is_foldable_rust_node(kind) && end_line > start_line {
+            } else if profile.is_foldable(kind) && end_line > start_line {
                 ranges.push(SyntaxFoldRange {
                     start_line,
                     end_line,
@@ -567,12 +733,7 @@ fn walk_intersecting(
 ) {
     let node_start = node.start_byte();
     let node_end = node.end_byte();
-    let intersects = if node_start == node_end {
-        range.start <= node_start && node_start < range.end
-    } else {
-        node_start < range.end && node_end > range.start
-    };
-    if !intersects {
+    if !range_intersects(node_start, node_end, range) {
         return;
     }
     counts.nodes += 1;
@@ -582,8 +743,8 @@ fn walk_intersecting(
 
     let kind_id = node.kind_id();
 
-    // 函数定义：只给函数名上色，避免整段函数体被染成同一颜色。
-    if kind_id == tables.function_item_id {
+    // Function/method definitions: highlight only the name, then walk the body.
+    if tables.function_name_parent_ids.contains(&kind_id) {
         let name_id = tables
             .name_field_id
             .and_then(|field| node.child_by_field_id(field))
@@ -592,8 +753,9 @@ fn walk_intersecting(
         return;
     }
 
-    // 函数调用：给被调用者上 Function 色。
-    if kind_id == tables.call_expression_id {
+    // Function calls: color the callable name without painting an entire member
+    // expression or call result.
+    if tables.call_expression_id == Some(kind_id) {
         let callee_id = tables
             .function_field_id
             .and_then(|field| node.child_by_field_id(field))
@@ -602,12 +764,21 @@ fn walk_intersecting(
         return;
     }
 
+    if tables.jsx_tag_parent_ids.contains(&kind_id) {
+        walk_jsx_tag_parent(node, range, tables, highlights, counts);
+        return;
+    }
+    if tables.jsx_attribute_id == Some(kind_id) {
+        walk_jsx_attribute(node, range, tables, highlights, counts);
+        return;
+    }
+
     if let Some(highlight_kind) = tables.highlight_kind(kind_id) {
         push_byte_highlight(node, highlight_kind, highlights);
-        // 字符串 / 注释整体上色，不再深入子节点
+        // Strings, comments and regex literals are opaque to nested token rules.
         if matches!(
             highlight_kind,
-            HighlightKind::String | HighlightKind::Comment
+            HighlightKind::String | HighlightKind::Comment | HighlightKind::Regex
         ) {
             return;
         }
@@ -616,7 +787,98 @@ fn walk_intersecting(
     walk_children_intersecting(node, None, None, range, tables, highlights, counts);
 }
 
-/// 遍历命中范围所需的子节点；override 子节点按原位输出并跳过其子树。
+fn range_intersects(node_start: usize, node_end: usize, range: &Range<usize>) -> bool {
+    if node_start == node_end {
+        range.start <= node_start && node_start < range.end
+    } else {
+        node_start < range.end && node_end > range.start
+    }
+}
+
+fn walk_jsx_tag_parent(
+    node: Node,
+    range: &Range<usize>,
+    tables: &SyntaxTables,
+    highlights: &mut Vec<ByteHighlight>,
+    counts: &mut TraversalCounts,
+) {
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if range_intersects(child.start_byte(), child.end_byte(), range) {
+                match child.kind() {
+                    "identifier" | "property_identifier" => {
+                        push_byte_highlight(child, HighlightKind::Tag, highlights);
+                    }
+                    "member_expression" | "nested_identifier" => {
+                        walk_jsx_tag_name(child, range, tables, highlights, counts);
+                    }
+                    _ => walk_intersecting(child, range, tables, highlights, counts),
+                }
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+fn walk_jsx_tag_name(
+    node: Node,
+    range: &Range<usize>,
+    tables: &SyntaxTables,
+    highlights: &mut Vec<ByteHighlight>,
+    counts: &mut TraversalCounts,
+) {
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if range_intersects(child.start_byte(), child.end_byte(), range) {
+                match child.kind() {
+                    "identifier" | "property_identifier" => {
+                        push_byte_highlight(child, HighlightKind::Tag, highlights);
+                    }
+                    "member_expression" | "nested_identifier" => {
+                        walk_jsx_tag_name(child, range, tables, highlights, counts);
+                    }
+                    _ => walk_intersecting(child, range, tables, highlights, counts),
+                }
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+fn walk_jsx_attribute(
+    node: Node,
+    range: &Range<usize>,
+    tables: &SyntaxTables,
+    highlights: &mut Vec<ByteHighlight>,
+    counts: &mut TraversalCounts,
+) {
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if range_intersects(child.start_byte(), child.end_byte(), range) {
+                if child.kind() == "property_identifier" {
+                    push_byte_highlight(child, HighlightKind::Tag, highlights);
+                } else {
+                    walk_intersecting(child, range, tables, highlights, counts);
+                }
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+/// Traverse children while overriding one function-name or call-callee node.
 #[allow(clippy::too_many_arguments)]
 fn walk_children_intersecting(
     node: Node,
@@ -631,20 +893,62 @@ fn walk_children_intersecting(
     if cursor.goto_first_child() {
         loop {
             let child = cursor.node();
-            let child_start = child.start_byte();
-            let child_end = child.end_byte();
-            let intersects = if child_start == child_end {
-                range.start <= child_start && child_start < range.end
-            } else {
-                child_start < range.end && child_end > range.start
-            };
-            if intersects {
+            if range_intersects(child.start_byte(), child.end_byte(), range) {
                 let child_id = child.id();
-                if Some(child_id) == function_name || Some(child_id) == call_callee {
+                if Some(child_id) == function_name {
                     push_byte_highlight(child, HighlightKind::Function, highlights);
+                } else if Some(child_id) == call_callee {
+                    if tables.profile.is_rust() {
+                        push_byte_highlight(child, HighlightKind::Function, highlights);
+                    } else {
+                        match child.kind() {
+                            "identifier" | "property_identifier" => {
+                                push_byte_highlight(child, HighlightKind::Function, highlights);
+                            }
+                            "member_expression" | "nested_identifier" => {
+                                walk_call_member_expression(
+                                    child, range, tables, highlights, counts,
+                                );
+                            }
+                            _ => walk_intersecting(child, range, tables, highlights, counts),
+                        }
+                    }
                 } else {
                     walk_intersecting(child, range, tables, highlights, counts);
                 }
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
+    }
+}
+
+fn walk_call_member_expression(
+    node: Node,
+    range: &Range<usize>,
+    tables: &SyntaxTables,
+    highlights: &mut Vec<ByteHighlight>,
+    counts: &mut TraversalCounts,
+) {
+    let property_id = tables
+        .property_field_id
+        .and_then(|field| node.child_by_field_id(field))
+        .map(|property| property.id());
+    if let Some(property) = tables
+        .property_field_id
+        .and_then(|field| node.child_by_field_id(field))
+    {
+        push_byte_highlight(property, HighlightKind::Function, highlights);
+    }
+    let mut cursor = node.walk();
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if Some(child.id()) != property_id
+                && range_intersects(child.start_byte(), child.end_byte(), range)
+            {
+                walk_intersecting(child, range, tables, highlights, counts);
             }
             if !cursor.goto_next_sibling() {
                 break;
@@ -666,7 +970,7 @@ fn push_byte_highlight(node: Node, kind: HighlightKind, highlights: &mut Vec<Byt
 }
 
 /// 节点类型到 token 类别的映射。
-fn kind_to_highlight(kind: &str) -> Option<HighlightKind> {
+fn kind_to_highlight_rust(kind: &str) -> Option<HighlightKind> {
     use HighlightKind::*;
     Some(match kind {
         // 注释
@@ -704,10 +1008,75 @@ fn kind_to_highlight(kind: &str) -> Option<HighlightKind> {
     })
 }
 
+/// JavaScript / TypeScript / JSX node-kind to token category mapping.
+fn kind_to_highlight_js(kind: &str) -> Option<HighlightKind> {
+    use HighlightKind::*;
+    Some(match kind {
+        "comment" | "hash_bang_line" => Comment,
+        "string" | "string_fragment" | "escape_sequence" => String,
+        "regex" => Regex,
+        "number" => Number,
+        "type_identifier" | "predefined_type" | "this_type" => Type,
+        "identifier"
+        | "property_identifier"
+        | "shorthand_property_identifier"
+        | "shorthand_property_identifier_pattern"
+        | "private_property_identifier"
+        | "this"
+        | "super" => Variable,
+        "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
+        | "debugger" | "default" | "delete" | "do" | "else" | "export" | "extends" | "finally"
+        | "for" | "from" | "function" | "get" | "if" | "import" | "in" | "instanceof" | "let"
+        | "new" | "of" | "return" | "set" | "static" | "switch" | "target" | "throw" | "try"
+        | "typeof" | "var" | "void" | "while" | "with" | "yield" | "abstract" | "declare"
+        | "enum" | "implements" | "interface" | "keyof" | "namespace" | "private" | "protected"
+        | "public" | "readonly" | "override" | "satisfies" | "type" | "is" | "infer"
+        | "asserts" | "module" => Keyword,
+        "true" | "false" | "null" | "undefined" => Constant,
+        "+" | "-" | "*" | "/" | "%" | "**" | "=" | "==" | "===" | "!=" | "!==" | "<" | "<="
+        | "<<" | "<<=" | ">" | ">=" | ">>" | ">>=" | ">>>" | ">>>=" | "~" | "^" | "^=" | "&"
+        | "&=" | "|" | "|=" | "&&" | "||" | "??" | "&&=" | "||=" | "??=" | "!" | "=>" | "--"
+        | "-=" | "++" | "+=" | "*=" | "/=" | "%=" | "**=" => Operator,
+        "(" | ")" | "[" | "]" | "{" | "}" | "," | ";" | ":" | "." | "?" | "?."
+        | "optional_chain" | "</" | "/>" | "@" => Punctuation,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::highlight::HighlightKind;
+
+    fn point_to_byte_offset(source: &str, point: Point) -> usize {
+        let mut line_start = 0usize;
+        for _ in 0..point.line {
+            let Some(newline) = source[line_start..].find('\n') else {
+                return source.len();
+            };
+            line_start += newline + 1;
+        }
+        let column_bytes: usize = source[line_start..]
+            .chars()
+            .take(point.column as usize)
+            .map(char::len_utf8)
+            .sum();
+        line_start + column_bytes
+    }
+
+    fn has_highlight(
+        source: &str,
+        document: &ParsedDocument,
+        kind: HighlightKind,
+        text: &str,
+    ) -> bool {
+        document.highlights.iter().any(|highlight| {
+            highlight.kind == kind
+                && &source[point_to_byte_offset(source, highlight.start)
+                    ..point_to_byte_offset(source, highlight.end)]
+                    == text
+        })
+    }
 
     #[test]
     fn parses_rust_and_highlights_keywords_and_strings() {
@@ -941,6 +1310,225 @@ mod tests {
         assert!(
             edited.contains(&fold(10, 12)),
             "shifted block fold: {edited:?}"
+        );
+    }
+    #[test]
+    fn javascript_highlights_functions_regex_templates_and_jsx() {
+        let source = r#"function greet(name) {
+    const pattern = /foo"bar/gi;
+    const message = `Hello ${name}!`;
+    return pattern.test(message);
+}
+const view = <button className="primary" onClick={() => greet("x")}>Hello</button>;
+"#;
+        let mut engine = TreeSitterEngine::javascript();
+        let document = engine.parse(source);
+        assert_eq!(document.root_kind, "program");
+        assert!(!document.has_errors(), "unexpected JS errors");
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Function,
+            "greet"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Function,
+            "test"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Keyword,
+            "function"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Keyword,
+            "return"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Regex,
+            "/foo\"bar/gi"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::String,
+            "Hello "
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Variable,
+            "name"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Tag,
+            "button"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Tag,
+            "className"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::Tag,
+            "onClick"
+        ));
+        assert!(has_highlight(
+            source,
+            &document,
+            HighlightKind::String,
+            "\"primary\""
+        ));
+        assert!(engine
+            .folding_ranges()
+            .iter()
+            .any(|range| range.start_line == 0 && range.end_line == 4));
+    }
+
+    #[test]
+    fn typescript_highlights_types_keywords_and_tsx_tags() {
+        let typescript = "interface User {\n  readonly id: number;\n  name?: string;\n}\ntype Maybe<T> = T | null;\nasync function load(user: User): Promise<User> {\n  return await fetchUser(user.id);\n}\n";
+        let mut engine = TreeSitterEngine::typescript();
+        let document = engine.parse(typescript);
+        assert_eq!(document.root_kind, "program");
+        assert!(!document.has_errors(), "unexpected TypeScript errors");
+        for keyword in [
+            "interface",
+            "readonly",
+            "type",
+            "async",
+            "function",
+            "return",
+            "await",
+        ] {
+            assert!(
+                has_highlight(typescript, &document, HighlightKind::Keyword, keyword),
+                "missing keyword {keyword}"
+            );
+        }
+        for type_name in ["User", "number", "string", "Maybe", "Promise"] {
+            assert!(
+                has_highlight(typescript, &document, HighlightKind::Type, type_name),
+                "missing type {type_name}"
+            );
+        }
+        assert!(has_highlight(
+            typescript,
+            &document,
+            HighlightKind::Function,
+            "load"
+        ));
+        assert!(has_highlight(
+            typescript,
+            &document,
+            HighlightKind::Function,
+            "fetchUser"
+        ));
+        assert!(has_highlight(
+            typescript,
+            &document,
+            HighlightKind::Constant,
+            "null"
+        ));
+        assert!(engine
+            .folding_ranges()
+            .iter()
+            .any(|range| range.start_line == 0 && range.end_line == 3));
+
+        let tsx = "const View = () => <Panel title={value}><Icon size={2} /></Panel>;\n";
+        let mut tsx_engine = TreeSitterEngine::tsx();
+        let tsx_document = tsx_engine.parse(tsx);
+        assert!(!tsx_document.has_errors(), "unexpected TSX errors");
+        for tag in ["Panel", "Icon"] {
+            assert!(has_highlight(tsx, &tsx_document, HighlightKind::Tag, tag));
+        }
+        for attribute in ["title", "size"] {
+            assert!(has_highlight(
+                tsx,
+                &tsx_document,
+                HighlightKind::Tag,
+                attribute
+            ));
+        }
+        assert!(has_highlight(
+            tsx,
+            &tsx_document,
+            HighlightKind::Number,
+            "2"
+        ));
+        assert!(has_highlight(
+            tsx,
+            &tsx_document,
+            HighlightKind::Variable,
+            "value"
+        ));
+
+        let mut plain_ts = TreeSitterEngine::typescript();
+        assert!(plain_ts.parse(tsx).has_errors());
+        let mut tsx_parser = TreeSitterEngine::tsx();
+        assert!(!tsx_parser.parse(tsx).has_errors());
+    }
+
+    #[test]
+    fn javascript_incremental_edit_updates_regex_and_multiline_folds() {
+        use crate::SourceEdit;
+        use rc_core::TextBuffer;
+        let source = "const obj = {\n  key: /old/g,\n  items: [\n    1, 2\n  ],\n};\n";
+        let mut buffer = TextBuffer::from_str(source);
+        let mut engine = TreeSitterEngine::javascript();
+        let initial = engine.parse(&buffer.to_string());
+        assert!(!initial.has_errors(), "initial JS parse errors");
+        let ranges = engine.folding_ranges();
+        assert!(ranges
+            .iter()
+            .any(|range| (range.start_line, range.end_line) == (0, 5)));
+        assert!(ranges
+            .iter()
+            .any(|range| (range.start_line, range.end_line) == (2, 4)));
+
+        let start = source.find("/old/g").unwrap();
+        let transaction = buffer.replace_range(start..start + "/old/g".len(), "/new\\/pattern/gi");
+        let edit = SourceEdit::from_transaction(&buffer, &transaction).expect("single edit");
+        let edited_source = buffer.to_string();
+        let updated = engine.apply_edit(&edit, &edited_source);
+        assert!(!updated.has_errors(), "updated JS parse errors");
+        assert_eq!(engine.incremental_reparses(), 1);
+        assert!(has_highlight(
+            &edited_source,
+            &updated,
+            HighlightKind::Regex,
+            "/new\\/pattern/gi"
+        ));
+        let ranges = engine.folding_ranges();
+        assert!(ranges
+            .iter()
+            .any(|range| (range.start_line, range.end_line) == (0, 5)));
+        assert!(ranges
+            .iter()
+            .any(|range| (range.start_line, range.end_line) == (2, 4)));
+
+        let jsx = "const view = (\n  <Panel\n    title=\"x\"\n  >\n    <span>text</span>\n  </Panel>\n);\n";
+        let mut jsx_engine = TreeSitterEngine::javascript();
+        let parsed = jsx_engine.parse(jsx);
+        assert!(!parsed.has_errors(), "multiline JSX parse errors");
+        let ranges = jsx_engine.folding_ranges();
+        assert!(
+            ranges
+                .iter()
+                .any(|range| (range.start_line, range.end_line) == (1, 5)),
+            "JSX fold missing: {ranges:?}"
         );
     }
 }

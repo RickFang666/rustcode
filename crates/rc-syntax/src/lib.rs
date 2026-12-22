@@ -18,7 +18,10 @@ pub use plain::PlainEngine;
 pub use symbols::{document_symbols, DocumentSymbol, SymbolKind};
 
 #[cfg(feature = "tree-sitter")]
-pub use tree_sitter_engine::{TreeSitterEngine, TS_RUST};
+pub use tree_sitter_engine::{
+    TreeSitterEngine, TS_JAVASCRIPT, TS_JAVASCRIPT_REACT, TS_RUST, TS_TYPESCRIPT,
+    TS_TYPESCRIPT_REACT,
+};
 
 use rc_core::{TextBuffer, Transaction};
 
@@ -133,6 +136,14 @@ pub fn engine_for(language: &str) -> Option<Box<dyn SyntaxEngine>> {
     match language {
         #[cfg(feature = "tree-sitter")]
         "rust" | "rs" => Some(Box::new(TreeSitterEngine::rust())),
+        #[cfg(feature = "tree-sitter")]
+        "javascript" => Some(Box::new(TreeSitterEngine::javascript())),
+        #[cfg(feature = "tree-sitter")]
+        "javascriptreact" => Some(Box::new(TreeSitterEngine::javascript_react())),
+        #[cfg(feature = "tree-sitter")]
+        "typescript" => Some(Box::new(TreeSitterEngine::typescript())),
+        #[cfg(feature = "tree-sitter")]
+        "typescriptreact" => Some(Box::new(TreeSitterEngine::tsx())),
         _ => None,
     }
 }
@@ -142,7 +153,9 @@ pub fn engine_for(language: &str) -> Option<Box<dyn SyntaxEngine>> {
 pub fn engine_name_for(language: &str) -> &'static str {
     match language {
         #[cfg(feature = "tree-sitter")]
-        "rust" | "rs" => "tree-sitter",
+        "rust" | "rs" | "javascript" | "javascriptreact" | "typescript" | "typescriptreact" => {
+            "tree-sitter"
+        }
         _ => "plain",
     }
 }
@@ -288,5 +301,21 @@ mod tests {
         assert!(SourceEdit::from_transaction(&buffer, &multi).is_none());
         let noop = Transaction::from_edit(Edit::replace(1, 2, "b", "b"));
         assert!(SourceEdit::from_transaction(&buffer, &noop).is_none());
+    }
+    #[cfg(feature = "tree-sitter")]
+    #[test]
+    fn tree_sitter_factory_covers_rust_and_web_script_languages() {
+        for language in [
+            "rust",
+            "javascript",
+            "javascriptreact",
+            "typescript",
+            "typescriptreact",
+        ] {
+            let engine = engine_for(language).expect("tree-sitter engine");
+            assert_eq!(engine.language(), language);
+            assert_eq!(engine.engine_name(), "tree-sitter");
+            assert_eq!(engine_name_for(language), "tree-sitter");
+        }
     }
 }
