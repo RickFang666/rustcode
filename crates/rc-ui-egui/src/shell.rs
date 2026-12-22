@@ -248,6 +248,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.git_commit_view.is_some()
         || app.git_inline_peek.is_some()
         || app.conflict_compare.is_some()
+        || app.merge_editor.is_some()
         || app.task_close_prompt.is_some()
         || app.terminal_scheme_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
@@ -274,6 +275,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.git_commit_view.is_none()
         && app.git_inline_peek.is_none()
         && app.conflict_compare.is_none()
+        && app.merge_editor.is_none()
         && app.task_close_prompt.is_none()
         && app.terminal_scheme_prompt.is_none()
         && app.settings_ui.is_none()
@@ -333,6 +335,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_git_diff_window(app, &ctx);
     render_git_commit_view(app, &ctx);
     render_conflict_compare_window(app, &ctx);
+    render_merge_editor_window(app, &ctx);
     render_file_prompt(app, &ctx);
     render_rename_prompt(app, &ctx);
     render_close_tab_prompt(app, &ctx);
@@ -2112,6 +2115,7 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
     let incoming_label = selected.theirs_label.clone();
     let mut choice: Option<(usize, rc_core::ConflictChoice)> = None;
     let mut compare: Option<usize> = None;
+    let mut open_merge_editor = false;
     let mut navigate: Option<bool> = None;
     egui::Area::new(egui::Id::new("vscode-git-conflict-bar"))
         .order(Order::Foreground)
@@ -2172,6 +2176,12 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
                         {
                             compare = Some(selected_index);
                         }
+                        if button(ui, "合并编辑器")
+                            .on_hover_text("打开三路并排、可编辑结果的合并编辑器")
+                            .clicked()
+                        {
+                            open_merge_editor = true;
+                        }
                         ui.separator();
                         let icon_button = |ui: &mut egui::Ui, icon: &str, tooltip: &str| {
                             ui.add(
@@ -2199,6 +2209,8 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
         app.resolve_git_conflict_block(index, choice);
     } else if let Some(index) = compare {
         app.open_conflict_compare_at(index);
+    } else if open_merge_editor {
+        app.open_merge_editor();
     } else if let Some(forward) = navigate {
         if forward {
             app.goto_next_conflict();
@@ -7692,6 +7704,257 @@ fn render_diff_rows_grid(
                 ui.end_row();
             }
         });
+}
+
+fn render_merge_readonly_pane(ui: &mut egui::Ui, title: &str, title_color: Color32, text: &str) {
+    ui.vertical(|ui| {
+        ui.label(RichText::new(title).size(12.5).color(title_color));
+        egui::Frame::NONE
+            .fill(bg_editor())
+            .stroke(Stroke::new(1.0, bg_border()))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .id_salt(("vscode-merge-pane", title))
+                    .max_height(190.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut readonly = text.to_string();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut readonly)
+                                .code_editor()
+                                .interactive(false)
+                                .text_color(fg_primary())
+                                .desired_rows(10)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+            });
+    });
+}
+
+fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(display) = app
+        .merge_editor
+        .as_ref()
+        .map(|state| relative_display(&state.path, &app.workspace_root))
+    else {
+        return;
+    };
+    let Some(state) = app.merge_editor.as_mut() else {
+        return;
+    };
+    #[derive(Clone, Copy)]
+    enum MergeUiAction {
+        Choice(Option<MergeEditorChoice>),
+        Previous,
+        Next,
+        Reset,
+        Apply,
+    }
+    let mut action: Option<MergeUiAction> = None;
+    let mut close = false;
+    let count = state.conflicts.len();
+    let selected_index = state.selected;
+    let conflict = state.conflicts.get(selected_index).cloned();
+    let selected_choice = state.choices.get(selected_index).copied().flatten();
+    let edited = state.result_edited;
+    let focus_result = state.focus_result;
+    state.focus_result = false;
+
+    egui::Window::new(format!("{display}: 合并编辑器"))
+        .id(egui::Id::new("vscode-merge-editor"))
+        .collapsible(false)
+        .resizable(true)
+        .default_size([1280.0, 790.0])
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("三路合并").size(14.0).color(fg_bright()));
+                ui.label(
+                    RichText::new(format!("冲突 {} / {}", selected_index + 1, count))
+                        .size(12.0)
+                        .color(accent_light()),
+                );
+                if edited {
+                    ui.label(
+                        RichText::new("结果已手动编辑")
+                            .size(11.5)
+                            .color(warning_orange()),
+                    );
+                }
+                ui.separator();
+                if ui.button("← 上一处").clicked() {
+                    action = Some(MergeUiAction::Previous);
+                }
+                if ui.button("下一处 →").clicked() {
+                    action = Some(MergeUiAction::Next);
+                }
+                if ui
+                    .add_enabled(!edited, egui::Button::new("重置结果"))
+                    .on_hover_text("丢弃快捷选择与手动编辑，恢复原始冲突标记")
+                    .clicked()
+                {
+                    action = Some(MergeUiAction::Reset);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("应用合并结果").color(fg_bright()))
+                            .fill(accent()),
+                    )
+                    .on_hover_text("把可编辑结果作为单个可撤销事务写回文档")
+                    .clicked()
+                {
+                    action = Some(MergeUiAction::Apply);
+                }
+                if ui.button("关闭").clicked() {
+                    close = true;
+                }
+            });
+            ui.separator();
+            if let Some(conflict) = &conflict {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("当前冲突：")
+                            .size(12.0)
+                            .color(fg_primary()),
+                    );
+                    let choices = [
+                        (MergeEditorChoice::Current, "采用当前", true),
+                        (MergeEditorChoice::Incoming, "采用传入", true),
+                        (MergeEditorChoice::Both, "保留双方", true),
+                        (
+                            MergeEditorChoice::Base,
+                            "采用基线",
+                            conflict.base.is_some(),
+                        ),
+                    ];
+                    for (choice, label, available) in choices {
+                        let selected = selected_choice == Some(choice);
+                        let button = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.0)
+                                .color(if selected { fg_bright() } else { fg_primary() }),
+                        )
+                        .fill(if selected { accent() } else { rgb(0x333333) })
+                        .stroke(Stroke::new(1.0, rgb(0x474747)))
+                        .corner_radius(CornerRadius::same(3));
+                        let enabled = available && !edited;
+                        let response = ui
+                            .add_enabled(enabled, button)
+                            .on_hover_text(if edited {
+                                "结果已手动编辑；请先重置结果再使用快捷选择"
+                            } else if !available {
+                                "该冲突未包含 diff3 共同基线"
+                            } else {
+                                "用此版本重建合并结果"
+                            });
+                        if response.clicked() {
+                            action = Some(MergeUiAction::Choice(Some(choice)));
+                        }
+                    }
+                    if selected_choice.is_some()
+                        && ui
+                            .add_enabled(!edited, egui::Button::new("重置此块"))
+                            .clicked()
+                    {
+                        action = Some(MergeUiAction::Choice(None));
+                    }
+                });
+                ui.add_space(4.0);
+                ui.columns(3, |columns| {
+                    render_merge_readonly_pane(
+                        &mut columns[0],
+                        &format!("当前 · {}", conflict.current_label),
+                        accent_light(),
+                        &conflict.current,
+                    );
+                    if let Some(base) = &conflict.base {
+                        render_merge_readonly_pane(
+                            &mut columns[1],
+                            "共同基线",
+                            fg_muted(),
+                            base,
+                        );
+                    } else {
+                        columns[1].vertical(|ui| {
+                            ui.label(RichText::new("共同基线").size(12.5).color(fg_muted()));
+                            egui::Frame::NONE
+                                .fill(bg_editor())
+                                .stroke(Stroke::new(1.0, bg_border()))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("此冲突未包含 diff3 共同基线。\n可使用 git config merge.conflictStyle diff3 生成基线，当前仍可直接编辑结果。")
+                                            .size(11.5)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                        });
+                    }
+                    render_merge_readonly_pane(
+                        &mut columns[2],
+                        &format!("传入 · {}", conflict.incoming_label),
+                        warning_orange(),
+                        &conflict.incoming,
+                    );
+                });
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("合并结果（可编辑）")
+                        .size(13.0)
+                        .color(fg_bright()),
+                );
+                ui.label(
+                    RichText::new("快捷选择会基于原始冲突重建；手动编辑后需先重置结果再使用快捷选择")
+                        .size(11.0)
+                        .color(fg_muted()),
+                );
+            });
+            let result_response = ui.add(
+                egui::TextEdit::multiline(&mut state.result)
+                    .id(egui::Id::new("vscode-merge-result"))
+                    .code_editor()
+                    .desired_rows(14)
+                    .desired_width(f32::INFINITY)
+                    .background_color(bg_editor()),
+            );
+            if result_response.changed() {
+                state.result_edited = true;
+            }
+            if focus_result {
+                result_response.request_focus();
+            }
+        });
+
+    match action {
+        Some(MergeUiAction::Choice(choice)) => {
+            app.set_merge_editor_choice(choice);
+        }
+        Some(MergeUiAction::Previous) => {
+            app.select_merge_conflict(false);
+        }
+        Some(MergeUiAction::Next) => {
+            app.select_merge_conflict(true);
+        }
+        Some(MergeUiAction::Reset) => app.reset_merge_editor_result(),
+        Some(MergeUiAction::Apply) => {
+            app.apply_merge_editor_result();
+        }
+        None => {}
+    }
+    if close {
+        app.merge_editor = None;
+        app.status = "已关闭合并编辑器（未应用结果）".into();
+    }
 }
 
 fn diff_rows_pane_width(rows: &[ConflictDiffRow]) -> f32 {

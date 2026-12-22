@@ -31,7 +31,7 @@ Done: tasks runner + Output/Problems, two-group tab drag/drop with full Document
 Next, in order:
 1. Advanced debugging: staged/dynamic multi-target sessions, exception-filter conditions and inline values across more real adapters, and real LLDB/GDB/CodeLLDB validation (compound/multi-session basics are implemented).
 2. Terminal remote-authority/workspace-trust policy and link-domain confirmation (generic URI schemes, persisted allowlist, risk consent and dangerous-scheme rejection are implemented).
-3. Editable Git side-by-side three-way merge editor and refined diff minimap patterns.
+3. Refined Git diff minimap patterns (the editable three-way merge editor is implemented: read-only Current/diff3 Base/Incoming columns, editable Result, per-conflict Current/Incoming/Both/Base choices, navigation/reset, manual-edit lock, leftover-marker rejection and single-transaction apply/undo).
 4. Extension-host hardening: dedicated worker/host process, activation-event gating, persistent state and cancellation, `process.spawn`/`net` imports (atomic `fs.write` is implemented), Rust guest SDK, VS Code `window`/`workspace`/`commands` API subset and menu/keybinding contributions.
 5. Advanced tasks: extension TaskProvider/custom execution, live contribution reload, and named-matcher picker labels (named matchers and named patterns are implemented).
 

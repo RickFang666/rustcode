@@ -12,8 +12,8 @@ use rc_core::{
     apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
     delete_forward, delete_word_left_range, delete_word_right_range, find_conflicts,
     next_word_boundary, normalize_selections, prev_word_boundary, replace_selections, word_range,
-    BufferSearchOptions, ConflictChoice, Edit, Merge, Point, Selection, SelectionRange,
-    SelectionState, TextBuffer, Transaction,
+    BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
+    SelectionRange, SelectionState, TextBuffer, Transaction,
 };
 use rc_ext::ExtensionHost;
 use rc_git::{GitCommitDetails, GitState};
@@ -710,6 +710,50 @@ pub(super) struct ConflictDiffRow {
     pub kind: ConflictDiffKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MergeEditorChoice {
+    Current,
+    Incoming,
+    Both,
+    Base,
+}
+
+impl MergeEditorChoice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Current => "采用当前",
+            Self::Incoming => "采用传入",
+            Self::Both => "保留双方",
+            Self::Base => "采用基线",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct MergeConflictView {
+    pub current_label: String,
+    pub incoming_label: String,
+    pub current: String,
+    pub base: Option<String>,
+    pub incoming: String,
+}
+
+/// Dedicated editable three-pane merge editor for one conflicted document.
+/// The result starts as the original marker text; choosing a side rebuilds it
+/// from those pristine blocks, after which the user may edit it freely.
+#[derive(Debug, Clone)]
+pub(super) struct MergeEditorState {
+    pub path: PathBuf,
+    pub original_text: String,
+    pub blocks: Vec<ConflictBlock>,
+    pub conflicts: Vec<MergeConflictView>,
+    pub choices: Vec<Option<MergeEditorChoice>>,
+    pub selected: usize,
+    pub result: String,
+    pub result_edited: bool,
+    pub focus_result: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct ConflictCompareView {
     pub path: PathBuf,
@@ -849,6 +893,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("merge-conflict.next", "合并冲突: 下一处冲突"),
     ("merge-conflict.previous", "合并冲突: 上一处冲突"),
     ("merge-conflict.compare", "合并冲突: 比较当前与传入更改"),
+    ("merge-conflict.openMergeEditor", "合并冲突: 打开合并编辑器"),
     ("workbench.action.debug.start", "运行/继续调试 (F5)"),
     ("workbench.action.debug.pause", "暂停调试 (F6)"),
     ("workbench.action.debug.stop", "停止调试 (Shift+F5)"),
@@ -1247,6 +1292,7 @@ pub struct EditorApp {
     git_commit_request:
         Option<std::sync::mpsc::Receiver<(String, Result<GitCommitDetails, String>)>>,
     pub(super) conflict_compare: Option<ConflictCompareView>,
+    pub(super) merge_editor: Option<MergeEditorState>,
     pub(super) git_stash_prompt: Option<GitStashPrompt>,
     pub(super) palette_stashes: Vec<rc_git::GitStashEntry>,
     pub(super) explorer_selection: ExplorerSelection,
@@ -1576,6 +1622,7 @@ impl EditorApp {
             git_commit_view: None,
             git_commit_request: None,
             conflict_compare: None,
+            merge_editor: None,
             git_stash_prompt: None,
             palette_stashes: Vec::new(),
             explorer_selection: ExplorerSelection::default(),
@@ -6556,6 +6603,133 @@ impl EditorApp {
         self.open_conflict_compare_at(index)
     }
 
+    /// Open the editable three-pane merge editor for the active document.
+    pub(super) fn open_merge_editor(&mut self) -> bool {
+        let text = self.document.buffer.to_string();
+        let conflicts = find_conflicts(&text);
+        if conflicts.is_empty() {
+            self.status = "当前文件没有可编辑的 Git 冲突标记".into();
+            return false;
+        }
+        if conflicts.len() > 500 || text.len() > 4 * 1024 * 1024 {
+            self.status = "冲突块过多或文件过大，无法打开合并编辑器".into();
+            return false;
+        }
+        let selected = self.active_conflict_index(&conflicts).unwrap_or(0);
+        let views = conflicts
+            .iter()
+            .map(|block| MergeConflictView {
+                current_label: if block.ours_label.is_empty() {
+                    "当前".into()
+                } else {
+                    block.ours_label.clone()
+                },
+                incoming_label: if block.theirs_label.is_empty() {
+                    "传入".into()
+                } else {
+                    block.theirs_label.clone()
+                },
+                current: merge_slice_chars(&text, block.ours_start, block.ours_end()),
+                base: merge_conflict_base(&text, block),
+                incoming: merge_slice_chars(&text, block.theirs_start, block.theirs_end()),
+            })
+            .collect();
+        let count = conflicts.len();
+        self.merge_editor = Some(MergeEditorState {
+            path: self.document.path.clone(),
+            original_text: text.clone(),
+            blocks: conflicts,
+            conflicts: views,
+            choices: vec![None; count],
+            selected,
+            result: text,
+            result_edited: false,
+            focus_result: true,
+        });
+        self.conflict_compare = None;
+        self.status = format!("已打开合并编辑器：{count} 处冲突");
+        true
+    }
+
+    /// Choose a resolution for the selected conflict and rebuild the Result
+    /// pane from the pristine original. Manual edits disable quick choices
+    /// until the user resets the Result pane.
+    pub(super) fn set_merge_editor_choice(&mut self, choice: Option<MergeEditorChoice>) -> bool {
+        let Some(state) = self.merge_editor.as_mut() else {
+            return false;
+        };
+        if state.result_edited {
+            self.status = "合并结果已手动编辑；请先重置结果再使用快捷选择".into();
+            return false;
+        }
+        let Some(slot) = state.choices.get_mut(state.selected) else {
+            return false;
+        };
+        *slot = choice;
+        regenerate_merge_result(state);
+        self.status = match choice {
+            Some(choice) => format!("冲突 {}：{}", state.selected + 1, choice.label()),
+            None => format!("已重置冲突 {}", state.selected + 1),
+        };
+        true
+    }
+
+    pub(super) fn select_merge_conflict(&mut self, forward: bool) -> bool {
+        let Some(state) = self.merge_editor.as_mut() else {
+            return false;
+        };
+        let len = state.conflicts.len();
+        if len == 0 {
+            return false;
+        }
+        state.selected = if forward {
+            (state.selected + 1) % len
+        } else {
+            (state.selected + len - 1) % len
+        };
+        state.focus_result = false;
+        self.status = format!("合并编辑器：冲突 {} / {len}", state.selected + 1);
+        true
+    }
+
+    pub(super) fn reset_merge_editor_result(&mut self) {
+        let Some(state) = self.merge_editor.as_mut() else {
+            return;
+        };
+        state.choices.fill(None);
+        regenerate_merge_result(state);
+        self.status = "已重置合并结果并恢复全部冲突标记".into();
+    }
+
+    /// Apply the edited Result pane to the document as one undoable
+    /// transaction. Incomplete conflict markers are rejected.
+    pub(super) fn apply_merge_editor_result(&mut self) -> bool {
+        let Some(state) = self.merge_editor.as_ref() else {
+            return false;
+        };
+        if merge_result_has_markers(&state.result) {
+            self.status = "合并结果仍包含未解决的冲突标记；请选择处理方式或手动清除全部标记".into();
+            return false;
+        }
+        if state.path != self.document.path {
+            self.status = "活动文档已切换；请返回原文件后重新打开合并编辑器".into();
+            return false;
+        }
+        let result = state.result.clone();
+        let current = self.document.buffer.to_string();
+        if result == current {
+            self.merge_editor = None;
+            self.status = "合并结果没有变化".into();
+            return true;
+        }
+        let len = self.document.buffer.len_chars();
+        let transaction = self.document.buffer.replace_range(0..len, &result);
+        self.merge_editor = None;
+        self.finish_conflict_resolution(transaction, 0);
+        self.status = "已应用合并编辑器结果；请保存并暂存文件以标记为已解决".into();
+        true
+    }
+
     pub(super) fn resolve_git_conflict(&mut self, choice: ConflictChoice) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
@@ -10051,6 +10225,9 @@ impl EditorApp {
             "merge-conflict.compare" => {
                 self.open_conflict_compare();
             }
+            "merge-conflict.openMergeEditor" => {
+                self.open_merge_editor();
+            }
             "workbench.action.toggleSidebar" => self.explorer_open = !self.explorer_open,
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),
@@ -11346,6 +11523,94 @@ fn build_conflict_diff_rows_fallback(left: &[&str], right: &[&str]) -> Vec<Confl
         }
     }
     rows
+}
+
+fn merge_slice_chars(text: &str, start: usize, end: usize) -> String {
+    let start = start.min(end);
+    text.chars()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect()
+}
+
+fn merge_char_offset_after_newline(text: &str, start: usize) -> Option<usize> {
+    let mut offset = start;
+    for ch in text.chars().skip(start) {
+        offset += 1;
+        if ch == '\n' {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+fn merge_base_range(text: &str, block: &ConflictBlock) -> Option<(usize, usize)> {
+    let marker_start = block.base_separator_start?;
+    let base_start = merge_char_offset_after_newline(text, marker_start)?;
+    (base_start <= block.separator_start).then_some((base_start, block.separator_start))
+}
+
+fn merge_conflict_base(text: &str, block: &ConflictBlock) -> Option<String> {
+    merge_base_range(text, block).map(|(start, end)| merge_slice_chars(text, start, end))
+}
+
+fn push_merge_char_range(out: &mut String, chars: &[char], start: usize, end: usize) {
+    let len = chars.len();
+    let start = start.min(len);
+    let end = end.min(len).max(start);
+    out.extend(chars[start..end].iter());
+}
+
+fn regenerate_merge_result(state: &mut MergeEditorState) {
+    let chars: Vec<char> = state.original_text.chars().collect();
+    let mut out = String::with_capacity(state.original_text.len());
+    let mut cursor = 0usize;
+    for (index, block) in state.blocks.iter().enumerate() {
+        let marker_start = block.start.min(chars.len());
+        if marker_start > cursor {
+            push_merge_char_range(&mut out, &chars, cursor, marker_start);
+        }
+        let choice = state.choices.get(index).copied().flatten();
+        match choice {
+            None => push_merge_char_range(&mut out, &chars, block.start, block.end),
+            Some(MergeEditorChoice::Current) => {
+                push_merge_char_range(&mut out, &chars, block.ours_start, block.ours_end());
+            }
+            Some(MergeEditorChoice::Incoming) => {
+                push_merge_char_range(&mut out, &chars, block.theirs_start, block.theirs_end());
+            }
+            Some(MergeEditorChoice::Both) => {
+                push_merge_char_range(&mut out, &chars, block.ours_start, block.ours_end());
+                push_merge_char_range(&mut out, &chars, block.theirs_start, block.theirs_end());
+            }
+            Some(MergeEditorChoice::Base) => {
+                if let Some((start, end)) = merge_base_range(&state.original_text, block) {
+                    push_merge_char_range(&mut out, &chars, start, end);
+                } else {
+                    push_merge_char_range(&mut out, &chars, block.start, block.end);
+                }
+            }
+        }
+        cursor = block.end.min(chars.len());
+    }
+    if cursor < chars.len() {
+        push_merge_char_range(&mut out, &chars, cursor, chars.len());
+    }
+    state.result = out;
+    state.result_edited = false;
+}
+
+fn merge_result_has_markers(result: &str) -> bool {
+    if !find_conflicts(result).is_empty() {
+        return true;
+    }
+    result.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        line.starts_with("<<<<<<< ")
+            || line.starts_with("||||||| ")
+            || line.starts_with(">>>>>>> ")
+            || line.trim_end() == "======="
+    })
 }
 
 /// Advance one rendered tab stop, matching VS Code `CursorColumns`.
@@ -24494,6 +24759,155 @@ fn main() {
             .iter()
             .any(|entry| entry.path == nested));
         assert_eq!(app.pending_explorer_reveal, Some(nested.clone()));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn merge_editor_supports_three_way_choices_editing_validation_and_atomic_apply() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-merge-editor-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let source = "top\n<<<<<<< HEAD\ncurrent-one\n||||||| base\nbase-one\n=======\nincoming-one\n>>>>>>> feature\nmiddle\n<<<<<<< HEAD\ncurrent-two\n||||||| base\nbase-two\n=======\nincoming-two\n>>>>>>> feature\nbottom\n";
+        let file = root.join("merge.txt");
+        std::fs::write(&file, source).unwrap();
+        let file = std::fs::canonicalize(&file).unwrap();
+        let mut app = EditorApp::new(file.clone());
+        assert_eq!(find_conflicts(&app.document.buffer.to_string()).len(), 2);
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        app.execute_command("merge-conflict.openMergeEditor", &ctx);
+        let state = app.merge_editor.as_ref().expect("merge editor state");
+        assert_eq!(state.conflicts.len(), 2);
+        assert_eq!(state.conflicts[0].current_label, "HEAD");
+        assert_eq!(state.conflicts[0].incoming_label, "feature");
+        assert_eq!(state.conflicts[0].current, "current-one\n");
+        assert_eq!(state.conflicts[0].base.as_deref(), Some("base-one\n"));
+        assert_eq!(state.conflicts[0].incoming, "incoming-one\n");
+        assert_eq!(state.conflicts[1].base.as_deref(), Some("base-two\n"));
+        assert_eq!(state.result, source);
+        assert!(state.focus_result);
+
+        // Headless rendering shows all three read-only sides and the result.
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        for expected in [
+            "三路合并",
+            "当前 · HEAD",
+            "共同基线",
+            "传入 · feature",
+            "current-one",
+            "base-one",
+            "incoming-one",
+            "合并结果（可编辑）",
+            "应用合并结果",
+            "采用基线",
+        ] {
+            assert!(
+                shapes.contains(expected),
+                "missing merge editor text {expected:?}"
+            );
+        }
+
+        // Choosing a side rebuilds only that conflict from the pristine source.
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Current)));
+        let partial = app.merge_editor.as_ref().unwrap().result.clone();
+        assert!(partial.starts_with("top\ncurrent-one\nmiddle\n"));
+        assert_eq!(
+            find_conflicts(&partial).len(),
+            1,
+            "second conflict stays unresolved"
+        );
+
+        assert!(app.select_merge_conflict(true));
+        assert_eq!(app.merge_editor.as_ref().unwrap().selected, 1);
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Incoming)));
+        let resolved = app.merge_editor.as_ref().unwrap().result.clone();
+        assert!(!merge_result_has_markers(&resolved));
+        assert_eq!(resolved, "top\ncurrent-one\nmiddle\nincoming-two\nbottom\n");
+
+        // Base and Both use the preserved diff3 baseline/current+incoming text.
+        assert!(app.select_merge_conflict(false));
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Both)));
+        let both = app.merge_editor.as_ref().unwrap().result.clone();
+        assert!(both.contains("current-one\nincoming-one\nmiddle\n"));
+        assert!(app.select_merge_conflict(true));
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Base)));
+        assert!(app.select_merge_conflict(false));
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Base)));
+        let base = app.merge_editor.as_ref().unwrap().result.clone();
+        assert_eq!(base, "top\nbase-one\nmiddle\nbase-two\nbottom\n");
+
+        // Manual Result edits are preserved and lock quick choices until reset.
+        {
+            let state = app.merge_editor.as_mut().unwrap();
+            state.result = state.result.replace("middle", "middle-manual");
+            state.result_edited = true;
+        }
+        assert!(!app.set_merge_editor_choice(None));
+        assert!(app.status.contains("请先重置结果"));
+        assert!(app
+            .merge_editor
+            .as_ref()
+            .unwrap()
+            .result
+            .contains("middle-manual"));
+        app.reset_merge_editor_result();
+        let state = app.merge_editor.as_ref().unwrap();
+        assert_eq!(state.result, source);
+        assert!(state.choices.iter().all(Option::is_none));
+        assert!(!state.result_edited);
+
+        // Incomplete or even stray conflict markers are rejected atomically.
+        for candidate in [
+            "top\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> feature\n",
+            "top\n=======\nleftover-marker\n",
+        ] {
+            app.merge_editor.as_mut().unwrap().result = candidate.into();
+            assert!(!app.apply_merge_editor_result());
+            assert!(app.merge_editor.is_some());
+            assert!(app.status.contains("未解决的冲突标记"));
+            assert_eq!(app.document.buffer.to_string(), source);
+            assert!(!app.document.dirty);
+        }
+
+        // Resolve one block as Current and the other as Incoming, then apply.
+        app.reset_merge_editor_result();
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Current)));
+        assert!(app.select_merge_conflict(true));
+        assert!(app.set_merge_editor_choice(Some(MergeEditorChoice::Incoming)));
+        assert!(app.apply_merge_editor_result());
+        assert!(app.merge_editor.is_none());
+        let expected = "top\ncurrent-one\nmiddle\nincoming-two\nbottom\n";
+        assert_eq!(app.document.buffer.to_string(), expected);
+        assert!(app.document.dirty);
+        assert!(find_conflicts(&app.document.buffer.to_string()).is_empty());
+        assert!(app.status.contains("已应用合并编辑器结果"));
+
+        // The entire result is one undoable transaction.
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(find_conflicts(&app.document.buffer.to_string()).len(), 2);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
