@@ -18,6 +18,21 @@ struct TabSlot {
     preview: bool,
 }
 
+/// Map an open path through file/directory moves, preferring the most
+/// specific matching source so nested moves remain deterministic.
+pub fn remap_path(path: &Path, moves: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    let (from, to) = moves
+        .iter()
+        .filter(|(from, _)| path == from || path.starts_with(from))
+        .max_by_key(|(from, _)| from.components().count())?;
+    let suffix = path.strip_prefix(from).ok()?;
+    if suffix.as_os_str().is_empty() {
+        Some(to.clone())
+    } else {
+        Some(to.join(suffix))
+    }
+}
+
 /// 标签页管理器。
 #[derive(Debug)]
 pub struct TabManager {
@@ -369,6 +384,20 @@ impl TabManager {
         }
     }
 
+    /// Rewrite every tab path affected by Explorer moves. Exact matches and
+    /// descendants of a moved directory are both remapped while DocumentState
+    /// contents, dirty flags, preview flags and undo history remain intact.
+    pub fn remap_paths(&mut self, moves: &[(PathBuf, PathBuf)]) -> usize {
+        let mut changed = 0;
+        for slot in &mut self.slots {
+            if let Some(mapped) = remap_path(&slot.path, moves) {
+                slot.path = mapped;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
     /// Clear dirty/disk metadata for background duplicate tabs after a save.
     pub fn mark_path_saved(&mut self, path: &Path, stamp: Option<FileStamp>) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
@@ -614,5 +643,31 @@ mod tests {
         assert_eq!(current.buffer.to_string(), "aaa");
         assert!(!tabs.close(0, &mut current));
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn remap_paths_tracks_file_and_directory_moves_without_losing_state() {
+        let root = std::env::temp_dir().join(format!("rc-tabs-remap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        let src = root.join("src");
+        let nested = src.join("nested");
+        let a = nested.join("a.rs");
+        let b = src.join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let src = root.join("src");
+        let nested = src.join("nested");
+        let a = nested.join("a.rs");
+        let b = src.join("b.rs");
+        let dest = root.join("dest");
+        let (mut tabs, current) = TabManager::from_restored(&[a.clone(), b.clone()], 1).unwrap();
+        let moves = vec![(src.clone(), dest.join("src"))];
+        assert_eq!(tabs.remap_paths(&moves), 2);
+        assert_eq!(tabs.path(0), Some(dest.join("src/nested/a.rs").as_path()));
+        assert_eq!(tabs.path(1), Some(dest.join("src/b.rs").as_path()));
+        assert_eq!(current.path, b);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

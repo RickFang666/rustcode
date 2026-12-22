@@ -215,6 +215,13 @@ impl DocumentState {
     }
 
     /// Synchronize dirty/disk metadata after another pane saved this path.
+    /// Update the file identity after an Explorer rename/move. Buffer,
+    /// history, cursor, view and syntax data stay attached to the same tab.
+    pub fn remap_path(&mut self, new_path: PathBuf) {
+        self.path = new_path;
+        self.disk_stamp = file_stamp(&self.path);
+    }
+
     pub fn mark_saved(&mut self, stamp: Option<FileStamp>) {
         self.dirty = false;
         self.disk_stamp = stamp;

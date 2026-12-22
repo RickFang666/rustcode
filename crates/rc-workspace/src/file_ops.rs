@@ -16,6 +16,8 @@ pub enum FileOpError {
     AlreadyExists(PathBuf),
     #[error("directory is not empty: {0}")]
     NotEmpty(PathBuf),
+    #[error("cannot move a directory into itself: {0}")]
+    MoveIntoDescendant(PathBuf),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -131,6 +133,55 @@ impl FileOperations {
         Ok(target)
     }
 
+    /// Move one or more files/directories after preflighting the entire batch.
+    /// Existing targets, duplicate destinations and directory-into-self moves
+    /// reject the batch before any source is changed. Requests whose source
+    /// already equals the target are treated as no-ops.
+    pub fn rename_many(
+        &self,
+        requests: &[(PathBuf, PathBuf)],
+    ) -> Result<Vec<PathBuf>, FileOpError> {
+        struct PreparedMove {
+            source: PathBuf,
+            target: PathBuf,
+        }
+
+        let mut prepared = Vec::with_capacity(requests.len());
+        let mut destinations = std::collections::BTreeSet::new();
+        for (from, to) in requests {
+            let source = self.resolve_existing(from)?;
+            let target = self.resolve_new(to)?;
+            if source == target {
+                continue;
+            }
+            if source.is_dir() && target.starts_with(&source) {
+                return Err(FileOpError::MoveIntoDescendant(to.to_path_buf()));
+            }
+            if target.exists() {
+                return Err(FileOpError::AlreadyExists(to.to_path_buf()));
+            }
+            if !destinations.insert(target.clone()) {
+                return Err(FileOpError::AlreadyExists(to.to_path_buf()));
+            }
+            // A batch that contains both a directory and one of its
+            // descendants cannot be executed in one rename pass; reject the
+            // whole batch during preflight rather than partially moving it.
+            if prepared.iter().any(|other: &PreparedMove| {
+                source.starts_with(&other.source) || other.source.starts_with(&source)
+            }) {
+                return Err(FileOpError::Invalid(from.to_path_buf()));
+            }
+            prepared.push(PreparedMove { source, target });
+        }
+
+        let mut moved = Vec::with_capacity(prepared.len());
+        for item in prepared {
+            fs::rename(&item.source, &item.target)?;
+            moved.push(item.target);
+        }
+        Ok(moved)
+    }
+
     /// 删除文件或空目录；非空目录拒绝递归删除。
     pub fn delete(&self, relative: &Path) -> Result<(), FileOpError> {
         let path = self.resolve_existing(relative)?;
@@ -196,6 +247,102 @@ mod tests {
         ));
         ops.delete(Path::new("dir/file.txt")).unwrap();
         ops.delete(Path::new("dir")).unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rename_many_preflights_conflicts_and_moves_batch() {
+        let (root, ops) = fixture("move-many");
+        ops.create_directory(Path::new("src")).unwrap();
+        ops.create_directory(Path::new("dest")).unwrap();
+        ops.create_file(Path::new("src/one.txt"), "one").unwrap();
+        ops.create_file(Path::new("src/two.txt"), "two").unwrap();
+        ops.create_file(Path::new("dest/existing.txt"), "keep")
+            .unwrap();
+
+        // The first request is valid, the second conflicts: neither may move.
+        assert!(matches!(
+            ops.rename_many(&[
+                (PathBuf::from("src/two.txt"), PathBuf::from("dest/two.txt")),
+                (
+                    PathBuf::from("src/one.txt"),
+                    PathBuf::from("dest/existing.txt"),
+                ),
+            ]),
+            Err(FileOpError::AlreadyExists(_))
+        ));
+        assert!(
+            root.join("src/two.txt").exists(),
+            "preflight must prevent partial moves"
+        );
+        assert!(root.join("src/one.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("dest/existing.txt")).unwrap(),
+            "keep"
+        );
+
+        ops.create_directory(Path::new("other")).unwrap();
+        ops.create_file(Path::new("other/two.txt"), "other")
+            .unwrap();
+        // Duplicate destinations reject before moving either source.
+        assert!(matches!(
+            ops.rename_many(&[
+                (PathBuf::from("src/two.txt"), PathBuf::from("dest/two.txt")),
+                (
+                    PathBuf::from("other/two.txt"),
+                    PathBuf::from("dest/two.txt")
+                ),
+            ]),
+            Err(FileOpError::AlreadyExists(_))
+        ));
+        assert!(root.join("src/two.txt").exists());
+        assert!(root.join("other/two.txt").exists());
+
+        let moved = ops
+            .rename_many(&[
+                (PathBuf::from("src/one.txt"), PathBuf::from("dest/one.txt")),
+                (PathBuf::from("src/two.txt"), PathBuf::from("dest/two.txt")),
+                (
+                    PathBuf::from("other/two.txt"),
+                    PathBuf::from("other/two.txt"),
+                ),
+            ])
+            .unwrap();
+        assert_eq!(
+            moved,
+            vec![
+                ops.root().join("dest").join("one.txt"),
+                ops.root().join("dest").join("two.txt")
+            ]
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dest/one.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dest/two.txt")).unwrap(),
+            "two"
+        );
+        assert!(!root.join("src/one.txt").exists());
+        assert!(!root.join("src/two.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("other/two.txt")).unwrap(),
+            "other"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rename_many_rejects_directory_into_descendant() {
+        let (root, ops) = fixture("move-descendant");
+        ops.create_directory(Path::new("a")).unwrap();
+        ops.create_directory(Path::new("a/b")).unwrap();
+        ops.create_file(Path::new("a/b/file.txt"), "x").unwrap();
+        assert!(matches!(
+            ops.rename_many(&[(PathBuf::from("a"), PathBuf::from("a/b/a"))]),
+            Err(FileOpError::MoveIntoDescendant(_))
+        ));
+        assert!(root.join("a/b/file.txt").exists());
         let _ = fs::remove_dir_all(root);
     }
 

@@ -749,7 +749,7 @@ use crate::lsp_client::{
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
-use crate::tabs::TabManager;
+use crate::tabs::{remap_path, TabManager};
 use crate::terminals::{terminal_cwd, TerminalManager};
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 use crate::workspace_search::WorkspaceSearchState;
@@ -1232,6 +1232,10 @@ pub struct EditorApp {
     pub(super) explorer_keyboard_active: bool,
     explorer_tree_rect: Option<egui::Rect>,
     pub(super) pending_explorer_reveal: Option<PathBuf>,
+    /// Paths currently being dragged from the Explorer tree.
+    pub(super) explorer_drag_paths: Option<Vec<PathBuf>>,
+    /// Directory row currently hovered by an active Explorer drag.
+    pub(super) explorer_drop_target: Option<PathBuf>,
     #[cfg(test)]
     pub(super) last_explorer_entry_rects: Vec<(PathBuf, egui::Rect)>,
     pub(super) file_prompt: Option<FilePrompt>,
@@ -1544,6 +1548,8 @@ impl EditorApp {
             explorer_keyboard_active: false,
             explorer_tree_rect: None,
             pending_explorer_reveal: None,
+            explorer_drag_paths: None,
+            explorer_drop_target: None,
             #[cfg(test)]
             last_explorer_entry_rects: Vec::new(),
             file_prompt: None,
@@ -4115,6 +4121,139 @@ impl EditorApp {
         self.sync_file_monitor_with_open_tabs();
     }
 
+    /// Rewrite open-tab, document, LSP and file-monitor identities after a
+    /// successful move without reloading buffers or losing undo history.
+    fn remap_open_paths_after_move(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        if moves.is_empty() {
+            return;
+        }
+        for (old, _) in moves {
+            self.file_monitor.unwatch(old);
+            self.lsp.did_close(old);
+            for manager in self.lsp_inactive.values_mut() {
+                manager.did_close(old);
+            }
+        }
+        self.tabs.remap_paths(moves);
+        if let Some(mapped) = remap_path(&self.document.path, moves) {
+            self.document.remap_path(mapped);
+        }
+        if let Some(tabs) = self.inactive_tabs.as_mut() {
+            tabs.remap_paths(moves);
+        }
+        if let Some(document) = self.inactive_document.as_mut() {
+            if let Some(mapped) = remap_path(&document.path, moves) {
+                document.remap_path(mapped);
+            }
+        }
+        self.git_blame
+            .set_document(&self.workspace_root, &self.document.path);
+        self.quick_diff
+            .set_document(&self.workspace_root, &self.document.path);
+        self.sync_lsp_document();
+        self.sync_file_monitor_with_open_tabs();
+    }
+
+    /// Move selected Explorer paths into `target_dir`. The entire batch is
+    /// preflighted by `FileOperations::rename_many` so a conflict or invalid
+    /// target leaves every source untouched; successful moves rewrite any
+    /// open tabs and select the destinations for follow-up actions.
+    pub(super) fn move_explorer_paths(&mut self, paths: &[PathBuf], target_dir: &Path) -> bool {
+        let paths = crate::explorer::normalize_move_paths(paths);
+        if paths.is_empty() {
+            self.status = "请先在资源管理器中选择要移动的项目".into();
+            return false;
+        }
+        let target_dir =
+            std::fs::canonicalize(target_dir).unwrap_or_else(|_| target_dir.to_path_buf());
+        if !target_dir.starts_with(&self.workspace_root) || !target_dir.is_dir() {
+            self.status = "移动目标必须是当前工作区内的文件夹".into();
+            return false;
+        }
+        let Ok(target_relative) = target_dir.strip_prefix(&self.workspace_root) else {
+            self.status = "移动目标不在当前工作区内".into();
+            return false;
+        };
+        let mut requests: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut old_paths: Vec<PathBuf> = Vec::new();
+        for source in &paths {
+            if source == &target_dir || target_dir.starts_with(source) {
+                self.status = "不能把文件夹移动到自身或其子文件夹中".into();
+                self.explorer_drag_paths = None;
+                self.explorer_drop_target = None;
+                return false;
+            }
+            if source.parent() == Some(target_dir.as_path()) {
+                continue;
+            }
+            let Some(file_name) = source.file_name() else {
+                self.status = "无法确定源文件名".into();
+                return false;
+            };
+            let Ok(from_relative) = source.strip_prefix(&self.workspace_root) else {
+                self.status = "源路径不在当前工作区内".into();
+                return false;
+            };
+            requests.push((from_relative.to_path_buf(), target_relative.join(file_name)));
+            old_paths.push(source.clone());
+        }
+        if requests.is_empty() {
+            self.status = "所选项目已位于该文件夹中".into();
+            self.explorer_drag_paths = None;
+            self.explorer_drop_target = None;
+            return false;
+        }
+        let Ok(operations) = FileOperations::new(&self.workspace_root) else {
+            self.status = "无法打开工作区文件操作".into();
+            return false;
+        };
+        self.explorer_drag_paths = None;
+        self.explorer_drop_target = None;
+        match operations.rename_many(&requests) {
+            Ok(destinations) => {
+                let mapping: Vec<(PathBuf, PathBuf)> =
+                    old_paths.into_iter().zip(destinations).collect();
+                let moved_count = mapping.len();
+                if target_dir != self.workspace_root {
+                    self.explorer.expand(&target_dir);
+                }
+                self.remap_open_paths_after_move(&mapping);
+                self.explorer_selection.clear();
+                self.refresh_explorer_after_fs_change();
+                let visible = self.explorer_visible_paths();
+                let destinations: Vec<PathBuf> =
+                    mapping.iter().map(|(_, target)| target.clone()).collect();
+                let visible_destinations: Vec<PathBuf> = visible
+                    .iter()
+                    .filter(|path| destinations.contains(path))
+                    .cloned()
+                    .collect();
+                for (index, path) in visible_destinations.iter().enumerate() {
+                    if index == 0 {
+                        self.explorer_selection.select_single(path);
+                    } else {
+                        self.explorer_selection.click(
+                            &visible,
+                            path,
+                            crate::explorer::ExplorerSelectMode::Toggle,
+                        );
+                    }
+                }
+                if self.explorer_selection.is_empty() {
+                    if let Some(path) = destinations.first() {
+                        self.explorer_selection.select_single(path);
+                    }
+                }
+                self.status = format!("已移动 {moved_count} 项");
+                true
+            }
+            Err(error) => {
+                self.status = format!("移动失败（未覆盖任何现有文件）: {error}");
+                false
+            }
+        }
+    }
+
     pub(super) fn submit_file_prompt(&mut self, confirm: bool) {
         let Some(prompt) = self.file_prompt.take() else {
             return;
@@ -4185,21 +4324,18 @@ impl EditorApp {
         };
         match result {
             Ok(changed) => {
-                let selected_after = changed.clone();
-                if let Some(path) = &changed {
-                    let active_renamed = matches!(
-                        &prompt.kind,
-                        FilePromptKind::Rename(old) if self.document.path == *old
-                    );
-                    if active_renamed
-                        || (path.is_file()
-                            && matches!(
-                                prompt.kind,
-                                FilePromptKind::NewFile | FilePromptKind::Rename(_)
-                            ))
-                    {
+                let mut selected_after = changed.clone();
+                match (&prompt.kind, &changed) {
+                    (FilePromptKind::Rename(old), Some(new)) => {
+                        // Keep existing tabs/history alive under the new URI
+                        // and remap descendants when a folder is renamed.
+                        self.remap_open_paths_after_move(&[(old.clone(), new.clone())]);
+                        selected_after = Some(new.clone());
+                    }
+                    (FilePromptKind::NewFile, Some(path)) if path.is_file() => {
                         self.open_path(path.clone());
                     }
+                    _ => {}
                 }
                 self.explorer_keyboard_active = false;
                 self.refresh_explorer_after_fs_change();
@@ -23393,6 +23529,182 @@ fn main() {
         assert!(b_renamed.exists());
         assert!(app.explorer_selection.is_empty());
         assert_eq!(app.status, "已删除 3 项");
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn explorer_drag_move_batches_files_rewrites_tabs_and_rejects_conflicts() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-explorer-drag-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("dest")).unwrap();
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let src = root.join("src");
+        let dest = root.join("dest");
+        let archive = root.join("archive");
+        let a = src.join("a.txt");
+        let b = src.join("b.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "bravo\n").unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        app.open_path(b.clone());
+        app.open_path(a.clone());
+        app.explorer.toggle(&src);
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+
+        fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            }
+        }
+        fn render(ctx: &egui::Context, app: &mut EditorApp, events: Vec<egui::Event>) {
+            let mut output = ctx.run_ui(raw_input(events), |ui| {
+                shell::render_workbench(app, ui);
+            });
+            output.textures_delta.clear();
+        }
+        fn click(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            pos: egui::Pos2,
+            modifiers: egui::Modifiers,
+        ) {
+            render(
+                ctx,
+                app,
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    },
+                ],
+            );
+            render(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+            );
+        }
+        fn row_rect(app: &EditorApp, path: &Path) -> egui::Rect {
+            app.last_explorer_entry_rects
+                .iter()
+                .find(|(entry, _)| entry == path)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing Explorer row for {}", path.display()))
+        }
+
+        render(&ctx, &mut app, Vec::new());
+        render(&ctx, &mut app, Vec::new());
+        let a_click = row_rect(&app, &a).center();
+        click(&ctx, &mut app, a_click, egui::Modifiers::NONE);
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let b_click = row_rect(&app, &b).center();
+        click(&ctx, &mut app, b_click, ctrl);
+        assert_eq!(app.explorer_selection.len(), 2);
+        assert_eq!(app.document.path, a);
+        assert_eq!(app.tabs.paths(), vec![a.clone(), b.clone()]);
+
+        // Press on one selected row, drag to the destination folder, then drop.
+        let drag_from = row_rect(&app, &a).center();
+        let drag_to = row_rect(&app, &dest).center();
+        render(
+            &ctx,
+            &mut app,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                egui::Event::PointerMoved(drag_from),
+                egui::Event::PointerButton {
+                    pos: drag_from,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        render(&ctx, &mut app, vec![egui::Event::PointerMoved(drag_to)]);
+        assert_eq!(app.explorer_drag_paths, Some(vec![a.clone(), b.clone()]));
+        assert_eq!(app.explorer_drop_target, Some(dest.clone()));
+        render(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: drag_to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let moved_a = dest.join("a.txt");
+        let moved_b = dest.join("b.txt");
+        assert!(!a.exists());
+        assert!(!b.exists());
+        assert_eq!(std::fs::read_to_string(&moved_a).unwrap(), "alpha\n");
+        assert_eq!(std::fs::read_to_string(&moved_b).unwrap(), "bravo\n");
+        assert!(app.explorer_drag_paths.is_none());
+        assert!(app.explorer_drop_target.is_none());
+        assert_eq!(app.document.path, moved_a);
+        assert_eq!(app.tabs.paths(), vec![moved_a.clone(), moved_b.clone()]);
+        assert_eq!(
+            app.explorer_selection
+                .paths_in_order(&app.explorer_visible_paths()),
+            vec![moved_a.clone(), moved_b.clone()]
+        );
+        assert!(app.workspace_files.contains(&moved_a));
+        assert!(app.workspace_files.contains(&moved_b));
+        assert_eq!(app.status, "已移动 2 项");
+
+        // Moving the containing folder remaps open tabs for descendants as well.
+        assert!(app.move_explorer_paths(std::slice::from_ref(&dest), &archive));
+        let nested_a = archive.join("dest/a.txt");
+        let nested_b = archive.join("dest/b.txt");
+        assert_eq!(app.document.path, nested_a);
+        assert_eq!(app.tabs.paths(), vec![nested_a.clone(), nested_b.clone()]);
+        assert!(nested_a.exists());
+        assert!(nested_b.exists());
+        assert_eq!(app.status, "已移动 1 项");
+
+        // A conflicting target rejects the whole batch and never overwrites.
+        let z = src.join("z.txt");
+        std::fs::write(&z, "source\n").unwrap();
+        std::fs::write(archive.join("z.txt"), "existing\n").unwrap();
+        assert!(!app.move_explorer_paths(std::slice::from_ref(&z), &archive));
+        assert!(z.exists());
+        assert_eq!(
+            std::fs::read_to_string(archive.join("z.txt")).unwrap(),
+            "existing\n"
+        );
+        assert!(app.status.contains("未覆盖任何现有文件"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

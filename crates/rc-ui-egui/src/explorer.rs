@@ -278,9 +278,95 @@ impl ExplorerSelection {
     }
 }
 
+/// Remove duplicate paths and descendants whose ancestor is already selected.
+/// Moving the ancestor then moves the whole subtree as one operation.
+pub fn normalize_move_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let unique: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+    let mut normalized: Vec<PathBuf> = unique
+        .iter()
+        .filter(|path| {
+            !unique
+                .iter()
+                .any(|ancestor| ancestor != *path && path.starts_with(ancestor))
+        })
+        .cloned()
+        .collect();
+    normalized.sort();
+    normalized
+}
+
+/// Whether at least one dragged item can actually move into `target_dir`.
+/// Files are dropped only on directories; dropping a directory into itself or
+/// into one of its descendants is rejected. Dropping every item into its own
+/// current parent is a no-op and therefore not a valid drop target.
+pub fn can_drop_explorer_paths(
+    dragged: &[PathBuf],
+    target_dir: &Path,
+    workspace_root: &Path,
+) -> bool {
+    if !target_dir.starts_with(workspace_root) || !target_dir.is_dir() {
+        return false;
+    }
+    let dragged = normalize_move_paths(dragged);
+    let mut movable = false;
+    for source in &dragged {
+        if target_dir == source || target_dir.starts_with(source) {
+            return false;
+        }
+        if source.parent() != Some(target_dir) {
+            movable = true;
+        }
+    }
+    movable
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn move_normalization_dedupes_descendants_and_validates_drop_targets() {
+        let root = std::env::temp_dir().join(format!("rc-explorer-drop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::create_dir_all(root.join("dest")).unwrap();
+        fs::write(root.join("src/a.rs"), "a").unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let src = root.join("src");
+        let nested = src.join("nested");
+        let file = src.join("a.rs");
+        let dest = root.join("dest");
+
+        let normalized =
+            normalize_move_paths(&[file.clone(), nested.clone(), src.clone(), file.clone()]);
+        assert_eq!(normalized, vec![src.clone()]);
+        assert!(can_drop_explorer_paths(
+            std::slice::from_ref(&src),
+            &dest,
+            &root
+        ));
+        assert!(!can_drop_explorer_paths(
+            std::slice::from_ref(&src),
+            &src,
+            &root
+        ));
+        assert!(!can_drop_explorer_paths(
+            std::slice::from_ref(&src),
+            &nested,
+            &root
+        ));
+        assert!(!can_drop_explorer_paths(
+            std::slice::from_ref(&file),
+            &src,
+            &root
+        ));
+        assert!(!can_drop_explorer_paths(
+            std::slice::from_ref(&file),
+            &file,
+            &root
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn selection_supports_ctrl_toggle_shift_ranges_and_select_all() {

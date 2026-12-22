@@ -945,6 +945,39 @@ impl LspManager {
         self.request_folding_ranges(path);
     }
 
+    /// Close a document after it was moved or renamed. Clears every cached
+    /// per-path result and notifies the server so the new URI opens cleanly.
+    pub fn did_close(&mut self, path: &Path) {
+        let was_open = self.opened.remove(path);
+        self.cancel_pending_for(path);
+        self.versions.remove(path);
+        self.synced_text.remove(path);
+        self.document_symbols.remove(path);
+        self.folding_ranges.remove(path);
+        self.semantic_tokens.remove(path);
+        self.semantic_tokens_stale.remove(path);
+        self.semantic_tokens_partial.remove(path);
+        self.semantic_tokens_ranges.remove(path);
+        self.semantic_tokens_range_inflight.remove(path);
+        self.diagnostics.remove(path);
+        if self.completion_path.as_deref() == Some(path) {
+            self.completion_path = None;
+            self.clear_completions();
+        }
+        if was_open && self.text_document_sync != TextDocumentSyncMode::None {
+            if let Some(service) = &self.service {
+                service.notify(
+                    "textDocument/didClose",
+                    json!({
+                        "textDocument": {
+                            "uri": path_to_uri(path),
+                        }
+                    }),
+                );
+            }
+        }
+    }
+
     /// Synchronize the current document text; opens the document on first use
     /// and sends a single minimal range change when the server advertised
     /// incremental sync. Full sync remains the compatibility fallback.

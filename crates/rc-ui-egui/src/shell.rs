@@ -2331,6 +2331,9 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     let mut outline_toggle: Option<usize> = None;
     let mut outline_open_toggle = false;
     let mut row_actions: Vec<(PathBuf, bool, egui::Modifiers)> = Vec::new();
+    let mut drag_start: Option<PathBuf> = None;
+    let mut row_rects: Vec<(PathBuf, bool, egui::Rect)> = Vec::new();
+    let mut root_row_rect = egui::Rect::NOTHING;
     let render_entries: Vec<(PathBuf, String, usize, bool, bool)> = app
         .explorer
         .entries()
@@ -2424,6 +2427,25 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                 .unwrap_or_else(|| "WORKSPACE".into());
             let (row_rect, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), H_ROW), Sense::hover());
+            root_row_rect = row_rect;
+            let pointer_pos = ui.input(|input| input.pointer.interact_pos());
+            let root_drop_target = app.explorer_drag_paths.as_ref().is_some_and(|dragged| {
+                pointer_pos.is_some_and(|pointer| row_rect.contains(pointer))
+                    && crate::explorer::can_drop_explorer_paths(
+                        dragged,
+                        &app.workspace_root,
+                        &app.workspace_root,
+                    )
+            });
+            if root_drop_target {
+                ui.painter()
+                    .rect_filled(row_rect, CornerRadius::ZERO, bg_selected());
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(row_rect.min, vec2(2.0, row_rect.height())),
+                    CornerRadius::ZERO,
+                    accent_light(),
+                );
+            }
             ui.painter().text(
                 egui::pos2(row_rect.left() + 6.0, row_rect.center().y),
                 Align2::LEFT_CENTER,
@@ -2452,11 +2474,31 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                     for (path, name, depth, is_dir, expanded) in &render_entries {
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(ui.available_width().max(260.0), H_ROW),
-                            Sense::click(),
+                            Sense::click_and_drag(),
                         );
+                        row_rects.push((path.clone(), *is_dir, rect));
                         let selected = app.explorer_selection.contains(path)
                             || (app.explorer_selection.is_empty() && app.document.path == *path);
-                        if selected {
+                        let pointer_pos = ui.input(|input| input.pointer.interact_pos());
+                        let drop_target_here =
+                            app.explorer_drag_paths.as_ref().is_some_and(|dragged| {
+                                *is_dir
+                                    && pointer_pos.is_some_and(|pointer| rect.contains(pointer))
+                                    && crate::explorer::can_drop_explorer_paths(
+                                        dragged,
+                                        path,
+                                        &app.workspace_root,
+                                    )
+                            });
+                        if drop_target_here {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::ZERO, bg_selected());
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                                CornerRadius::ZERO,
+                                accent_light(),
+                            );
+                        } else if selected {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::ZERO, bg_selected());
                         } else if response.hovered() {
@@ -2507,12 +2549,19 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                             FontId::proportional(13.0),
                             text_color,
                         );
-                        let response =
-                            response.on_hover_text(relative_display(path, &app.workspace_root));
+                        let response = if app.explorer_drag_paths.is_some() {
+                            response
+                        } else {
+                            response.on_hover_text(relative_display(path, &app.workspace_root))
+                        };
+                        if response.drag_started() {
+                            drag_start = Some(path.clone());
+                        }
+                        let dragging = app.explorer_drag_paths.is_some() || drag_start.is_some();
                         let modifiers = ui.input(|input| input.modifiers);
-                        if response.double_clicked() {
+                        if !dragging && response.double_clicked() {
                             row_actions.push((path.clone(), true, modifiers));
-                        } else if response.clicked() {
+                        } else if !dragging && response.clicked() {
                             row_actions.push((path.clone(), false, modifiers));
                         }
                     }
@@ -2586,6 +2635,82 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             }
         });
 
+    let pointer_pos = ctx.input(|input| input.pointer.interact_pos());
+    let pointer_released = ctx.input(|input| input.pointer.any_released());
+    let drag_started_this_frame = drag_start.is_some();
+    if let Some(source) = drag_start {
+        let dragged = if app.explorer_selection.contains(&source) {
+            app.explorer_selection.paths_in_order(&visible_paths)
+        } else {
+            app.explorer_selection.select_single(&source);
+            vec![source.clone()]
+        };
+        app.explorer_drag_paths = Some(crate::explorer::normalize_move_paths(&dragged));
+        app.explorer_drop_target = None;
+        app.explorer_keyboard_active = true;
+    }
+    let mut drop_target: Option<PathBuf> = None;
+    if let Some(dragged) = app.explorer_drag_paths.as_ref() {
+        if let Some(pointer) = pointer_pos {
+            if root_row_rect.contains(pointer)
+                && crate::explorer::can_drop_explorer_paths(
+                    dragged,
+                    &app.workspace_root,
+                    &app.workspace_root,
+                )
+            {
+                drop_target = Some(app.workspace_root.clone());
+            } else if let Some((path, _, _)) = row_rects
+                .iter()
+                .rev()
+                .find(|(_, is_dir, rect)| *is_dir && rect.contains(pointer))
+            {
+                if crate::explorer::can_drop_explorer_paths(dragged, path, &app.workspace_root) {
+                    drop_target = Some(path.clone());
+                }
+            }
+        }
+    }
+    app.explorer_drop_target = drop_target.clone();
+    let dragged_paths = app.explorer_drag_paths.clone();
+    if pointer_released && dragged_paths.is_some() {
+        if let (Some(dragged), Some(target)) = (dragged_paths, drop_target) {
+            app.move_explorer_paths(&dragged, &target);
+        } else {
+            app.explorer_drag_paths = None;
+            app.explorer_drop_target = None;
+        }
+    }
+    if let Some(dragged) = app.explorer_drag_paths.as_ref() {
+        if let Some(pointer) = pointer_pos {
+            let label = if dragged.len() == 1 {
+                format!(
+                    "移动 {}",
+                    dragged[0]
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| relative_display(&dragged[0], &app.workspace_root))
+                )
+            } else {
+                format!("移动 {} 项", dragged.len())
+            };
+            egui::Area::new(egui::Id::new("vscode-explorer-drag-ghost"))
+                .order(Order::Foreground)
+                .fixed_pos(pointer + vec2(14.0, 12.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(bg_popup())
+                        .stroke(Stroke::new(1.0, accent_light()))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(label).size(12.0).color(fg_bright()));
+                        });
+                });
+        }
+    }
+
     let had_row_action = !row_actions.is_empty();
     for (path, double_click, modifiers) in row_actions {
         let is_dir = render_entries
@@ -2620,7 +2745,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             }
         }
     }
-    if had_row_action {
+    if had_row_action || drag_started_this_frame || app.explorer_drag_paths.is_some() {
         ctx.memory_mut(|memory| memory.request_focus(editor_id()));
     }
     if let Some(kind) = prompt_action {
