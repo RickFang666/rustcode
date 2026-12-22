@@ -75,7 +75,7 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
 ## 当前边界
 
 - 暂不支持 TCP/socket 传输或自动安装；`lsp.json` 变化由后台文件监视自动热重载，也可执行 `rustcode.reloadConfig` 手动触发。
-- 自动监听只覆盖 `lsp.json` 注册表热替换；`settings.json`、快捷键、扩展贡献与任务仍通过 `rustcode.reloadConfig` 重新加载。文件监视基于约 400 ms 的修改时间+字节长度轮询，不是操作系统事件通知。
+- 后台自动监听覆盖 `lsp.json`、`settings.json` 与 `keybindings.json` 的用户/工作区各层配置；扩展贡献与任务仍通过 `rustcode.reloadConfig` 重新加载。文件监视基于约 400 ms 的修改时间+字节长度轮询，不是操作系统事件通知。
 - 非 Rust 语言的语法高亮仍主要是轻量高亮，丰富的 Tree-sitter 语法覆盖仍在推进；LSP 语义能力不依赖该高亮。
 - 这不是 VS Code 扩展/扩展市场自动发现；目前是 RustCode 原生的显式 stdio 配置层。
 

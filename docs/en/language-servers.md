@@ -75,7 +75,7 @@ Enable this only on machines/workspaces you trust, and review the workspace `com
 ## Current limits
 
 - TCP/socket transports and auto-install are not implemented yet; `lsp.json` changes hot-reload automatically through the background file monitor, and `rustcode.reloadConfig` remains available for a manual full reload.
-- Automatic watching covers only the `lsp.json` registry hot swap; `settings.json`, shortcuts, extension contributions and tasks still reload through `rustcode.reloadConfig`. The monitor polls mtime + byte length roughly every 400 ms rather than subscribing to OS file events.
+- Background watching covers the user/workspace layers of `lsp.json`, `settings.json` and `keybindings.json`; extension contributions and tasks still reload through `rustcode.reloadConfig`. The monitor polls mtime + byte length roughly every 400 ms rather than subscribing to OS file events.
 - Rich Tree-sitter syntax coverage for non-Rust languages is still in progress; LSP semantic features do not depend on it.
 - This is not VS Code extension/marketplace discovery; it is RustCode's explicit native stdio configuration layer.
 

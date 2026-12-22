@@ -479,6 +479,26 @@ fn collect_quick_diff_line_decorations(
     }
 }
 
+/// File layers backing the live settings and keymap.
+#[derive(Debug, Clone, Default)]
+struct AppConfigPaths {
+    settings: Vec<PathBuf>,
+    keybindings: Vec<PathBuf>,
+}
+
+impl AppConfigPaths {
+    fn for_workspace(root: &Path) -> Self {
+        Self {
+            settings: Settings::workspace_paths(root),
+            keybindings: Keymap::workspace_paths(root),
+        }
+    }
+
+    fn watch_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.settings.iter().chain(self.keybindings.iter())
+    }
+}
+
 /// Anchored inline quick-diff peek for one changed hunk.
 #[derive(Debug, Clone)]
 pub(super) struct GitInlinePeekState {
@@ -995,6 +1015,10 @@ pub struct EditorApp {
     lsp_config_paths: (PathBuf, PathBuf),
     /// Watches both `lsp.json` layers and wakes the UI on disk changes.
     pub(super) lsp_config_monitor: FileMonitor,
+    /// Settings/keybindings layers backing the live configuration.
+    config_paths: AppConfigPaths,
+    /// Watches settings and keybindings files and wakes the UI on changes.
+    pub(super) config_monitor: FileMonitor,
     /// Managers for other languages stay initialized while their tab is inactive.
     lsp_inactive: BTreeMap<String, LspManager>,
     lsp_active_key: Option<String>,
@@ -1090,6 +1114,33 @@ impl EditorApp {
         app
     }
 
+    /// Test-only constructor with explicit settings/keybinding layers so hot
+    /// reload tests never depend on the machine profile.
+    #[cfg(test)]
+    fn new_with_config_paths(
+        path: PathBuf,
+        settings_paths: Vec<PathBuf>,
+        keybinding_paths: Vec<PathBuf>,
+    ) -> Self {
+        let mut app = Self::new_with_lsp_registry(path, LanguageServerRegistry::default());
+        if let Ok(settings) = Settings::load_strict(&settings_paths) {
+            app.apply_loaded_settings(settings);
+        }
+        if let Ok(keymap) = Keymap::load_from_paths(&keybinding_paths) {
+            app.keymap = keymap;
+        }
+        app.config_paths = AppConfigPaths {
+            settings: settings_paths,
+            keybindings: keybinding_paths,
+        };
+        app.config_monitor = FileMonitor::new();
+        for config_path in app.config_paths.watch_paths() {
+            app.config_monitor
+                .watch(config_path, file_stamp(config_path));
+        }
+        app
+    }
+
     fn new_loaded(
         path: PathBuf,
         workspace_root: PathBuf,
@@ -1146,6 +1197,11 @@ impl EditorApp {
         let lsp_config_monitor = FileMonitor::new();
         for config_path in [&lsp_config_paths.0, &lsp_config_paths.1] {
             lsp_config_monitor.watch(config_path, file_stamp(config_path));
+        }
+        let config_paths = AppConfigPaths::for_workspace(&workspace_root);
+        let config_monitor = FileMonitor::new();
+        for config_path in config_paths.watch_paths() {
+            config_monitor.watch(config_path, file_stamp(config_path));
         }
         let outline_language = language_for_path(&document.path).unwrap_or("plain");
         let outline_symbols =
@@ -1224,6 +1280,8 @@ impl EditorApp {
             lsp_registry,
             lsp_config_paths,
             lsp_config_monitor,
+            config_paths,
+            config_monitor,
             lsp_inactive: BTreeMap::new(),
             lsp_active_key,
             lsp_language_id,
@@ -4769,6 +4827,61 @@ impl EditorApp {
         }
     }
 
+    /// Apply freshly loaded settings and refresh derived UI state without
+    /// restarting the editor or reloading LSP servers/extensions/tasks.
+    fn apply_loaded_settings(&mut self, settings: Settings) {
+        let changed = settings != self.settings;
+        self.settings = settings;
+        self.git_blame.configure(&self.settings);
+        self.quick_diff.configure(&self.settings);
+        self.minimap.invalidate();
+        self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
+        if changed {
+            self.inline_diff_layout = None;
+        }
+    }
+
+    /// Consume settings.json / keybindings.json watcher events and hot-reload
+    /// them in place. Invalid layers keep the last known-good values and report
+    /// the offending path; the next successful save recovers automatically.
+    pub(super) fn poll_config_changes(&mut self) {
+        let changes = self.config_monitor.poll_changes();
+        if changes.is_empty() {
+            return;
+        }
+        for change in changes {
+            self.config_monitor.acknowledge(&change.path, change.stamp);
+        }
+        let mut errors = Vec::new();
+        let mut changed = false;
+        match Settings::load_strict(&self.config_paths.settings) {
+            Ok(settings) => {
+                if settings != self.settings {
+                    self.apply_loaded_settings(settings);
+                    changed = true;
+                }
+            }
+            Err(error) => errors.push(format!("settings.json: {error}")),
+        }
+        match Keymap::load_from_paths(&self.config_paths.keybindings) {
+            Ok(keymap) => {
+                if keymap != self.keymap {
+                    self.keymap = keymap;
+                    changed = true;
+                }
+            }
+            Err(error) => errors.push(format!("keybindings.json: {error}")),
+        }
+        if !errors.is_empty() {
+            self.status = format!(
+                "设置/快捷键自动重载失败（保留旧配置）: {}",
+                errors.join("; ")
+            );
+        } else if changed {
+            self.status = "设置与快捷键已自动重载".to_string();
+        }
+    }
+
     pub(super) fn any_lsp_busy(&self) -> bool {
         self.lsp.busy()
             || self
@@ -6708,13 +6821,9 @@ impl EditorApp {
             "workbench.action.output.toggleOutput" => self.toggle_output_panel(),
             "workbench.action.problems.focus" => self.toggle_problems_panel(),
             "rustcode.reloadConfig" => {
-                self.settings = Settings::load_for_workspace(&self.workspace_root);
-                self.git_blame.configure(&self.settings);
-                self.quick_diff.configure(&self.settings);
-                self.minimap.invalidate();
+                self.apply_loaded_settings(Settings::load_for_workspace(&self.workspace_root));
                 self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.debug.reload(Some(&self.document.path.clone()));
-                self.show_line_numbers = self.settings.editor.line_numbers.unwrap_or(true);
                 let lsp_reload_error = self.reload_lsp_configuration().err();
                 let (extensions, mut failures) = load_workspace_extensions(&self.workspace_root);
                 self.extensions = extensions;
@@ -16094,6 +16203,162 @@ fn main() {
                 app.lsp_active_key.is_none()
             }),
             "deleted config did not clear the active server; status={}",
+            app.status
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn wait_for_config_change(
+        app: &mut EditorApp,
+        timeout: Duration,
+        mut done: impl FnMut(&EditorApp) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            app.poll_config_changes();
+            if done(app) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn settings_and_keybindings_file_changes_hot_reload_without_manual_command() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-config-autoreload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let file = std::fs::canonicalize(file).unwrap();
+        let settings_path = root.join("user-settings.json");
+        let keybindings_path = root.join("user-keybindings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{"editor":{"fontSize":15.0,"lineNumbers":false},"scm.diffDecorations":"gutter"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &keybindings_path,
+            r#"[{"key":"ctrl+alt+t","command":"workbench.action.toggleSidebar"}]"#,
+        )
+        .unwrap();
+
+        let mut app = EditorApp::new_with_config_paths(
+            file,
+            vec![settings_path.clone()],
+            vec![keybindings_path.clone()],
+        );
+        let ctx = ConditionContext::new();
+        assert_eq!(app.settings.editor.font_size, Some(15.0));
+        assert!(!app.show_line_numbers);
+        assert_eq!(
+            app.keymap.resolve_best("ctrl+alt+t", &ctx).unwrap().command,
+            "workbench.action.toggleSidebar"
+        );
+
+        // Saving settings updates the active configuration and derived UI state.
+        std::fs::write(
+            &settings_path,
+            r#"{"editor":{"fontSize":18.5,"lineNumbers":true},"scm.diffDecorations":"all"}"#,
+        )
+        .unwrap();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.settings.editor.font_size == Some(18.5)
+            }),
+            "settings were not reloaded; status={}",
+            app.status
+        );
+        assert!(app.show_line_numbers);
+        assert_eq!(
+            app.settings.extra["scm.diffDecorations"],
+            serde_json::Value::String("all".into())
+        );
+        assert!(app.status.contains("自动重载"), "status={}", app.status);
+
+        // Invalid settings keep the last known-good values.
+        std::fs::write(&settings_path, r#"{"editor":{"fontSize":"#).unwrap();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.status.contains("自动重载失败")
+            }),
+            "invalid settings were not reported; status={}",
+            app.status
+        );
+        assert_eq!(app.settings.editor.font_size, Some(18.5));
+        assert!(app.show_line_numbers);
+        assert!(
+            app.status.contains("user-settings.json"),
+            "status={}",
+            app.status
+        );
+
+        // Fixing settings and editing keybindings applies both layers.
+        std::fs::write(
+            &settings_path,
+            r#"{"editor":{"fontSize":17.0,"lineNumbers":true},"scm.diffDecorations":"all"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &keybindings_path,
+            r#"[{"key":"ctrl+alt+t","command":"workbench.action.toggleSidebar"},{"key":"ctrl+alt+g","command":"git.refresh"}]"#,
+        )
+        .unwrap();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.settings.editor.font_size == Some(17.0)
+                    && app
+                        .keymap
+                        .resolve_best("ctrl+alt+g", &ctx)
+                        .is_some_and(|binding| binding.command == "git.refresh")
+            }),
+            "fixed settings or keybindings were not applied; status={}",
+            app.status
+        );
+
+        // Invalid keybindings keep the previous keymap while valid settings still apply.
+        std::fs::write(&keybindings_path, r#"[{"key":"#).unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{"editor":{"fontSize":16.0,"lineNumbers":true},"scm.diffDecorations":"all"}"#,
+        )
+        .unwrap();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.status.contains("自动重载失败") && app.settings.editor.font_size == Some(16.0)
+            }),
+            "invalid keybindings or valid settings were not handled; status={}",
+            app.status
+        );
+        assert_eq!(
+            app.keymap.resolve_best("ctrl+alt+g", &ctx).unwrap().command,
+            "git.refresh"
+        );
+
+        // Deleting both layers falls back to built-in defaults and default keymap.
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::remove_file(&keybindings_path).unwrap();
+        assert!(
+            wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
+                app.settings.editor.font_size == Some(14.0)
+                    && app
+                        .keymap
+                        .resolve_best("ctrl+alt+g", &ctx)
+                        .is_none_or(|binding| binding.command != "git.refresh")
+            }),
+            "deleted config files did not restore defaults; status={}",
             app.status
         );
 

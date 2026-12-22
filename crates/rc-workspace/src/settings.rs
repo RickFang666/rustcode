@@ -96,14 +96,22 @@ impl Settings {
         Self::from_jsonc(&text).map_err(SettingsError::Json)
     }
 
+    /// Settings layers in precedence order: user → `.vscode` → `.rustcode`.
+    /// Shared by startup loading and the background hot-reload watcher.
+    pub fn workspace_paths(root: &Path) -> Vec<std::path::PathBuf> {
+        vec![
+            user_config_dir().join("settings.json"),
+            root.join(".vscode").join("settings.json"),
+            root.join(".rustcode").join("settings.json"),
+        ]
+    }
+
     /// 加载默认值 < 用户配置 < .vscode/settings.json < .rustcode/settings.json。
+    /// Invalid layers are skipped; hot reload uses [`Self::load_strict`] so a
+    /// broken edit keeps the previous effective settings instead.
     pub fn load_for_workspace(root: &Path) -> Self {
         let mut settings = Self::default_settings();
-        let mut paths = vec![user_config_dir().join("settings.json")];
-        paths.push(root.join(".vscode").join("settings.json"));
-        paths.push(root.join(".rustcode").join("settings.json"));
-
-        for path in paths {
+        for path in Self::workspace_paths(root) {
             if !path.is_file() {
                 continue;
             }
@@ -112,6 +120,21 @@ impl Settings {
             }
         }
         settings
+    }
+
+    /// Strict layer loader for hot reload: missing files are skipped, but any
+    /// existing layer that cannot be read or parsed aborts with its path so the
+    /// caller can keep the last known-good settings.
+    pub fn load_strict(paths: &[std::path::PathBuf]) -> Result<Self, String> {
+        let mut settings = Self::default_settings();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let layer = Self::load(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            settings.merge(&layer);
+        }
+        Ok(settings)
     }
 
     /// 用 `overrides` 覆盖自身（`None` 不覆盖）。
@@ -262,6 +285,47 @@ mod tests {
             Some(8),
             ".rustcode wins over .vscode"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_loader_merges_layers_reports_invalid_and_skips_missing() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-settings-strict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let user = root.join("user-settings.json");
+        let workspace = root.join("workspace-settings.json");
+        let missing = root.join("missing-settings.json");
+        std::fs::write(
+            &user,
+            r#"{"editor":{"fontSize":15,"lineNumbers":false},"scm.diffDecorations":"gutter"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &workspace,
+            r#"{"editor":{"fontSize":18},"scm.diffDecorations":"all"}"#,
+        )
+        .unwrap();
+        let paths = vec![user.clone(), missing, workspace.clone()];
+        let merged = Settings::load_strict(&paths).unwrap();
+        assert_eq!(merged.editor.font_size, Some(18.0));
+        assert_eq!(merged.editor.line_numbers, Some(false));
+        assert_eq!(
+            merged.extra["scm.diffDecorations"],
+            Value::String("all".into())
+        );
+
+        // An invalid existing layer must abort instead of silently falling back
+        // to defaults, so the editor can keep its previous known-good settings.
+        std::fs::write(&workspace, r#"{"editor":{"fontSize":"#).unwrap();
+        let error = Settings::load_strict(&paths).unwrap_err();
+        assert!(error.contains("workspace-settings.json"), "error={error}");
         let _ = std::fs::remove_dir_all(root);
     }
 

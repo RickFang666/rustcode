@@ -160,6 +160,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let root_rect = ui.max_rect();
     app.file_monitor.attach_context(&ctx);
     app.lsp_config_monitor.attach_context(&ctx);
+    app.config_monitor.attach_context(&ctx);
     app.poll_lsp();
     app.git_blame.poll();
     app.poll_git_commit();
@@ -170,6 +171,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.poll_workspace_symbols();
     app.poll_external_changes();
     app.poll_lsp_config_changes();
+    app.poll_config_changes();
     app.poll_outline_worker();
     app.flush_outline_refresh_if_due();
     if app.workspace_search.poll() {

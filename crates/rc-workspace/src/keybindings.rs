@@ -186,15 +186,21 @@ impl Keymap {
         map
     }
 
-    /// 默认快捷键 + 用户配置 + 工作区覆盖（后者优先）。
-    pub fn load_for_workspace(root: &std::path::Path) -> Self {
-        let mut map = Self::default_keymap();
-        let paths = [
+    /// Keybinding layers in precedence order: user → `.vscode` → `.rustcode`.
+    /// Shared by startup loading and the background hot-reload watcher.
+    pub fn workspace_paths(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+        vec![
             crate::settings::user_config_dir().join("keybindings.json"),
             root.join(".vscode").join("keybindings.json"),
             root.join(".rustcode").join("keybindings.json"),
-        ];
-        for path in paths {
+        ]
+    }
+
+    /// 默认快捷键 + 用户配置 + 工作区覆盖（后者优先）。
+    /// Invalid layers are skipped; hot reload uses [`Self::load_from_paths`].
+    pub fn load_for_workspace(root: &std::path::Path) -> Self {
+        let mut map = Self::default_keymap();
+        for path in Self::workspace_paths(root) {
             if !path.is_file() {
                 continue;
             }
@@ -205,6 +211,23 @@ impl Keymap {
             }
         }
         map
+    }
+
+    /// Strict layer loader for hot reload: missing files are skipped, but an
+    /// unreadable or malformed existing layer returns an error with its path.
+    pub fn load_from_paths(paths: &[std::path::PathBuf]) -> Result<Self, String> {
+        let mut map = Self::default_keymap();
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            let custom =
+                Self::from_jsonc(&text).map_err(|error| format!("{}: {error}", path.display()))?;
+            map.bindings.extend(custom.bindings);
+        }
+        Ok(map)
     }
 
     /// 从 JSONC 文本解析。
@@ -474,6 +497,49 @@ mod tests {
             map.resolve_best("ctrl+p", &ctx).unwrap().command,
             "custom.palette"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn strict_keymap_loader_merges_layers_and_reports_invalid_layers() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-keys-strict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = root.join("first.json");
+        let second = root.join("second.json");
+        let missing = root.join("missing.json");
+        std::fs::write(
+            &first,
+            r#"[{"key":"ctrl+alt+t","command":"first.command"},{"key":"ctrl+alt+u","command":"first.second"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &second,
+            r#"[{"key":"ctrl+alt+u","command":"second.command"}]"#,
+        )
+        .unwrap();
+        let paths = vec![first.clone(), missing, second.clone()];
+        let map = Keymap::load_from_paths(&paths).unwrap();
+        let ctx = ConditionContext::new();
+        assert_eq!(
+            map.resolve_best("ctrl+alt+t", &ctx).unwrap().command,
+            "first.command"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+alt+u", &ctx).unwrap().command,
+            "second.command",
+            "later layers win for the same chord"
+        );
+
+        std::fs::write(&second, r#"[{"key":"ctrl+alt+u","command":"#).unwrap();
+        let error = Keymap::load_from_paths(&paths).unwrap_err();
+        assert!(error.contains("second.json"), "error={error}");
         let _ = std::fs::remove_dir_all(root);
     }
 
