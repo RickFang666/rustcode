@@ -10218,13 +10218,23 @@ impl EditorApp {
         }
     }
 
+    /// 会话布局的稳定键：多根 `.code-workspace` 以清单文件路径为键（添加/移除
+    /// 根或主根变更不会丢失布局，多个工作区共用首根也不会互相覆盖）；单根
+    /// 工作区回退到主根路径。
+    fn workspace_layout_key(&self) -> &Path {
+        self.workspace_file
+            .as_deref()
+            .unwrap_or(&self.workspace_root)
+    }
+
     /// Persist the current layout when session persistence is enabled.
     pub(super) fn save_workspace_layout(&self) {
         let Some(state_path) = self.workspace_state_path.as_ref() else {
             return;
         };
         let layout = self.capture_workspace_layout();
-        let _ = crate::layout::store_workspace_layout(state_path, &self.workspace_root, &layout);
+        let _ =
+            crate::layout::store_workspace_layout(state_path, self.workspace_layout_key(), &layout);
     }
 
     /// Restore the saved tabs and split layout for this workspace. Missing
@@ -10234,7 +10244,8 @@ impl EditorApp {
         let Some(state_path) = self.workspace_state_path.clone() else {
             return false;
         };
-        let Some(layout) = crate::layout::load_workspace_layout(&state_path, &self.workspace_root)
+        let Some(layout) =
+            crate::layout::load_workspace_layout(&state_path, self.workspace_layout_key())
         else {
             return false;
         };
@@ -27399,6 +27410,75 @@ fn main() {
             .any(|change| change.path.ends_with("front.txt")));
 
         drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_root_layout_persistence_is_keyed_by_workspace_file_across_root_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-multi-layout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("w")).unwrap();
+        std::fs::create_dir_all(root.join("front")).unwrap();
+        std::fs::create_dir_all(root.join("back")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("front");
+        let backend = root.join("back");
+        let front_file = frontend.join("f.txt");
+        let back_file = backend.join("b.txt");
+        std::fs::write(&front_file, "front\n").unwrap();
+        std::fs::write(&back_file, "back\n").unwrap();
+        let ws_a = root.join("w/a.code-workspace");
+        let ws_b = root.join("w/b.code-workspace");
+        std::fs::write(
+            &ws_a,
+            r#"{"folders":[{"path":"../front","name":"Front"},{"path":"../back","name":"Back"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(&ws_b, r#"{"folders":[{"path":"../front","name":"Front"}]}"#).unwrap();
+        let ws_a = std::fs::canonicalize(&ws_a).unwrap();
+        let ws_b = std::fs::canonicalize(&ws_b).unwrap();
+        let state_path = root.join("workspace-state.json");
+
+        // A split layout with tabs from both roots is stored under the workspace
+        // file key, not the primary root (two .code-workspace files can share a root).
+        let mut app = EditorApp::new(ws_a.clone());
+        app.enable_workspace_state_persistence_at(state_path.clone());
+        app.open_path(front_file.clone());
+        app.open_path(back_file.clone());
+        app.split_editor();
+        app.save_workspace_layout();
+        let saved = crate::layout::load_workspace_layout(&state_path, &ws_a)
+            .expect("layout must be keyed by the .code-workspace file");
+        assert!(saved.split);
+        assert!(crate::layout::load_workspace_layout(&state_path, &frontend).is_none());
+
+        // Removing the primary root changes workspace_root but must keep the same
+        // layout key so the saved session is not lost.
+        assert!(app.remove_workspace_folder(&frontend));
+        assert_eq!(app.workspace_root, backend);
+        app.save_workspace_layout();
+        assert!(crate::layout::load_workspace_layout(&state_path, &ws_a).is_some());
+        assert!(crate::layout::load_workspace_layout(&state_path, &backend).is_none());
+
+        // A different workspace file that shares the same primary folder starts
+        // with no saved layout and stores its own entry separately.
+        let mut other = EditorApp::new(ws_b.clone());
+        other.enable_workspace_state_persistence_at(state_path.clone());
+        assert!(!other.restore_workspace_layout());
+        other.open_path(front_file);
+        other.save_workspace_layout();
+        assert!(crate::layout::load_workspace_layout(&state_path, &ws_b).is_some());
+        assert!(crate::layout::load_workspace_layout(&state_path, &ws_a).is_some());
+
+        drop(app);
+        drop(other);
         let _ = std::fs::remove_dir_all(root);
     }
 }

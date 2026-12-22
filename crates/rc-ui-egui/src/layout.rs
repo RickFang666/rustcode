@@ -1,7 +1,8 @@
 //! Workspace session layout persistence (open editors and split state).
 //!
 //! Stored in the user config directory as `workspace-state.json`, keyed by the
-//! canonical workspace root. Missing or invalid files are ignored so a damaged
+//! canonical workspace root (or by the `.code-workspace` manifest path for
+//! multi-root workspaces). Missing or invalid files are ignored so a damaged
 //! session file can never prevent the editor from starting.
 
 use std::collections::BTreeMap;
