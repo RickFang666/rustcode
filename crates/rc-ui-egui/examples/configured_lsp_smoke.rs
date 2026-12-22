@@ -119,6 +119,20 @@ fn run_fake_server() {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         match method {
             "initialize" => {
+                assert_eq!(
+                    std::env::var("RUSTCODE_FAKE_ENV").as_deref(),
+                    Ok("configured-env"),
+                    "lsp.json env must reach the child process"
+                );
+                assert_eq!(
+                    message.pointer("/params/initializationOptions/smoke/enabled"),
+                    Some(&json!(true)),
+                    "initialize must include initializationOptions"
+                );
+                assert_eq!(
+                    message.pointer("/params/initializationOptions/count"),
+                    Some(&json!(7))
+                );
                 write_message(
                     &mut writer,
                     &json!({
@@ -378,7 +392,9 @@ fn main() {
             "configured-fake": {
                 "command": executable.to_string_lossy(),
                 "args": ["--fake-lsp"],
-                "languageIds": ["python"]
+                "languageIds": ["python"],
+                "env": { "RUSTCODE_FAKE_ENV": "configured-env" },
+                "initializationOptions": { "smoke": { "enabled": true }, "count": 7 }
             }
         }
     });
@@ -397,11 +413,13 @@ fn main() {
         .for_language("python")
         .expect("configured python server");
     assert_eq!(server.name, "configured-fake");
-    let mut manager = LspManager::start_command(
+    let mut manager = LspManager::start_command_with_options(
         &root,
         server.name.clone(),
         server.command.clone(),
         server.args.clone(),
+        server.env.clone(),
+        server.initialization_options.clone(),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     while !manager.ready && Instant::now() < deadline {
@@ -567,7 +585,7 @@ fn main() {
         manager.status
     );
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

@@ -379,6 +379,8 @@ struct LspLaunchConfig {
     name: String,
     command: PathBuf,
     args: Vec<String>,
+    env: BTreeMap<String, String>,
+    initialization_options: Option<Value>,
     cwd: PathBuf,
     root: PathBuf,
 }
@@ -512,7 +514,14 @@ impl LspManager {
         if !root.join("Cargo.toml").is_file() {
             return Self::disabled("当前工作区没有已配置的语言服务器");
         }
-        Self::start_command(root, "rust-analyzer", rust_analyzer_command(), Vec::new())
+        Self::start_command_with_options(
+            root,
+            "rust-analyzer",
+            rust_analyzer_command(),
+            Vec::new(),
+            BTreeMap::new(),
+            None,
+        )
     }
 
     /// Start a configured stdio language server in the workspace root.
@@ -522,6 +531,19 @@ impl LspManager {
         command: PathBuf,
         args: Vec<String>,
     ) -> Self {
+        Self::start_command_with_options(root, name, command, args, BTreeMap::new(), None)
+    }
+
+    /// Start a configured server with environment overlays and
+    /// `initializationOptions` passed through to the initialize request.
+    pub fn start_command_with_options(
+        root: &Path,
+        name: impl Into<String>,
+        command: PathBuf,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+        initialization_options: Option<Value>,
+    ) -> Self {
         if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
             return Self::disabled("LSP 已禁用");
         }
@@ -530,16 +552,20 @@ impl LspManager {
             name: name.clone(),
             command,
             args,
+            env,
+            initialization_options,
             cwd: root.to_path_buf(),
             root: root.to_path_buf(),
         };
         let mut manager = Self::disabled("");
         manager.launch = Some(launch.clone());
-        match LspService::spawn(
+        match LspService::spawn_with_options(
             &launch.command,
             &launch.args,
             Some(&launch.cwd),
             &launch.root,
+            &launch.env,
+            launch.initialization_options.as_ref(),
         ) {
             Ok(service) => {
                 manager.service = Some(service);
@@ -789,11 +815,13 @@ impl LspManager {
         let Some(launch) = self.launch.clone() else {
             return;
         };
-        match LspService::spawn(
+        match LspService::spawn_with_options(
             &launch.command,
             &launch.args,
             Some(&launch.cwd),
             &launch.root,
+            &launch.env,
+            launch.initialization_options.as_ref(),
         ) {
             Ok(service) => {
                 self.restart_count = self.restart_count.saturating_add(1);
@@ -3250,6 +3278,29 @@ mod tests {
     }
 
     #[test]
+    fn launch_config_retains_env_and_initialization_options_for_restarts() {
+        let root = std::env::temp_dir();
+        let mut env = BTreeMap::new();
+        env.insert("RUSTCODE_TEST_ENV".into(), "value-42".into());
+        let options = json!({"analysis": {"strict": true}, "count": 7});
+        let manager = LspManager::start_command_with_options(
+            &root,
+            "missing-test-lsp",
+            PathBuf::from("definitely-missing-rustcode-lsp"),
+            vec!["--stdio".into()],
+            env,
+            Some(options.clone()),
+        );
+        let launch = manager.launch.as_ref().expect("launch config retained");
+        assert_eq!(
+            launch.env.get("RUSTCODE_TEST_ENV").map(String::as_str),
+            Some("value-42")
+        );
+        assert_eq!(launch.initialization_options.as_ref(), Some(&options));
+        assert_eq!(launch.args, ["--stdio"]);
+    }
+
+    #[test]
     fn parses_incremental_text_document_sync_modes() {
         assert_eq!(
             parse_text_document_sync(&json!({})),
@@ -4653,6 +4704,8 @@ mod tests {
             name: "missing".into(),
             command: root.join("definitely-missing-rustcode-lsp-binary"),
             args: Vec::new(),
+            env: BTreeMap::new(),
+            initialization_options: None,
             cwd: root.clone(),
             root,
         });

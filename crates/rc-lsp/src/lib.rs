@@ -18,7 +18,7 @@ pub mod service;
 
 pub use service::{rust_analyzer_command, LspService, ServiceCommand, ServiceEvent};
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -86,8 +86,20 @@ impl LspClient {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<Self, LspError> {
+        Self::spawn_with_env(command, args, cwd, &BTreeMap::new())
+    }
+
+    /// Spawn a language server with extra environment variables layered on
+    /// top of the inherited process environment.
+    pub fn spawn_with_env(
+        command: impl AsRef<Path>,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self, LspError> {
         let mut cmd = Command::new(command.as_ref());
         cmd.args(args)
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -188,10 +200,19 @@ impl LspClient {
 
     /// 发送 `initialize` 并返回服务器能力。
     pub fn initialize(&mut self, root: &Path) -> Result<Value, LspError> {
+        self.initialize_with_options(root, None)
+    }
+
+    /// Send `initialize` with optional server-specific `initializationOptions`.
+    pub fn initialize_with_options(
+        &mut self,
+        root: &Path,
+        initialization_options: Option<&Value>,
+    ) -> Result<Value, LspError> {
         let absolute_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let root_path = absolute_root.to_string_lossy().to_string();
         let root_uri = path_to_uri(&absolute_root);
-        let params = json!({
+        let mut params = json!({
             "processId": std::process::id(),
             "clientInfo": { "name": "rustcode", "version": env!("CARGO_PKG_VERSION") },
             "rootPath": root_path,
@@ -201,6 +222,9 @@ impl LspClient {
             ],
             "capabilities": client_capabilities(),
         });
+        if let Some(options) = initialization_options.filter(|options| !options.is_null()) {
+            params["initializationOptions"] = options.clone();
+        }
 
         let result = self.request("initialize", params)?;
         self.server_capabilities = result.get("capabilities").cloned().unwrap_or(Value::Null);

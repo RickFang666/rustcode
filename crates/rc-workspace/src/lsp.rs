@@ -13,7 +13,7 @@ use crate::jsonc;
 use crate::settings::user_config_dir;
 
 /// One configured stdio language server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LanguageServerConfig {
     /// Stable key from the `servers` object; used to layer/replace configs.
     pub name: String,
@@ -21,10 +21,14 @@ pub struct LanguageServerConfig {
     pub args: Vec<String>,
     /// LSP `languageId` values this server handles (case-insensitive lookup).
     pub language_ids: Vec<String>,
+    /// Extra child-process environment variables (overlay on inherited env).
+    pub env: BTreeMap<String, String>,
+    /// Optional JSON value passed as LSP `initialize.params.initializationOptions`.
+    pub initialization_options: Option<Value>,
 }
 
 /// Layered language-server configs from user and workspace `lsp.json` files.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct LanguageServerRegistry {
     servers: Vec<LanguageServerConfig>,
 }
@@ -216,11 +220,49 @@ fn parse_server(
         }
     };
     let language_ids = parse_language_ids(path, name, object)?;
+    let env = match object.get("env") {
+        None => BTreeMap::new(),
+        Some(Value::Object(entries)) => {
+            let mut env = BTreeMap::new();
+            for (key, value) in entries {
+                if key.trim().is_empty() {
+                    return Err(LspConfigError::Invalid {
+                        path: path.to_path_buf(),
+                        message: format!("server `{name}` has an empty environment variable name"),
+                    });
+                }
+                let Some(value) = value.as_str() else {
+                    return Err(LspConfigError::Invalid {
+                        path: path.to_path_buf(),
+                        message: format!(
+                            "server `{name}` `env` must contain only string environment values (key `{key}`)"
+                        ),
+                    });
+                };
+                env.insert(key.clone(), value.to_string());
+            }
+            env
+        }
+        Some(_) => {
+            return Err(LspConfigError::Invalid {
+                path: path.to_path_buf(),
+                message: format!(
+                    "server `{name}` `env` must be an object of string environment values"
+                ),
+            });
+        }
+    };
+    let initialization_options = object
+        .get("initializationOptions")
+        .filter(|value| !value.is_null())
+        .cloned();
     Ok(LanguageServerConfig {
         name: name.to_string(),
         command: PathBuf::from(command),
         args,
         language_ids,
+        env,
+        initialization_options,
     })
 }
 
@@ -354,6 +396,58 @@ mod tests {
         );
         assert!(registry.for_language("rust").is_none());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn parses_env_and_initialization_options_and_rejects_bad_env() {
+        let registry = LanguageServerRegistry::parse_layers(&[(
+            PathBuf::from("lsp.json"),
+            r#"{
+                "servers": {
+                    "python": {
+                        "command": "pyright-langserver",
+                        "args": ["--stdio"],
+                        "languageIds": ["python"],
+                        "env": {
+                            "PYRIGHT_LOG_LEVEL": "debug",
+                            "CUSTOM_FLAG": "42"
+                        },
+                        "initializationOptions": {
+                            "python": { "analysis": { "typeCheckingMode": "strict" } },
+                            "featureFlag": true
+                        }
+                    }
+                }
+            }"#
+            .into(),
+        )])
+        .unwrap();
+        let server = registry.for_language("python").unwrap();
+        assert_eq!(
+            server.env.get("PYRIGHT_LOG_LEVEL").map(String::as_str),
+            Some("debug")
+        );
+        assert_eq!(
+            server.env.get("CUSTOM_FLAG").map(String::as_str),
+            Some("42")
+        );
+        let options = server.initialization_options.as_ref().unwrap();
+        assert_eq!(
+            options.pointer("/python/analysis/typeCheckingMode"),
+            Some(&Value::String("strict".into()))
+        );
+        assert_eq!(options.get("featureFlag"), Some(&Value::Bool(true)));
+
+        for bad in [
+            r#"{"servers":{"py":{"command":"x","languageIds":["python"],"env":[]}}}"#,
+            r#"{"servers":{"py":{"command":"x","languageIds":["python"],"env":{"A":1}}}}"#,
+            r#"{"servers":{"py":{"command":"x","languageIds":["python"],"env":{" ": "v"}}}}"#,
+        ] {
+            let error =
+                LanguageServerRegistry::parse_layers(&[(PathBuf::from("lsp.json"), bad.into())])
+                    .unwrap_err();
+            assert!(error.to_string().contains("environment"), "{error}");
+        }
     }
 
     #[test]

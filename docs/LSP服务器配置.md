@@ -32,7 +32,11 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
     "pyright": {
       "command": "pyright-langserver",       // 必填：PATH 中的命令或绝对路径
       "args": ["--stdio"],                    // 可选：字符串数组
-      "languageIds": ["python"]               // 必填：一个或多个 LSP languageId
+      "languageIds": ["python"],              // 必填：一个或多个 LSP languageId
+      "env": { "PYRIGHT_LOG_LEVEL": "debug" },// 可选：字符串环境变量叠加
+      "initializationOptions": {              // 可选：任意 JSON，传给 initialize
+        "python": { "analysis": { "typeCheckingMode": "strict" } }
+      }
       // 也可用 "languageId": "python" 表示单个 ID
     },
     "vtsls": {
@@ -51,6 +55,8 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
 
 - `command` 必须是非空字符串；Windows 路径含空格时直接写完整路径，不要在同一字符串里混入参数。
 - `args` 省略时为空数组；出现时只能包含字符串。
+- `env` 可选，必须是字符串键值对象并叠加到继承环境；空键或非字符串值会被拒绝。
+- `initializationOptions` 可选，可为任意非 null JSON 值，原样放入 LSP `initialize` 请求；崩溃重启继续使用同一配置。
 - `languageIds` 或 `languageId` 必填且不能为空；同一服务器内重复的语言 ID 会被拒绝。
 - 每个语言 ID 只能归属于一个服务器键。若要覆盖已有语言映射，请使用相同服务器键分层覆盖，而不是新增不同键。
 - 当前支持的语言 ID 来自 `rc_syntax::language_for_path`：`rust`、`markdown`、`json`、`toml`、`python`、`javascript`、`javascriptreact`、`typescript`、`typescriptreact`、`c`、`cpp`、`go`、`java`、`css`、`html`、`yaml`、`shell`。常见扩展名 `.py`/`.pyi`、`.js`/`.mjs`/`.cjs`、`.jsx`、`.ts`/`.mts`/`.cts`、`.tsx` 会映射到对应 language ID。
@@ -61,11 +67,11 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
 - 每个服务器键维护独立的 `LspManager`。在 Python、TypeScript 等标签间切换时，已初始化的服务器保留在池中；回到旧语言会复用原进程，而不是重启。
 - 当前活动的服务器提供诊断、hover、补全（含惰性 `completionItem/resolve`、`additionalTextEdits` 与 `command`）、定义、引用、格式化、重命名、代码动作和签名帮助。
 - 非活动服务器仍会以约 500 ms 的低频轮询收取后台索引与诊断，避免空闲时持续 25 Hz 唤醒；Problems 面板和状态栏会聚合所有服务器及任务的诊断。
-- 沿用非阻塞多路复用、请求超时、`$/cancelRequest`、过期版本丢弃与指数退避重启。服务器能力来自 `initialize` 返回的 `capabilities`。
+- 沿用非阻塞多路复用、请求超时、`$/cancelRequest`、过期版本丢弃与指数退避重启。服务器能力来自 `initialize` 返回的 `capabilities`；环境变量覆盖与 `initializationOptions` 在重试/重启时保持不变。
 
 ## 当前边界
 
-- 所有服务器都使用工作区根目录作为 LSP `rootUri`；暂不支持每服务器 `rootMarkers`、自定义环境变量、额外 `initializationOptions`、TCP/socket 传输或自动安装。
+- 所有服务器都使用工作区根目录作为 LSP `rootUri`；暂不支持每服务器 `rootMarkers`、TCP/socket 传输或自动安装。
 - 修改 `lsp.json` 后需要重启 RustCode；尚未做动态重载。
 - 非 Rust 语言的语法高亮仍主要是轻量高亮，丰富的 Tree-sitter 语法覆盖仍在推进；LSP 语义能力不依赖该高亮。
 - 这不是 VS Code 扩展/扩展市场自动发现；目前是 RustCode 原生的显式 stdio 配置层。
@@ -76,4 +82,4 @@ RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默�
 cargo run -p rc-ui-egui --features gui --offline --example configured_lsp_smoke
 ```
 
-该示例在临时目录中启用用户级信任开关、写入工作区 `lsp.json`，启动外部 stdio 进程（同一示例可执行文件以 `--fake-lsp` 充当最小语言服务器），并验证 `initialize`、文档打开和 `publishDiagnostics` 完整往返；同时有单元测试验证工作区配置在未获用户级信任时被忽略。
+该示例在临时目录中启用用户级信任开关、写入工作区 `lsp.json`，启动外部 stdio 进程（同一示例可执行文件以 `--fake-lsp` 充当最小语言服务器），并验证子进程环境变量、嵌套 `initializationOptions`、`initialize`、文档打开和 `publishDiagnostics` 完整往返；同时有单元测试验证工作区配置在未获用户级信任时被忽略。

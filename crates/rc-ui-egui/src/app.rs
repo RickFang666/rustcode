@@ -8159,7 +8159,7 @@ fn build_completion_transaction(
     Ok((Transaction::from_edits(edits), cursor_after))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct LspSelection {
     cache_key: String,
     language_id: String,
@@ -8167,6 +8167,8 @@ struct LspSelection {
     /// `None` means the built-in rust-analyzer route.
     command: Option<PathBuf>,
     args: Vec<String>,
+    env: BTreeMap<String, String>,
+    initialization_options: Option<serde_json::Value>,
 }
 
 fn resolve_lsp_selection(
@@ -8182,6 +8184,8 @@ fn resolve_lsp_selection(
             name: server.name.clone(),
             command: Some(server.command.clone()),
             args: server.args.clone(),
+            env: server.env.clone(),
+            initialization_options: server.initialization_options.clone(),
         });
     }
     if language_id.eq_ignore_ascii_case("rust") && workspace_root.join("Cargo.toml").is_file() {
@@ -8191,6 +8195,8 @@ fn resolve_lsp_selection(
             name: "rust-analyzer".into(),
             command: None,
             args: Vec::new(),
+            env: BTreeMap::new(),
+            initialization_options: None,
         });
     }
     None
@@ -8202,11 +8208,13 @@ fn start_lsp_manager(
     selection: &LspSelection,
 ) -> LspManager {
     if let Some(command) = &selection.command {
-        LspManager::start_command(
+        LspManager::start_command_with_options(
             workspace_root,
             selection.name.clone(),
             command.clone(),
             selection.args.clone(),
+            selection.env.clone(),
+            selection.initialization_options.clone(),
         )
     } else {
         LspManager::start(workspace_root, document_path)

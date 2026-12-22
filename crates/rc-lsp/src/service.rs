@@ -2,7 +2,7 @@
 //!
 //! GUI 线程只发送命令、轮询事件；initialize、文档同步、请求等待都在本线程完成。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -77,15 +77,41 @@ impl LspService {
         cwd: Option<&Path>,
         root: &Path,
     ) -> Result<Self, String> {
+        Self::spawn_with_options(command, args, cwd, root, &BTreeMap::new(), None)
+    }
+
+    /// Spawn with per-server environment overrides and `initializationOptions`.
+    pub fn spawn_with_options(
+        command: impl AsRef<Path>,
+        args: &[String],
+        cwd: Option<&Path>,
+        root: &Path,
+        env: &BTreeMap<String, String>,
+        initialization_options: Option<&Value>,
+    ) -> Result<Self, String> {
         let server_name = command.as_ref().to_string_lossy().into_owned();
         let mut client =
-            LspClient::spawn_with_cwd(command, args, cwd).map_err(|e| e.to_string())?;
+            LspClient::spawn_with_env(command, args, cwd, env).map_err(|e| e.to_string())?;
         client.request_timeout = Duration::from_secs(8);
-        Ok(Self::from_client(client, root, server_name))
+        Ok(Self::from_client_with_options(
+            client,
+            root,
+            server_name,
+            initialization_options.cloned(),
+        ))
     }
 
     /// 用已建立的客户端启动工作线程（便于内存传输测试）。
-    pub fn from_client(mut client: LspClient, root: &Path, server_name: String) -> Self {
+    pub fn from_client(client: LspClient, root: &Path, server_name: String) -> Self {
+        Self::from_client_with_options(client, root, server_name, None)
+    }
+
+    pub fn from_client_with_options(
+        mut client: LspClient,
+        root: &Path,
+        server_name: String,
+        initialization_options: Option<Value>,
+    ) -> Self {
         let pid = client.pid();
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
@@ -94,7 +120,13 @@ impl LspService {
         let worker = std::thread::Builder::new()
             .name("rc-lsp-service".into())
             .spawn(move || {
-                run_worker(&mut client, &root, &command_rx, &event_tx);
+                run_worker(
+                    &mut client,
+                    &root,
+                    &command_rx,
+                    &event_tx,
+                    initialization_options.as_ref(),
+                );
             })
             .expect("failed to spawn LSP worker");
 
@@ -176,8 +208,9 @@ fn run_worker(
     root: &Path,
     commands: &Receiver<ServiceCommand>,
     events: &Sender<ServiceEvent>,
+    initialization_options: Option<&Value>,
 ) {
-    match client.initialize(root) {
+    match client.initialize_with_options(root, initialization_options) {
         Ok(capabilities) => {
             if events
                 .send(ServiceEvent::Initialized(Ok(capabilities)))
