@@ -153,6 +153,7 @@ fn run_fake_server() {
                                 "workspaceSymbolProvider": { "resolveProvider": true },
                                 "foldingRangeProvider": true,
                                 "documentHighlightProvider": true,
+                                "selectionRangeProvider": true,
                                 "renameProvider": { "prepareProvider": true },
                                 "textDocumentSync": { "openClose": true, "change": 2 }
                             }
@@ -247,6 +248,40 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write documentHighlight response");
+            }
+            "textDocument/selectionRange" => {
+                let positions = message
+                    .pointer("/params/positions")
+                    .and_then(Value::as_array)
+                    .expect("selectionRange positions array");
+                assert_eq!(positions.len(), 2);
+                assert_eq!(positions[0]["line"], 0);
+                assert_eq!(positions[0]["character"], 7);
+                assert_eq!(positions[1]["line"], 1);
+                assert_eq!(positions[1]["character"], 2);
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": [
+                            {
+                                "range": {"start": {"line": 0, "character": 7}, "end": {"line": 0, "character": 12}},
+                                "parent": {
+                                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 30}},
+                                    "parent": {
+                                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 1, "character": 14}}
+                                    }
+                                }
+                            },
+                            {
+                                "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 8}},
+                                "parent": {"range": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 14}}}
+                            }
+                        ]
+                    }),
+                )
+                .expect("write selectionRange response");
             }
             "textDocument/completion" => {
                 let context = message
@@ -625,6 +660,48 @@ fn main() {
     manager.clear_document_highlights();
     assert!(manager.document_highlights_for(&sample).is_none());
 
+    assert!(manager.supports_selection_ranges());
+    let requested_positions = vec![(0, 7), (1, 2)];
+    assert!(manager.request_selection_ranges(&sample, &requested_positions));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let selection_action = loop {
+        if let Some(action @ LspAction::SelectionRanges { .. }) =
+            manager.recv_timeout(Duration::from_millis(200))
+        {
+            break action;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "configured server selectionRange timed out: {}",
+            manager.status
+        );
+    };
+    let LspAction::SelectionRanges {
+        version,
+        positions,
+        chains,
+        error,
+        ..
+    } = selection_action
+    else {
+        unreachable!();
+    };
+    assert_eq!(version, 2);
+    assert_eq!(positions, requested_positions);
+    assert!(error.is_none());
+    assert_eq!(chains.len(), 2);
+    assert_eq!(chains[0].len(), 3);
+    assert_eq!(chains[1].len(), 2);
+    assert_eq!(
+        (
+            chains[0][2].start_line,
+            chains[0][2].start_character,
+            chains[0][2].end_line,
+            chains[0][2].end_character
+        ),
+        (0, 0, 1, 14)
+    );
+
     assert!(manager.supports_prepare_rename());
     assert!(manager.request_prepare_rename(&sample, 0, 7));
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -795,7 +872,7 @@ fn main() {
         .is_some_and(|state| { state.items.iter().any(|item| item.label == "local-snippet") }));
 
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled documentHighlight read/write/text ranges, returned multi-position selectionRange chains, prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

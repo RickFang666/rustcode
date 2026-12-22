@@ -205,6 +205,16 @@ impl Keymap {
                 Some("editorTextFocus"),
             ),
             (
+                "shift+alt+right",
+                "editor.action.smartSelect.expand",
+                Some("editorTextFocus"),
+            ),
+            (
+                "shift+alt+left",
+                "editor.action.smartSelect.shrink",
+                Some("editorTextFocus"),
+            ),
+            (
                 "ctrl+shift+\\",
                 "editor.action.jumpToBracket",
                 Some("editorTextFocus"),
@@ -965,6 +975,16 @@ mod tests {
         assert_eq!(
             map.resolve_best("alt+shift+down", &editor).unwrap().command,
             "editor.action.copyLinesDownAction"
+        );
+        assert_eq!(
+            map.resolve_best("shift+alt+right", &editor)
+                .unwrap()
+                .command,
+            "editor.action.smartSelect.expand"
+        );
+        assert_eq!(
+            map.resolve_best("shift+alt+left", &editor).unwrap().command,
+            "editor.action.smartSelect.shrink"
         );
         assert_eq!(
             map.resolve_best("ctrl+shift+\\", &editor).unwrap().command,

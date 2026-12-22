@@ -46,6 +46,37 @@ struct DocumentLanguageCache {
     language: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmartSelectDirection {
+    Expand,
+    Shrink,
+}
+
+#[derive(Debug, Clone)]
+struct SmartSelectChain {
+    ranges: Vec<SelectionRange>,
+    selected: Option<usize>,
+    /// Active endpoint (character offset) at which this chain was requested.
+    active: usize,
+}
+
+#[derive(Debug, Clone)]
+struct SmartSelectSession {
+    path: PathBuf,
+    version: i32,
+    chains: Vec<SmartSelectChain>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSmartSelect {
+    path: PathBuf,
+    version: i32,
+    direction: SmartSelectDirection,
+    steps: usize,
+    selections: Vec<(SelectionRange, usize)>,
+    positions: Vec<(u32, u32)>,
+}
+
 /// State of the interactive Settings window.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SettingsUiState {
@@ -1010,6 +1041,14 @@ const COMMANDS: &[(&str, &str)] = &[
     ("edit.undo", "撤销"),
     ("edit.redo", "重做"),
     ("edit.selectAll", "全选"),
+    (
+        "editor.action.smartSelect.expand",
+        "展开选择 (Shift+Alt+Right)",
+    ),
+    (
+        "editor.action.smartSelect.shrink",
+        "缩小选择 (Shift+Alt+Left)",
+    ),
     ("workbench.action.find", "查找"),
     ("workbench.action.replace", "替换"),
     ("cursorWordLeft", "向左按词移动 (Ctrl+Left)"),
@@ -1558,6 +1597,10 @@ pub struct EditorApp {
     document_highlight_observation: Option<(PathBuf, u32, u32, i32)>,
     /// Debounce deadline while moving over a symbol before requesting highlights.
     document_highlight_due: Option<Instant>,
+    /// Cached local/LSP selection-range hierarchy for the active selection.
+    smart_select_session: Option<SmartSelectSession>,
+    /// In-flight `textDocument/selectionRange` request and queued key presses.
+    smart_select_pending: Option<PendingSmartSelect>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
     signature_help_due: Option<Instant>,
     /// Debounced automatic LSP completion scheduled by direct keyboard typing.
@@ -2216,6 +2259,8 @@ impl EditorApp {
             lsp_sync_due: None,
             document_highlight_observation: None,
             document_highlight_due: None,
+            smart_select_session: None,
+            smart_select_pending: None,
             signature_help_due: None,
             completion_auto_due: None,
             signature_help_trigger: None,
@@ -2816,6 +2861,328 @@ impl EditorApp {
         self.ensure_cursor_visible = true;
         self.terminal_keyboard_active = false;
         self.status = format!("已选择匹配括号（{} 处）", normalized.len());
+    }
+
+    /// Return every selection as `(normalized range, active character offset)`,
+    /// with extras first and the primary selection last (matching the VS Code
+    /// smart-select provider order).
+    fn smart_select_entries(&self) -> Vec<(SelectionRange, usize)> {
+        let len = self.document.buffer.len_chars();
+        let mut entries = Vec::with_capacity(self.document.extra_selections.len() + 1);
+        for &(start, end) in &self.document.extra_selections {
+            let range = SelectionRange::new(start.min(len), end.min(len));
+            entries.push((range, range.end));
+        }
+        let anchor = self
+            .document
+            .buffer
+            .point_to_char(self.document.anchor)
+            .min(len);
+        let active = self
+            .document
+            .buffer
+            .point_to_char(self.document.cursor)
+            .min(len);
+        entries.push((SelectionRange::new(anchor, active), active));
+        entries
+    }
+
+    fn smart_select_positions(&self, entries: &[(SelectionRange, usize)]) -> Vec<(u32, u32)> {
+        entries
+            .iter()
+            .map(|(_, active)| self.lsp_point_for_offset(*active))
+            .collect()
+    }
+
+    /// Local fallback chain mirroring VS Code's word/subword provider and
+    /// bracket provider, always ending at the full document.
+    fn local_smart_select_chain(&self, active: usize) -> Vec<SelectionRange> {
+        let len = self.document.buffer.len_chars();
+        let active = active.min(len);
+        let mut ranges: Vec<SelectionRange> = Vec::new();
+
+        if len > 0 {
+            let probe = active.min(len - 1);
+            let word = self.word_range_in_document(probe);
+            if word.start < word.end {
+                let text = self.document.buffer.text_range(word.clone());
+                if text
+                    .chars()
+                    .any(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+                {
+                    if let Some((start, end)) =
+                        smart_subword_range(&text, active.saturating_sub(word.start))
+                    {
+                        push_smart_select_range(
+                            &mut ranges,
+                            SelectionRange::new(word.start + start, word.start + end),
+                            active,
+                            len,
+                        );
+                    }
+                    push_smart_select_range(
+                        &mut ranges,
+                        SelectionRange::new(word.start, word.end),
+                        active,
+                        len,
+                    );
+                }
+            }
+        }
+
+        let mut pair = self
+            .match_bracket_near_cursor(active)
+            .filter(|pair| pair.open <= active && active <= pair.close_end())
+            .or_else(|| self.find_enclosing_bracket_pair(active));
+        for _ in 0..16 {
+            let Some(current) = pair else { break };
+            let inner = SelectionRange::new(current.open_end(), current.close);
+            let outer = SelectionRange::new(current.open, current.close_end());
+            push_smart_select_range(&mut ranges, inner, active, len);
+            push_smart_select_range(&mut ranges, outer, active, len);
+            if current.open == 0 {
+                break;
+            }
+            pair = self
+                .find_enclosing_bracket_pair(current.open)
+                .filter(|outer| {
+                    *outer != current
+                        && outer.open <= current.open
+                        && outer.close_end() >= current.close_end()
+                });
+        }
+
+        if len > 0 {
+            let line = self.document.buffer.char_to_line(active.min(len - 1));
+            let line_start = self.document.buffer.line_to_char(line);
+            let line_text = self.document.buffer.line_text(line);
+            if !line_text.is_empty() && line_text.chars().all(char::is_whitespace) {
+                let line_end = line_start + line_text.chars().count();
+                push_smart_select_range(
+                    &mut ranges,
+                    SelectionRange::new(line_start, line_end),
+                    active,
+                    len,
+                );
+            }
+        }
+        push_smart_select_range(&mut ranges, SelectionRange::new(0, len), active, len);
+        ranges
+    }
+
+    fn smart_select_session_matches(&self, entries: &[(SelectionRange, usize)]) -> bool {
+        let path = &self.document.path;
+        let version = self.lsp.document_version(path).unwrap_or(0);
+        let Some(session) = self.smart_select_session.as_ref() else {
+            return false;
+        };
+        if !same_file_path(&session.path, path)
+            || session.version != version
+            || session.chains.len() != entries.len()
+        {
+            return false;
+        }
+        session
+            .chains
+            .iter()
+            .zip(entries.iter())
+            .all(|(chain, (selection, active))| {
+                if chain.active != *active {
+                    return false;
+                }
+                let Some(outer) = chain.ranges.last() else {
+                    return false;
+                };
+                if selection.start < outer.start || selection.end > outer.end {
+                    return false;
+                }
+                chain.selected.is_none_or(|index| {
+                    chain.ranges.get(index).is_some_and(|selected| {
+                        selected.start <= selection.start && selection.end <= selected.end
+                    })
+                })
+            })
+    }
+
+    fn smart_select(&mut self, direction: SmartSelectDirection) {
+        self.cancel_snippet_session();
+        self.column_selection = None;
+        self.column_drag_origin = None;
+        self.selection_drag_origin = None;
+        self.pending_cursor = None;
+        self.terminal_keyboard_active = false;
+
+        let entries = self.smart_select_entries();
+        if entries.is_empty() {
+            return;
+        }
+        let path = self.document.path.clone();
+        let version = self.lsp.document_version(&path).unwrap_or(0);
+        let positions = self.smart_select_positions(&entries);
+
+        if let Some(pending) = self.smart_select_pending.as_mut() {
+            if same_file_path(&pending.path, &path)
+                && pending.version == version
+                && pending.selections == entries
+                && pending.positions == positions
+            {
+                if pending.direction == direction {
+                    pending.steps = pending.steps.saturating_add(1).min(32);
+                } else {
+                    pending.direction = direction;
+                    pending.steps = 1;
+                }
+                return;
+            }
+        }
+        self.smart_select_pending = None;
+
+        if self.smart_select_session_matches(&entries) {
+            let _ = self.apply_smart_select_steps(direction, 1);
+            return;
+        }
+        self.smart_select_session = None;
+
+        if self.lsp.supports_selection_ranges() {
+            if self.lsp_sync_due.take().is_some() {
+                self.sync_lsp_document();
+            }
+            let version = self.lsp.document_version(&path).unwrap_or(0);
+            if self.lsp.request_selection_ranges(&path, &positions) {
+                self.smart_select_pending = Some(PendingSmartSelect {
+                    path,
+                    version,
+                    direction,
+                    steps: 1,
+                    selections: entries,
+                    positions,
+                });
+                self.status = "正在计算选择范围…".into();
+                return;
+            }
+        }
+
+        let chains = entries
+            .iter()
+            .map(|(_, active)| SmartSelectChain {
+                ranges: self.local_smart_select_chain(*active),
+                selected: None,
+                active: *active,
+            })
+            .collect();
+        self.smart_select_session = Some(SmartSelectSession {
+            path,
+            version,
+            chains,
+        });
+        let _ = self.apply_smart_select_steps(direction, 1);
+    }
+
+    /// Advance every selection through its cached chain. Returns whether any
+    /// displayed selection changed; a boundary no-op keeps the session intact.
+    fn apply_smart_select_steps(&mut self, direction: SmartSelectDirection, steps: usize) -> bool {
+        let mut any_applied = false;
+        for _ in 0..steps.max(1) {
+            let entries = self.smart_select_entries();
+            if !self.smart_select_session_matches(&entries) {
+                break;
+            }
+            let was_primary_reverse = self.document.buffer.point_to_char(self.document.anchor)
+                > self.document.buffer.point_to_char(self.document.cursor);
+            let mut targets = Vec::with_capacity(entries.len());
+            {
+                let Some(session) = self.smart_select_session.as_mut() else {
+                    break;
+                };
+                for (index, (chain, (current, active))) in
+                    session.chains.iter_mut().zip(entries.iter()).enumerate()
+                {
+                    let (target, selected) =
+                        smart_select_target(chain, *current, *active, direction);
+                    let preserve_reverse = index + 1 == entries.len() && was_primary_reverse;
+                    let new_active = if target.is_empty() || preserve_reverse {
+                        target.start
+                    } else {
+                        target.end
+                    };
+                    chain.selected = selected;
+                    chain.active = new_active;
+                    targets.push(target);
+                }
+            }
+            if targets
+                .iter()
+                .zip(entries.iter())
+                .all(|(target, (current, _))| target == current)
+            {
+                break;
+            }
+            let primary_target = targets.pop().expect("smart-select always has primary");
+            let primary_reverse = was_primary_reverse && !primary_target.is_empty();
+            self.set_primary_aware_selections(primary_target, primary_reverse, targets);
+            any_applied = true;
+            self.status = match direction {
+                SmartSelectDirection::Expand => "已展开选择范围".into(),
+                SmartSelectDirection::Shrink => "已缩小选择范围".into(),
+            };
+        }
+        any_applied
+    }
+
+    fn apply_lsp_selection_ranges(
+        &mut self,
+        path: PathBuf,
+        version: i32,
+        positions: Vec<(u32, u32)>,
+        chains: Vec<Vec<LspPositionRange>>,
+        _error: Option<String>,
+    ) -> bool {
+        let entries = self.smart_select_entries();
+        let current_positions = self.smart_select_positions(&entries);
+        let Some(pending) = self.smart_select_pending.take() else {
+            return false;
+        };
+        if !same_file_path(&pending.path, &path)
+            || pending.version != version
+            || pending.positions != positions
+            || pending.selections != entries
+            || current_positions != positions
+            || !same_file_path(&self.document.path, &path)
+            || self.lsp.document_version(&path).unwrap_or(0) != version
+        {
+            return false;
+        }
+
+        let len = self.document.buffer.len_chars();
+        let mut merged_chains = Vec::with_capacity(entries.len());
+        for (index, (_, active)) in entries.iter().enumerate() {
+            let local = self.local_smart_select_chain(*active);
+            let lsp_ranges = chains
+                .get(index)
+                .map(|chain| {
+                    chain
+                        .iter()
+                        .map(|range| {
+                            let (start, end) =
+                                lsp_range_to_char_offsets(&self.document.buffer, *range);
+                            SelectionRange::new(start, end)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            merged_chains.push(SmartSelectChain {
+                ranges: merge_smart_select_chain(&local, &lsp_ranges, *active, len),
+                selected: None,
+                active: *active,
+            });
+        }
+        self.smart_select_session = Some(SmartSelectSession {
+            path,
+            version,
+            chains: merged_chains,
+        });
+        let _ = self.apply_smart_select_steps(pending.direction, pending.steps);
+        true
     }
 
     /// Delete the complete opening and closing tokens of every matched or
@@ -11092,6 +11459,15 @@ impl EditorApp {
                     }
                 }
             }
+            LspAction::SelectionRanges {
+                path,
+                version,
+                positions,
+                chains,
+                error,
+            } => {
+                self.apply_lsp_selection_ranges(path, version, positions, chains, error);
+            }
             LspAction::WorkspaceSymbolResolved {
                 query,
                 index,
@@ -13393,6 +13769,10 @@ impl EditorApp {
             "edit.undo" => self.undo_once(),
             "edit.redo" => self.redo_once(),
             "edit.selectAll" => self.select_all(),
+            "editor.action.smartSelect.grow" | "editor.action.smartSelect.expand" => {
+                self.smart_select(SmartSelectDirection::Expand)
+            }
+            "editor.action.smartSelect.shrink" => self.smart_select(SmartSelectDirection::Shrink),
             "workbench.action.find" => self.open_find(false),
             "workbench.action.replace" => self.open_find(true),
             "editor.fold" => self.run_fold_action(FoldAction::Fold),
@@ -15461,6 +15841,157 @@ fn format_selection_range(
         start_character: utf16_column(&start_text, start.column as usize),
         end_line: end.line,
         end_character: utf16_column(&end_text, end.column as usize),
+    }
+}
+
+fn selection_contains(outer: SelectionRange, inner: SelectionRange) -> bool {
+    outer.start <= inner.start && outer.end >= inner.end
+}
+
+fn push_smart_select_range(
+    ranges: &mut Vec<SelectionRange>,
+    candidate: SelectionRange,
+    active: usize,
+    len: usize,
+) {
+    let candidate = SelectionRange::new(candidate.start.min(len), candidate.end.min(len));
+    if candidate.is_empty() || active < candidate.start || active > candidate.end {
+        return;
+    }
+    if let Some(previous) = ranges.last().copied() {
+        if previous == candidate || !selection_contains(candidate, previous) {
+            return;
+        }
+    }
+    ranges.push(candidate);
+}
+
+fn smart_subword_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '$'
+}
+
+/// Character range of a camelCase/acronym/snake_case subword containing `local`.
+fn smart_subword_range(text: &str, local: usize) -> Option<(usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let pos = local.min(chars.len() - 1);
+    if !smart_subword_char(chars[pos]) {
+        return None;
+    }
+    let mut start = pos;
+    while start > 0 {
+        let previous = chars[start - 1];
+        let current = chars[start];
+        if !smart_subword_char(previous) || !smart_subword_char(current) {
+            break;
+        }
+        if current.is_ascii_uppercase() && previous.is_ascii_lowercase() {
+            break;
+        }
+        start -= 1;
+    }
+    let mut end = pos + 1;
+    while end < chars.len() {
+        let previous = chars[end - 1];
+        let current = chars[end];
+        if !smart_subword_char(previous) || !smart_subword_char(current) {
+            break;
+        }
+        if current.is_ascii_uppercase() && previous.is_ascii_lowercase() {
+            break;
+        }
+        end += 1;
+    }
+    (start < end && end - start < chars.len()).then_some((start, end))
+}
+
+fn merge_smart_select_chain(
+    local: &[SelectionRange],
+    lsp: &[SelectionRange],
+    active: usize,
+    len: usize,
+) -> Vec<SelectionRange> {
+    let active = active.min(len);
+    let mut candidates: Vec<SelectionRange> = local
+        .iter()
+        .chain(lsp.iter())
+        .map(|range| SelectionRange::new(range.start.min(len), range.end.min(len)))
+        .filter(|range| !range.is_empty() && range.start <= active && active <= range.end)
+        .collect();
+    candidates.sort_by_key(|range| {
+        (
+            range.end.saturating_sub(range.start),
+            std::cmp::Reverse(range.start),
+            range.end,
+        )
+    });
+    candidates.dedup();
+    let mut merged: Vec<SelectionRange> = Vec::with_capacity(candidates.len() + 1);
+    for candidate in candidates {
+        if merged
+            .last()
+            .is_some_and(|previous| !selection_contains(candidate, *previous))
+        {
+            continue;
+        }
+        merged.push(candidate);
+    }
+    if len > 0 {
+        let document = SelectionRange::new(0, len);
+        if merged.last().copied() != Some(document) {
+            merged.push(document);
+        }
+    }
+    merged
+}
+
+fn smart_select_target(
+    chain: &SmartSelectChain,
+    current: SelectionRange,
+    active: usize,
+    direction: SmartSelectDirection,
+) -> (SelectionRange, Option<usize>) {
+    let exact = chain
+        .selected
+        .filter(|&index| chain.ranges.get(index).copied() == Some(current))
+        .or_else(|| chain.ranges.iter().position(|&range| range == current));
+    match direction {
+        SmartSelectDirection::Expand => {
+            if let Some(index) = exact {
+                return chain
+                    .ranges
+                    .get(index + 1)
+                    .map_or((current, Some(index)), |&range| (range, Some(index + 1)));
+            }
+            if let Some((index, &range)) = chain
+                .ranges
+                .iter()
+                .enumerate()
+                .find(|(_, range)| **range != current && selection_contains(**range, current))
+            {
+                return (range, Some(index));
+            }
+            (current, exact.or(chain.selected))
+        }
+        SmartSelectDirection::Shrink => {
+            if current.is_empty() {
+                return (current, None);
+            }
+            if let Some(index) = exact {
+                if index > 0 {
+                    return (chain.ranges[index - 1], Some(index - 1));
+                }
+                return (SelectionRange::caret(active), None);
+            }
+            for (index, &range) in chain.ranges.iter().enumerate().rev() {
+                if !range.is_empty() && range != current && selection_contains(current, range) {
+                    return (range, Some(index));
+                }
+            }
+            (SelectionRange::caret(active), None)
+        }
     }
 }
 
@@ -24971,6 +25502,148 @@ fn main() {
         app.document.extra_selections.clear();
         app.document.view.set_cursor(point);
         app.ensure_cursor_visible = false;
+    }
+
+    #[test]
+    fn smart_select_local_fallback_walks_subword_brackets_and_document() {
+        let source = "fn main() {\n    let value = (fooBar + 1);\n}\n";
+        let (mut app, root) = new_bracket_test_app("smart-local", "rs", source);
+        let bar = source.find("Bar").unwrap();
+        set_bracket_test_cursor(&mut app, bar + 1);
+        let ctx = egui::Context::default();
+        let selected = |app: &EditorApp| {
+            app.selection_offsets()
+                .map(|(start, end)| app.document.buffer.text_range(start..end))
+                .unwrap_or_default()
+        };
+
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), "Bar");
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), "fooBar");
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), "fooBar + 1");
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), "(fooBar + 1)");
+        let open = source.find('{').unwrap();
+        let close = source.rfind('}').unwrap();
+        let block = &source[open..=close];
+        let block_inner = &source[open + 1..close];
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), block_inner);
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), block);
+        app.execute_command("editor.action.smartSelect.expand", &ctx);
+        assert_eq!(selected(&app), source);
+
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert_eq!(selected(&app), block);
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert_eq!(selected(&app), block_inner);
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert_eq!(selected(&app), "(fooBar + 1)");
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert_eq!(selected(&app), "fooBar + 1");
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert_eq!(selected(&app), "fooBar");
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert_eq!(selected(&app), "Bar");
+        app.execute_command("editor.action.smartSelect.shrink", &ctx);
+        assert!(selected(&app).is_empty());
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            bar + 3
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn smart_select_expands_primary_and_extra_selections_together() {
+        let source = "(alpha) and (beta)\n";
+        let (mut app, root) = new_bracket_test_app("smart-multi", "txt", source);
+        let alpha = source.find("alpha").unwrap() + 2;
+        let beta = source.find("beta").unwrap() + 2;
+        set_bracket_test_cursor(&mut app, alpha);
+        app.document.extra_selections = vec![(beta, beta)];
+
+        app.smart_select(SmartSelectDirection::Expand);
+        let primary = app.selection_offsets().unwrap();
+        assert_eq!(
+            app.document.buffer.text_range(primary.0..primary.1),
+            "alpha"
+        );
+        let extra = app.document.extra_selections[0];
+        assert_eq!(app.document.buffer.text_range(extra.0..extra.1), "beta");
+        app.smart_select(SmartSelectDirection::Expand);
+        let primary = app.selection_offsets().unwrap();
+        assert_eq!(
+            app.document.buffer.text_range(primary.0..primary.1),
+            "(alpha)"
+        );
+        let extra = app.document.extra_selections[0];
+        assert_eq!(app.document.buffer.text_range(extra.0..extra.1), "(beta)");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn smart_select_applies_queued_lsp_chains_and_reuses_session_for_shrink() {
+        let source = "let value = alpha + beta;\n";
+        let (mut app, root) = new_bracket_test_app("smart-lsp", "rs", source);
+        let alpha = source.find("alpha").unwrap();
+        let primary_offset = alpha + 2;
+        set_bracket_test_cursor(&mut app, primary_offset);
+        let path = app.document.path.clone();
+        let version = app.lsp.document_version(&path).unwrap_or(0);
+        let entries = app.smart_select_entries();
+        let positions = app.smart_select_positions(&entries);
+        app.smart_select_pending = Some(PendingSmartSelect {
+            path: path.clone(),
+            version,
+            direction: SmartSelectDirection::Expand,
+            steps: 2,
+            selections: entries,
+            positions: positions.clone(),
+        });
+        let make_lsp_range = |app: &EditorApp, start: usize, end: usize| {
+            let (start_line, start_character) = app.lsp_point_for_offset(start);
+            let (end_line, end_character) = app.lsp_point_for_offset(end);
+            LspPositionRange {
+                start_line,
+                start_character,
+                end_line,
+                end_character,
+            }
+        };
+        let statement = make_lsp_range(&app, 0, source.chars().count() - 1);
+        let alpha_range = make_lsp_range(&app, alpha, alpha + "alpha".len());
+        assert!(app.apply_lsp_selection_ranges(
+            path.clone(),
+            version,
+            positions,
+            vec![vec![alpha_range, statement]],
+            None,
+        ));
+        let selected = app.selection_offsets().unwrap();
+        assert_eq!(
+            app.document.buffer.text_range(selected.0..selected.1),
+            "let value = alpha + beta;"
+        );
+        app.smart_select(SmartSelectDirection::Shrink);
+        let selected = app.selection_offsets().unwrap();
+        assert_eq!(
+            app.document.buffer.text_range(selected.0..selected.1),
+            "alpha"
+        );
+        app.smart_select(SmartSelectDirection::Shrink);
+        assert!(app.selection_offsets().is_none());
+        assert_eq!(
+            app.document.buffer.point_to_char(app.document.cursor),
+            alpha + "alpha".len()
+        );
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

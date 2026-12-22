@@ -18,6 +18,8 @@ const SEMANTIC_TOKEN_RANGE_MAX_INTERVALS: usize = 24;
 const SEMANTIC_TOKEN_RANGE_MAX_LINES: usize = 6_000;
 const SEMANTIC_TOKEN_RANGE_MAX_CONTIGUOUS_LINES: u32 = 2_000;
 const MAX_DOCUMENT_HIGHLIGHTS: usize = 2_048;
+const MAX_SELECTION_RANGE_POSITIONS: usize = 256;
+const MAX_SELECTION_RANGE_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextDocumentSyncMode {
@@ -182,6 +184,13 @@ pub struct LspPositionRange {
     pub end_character: u32,
 }
 
+/// One node of a `textDocument/selectionRange` hierarchy (UTF-16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSelectionRange {
+    pub range: LspPositionRange,
+    pub parent: Option<Box<LspSelectionRange>>,
+}
+
 /// A hierarchical `textDocument/documentSymbol` result item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspDocumentSymbol {
@@ -309,12 +318,21 @@ pub enum LspAction {
         index: usize,
         result: Result<LspWorkspaceSymbol, String>,
     },
+    /// Selection-range chains returned for the requested UTF-16 positions.
+    SelectionRanges {
+        path: PathBuf,
+        version: i32,
+        positions: Vec<(u32, u32)>,
+        chains: Vec<Vec<LspPositionRange>>,
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestFamily {
     Hover,
     DocumentHighlights,
+    SelectionRanges,
     Completion,
     CompletionResolve,
     DocumentSymbols,
@@ -336,6 +354,9 @@ enum RequestFamily {
 enum PendingKind {
     Hover,
     DocumentHighlights,
+    SelectionRanges {
+        positions: Vec<(u32, u32)>,
+    },
     Completion {
         prefix_chars: usize,
     },
@@ -379,6 +400,7 @@ impl PendingKind {
         match self {
             PendingKind::Hover => RequestFamily::Hover,
             PendingKind::DocumentHighlights => RequestFamily::DocumentHighlights,
+            PendingKind::SelectionRanges { .. } => RequestFamily::SelectionRanges,
             PendingKind::Completion { .. } => RequestFamily::Completion,
             PendingKind::CompletionResolve { .. } => RequestFamily::CompletionResolve,
             PendingKind::DocumentSymbols => RequestFamily::DocumentSymbols,
@@ -437,6 +459,7 @@ pub struct LspManager {
     pub hover: Option<String>,
     document_highlight_provider: bool,
     document_highlights: HashMap<PathBuf, Vec<DocumentHighlight>>,
+    selection_range_provider: bool,
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
     completion_resolve_provider: bool,
@@ -513,6 +536,7 @@ impl LspManager {
             hover: None,
             document_highlight_provider: false,
             document_highlights: HashMap::new(),
+            selection_range_provider: false,
             completions: None,
             signature_help: None,
             completion_resolve_provider: false,
@@ -735,6 +759,7 @@ impl LspManager {
     fn clear_symbol_caches(&mut self) {
         self.document_highlight_provider = false;
         self.document_highlights.clear();
+        self.selection_range_provider = false;
         self.document_symbol_provider = false;
         self.document_symbols.clear();
         self.document_symbols_generation = self.document_symbols_generation.wrapping_add(1);
@@ -767,6 +792,37 @@ impl LspManager {
     pub fn clear_document_highlights(&mut self) {
         self.cancel_family(RequestFamily::DocumentHighlights);
         self.document_highlights.clear();
+    }
+
+    pub fn supports_selection_ranges(&self) -> bool {
+        self.ready && self.selection_range_provider
+    }
+
+    /// Request one or more selection-range chains (UTF-16 positions).
+    /// Replacing the family cancels a still-pending request for an older caret.
+    pub fn request_selection_ranges(&mut self, path: &Path, positions: &[(u32, u32)]) -> bool {
+        if !self.supports_selection_ranges()
+            || self.service.is_none()
+            || positions.is_empty()
+            || positions.len() > MAX_SELECTION_RANGE_POSITIONS
+        {
+            return false;
+        }
+        let positions_json: Vec<Value> = positions
+            .iter()
+            .map(|&(line, character)| json!({ "line": line, "character": character }))
+            .collect();
+        self.send_request(
+            "textDocument/selectionRange",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "positions": positions_json,
+            }),
+            path,
+            PendingKind::SelectionRanges {
+                positions: positions.to_vec(),
+            },
+        )
     }
 
     pub fn document_symbols_for(&self, path: &Path) -> Option<&[LspDocumentSymbol]> {
@@ -1845,6 +1901,9 @@ impl LspManager {
                 self.document_highlight_provider = capabilities
                     .get("documentHighlightProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
+                self.selection_range_provider = capabilities
+                    .get("selectionRangeProvider")
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.document_symbol_provider = capabilities
                     .get("documentSymbolProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
@@ -1979,7 +2038,11 @@ impl LspManager {
         request: PendingRequest,
         result: Result<Value, String>,
     ) -> Option<LspAction> {
-        let PendingRequest { kind, path, .. } = request;
+        let PendingRequest {
+            kind,
+            path,
+            version,
+        } = request;
         match kind {
             PendingKind::Hover => {
                 match result.ok().and_then(|value| parse_hover(&value)) {
@@ -2002,6 +2065,23 @@ impl LspManager {
                     self.document_highlights.insert(path, highlights);
                 }
                 None
+            }
+            PendingKind::SelectionRanges { positions } => {
+                let (chains, error) = match result {
+                    Err(error) => (vec![Vec::new(); positions.len()], Some(error)),
+                    Ok(value) if value.is_null() => (vec![Vec::new(); positions.len()], None),
+                    Ok(value) => match parse_selection_ranges(&value, positions.len()) {
+                        Ok(chains) => (chains, None),
+                        Err(error) => (vec![Vec::new(); positions.len()], Some(error)),
+                    },
+                };
+                Some(LspAction::SelectionRanges {
+                    path,
+                    version,
+                    positions,
+                    chains,
+                    error,
+                })
             }
             PendingKind::Completion { prefix_chars } => {
                 let lsp_items = result
@@ -3093,6 +3173,60 @@ fn parse_diagnostic(value: &Value) -> Option<Diagnostic> {
     })
 }
 
+fn parse_selection_ranges(
+    value: &Value,
+    expected_positions: usize,
+) -> Result<Vec<Vec<LspPositionRange>>, String> {
+    if value.is_null() {
+        return Ok(vec![Vec::new(); expected_positions]);
+    }
+    let items = value
+        .as_array()
+        .ok_or_else(|| "selectionRange 响应不是数组".to_string())?;
+    if items.len() != expected_positions {
+        return Err(format!(
+            "selectionRange 数量不匹配：期望 {expected_positions}，实际 {}",
+            items.len()
+        ));
+    }
+    let mut chains = Vec::with_capacity(items.len());
+    for item in items {
+        if item.is_null() {
+            chains.push(Vec::new());
+            continue;
+        }
+        let mut chain: Vec<LspPositionRange> = Vec::new();
+        let mut current = Some(item);
+        for depth in 0..=MAX_SELECTION_RANGE_DEPTH {
+            let Some(node) = current else { break };
+            if depth == MAX_SELECTION_RANGE_DEPTH {
+                return Err("selectionRange 嵌套深度超过上限".to_string());
+            }
+            let range = node
+                .get("range")
+                .and_then(parse_lsp_position_range)
+                .ok_or_else(|| "selectionRange 包含非法范围".to_string())?;
+            if let Some(child) = chain.last().copied() {
+                let contains = (range.start_line, range.start_character)
+                    <= (child.start_line, child.start_character)
+                    && (range.end_line, range.end_character)
+                        >= (child.end_line, child.end_character);
+                if !contains {
+                    return Err("selectionRange 父子范围不是嵌套包含关系".to_string());
+                }
+                if range != child {
+                    chain.push(range);
+                }
+            } else {
+                chain.push(range);
+            }
+            current = node.get("parent").filter(|parent| !parent.is_null());
+        }
+        chains.push(chain);
+    }
+    Ok(chains)
+}
+
 fn parse_document_highlight(item: &Value) -> Option<DocumentHighlight> {
     let range = item.get("range")?;
     let start_line = u32::try_from(range.pointer("/start/line")?.as_u64()?).ok()?;
@@ -3689,6 +3823,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_selection_range_chains_and_rejects_bad_nesting_or_alignment() {
+        let chains = parse_selection_ranges(
+            &json!([
+                {
+                    "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 9}},
+                    "parent": {
+                        "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 14}},
+                        "parent": {
+                            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 1}}
+                        }
+                    }
+                },
+                null
+            ]),
+            2,
+        )
+        .expect("valid selection ranges");
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].len(), 3);
+        assert_eq!(
+            (chains[0][0].start_character, chains[0][0].end_character),
+            (4, 9)
+        );
+        assert_eq!((chains[0][2].start_line, chains[0][2].end_line), (0, 2));
+        assert!(chains[1].is_empty());
+
+        assert!(parse_selection_ranges(&json!([]), 1).is_err());
+        assert!(parse_selection_ranges(
+            &json!([{
+                "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 9}},
+                "parent": {"range": {"start": {"line": 0, "character": 5}, "end": {"line": 0, "character": 12}}}
+            }]),
+            1
+        )
+        .is_err());
+        let null_chains = parse_selection_ranges(&Value::Null, 2).expect("null ranges");
+        assert_eq!(null_chains.len(), 2);
+        assert!(null_chains.iter().all(Vec::is_empty));
+    }
+
+    #[test]
     fn parses_signature_help_ranges_documentation_and_active_indices() {
         let value = json!({
             "signatures": [
@@ -4177,6 +4352,80 @@ mod tests {
 
         manager.handle_event(ServiceEvent::Initialized(Err("failed".into())));
         assert!(!manager.supports_document_highlights());
+    }
+
+    #[test]
+    fn manager_handles_selection_range_capability_responses_and_stale_versions() {
+        let document = PathBuf::from("selection-range-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "selectionRangeProvider": { "workDoneProgress": true }
+        }))));
+        assert!(manager.supports_selection_ranges());
+        manager.versions.insert(document.clone(), 3);
+        let positions = vec![(0, 4), (1, 2)];
+        manager.pending.insert(
+            81,
+            PendingRequest {
+                kind: PendingKind::SelectionRanges {
+                    positions: positions.clone(),
+                },
+                path: document.clone(),
+                version: 3,
+            },
+        );
+        let action = manager
+            .handle_event(ServiceEvent::Response {
+                id: 81,
+                result: Ok(json!([
+                    {
+                        "range": {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 9}},
+                        "parent": {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 20}}}
+                    },
+                    {
+                        "range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}
+                    }
+                ])),
+            })
+            .expect("selection range action");
+        let LspAction::SelectionRanges {
+            path,
+            version,
+            positions: action_positions,
+            chains,
+            error,
+        } = action
+        else {
+            panic!("expected selection range action");
+        };
+        assert_eq!(path, document);
+        assert_eq!(version, 3);
+        assert_eq!(action_positions, positions);
+        assert!(error.is_none());
+        assert_eq!(chains.len(), 2);
+        assert_eq!(chains[0].len(), 2);
+        assert_eq!(chains[1].len(), 1);
+
+        let stale_before = manager.stale_responses_dropped();
+        manager.pending.insert(
+            82,
+            PendingRequest {
+                kind: PendingKind::SelectionRanges { positions },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        assert!(manager
+            .handle_event(ServiceEvent::Response {
+                id: 82,
+                result: Ok(json!([])),
+            })
+            .is_none());
+        assert!(manager.stale_responses_dropped() > stale_before);
+
+        manager.handle_event(ServiceEvent::Initialized(Err("failed".into())));
+        assert!(!manager.supports_selection_ranges());
     }
 
     #[test]
