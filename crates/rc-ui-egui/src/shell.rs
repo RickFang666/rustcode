@@ -593,8 +593,9 @@ fn menu_item(
     }
 }
 
-fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut branch_clicked = false;
+    let mut column_mode_clicked = false;
     let mut sync_clicked = false;
     let mut debug_clicked = false;
     let mut blame_clicked = false;
@@ -628,6 +629,24 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                     accent_light(),
                 );
                 status_item(ui, &format!("LSP: {}", app.lsp.status));
+                if app.column_selection_mode_enabled() {
+                    ui.add_space(8.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("列选择模式")
+                                    .font(FontId::proportional(11.0))
+                                    .color(accent_light()),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("切换列选择模式")
+                        .clicked()
+                    {
+                        column_mode_clicked = true;
+                    }
+                    ui.add_space(8.0);
+                }
                 if app.debug.session().is_some() {
                     let color = match app.debug.state() {
                         Some(DebugState::Stopped { reason, .. }) if reason == "exception" => {
@@ -832,6 +851,9 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Contex
                 });
             });
         });
+    if column_mode_clicked {
+        app.execute_command("editor.action.toggleColumnSelection", ctx);
+    }
     if branch_clicked {
         app.open_branch_palette();
     }
@@ -4790,16 +4812,22 @@ fn render_active_editor_pane(
             editor_rect.bottom(),
         ),
     );
+    #[cfg(test)]
+    {
+        app.last_editor_content_rect = Some(content_rect);
+    }
     let line_height = app.line_height();
     let row_count = app.editor_row_count();
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("vscode-editor-scroll")
+        .content_margin(egui::Margin::ZERO)
         .auto_shrink([false, false]);
     if let Some(offset) = app.pending_editor_scroll.take() {
         scroll = scroll.vertical_scroll_offset(offset);
     }
     let scroll_output = ui
         .scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             scroll.show_rows(ui, line_height, row_count, |ui, range| {
                 let visible = app.visible_buffer_lines_for_rows(range.clone());
                 app.visible_lines = visible;
@@ -4810,11 +4838,12 @@ fn render_active_editor_pane(
         })
         .inner;
     app.editor_scroll_offset = scroll_output.state.offset().y;
-    app.handle_editor_column_drag(ui, ctx, content_rect);
+    app.handle_editor_pointer_drag(ui, ctx, content_rect);
     if let Some(cursor) = app.pending_cursor.take() {
         app.cancel_snippet_session();
         app.column_selection = None;
         app.column_drag_origin = None;
+        app.selection_drag_origin = None;
         app.document.cursor = cursor;
         app.document.anchor = cursor;
         app.document.extra_selections.clear();
@@ -4851,12 +4880,14 @@ fn render_inactive_editor_pane(
     let mut clicked = None;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("vscode-editor-scroll-inactive")
+        .content_margin(egui::Margin::ZERO)
         .auto_shrink([false, false]);
     if let Some(offset) = pending_scroll {
         scroll = scroll.vertical_scroll_offset(offset);
     }
     let scroll_output = ui
         .scope_builder(egui::UiBuilder::new().max_rect(pane_rect), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             scroll.show_rows(ui, line_height, line_count, |ui, range| {
                 for index in range {
                     let line = document.view.render_line(index);

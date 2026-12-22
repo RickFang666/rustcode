@@ -91,6 +91,13 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         kind: SettingKind::Bool,
     },
     SettingSpec {
+        key: "editor.columnSelection",
+        label: "列选择模式",
+        description: "启用后普通鼠标拖动和 Shift+方向键执行列（框）选择",
+        category: "编辑器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
         key: "editor.formatOnSave",
         label: "保存时格式化",
         description: "保存前向语言服务器请求格式化",
@@ -157,6 +164,12 @@ impl SettingSpec {
                     .get("editor.folding")
                     .and_then(Value::as_bool)
                     .unwrap_or(true),
+            ),
+            "editor.columnSelection" => Value::Bool(
+                extra
+                    .get("editor.columnSelection")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             ),
             "editor.formatOnSave" => Value::Bool(settings.editor.format_on_save.unwrap_or(false)),
             "scm.diffDecorations" => Value::String(
@@ -275,6 +288,10 @@ mod tests {
             Value::Bool(true)
         );
         assert_eq!(
+            spec("editor.columnSelection").effective_value(&defaults),
+            Value::Bool(false)
+        );
+        assert_eq!(
             spec("editor.matchBrackets").effective_value(&defaults),
             Value::String("always".into())
         );
@@ -297,6 +314,7 @@ mod tests {
                 "editor.lineNumbers": false,
                 "editor.minimap.enabled": false,
                 "editor.folding": false,
+                "editor.columnSelection": true,
                 "editor.matchBrackets": "near",
                 "scm.diffDecorations": "none",
                 "diffEditor.renderSideBySide": false,
@@ -320,6 +338,10 @@ mod tests {
         assert_eq!(
             spec("editor.folding").effective_value(&custom),
             Value::Bool(false)
+        );
+        assert_eq!(
+            spec("editor.columnSelection").effective_value(&custom),
+            Value::Bool(true)
         );
         assert_eq!(
             spec("scm.diffDecorations").effective_value(&custom),
