@@ -55,6 +55,8 @@ pub mod settings_ui;
 #[cfg(feature = "gui")]
 pub mod snippet;
 #[cfg(feature = "gui")]
+pub mod snippet_catalog;
+#[cfg(feature = "gui")]
 pub mod tabs;
 #[cfg(feature = "gui")]
 pub mod terminals;

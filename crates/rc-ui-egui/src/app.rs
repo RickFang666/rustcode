@@ -16,7 +16,7 @@ use rc_core::{
     BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
     SelectionRange, SelectionState, TextBuffer, Transaction,
 };
-use rc_ext::{ExtensionHost, ExtensionSnippet};
+use rc_ext::ExtensionHost;
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
@@ -27,6 +27,7 @@ use crate::minimap::{scroll_target_for_fraction, MinimapConfig, MinimapState};
 use crate::snippet::{
     expand_snippet, indent_multiline_snippet, SnippetContext, SnippetMirror, SnippetStop,
 };
+use crate::snippet_catalog::{DocumentSnippet, SnippetCatalog, SnippetOrigin};
 
 /// State of the interactive Settings window.
 #[derive(Debug, Clone, Default)]
@@ -1040,6 +1041,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
     ("rustcode.lsp.definition", "LSP: 转到定义"),
     ("rustcode.lsp.completion", "LSP: 触发补全"),
+    ("editor.action.insertSnippet", "代码片段: 插入代码片段"),
     ("workbench.action.terminal.focusFind", "终端: 查找"),
     ("workbench.action.terminal.copySelection", "终端: 复制选区"),
     ("workbench.action.quit", "退出"),
@@ -1059,6 +1061,7 @@ enum PaletteMode {
     Branches,
     Stashes,
     RecentWorkspaces,
+    Snippets,
 }
 
 /// 资源管理器文件操作输入框类型。
@@ -1402,6 +1405,7 @@ pub struct EditorApp {
     pub(super) palette_code_actions: Vec<CodeActionItem>,
     pub(super) palette_branches: Vec<rc_git::Branch>,
     pub(super) palette_recent_workspaces: Vec<crate::recent::RecentWorkspace>,
+    pub(super) palette_snippets: Vec<DocumentSnippet>,
     pub(super) workspace_symbols: WorkspaceSymbolsState,
     pub(super) outline_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) outline_collapsed: HashSet<usize>,
@@ -1453,8 +1457,13 @@ pub struct EditorApp {
     lsp_inactive: BTreeMap<String, LspManager>,
     lsp_active_key: Option<String>,
     lsp_language_id: Option<String>,
-    /// 当前补全插入的交互式代码片段（Tab/Shift+Tab 导航）。
+    /// 当前补全/选择器插入的交互式代码片段（Tab/Shift+Tab 导航）。
     pub(super) snippet_session: Option<SnippetSession>,
+    /// Cached workspace/user snippet catalog shared by completion and picker.
+    snippet_catalog: SnippetCatalog,
+    /// Optional override for the user snippets directory; real user files are
+    /// not bound in unit tests unless a test sets this explicitly.
+    pub(super) snippet_user_dir: Option<PathBuf>,
     /// Path whose format-on-save request is currently in flight.
     format_on_save_pending: Option<PathBuf>,
     /// 最近一次本地编辑对应的 LSP 同步截止时间（防抖）。
@@ -2087,6 +2096,7 @@ impl EditorApp {
             palette_locations: Vec::new(),
             palette_code_actions: Vec::new(),
             palette_branches: Vec::new(),
+            palette_snippets: Vec::new(),
             palette_recent_workspaces: Vec::new(),
             workspace_symbols: WorkspaceSymbolsState::default(),
             outline_symbols,
@@ -2106,6 +2116,8 @@ impl EditorApp {
             lsp_active_key,
             lsp_language_id,
             snippet_session: None,
+            snippet_catalog: SnippetCatalog::default(),
+            snippet_user_dir: default_snippet_user_dir(),
             format_on_save_pending: None,
             lsp_sync_due: None,
             signature_help_due: None,
@@ -3320,7 +3332,7 @@ impl EditorApp {
                 text.push(other);
                 self.insert_text(&text);
                 if !other.is_whitespace() {
-                    self.maybe_show_extension_snippet_completion();
+                    self.maybe_show_snippet_completion();
                 }
             }
         }
@@ -9516,7 +9528,23 @@ impl EditorApp {
         None
     }
 
-    fn extension_snippet_completion_items(
+    fn document_snippets(&self, language_id: &str) -> Vec<DocumentSnippet> {
+        let mut snippets: Vec<DocumentSnippet> = self
+            .extensions
+            .snippets_for_language(language_id)
+            .into_iter()
+            .map(DocumentSnippet::from_extension)
+            .collect();
+        let local = self.snippet_catalog.snippets_for_language(
+            language_id,
+            &self.workspace_roots,
+            self.snippet_user_dir.as_deref(),
+        );
+        snippets.extend(local.iter().cloned());
+        snippets
+    }
+
+    fn snippet_completion_items(
         &self,
         query_lower: &str,
         replacement_chars: usize,
@@ -9535,20 +9563,18 @@ impl EditorApp {
             end_line: line,
             end_character: utf16_column(&line_text, cursor_column),
         };
-        let mut snippets = self.extensions.snippets_for_language(&language);
+        let mut snippets = self.document_snippets(&language);
         snippets.retain(|snippet| snippet.prefix.to_lowercase().starts_with(query_lower));
         snippets.sort_by(|a, b| {
             a.prefix
                 .to_lowercase()
                 .cmp(&b.prefix.to_lowercase())
+                .then_with(|| a.origin.cmp(&b.origin))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then_with(|| a.source.to_lowercase().cmp(&b.source.to_lowercase()))
         });
         snippets.dedup_by(|a, b| {
-            a.prefix == b.prefix
-                && a.name == b.name
-                && a.extension == b.extension
-                && a.body == b.body
+            a.prefix == b.prefix && a.name == b.name && a.source == b.source && a.body == b.body
         });
         snippets.truncate(MAX_EXTENSION_SNIPPET_COMPLETIONS);
         snippets
@@ -9557,10 +9583,10 @@ impl EditorApp {
             .collect()
     }
 
-    /// Open a non-LSP snippet popup while typing when a contributed prefix
-    /// matches. Only runs for an unobstructed single caret; LSP completions
-    /// and active snippet placeholders are never displaced.
-    fn maybe_show_extension_snippet_completion(&mut self) {
+    /// Open a non-LSP snippet popup while typing when a prefix matches. Only
+    /// runs for an unobstructed single caret; LSP completions and active
+    /// snippet placeholders are never displaced.
+    fn maybe_show_snippet_completion(&mut self) {
         if self.snippet_session.is_some() || self.has_selection() || self.has_extra_cursors() {
             return;
         }
@@ -9579,7 +9605,7 @@ impl EditorApp {
         if query.is_empty() {
             return;
         }
-        let items = self.extension_snippet_completion_items(&query, replacement_chars);
+        let items = self.snippet_completion_items(&query, replacement_chars);
         if items.is_empty() {
             return;
         }
@@ -9601,7 +9627,7 @@ impl EditorApp {
         let local_items = self
             .snippet_completion_query(true)
             .map(|(query, replacement_chars)| {
-                self.extension_snippet_completion_items(&query, replacement_chars)
+                self.snippet_completion_items(&query, replacement_chars)
             })
             .unwrap_or_default();
         let local_count = local_items.len();
@@ -9613,6 +9639,202 @@ impl EditorApp {
             (false, 0) => "LSP 尚未就绪".into(),
             (false, count) => format!("{count} 个代码片段"),
         };
+    }
+
+    fn open_snippet_palette(&mut self, language_override: Option<&str>) {
+        self.open_palette(PaletteMode::Snippets);
+        let language = language_override
+            .map(str::to_string)
+            .or_else(|| self.document_language_id());
+        self.palette_snippets = language
+            .map(|language| {
+                let mut snippets = self.document_snippets(&language);
+                snippets.sort_by(|a, b| {
+                    a.origin
+                        .cmp(&b.origin)
+                        .then_with(|| a.source.to_lowercase().cmp(&b.source.to_lowercase()))
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        .then_with(|| a.prefix.to_lowercase().cmp(&b.prefix.to_lowercase()))
+                });
+                snippets
+            })
+            .unwrap_or_default();
+        self.palette_selected = 0;
+    }
+
+    pub(super) fn snippet_palette_indices(&self) -> Vec<usize> {
+        let query = self.palette_query.trim().to_lowercase();
+        self.palette_snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, snippet)| {
+                query.is_empty()
+                    || snippet.name.to_lowercase().contains(&query)
+                    || snippet.prefix.to_lowercase().contains(&query)
+                    || snippet.description.to_lowercase().contains(&query)
+                    || snippet.body.to_lowercase().contains(&query)
+                    || snippet.source.to_lowercase().contains(&query)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    pub(super) fn activate_palette_snippet(&mut self, index: usize) {
+        let Some(snippet) = self.palette_snippets.get(index).cloned() else {
+            return;
+        };
+        self.palette_open = false;
+        self.insert_snippet_template(&snippet);
+    }
+
+    /// Implement VS Code's `editor.action.insertSnippet` arguments:
+    /// `{ snippet }`, `{ name, langId? }`, or no arguments to open the picker.
+    fn insert_snippet_command(&mut self, args: serde_json::Value) {
+        if let Some(body) = args
+            .get("snippet")
+            .and_then(serde_json::Value::as_str)
+            .filter(|body| !body.is_empty())
+        {
+            let name = args
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Snippet")
+                .to_string();
+            let snippet = DocumentSnippet {
+                origin: SnippetOrigin::User,
+                source: "Inline Snippet".into(),
+                name,
+                prefix: String::new(),
+                description: String::new(),
+                body: body.to_string(),
+            };
+            self.insert_snippet_template(&snippet);
+            return;
+        }
+        let lang_id = args
+            .get("langId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|language| !language.is_empty());
+        if let Some(name) = args
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            let language = lang_id
+                .map(str::to_string)
+                .or_else(|| self.document_language_id());
+            if let Some(language) = language {
+                if let Some(snippet) = self
+                    .document_snippets(&language)
+                    .into_iter()
+                    .find(|snippet| snippet.name == name)
+                {
+                    self.insert_snippet_template(&snippet);
+                    return;
+                }
+            }
+            self.status = format!("未找到代码片段: {name}");
+            return;
+        }
+        self.open_snippet_palette(lang_id);
+    }
+
+    fn insert_snippet_template(&mut self, snippet: &DocumentSnippet) {
+        self.snippet_session = None;
+        let cursor_offset = self.document.buffer.point_to_char(self.document.cursor);
+        let (primary_start, primary_end) = self
+            .selection_offsets()
+            .unwrap_or((cursor_offset, cursor_offset));
+        let insertion_line = self.document.buffer.char_to_point(primary_start).line as usize;
+        let line_text = self.document.buffer.line_text(insertion_line);
+        let base_indent: String = line_text
+            .chars()
+            .take_while(|ch| matches!(ch, ' ' | '\t'))
+            .collect();
+        let language_id = self
+            .document_language_id()
+            .or_else(|| self.lsp_language_id.clone());
+        let context = SnippetContext::new(
+            Some(&self.document.path),
+            Some(&self.workspace_root),
+            insertion_line as u32,
+            language_id.as_deref(),
+        );
+        let expanded =
+            indent_multiline_snippet(&expand_snippet(&snippet.body, &context), &base_indent);
+        let (transaction, new_cursor) = match build_completion_transaction(
+            &self.document.buffer,
+            primary_start,
+            primary_end,
+            &expanded.text,
+            &[],
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                self.status = format!("无法插入代码片段 {}: {error}", snippet.name);
+                return;
+            }
+        };
+        let insertion_start = new_cursor.saturating_sub(expanded.text.chars().count());
+        self.document.buffer.apply(&transaction);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        let mapped_stops: Vec<SnippetStop> = if expanded.has_navigation() {
+            let max = self.document.buffer.len_chars();
+            expanded
+                .stops
+                .iter()
+                .map(|stop| {
+                    let start = insertion_start.saturating_add(stop.start).min(max);
+                    let mirrors = stop
+                        .mirrors
+                        .iter()
+                        .map(|mirror| {
+                            let start = insertion_start.saturating_add(mirror.start).min(max);
+                            SnippetMirror {
+                                start,
+                                end: insertion_start
+                                    .saturating_add(mirror.end)
+                                    .min(max)
+                                    .max(start),
+                            }
+                        })
+                        .collect();
+                    SnippetStop {
+                        index: stop.index,
+                        start,
+                        end: insertion_start.saturating_add(stop.end).min(max).max(start),
+                        select_text: stop.select_text,
+                        mirrors,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.apply_multi_cursors(&[new_cursor]);
+        let snippet_active = !mapped_stops.is_empty();
+        if snippet_active {
+            self.snippet_session = Some(SnippetSession {
+                path: self.document.path.clone(),
+                stops: mapped_stops,
+                current: 0,
+            });
+            self.enter_snippet_stop(0);
+        }
+        self.status = if snippet_active {
+            format!(
+                "已插入代码片段 {}（Tab/Shift+Tab 切换，Esc 退出）",
+                snippet.name
+            )
+        } else {
+            format!("已插入代码片段 {}", snippet.name)
+        };
+        self.refresh_view_with_transaction(&transaction);
     }
 
     fn request_references(&mut self) {
@@ -11957,6 +12179,9 @@ impl EditorApp {
             "rustcode.lsp.hover" => self.request_hover(),
             "rustcode.lsp.definition" => self.request_definition(),
             "rustcode.lsp.completion" => self.request_completion(),
+            "editor.action.insertSnippet" | "editor.action.showSnippets" => {
+                self.insert_snippet_command(args)
+            }
             "editor.action.formatDocument" => self.request_formatting(),
             "editor.action.formatSelection" => self.request_range_formatting(),
             "editor.action.format" => self.request_format_or_selection(),
@@ -12006,6 +12231,7 @@ impl EditorApp {
                 self.extension_load_failures = failures;
                 self.activate_workspace_extensions();
                 let _ = self.reload_workspace_tasks();
+                self.snippet_catalog.invalidate();
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
                 let mut message = if self.extension_load_failures.is_empty() {
@@ -12300,6 +12526,12 @@ impl EditorApp {
                                         self.palette_recent_workspaces[entry_index].path.clone();
                                     self.palette_open = false;
                                     self.request_open_workspace(path);
+                                }
+                            }
+                            PaletteMode::Snippets => {
+                                let indices = self.snippet_palette_indices();
+                                if let Some(&index) = indices.get(self.palette_selected) {
+                                    self.activate_palette_snippet(index);
                                 }
                             }
                         },
@@ -13746,6 +13978,19 @@ impl eframe::App for EditorApp {
     }
 }
 
+/// Default user snippets directory. Unit tests leave this unbound so they
+/// never read real user files unless a test explicitly sets the override.
+fn default_snippet_user_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        Some(rc_workspace::settings::user_config_dir().join("snippets"))
+    }
+}
+
 /// Resolve a document language using VS Code association priority:
 /// extension/built-in filename or extension mappings first, then extension
 /// firstLine patterns, then built-in shebang detection.
@@ -14222,7 +14467,7 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 fn snippet_completion_item(
-    snippet: ExtensionSnippet,
+    snippet: DocumentSnippet,
     edit_range: CompletionEditRange,
 ) -> CompletionItem {
     let detail_core = if snippet.description.trim().is_empty() {
@@ -14251,7 +14496,7 @@ fn snippet_completion_item(
         replace_range: None,
         commit_characters: Vec::new(),
         raw: serde_json::Value::Null,
-        // Extension snippets are already complete and must never be sent to
+        // Local snippets are already complete and must never be sent to
         // completionItem/resolve on the language server.
         resolve_attempted: true,
     }
@@ -28733,6 +28978,161 @@ fn main() {
         assert_eq!(app.document_language_id().as_deref(), Some("javascript"));
         assert_eq!(app.document_language_display_name(), "JavaScript");
         assert_eq!(app.document_comment_prefix().as_deref(), Some("//"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_and_user_snippets_complete_and_insert_via_picker_and_command_args() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-local-snippets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        let user_dir = root.join("user-snippets");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(
+            root.join(".vscode/local.code-snippets"),
+            r#"{
+              "Workspace Wrap": {
+                "prefix": "wlp",
+                "body": "workspace(${1:value})$0",
+                "description": "Workspace snippet",
+                "scope": "rust"
+              },
+              "Other": { "prefix": "ot", "body": "other()", "scope": "python" }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("rust.json"),
+            r#"{
+              "User Log": {
+                "prefix": "ulog",
+                "body": "user(${1:text});$0",
+                "scope": "python",
+                "description": "Log from user"
+              }
+            }"#,
+        )
+        .unwrap();
+        let main = root.join("main.rs");
+        std::fs::write(&main, "").unwrap();
+        let extra = root.join("extra.rs");
+        std::fs::write(&extra, "\n").unwrap();
+        let inline = root.join("inline.rs");
+        std::fs::write(&inline, "").unwrap();
+        let named = root.join("named.rs");
+        std::fs::write(&named, "\n").unwrap();
+
+        let mut app = EditorApp::new(main);
+        app.snippet_user_dir = Some(user_dir.clone());
+        // Typing a workspace snippet prefix auto-opens the local popup.
+        app.type_char('w');
+        app.type_char('l');
+        let state = app
+            .lsp
+            .completions
+            .as_ref()
+            .expect("workspace snippet completion popup");
+        let item = state
+            .items
+            .iter()
+            .find(|item| item.label == "wlp")
+            .expect("workspace snippet item");
+        assert!(item.detail.contains("Workspace snippet"));
+        assert!(item.detail.contains("Workspace Snippet"));
+        assert!(item
+            .documentation
+            .as_deref()
+            .unwrap_or_default()
+            .contains("workspace(${1:value})$0"));
+        app.accept_completion();
+        assert_eq!(app.document.buffer.to_string(), "workspace(value)");
+        assert_eq!(app.selection_offsets(), Some((10, 15)));
+
+        app.open_path(extra);
+        assert_eq!(app.document_language_id().as_deref(), Some("rust"));
+        let ctx = egui::Context::default();
+        app.execute_command("editor.action.insertSnippet", &ctx);
+        assert!(app.palette_open);
+        assert_eq!(app.palette_mode, PaletteMode::Snippets);
+        let names: Vec<&str> = app
+            .palette_snippets
+            .iter()
+            .map(|snippet| snippet.name.as_str())
+            .collect();
+        assert!(names.contains(&"User Log"));
+        assert!(names.contains(&"Workspace Wrap"));
+        assert!(!names.contains(&"Other"));
+
+        app.palette_query = "ulog".into();
+        let indices = app.snippet_palette_indices();
+        assert_eq!(indices.len(), 1);
+        let picked_index = indices[0];
+
+        let ui_ctx = egui::Context::default();
+        shell::configure_style(&ui_ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut warmup = ui_ctx.run_ui(frame(), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        let mut rendered = ui_ctx.run_ui(frame(), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(
+            shapes.contains("ulog"),
+            "snippet prefix missing from picker"
+        );
+        assert!(
+            shapes.contains("User Snippet"),
+            "snippet source missing from picker"
+        );
+        assert!(shapes.contains("Log from user"));
+
+        app.activate_palette_snippet(picked_index);
+        assert!(!app.palette_open);
+        assert_eq!(app.document.buffer.to_string(), "user(text);\n");
+        assert_eq!(app.selection_offsets(), Some((5, 9)));
+        assert!(app.snippet_session.is_some());
+
+        app.open_path(inline);
+        app.execute_command_with_args(
+            "editor.action.insertSnippet",
+            serde_json::json!({"snippet": "inline(${1:x})$0", "name": "Inline"}),
+            &ctx,
+        );
+        assert_eq!(app.document.buffer.to_string(), "inline(x)");
+        assert_eq!(app.selection_offsets(), Some((7, 8)));
+
+        app.open_path(named);
+        app.execute_command_with_args(
+            "editor.action.insertSnippet",
+            serde_json::json!({"name": "User Log", "langId": "rust"}),
+            &ctx,
+        );
+        assert_eq!(app.document.buffer.to_string(), "user(text);\n");
+        assert_eq!(app.selection_offsets(), Some((5, 9)));
+
+        app.execute_command("editor.action.showSnippets", &ctx);
+        assert!(app.palette_open);
+        assert_eq!(app.palette_mode, PaletteMode::Snippets);
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

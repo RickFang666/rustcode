@@ -6208,6 +6208,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     let mut workspace_symbol_action: Option<usize> = None;
     let mut branch_action: Option<usize> = None;
     let mut recent_action: Option<PathBuf> = None;
+    let mut snippet_action: Option<usize> = None;
     let mut stash_pop_action: Option<usize> = None;
     let mut stash_apply_action: Option<usize> = None;
     let mut stash_drop_action: Option<usize> = None;
@@ -6241,6 +6242,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 PaletteMode::Branches => "选择要切换到的 Git 分支",
                                 PaletteMode::Stashes => "搜索储藏（Enter 弹出 · Ctrl+Enter 应用 · Delete 删除）",
                                 PaletteMode::RecentWorkspaces => "搜索最近打开的工作区",
+                                PaletteMode::Snippets => "按名称搜索代码片段",
                             }),
                     );
                     response.request_focus();
@@ -6819,6 +6821,110 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     });
                             }
                         }
+                        PaletteMode::Snippets => {
+                            let indices = app.snippet_palette_indices();
+                            let current =
+                                app.palette_selected.min(indices.len().saturating_sub(1));
+                            if indices.is_empty() {
+                                ui.add_space(18.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("没有匹配的代码片段")
+                                            .size(12.0)
+                                            .color(fg_muted()),
+                                    );
+                                });
+                                ui.add_space(18.0);
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vscode-snippets-scroll")
+                                    .max_height(340.0)
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        for (row_index, &snippet_index) in
+                                            indices.iter().enumerate()
+                                        {
+                                            let snippet = &app.palette_snippets[snippet_index];
+                                            let (rect, response) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 40.0),
+                                                Sense::click(),
+                                            );
+                                            if row_index == current {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    rgb(0x04395e),
+                                                );
+                                            } else if response.hovered() {
+                                                ui.painter().rect_filled(
+                                                    rect,
+                                                    CornerRadius::same(3),
+                                                    bg_hover(),
+                                                );
+                                            }
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 14.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                icon_glyph("symbol-snippet"),
+                                                icon_font(14.0),
+                                                accent_light(),
+                                            );
+                                            let label_source = if snippet.prefix.is_empty() {
+                                                snippet.name.as_str()
+                                            } else {
+                                                snippet.prefix.as_str()
+                                            };
+                                            let label = super::truncate_chars(label_source, 30);
+                                            ui.painter().text(
+                                                egui::pos2(rect.left() + 36.0, rect.center().y),
+                                                Align2::LEFT_CENTER,
+                                                label,
+                                                FontId::proportional(13.0),
+                                                fg_bright(),
+                                            );
+                                            let detail_source = if snippet
+                                                .description
+                                                .trim()
+                                                .is_empty()
+                                            {
+                                                format!("{} · {}", snippet.name, snippet.source)
+                                            } else {
+                                                format!(
+                                                    "{} · {}",
+                                                    snippet.description, snippet.source
+                                                )
+                                            };
+                                            let detail =
+                                                super::truncate_chars(&detail_source, 70);
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 12.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                detail,
+                                                FontId::proportional(10.5),
+                                                fg_muted(),
+                                            );
+                                            let tooltip = format!(
+                                                "{}\n{}\n\n{}",
+                                                snippet.name, snippet.source, snippet.body
+                                            );
+                                            if response.on_hover_text(tooltip).clicked() {
+                                                snippet_action = Some(snippet_index);
+                                            }
+                                        }
+                                    });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Enter 插入代码片段 · Tab/Shift+Tab 导航占位符 · Esc 取消",
+                                        )
+                                        .size(10.5)
+                                        .color(fg_muted()),
+                                    );
+                                });
+                            }
+                        }
                         PaletteMode::GoToLine => {
                             ui.add_space(8.0);
                             let valid = parse_goto_line(
@@ -7109,6 +7215,8 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
     } else if let Some(path) = recent_action {
         app.palette_open = false;
         app.request_open_workspace(path);
+    } else if let Some(index) = snippet_action {
+        app.activate_palette_snippet(index);
     } else if let Some(path) = file_action {
         app.palette_open = false;
         app.preview_path(path);
