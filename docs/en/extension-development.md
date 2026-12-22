@@ -60,7 +60,7 @@ Parsed fields:
 |---|---|
 | `name` / `version` | Extension identity and version; required |
 | `displayName` | Output channel label after execution; legacy alias `display_name` is also accepted |
-| `activationEvents` | VS Code grammar: `*`, `onStartupFinished`, `onCommand:<id>` (including `onCommand:*`), `onLanguage:<id>` and `workspaceContains:<glob>`. Commands wait until the owning extension is activated by a matching event; legacy manifests with an empty list keep VS Code's implicit command activation. The legacy `activation_events` alias is accepted |
+| `activationEvents` | VS Code grammar: `*`, `onStartupFinished`, `onCommand:<id>` (including `onCommand:*`), `onLanguage:<id>`, `workspaceContains:<glob>`, `onView:<viewId>`, `onDebug`, `onDebug:<type>` and `onDebugResolve:<type>`. `onView` fires when the matching built-in sidebar/bottom-panel view becomes visible; `onDebug` fires before a debug configuration launches (before `preLaunchTask`), with compound configurations firing each member's real debug type. Commands wait until the owning extension is activated by a matching event; legacy manifests with an empty list keep VS Code's implicit command activation. The legacy `activation_events` alias is accepted |
 | `contributes.commands` | Registers `command`, `title` and optional `category`; the palette shows `category: title` |
 | `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
@@ -326,7 +326,7 @@ Troubleshooting:
 ## 9. Next steps
 
 1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
-2. Add remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues, cancellation and timeout management (basic activation-event gating, persistent instances and global/workspace-scoped persistent key/value state are implemented).
+2. Add remaining activation events (`onUri`, `onFileSystem`, webview/custom editor, …), command queues, cancellation and timeout management (core plus view/debug activation gating, persistent instances and global/workspace-scoped persistent key/value state are implemented).
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.

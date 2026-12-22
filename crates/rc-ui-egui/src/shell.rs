@@ -251,6 +251,7 @@ fn frame_fill(fill: Color32) -> egui::Frame {
 pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.sync_active_folder_context();
     app.sync_extension_language_activation();
+    app.sync_extension_view_activation();
     let ctx = ui.ctx().clone();
     let root_rect = ui.max_rect();
     if app.explorer_keyboard_active {

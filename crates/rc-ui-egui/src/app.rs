@@ -1476,6 +1476,8 @@ pub struct EditorApp {
     extensions: ExtensionHost,
     /// 最近一次触发 `onLanguage` 激活的文档语言。
     extension_language: Option<String>,
+    /// 上一帧可见的工作台视图 ID，用于触发 `onView:<id>`（固定槽位，避免每帧分配）。
+    extension_views: [Option<&'static str>; 8],
     /// 启动/重载时加载失败的扩展说明。
     extension_load_failures: Vec<String>,
     /// 当前正在拖拽重排的标签索引。
@@ -2107,6 +2109,7 @@ impl EditorApp {
             visible_lines: 0..0,
             extensions,
             extension_language,
+            extension_views: [None; 8],
             extension_load_failures,
             tab_drag: None,
             tab_drag_group: EditorGroupSide::Left,
@@ -4650,7 +4653,9 @@ impl EditorApp {
         self.extensions
             .activate_for_workspace_files(&relative_files);
         self.extension_language = None;
+        self.extension_views = [None; 8];
         self.sync_extension_language_activation();
+        self.sync_extension_view_activation();
     }
 
     /// 文档语言变化时触发 `onLanguage:<id>` 激活事件（每帧廉价检查）。
@@ -4661,6 +4666,85 @@ impl EditorApp {
                 self.extensions.activate_for_language(language);
             }
             self.extension_language = language;
+        }
+    }
+
+    fn push_extension_view(views: &mut [Option<&'static str>; 8], view: &'static str) {
+        if let Some(slot) = views.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(view);
+        }
+    }
+
+    fn visible_extension_view_ids(&self) -> [Option<&'static str>; 8] {
+        let mut views = [None; 8];
+        if self.explorer_open {
+            match self.sidebar_view {
+                SidebarView::Explorer => {
+                    Self::push_extension_view(&mut views, "workbench.view.explorer");
+                    Self::push_extension_view(&mut views, "workbench.explorer.fileView");
+                }
+                SidebarView::Search => {
+                    Self::push_extension_view(&mut views, "workbench.view.search")
+                }
+                SidebarView::SourceControl => {
+                    Self::push_extension_view(&mut views, "workbench.view.scm");
+                    Self::push_extension_view(&mut views, "workbench.scm");
+                }
+                SidebarView::Debug => {
+                    Self::push_extension_view(&mut views, "workbench.view.debug");
+                    Self::push_extension_view(&mut views, "workbench.debug.variablesView");
+                    Self::push_extension_view(&mut views, "workbench.debug.callStackView");
+                    Self::push_extension_view(&mut views, "workbench.debug.breakPointsView");
+                    Self::push_extension_view(&mut views, "workbench.debug.watchExpressionsView");
+                }
+            }
+        }
+        if let Some(panel) = self.bottom_panel {
+            let view = match panel {
+                BottomPanelTab::Problems => "workbench.panel.markers.view",
+                BottomPanelTab::Output => "workbench.panel.output",
+                BottomPanelTab::Terminal => "terminal",
+                BottomPanelTab::DebugConsole => "workbench.panel.repl.view",
+            };
+            Self::push_extension_view(&mut views, view);
+        }
+        views
+    }
+
+    /// 可见侧栏/底部面板变化时触发 `onView:<id>` 激活事件。
+    pub(super) fn sync_extension_view_activation(&mut self) {
+        let views = self.visible_extension_view_ids();
+        if views != self.extension_views {
+            for view in views.into_iter().flatten() {
+                self.extensions.activate_for_view(view);
+            }
+            self.extension_views = views;
+        }
+    }
+
+    /// 调试配置即将启动（含 preLaunchTask 前）时触发调试激活事件。
+    /// 复合配置按成员配置的调试类型分别触发，不对合成 `compound` 类型触发。
+    pub(super) fn activate_extensions_for_debug_configuration(
+        &mut self,
+        config: &rc_dap::LaunchConfiguration,
+    ) {
+        let mut kinds = Vec::new();
+        if config.is_compound() {
+            for member in &config.compound_members {
+                if let Some(member_config) = self
+                    .debug
+                    .configurations
+                    .iter()
+                    .find(|candidate| candidate.name == *member)
+                {
+                    kinds.push(member_config.kind.clone());
+                }
+            }
+        } else {
+            kinds.push(config.kind.clone());
+        }
+        for kind in kinds {
+            self.extensions.activate_for_debug(&kind);
         }
     }
 
@@ -5740,6 +5824,7 @@ impl EditorApp {
                 return;
             }
         };
+        self.activate_extensions_for_debug_configuration(&config);
         if let Some(label) = config.pre_launch_task.clone() {
             self.begin_prelaunch_debug(config, label, restarting);
         } else {
@@ -27167,7 +27252,7 @@ fn main() {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let extensions_root = root.join(".rustcode/extensions");
-        let manifests: [(&str, &str, &str); 5] = [
+        let manifests: [(&str, &str, &str); 9] = [
             (
                 "cmd-ext",
                 r#"["onCommand:cmd-ext.run"]"#,
@@ -27193,6 +27278,26 @@ fn main() {
                 r#"["*"]"#,
                 r#"[{"command":"star-ext.check","title":"Check"}]"#,
             ),
+            (
+                "explorer-view",
+                r#"["onView:workbench.explorer.fileView"]"#,
+                r#"[{"command":"explorer-view.check","title":"Check"}]"#,
+            ),
+            (
+                "scm-view",
+                r#"["onView:workbench.view.scm"]"#,
+                r#"[{"command":"scm-view.check","title":"Check"}]"#,
+            ),
+            (
+                "debug-ext",
+                r#"["onDebug:fake"]"#,
+                r#"[{"command":"debug-ext.check","title":"Check"}]"#,
+            ),
+            (
+                "debug-any",
+                r#"["onDebug"]"#,
+                r#"[{"command":"debug-any.check","title":"Check"}]"#,
+            ),
         ];
         for (name, activation, commands) in manifests {
             let dir = extensions_root.join(name);
@@ -27208,6 +27313,25 @@ fn main() {
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(root.join("script.py"), "print('hi')\n").unwrap();
+        let adapter = if cfg!(windows) {
+            serde_json::json!({"command": "cmd.exe", "args": ["/D", "/C", "exit", "0"]})
+        } else {
+            serde_json::json!({"command": "/bin/true"})
+        };
+        let launch = serde_json::json!({
+            "version": "0.2.0",
+            "configurations": [{
+                "name": "activation-debug",
+                "type": "fake",
+                "request": "launch",
+                "debugAdapter": adapter
+            }]
+        });
+        std::fs::write(
+            root.join(".rustcode/launch.json"),
+            serde_json::to_string_pretty(&launch).unwrap(),
+        )
+        .unwrap();
         let root = std::fs::canonicalize(&root).unwrap();
         let mut app = EditorApp::new(root.join("src/main.rs"));
         assert!(app
@@ -27222,6 +27346,10 @@ fn main() {
         assert!(app.extensions.is_activated("lang-ext"));
         assert!(!app.extensions.is_activated("cmd-ext"));
         assert!(!app.extensions.is_activated("py-ext"));
+        assert!(!app.extensions.is_activated("explorer-view"));
+        assert!(!app.extensions.is_activated("scm-view"));
+        assert!(!app.extensions.is_activated("debug-ext"));
+        assert!(!app.extensions.is_activated("debug-any"));
 
         // A command not declared by the activation events is rejected while the
         // extension is dormant, and nothing is dispatched.
@@ -27259,10 +27387,39 @@ fn main() {
         output.textures_delta.clear();
         assert!(app.extensions.is_activated("py-ext"));
         assert!(app.extensions.is_activated("lang-ext"));
+        // Explorer is visible on the first frame, so its file view activates;
+        // SCM and debug extensions remain dormant until their views/sessions open.
+        assert!(app.extensions.is_activated("explorer-view"));
+        assert!(!app.extensions.is_activated("scm-view"));
+        assert!(!app.extensions.is_activated("debug-ext"));
+        assert!(!app.extensions.is_activated("debug-any"));
         let error = app
             .invoke_extension_command("py-ext.check", serde_json::Value::Null, false)
             .unwrap_err();
         assert!(error.contains("no WASM implementation"), "{error}");
+
+        app.explorer_open = true;
+        app.sidebar_view = SidebarView::SourceControl;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(app.extensions.is_activated("scm-view"));
+        let error = app
+            .invoke_extension_command("scm-view.check", serde_json::Value::Null, false)
+            .unwrap_err();
+        assert!(error.contains("no WASM implementation"), "{error}");
+
+        // Starting a fake debug configuration fires onDebug and onDebug:fake
+        // before the adapter is launched.
+        app.continue_or_start_debug();
+        assert!(app.extensions.is_activated("debug-ext"));
+        assert!(app.extensions.is_activated("debug-any"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

@@ -11,6 +11,10 @@ pub enum ActivationTrigger<'a> {
     Language(&'a str),
     /// 相对工作区根的路径，使用 `/` 或 `\` 分隔。
     WorkspaceFile(&'a str),
+    /// 工作台视图 ID（例如 `workbench.view.scm`）。
+    View(&'a str),
+    /// 调试类型（例如 `debugpy`、`lldb` 或配置中的自定义类型）。
+    Debug(&'a str),
 }
 
 /// 清单中的 `activationEvents` 是否匹配给定触发事件。
@@ -36,6 +40,18 @@ fn event_matches(event: &str, trigger: ActivationTrigger<'_>) -> bool {
         ActivationTrigger::WorkspaceFile(relative_path) => event
             .strip_prefix("workspaceContains:")
             .is_some_and(|pattern| workspace_contains_matches(pattern.trim(), relative_path)),
+        ActivationTrigger::View(view_id) => event
+            .strip_prefix("onView:")
+            .is_some_and(|value| value.trim() == view_id),
+        ActivationTrigger::Debug(debug_type) => {
+            event == "onDebug"
+                || event
+                    .strip_prefix("onDebug:")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(debug_type))
+                || event
+                    .strip_prefix("onDebugResolve:")
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case(debug_type))
+        }
     }
 }
 
@@ -180,12 +196,60 @@ mod tests {
             ActivationTrigger::Command("x"),
             ActivationTrigger::Language("python"),
             ActivationTrigger::WorkspaceFile("src/main.rs"),
+            ActivationTrigger::View("workbench.view.scm"),
+            ActivationTrigger::Debug("debugpy"),
         ] {
             assert!(manifest_matches(&wildcard, trigger));
         }
         assert!(!manifest_matches(
             &events(&["onView:demo.view"]),
             ActivationTrigger::Command("demo.run")
+        ));
+    }
+
+    #[test]
+    fn view_and_debug_events_match_exact_ids_and_typed_debuggers() {
+        let view = events(&["onView:workbench.view.scm"]);
+        assert!(manifest_matches(
+            &view,
+            ActivationTrigger::View("workbench.view.scm")
+        ));
+        assert!(!manifest_matches(
+            &view,
+            ActivationTrigger::View("workbench.view.search")
+        ));
+        assert!(!manifest_matches(
+            &view,
+            ActivationTrigger::Debug("debugpy")
+        ));
+
+        let generic_debug = events(&["onDebug"]);
+        assert!(manifest_matches(
+            &generic_debug,
+            ActivationTrigger::Debug("debugpy")
+        ));
+        assert!(manifest_matches(
+            &generic_debug,
+            ActivationTrigger::Debug("custom-adapter")
+        ));
+        assert!(!manifest_matches(
+            &generic_debug,
+            ActivationTrigger::View("workbench.view.debug")
+        ));
+
+        let typed = events(&["onDebug:debugpy", "onDebugResolve:lldb"]);
+        assert!(manifest_matches(
+            &typed,
+            ActivationTrigger::Debug("debugpy")
+        ));
+        assert!(manifest_matches(&typed, ActivationTrigger::Debug("LLDB")));
+        assert!(!manifest_matches(
+            &typed,
+            ActivationTrigger::Debug("cppdbg")
+        ));
+        assert!(!manifest_matches(
+            &typed,
+            ActivationTrigger::Command("debugpy")
         ));
     }
 

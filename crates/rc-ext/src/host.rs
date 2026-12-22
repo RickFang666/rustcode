@@ -316,6 +316,34 @@ impl ExtensionHost {
         })
     }
 
+    /// 触发 `onView:<id>` / `*` 激活事件，返回本次新激活的扩展名。
+    pub fn activate_for_view(&mut self, view_id: &str) -> Vec<String> {
+        let view_id = view_id.trim();
+        if view_id.is_empty() {
+            return Vec::new();
+        }
+        self.activate_matching(|manifest| {
+            manifest_matches(
+                &manifest.activation_events,
+                ActivationTrigger::View(view_id),
+            )
+        })
+    }
+
+    /// 触发 `onDebug` / `onDebug:<type>` / `onDebugResolve:<type>` / `*`。
+    pub fn activate_for_debug(&mut self, debug_type: &str) -> Vec<String> {
+        let debug_type = debug_type.trim();
+        if debug_type.is_empty() {
+            return Vec::new();
+        }
+        self.activate_matching(|manifest| {
+            manifest_matches(
+                &manifest.activation_events,
+                ActivationTrigger::Debug(debug_type),
+            )
+        })
+    }
+
     /// 用相对工作区根的文件路径触发 `workspaceContains:<glob>` / `*` 激活事件。
     pub fn activate_for_workspace_files(&mut self, relative_files: &[PathBuf]) -> Vec<String> {
         if relative_files.is_empty() {
@@ -558,6 +586,52 @@ mod tests {
         let _ = fs::remove_dir_all(triggers);
         let _ = fs::remove_dir_all(language);
         let _ = fs::remove_dir_all(startup);
+    }
+
+    #[test]
+    fn view_and_debug_activation_events_are_gated_and_case_insensitive_for_debug_types() {
+        let root = temp_extension("activation-view-debug");
+        for (folder, name, events) in [
+            ("scm", "scm-view", r#"["onView:workbench.view.scm"]"#),
+            ("any-debug", "any-debug", r#"["onDebug"]"#),
+            ("py-debug", "py-debug", r#"["onDebugResolve:debugpy"]"#),
+        ] {
+            let dir = root.join(folder);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("package.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"0.1.0","engines":{{"rustcode":"^0.1"}},"activationEvents":{events},"contributes":{{"commands":[{{"command":"{name}.check","title":"Check"}}]}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let mut host = ExtensionHost::new();
+        for folder in ["scm", "any-debug", "py-debug"] {
+            host.load_dir(&root.join(folder), "0.1.0").unwrap();
+        }
+        assert!(host.activate_for_view("   ").is_empty());
+        assert!(host.activate_for_debug("").is_empty());
+        assert!(!host.is_activated("scm-view"));
+        assert!(!host.is_activated("any-debug"));
+        assert!(!host.is_activated("py-debug"));
+
+        assert!(host.activate_for_view("workbench.view.search").is_empty());
+        assert_eq!(
+            host.activate_for_view("workbench.view.scm"),
+            vec!["scm-view".to_string()]
+        );
+        assert!(host.is_activated("scm-view"));
+        assert!(host.activate_for_view("workbench.view.scm").is_empty());
+
+        assert_eq!(
+            host.activate_for_debug("DEBUGPY"),
+            vec!["any-debug".to_string(), "py-debug".to_string()]
+        );
+        assert!(host.is_activated("any-debug"));
+        assert!(host.is_activated("py-debug"));
+        assert!(host.activate_for_debug("lldb").is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
