@@ -16,6 +16,9 @@ use crate::manifest::{
     ConfigurationPropertyContribution, ExtensionManifest, KeybindingContribution,
     LanguageContribution,
 };
+use crate::snippets::{
+    load_snippet_file_in_dir, ExtensionSnippet, SnippetTemplate, MAX_SNIPPETS_PER_QUERY,
+};
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmProgram;
 use crate::ExtensionError;
@@ -172,6 +175,8 @@ pub struct ExtensionHost {
     status_bar: Arc<Mutex<BTreeMap<(String, String), StatusBarItem>>>,
     /// 已触发激活事件的扩展名（同一次运行内保持激活）。
     activated: BTreeSet<String>,
+    /// Lazily parsed snippet files keyed by lexically joined extension path.
+    snippet_cache: Mutex<BTreeMap<PathBuf, Arc<Vec<SnippetTemplate>>>>,
     startup_finished: bool,
     /// 持久状态目录；未设置时扩展状态仅在当前宿主进程内共享。
     state_dir: Option<PathBuf>,
@@ -193,6 +198,7 @@ impl ExtensionHost {
             configuration: Arc::new(Mutex::new(Value::Object(Default::default()))),
             status_bar: Arc::new(Mutex::new(BTreeMap::new())),
             activated: BTreeSet::new(),
+            snippet_cache: Mutex::new(BTreeMap::new()),
             startup_finished: false,
             state_dir: None,
         }
@@ -390,6 +396,82 @@ impl ExtensionHost {
             .iter()
             .flat_map(|extension| extension.manifest.language_contributions())
             .collect()
+    }
+
+    fn cached_extension_snippets(
+        &self,
+        extension_dir: &Path,
+        relative_path: &str,
+    ) -> Arc<Vec<SnippetTemplate>> {
+        let key = extension_dir.join(relative_path);
+        {
+            let cache = self
+                .snippet_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(hit) = cache.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+        let loaded = Arc::new(load_snippet_file_in_dir(extension_dir, relative_path));
+        let mut cache = self
+            .snippet_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(cache.entry(key).or_insert(loaded))
+    }
+
+    /// Return extension-contributed snippets applicable to one language id.
+    /// Files are parsed lazily on first use and cached for this host instance.
+    /// A fixed contribution language overrides per-snippet scopes; global
+    /// `.code-snippets` files use their own `scope` field (empty = all).
+    pub fn snippets_for_language(&self, language_id: &str) -> Vec<ExtensionSnippet> {
+        let language_id = language_id.trim();
+        if language_id.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for extension in &self.extensions {
+            let source = extension
+                .manifest
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&extension.manifest.name)
+                .to_string();
+            let mut seen = BTreeSet::new();
+            for contribution in extension.manifest.snippet_contributions() {
+                if let Some(fixed) = &contribution.language {
+                    if fixed != language_id {
+                        continue;
+                    }
+                }
+                if !seen.insert((contribution.path.clone(), contribution.language.clone())) {
+                    continue;
+                }
+                let templates = self.cached_extension_snippets(&extension.dir, &contribution.path);
+                for template in templates.iter() {
+                    if contribution.language.is_none() && !template.matches_language(language_id) {
+                        continue;
+                    }
+                    out.push(ExtensionSnippet {
+                        extension: extension.manifest.name.clone(),
+                        source: source.clone(),
+                        language: contribution.language.clone(),
+                        scopes: template.scopes.clone(),
+                        name: template.name.clone(),
+                        prefix: template.prefix.clone(),
+                        description: template.description.clone(),
+                        body: template.body.clone(),
+                    });
+                    if out.len() >= MAX_SNIPPETS_PER_QUERY {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Replace the effective merged settings visible to extension `config_get`
@@ -1317,6 +1399,83 @@ mod tests {
         assert!(host.registry().contains("good.run"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loads_and_filters_extension_snippets_lazily() {
+        let dir = temp_extension("snippets");
+        fs::create_dir_all(dir.join("snippets")).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+              "name": "snippet-ext",
+              "displayName": "Snippet Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "snippets": [
+                  {"language": "demo", "path": "./snippets/demo.json"},
+                  {"language": "demo", "path": "./snippets/demo.json"},
+                  {"path": "./snippets/global.code-snippets"},
+                  {"language": "demo", "path": "../escape.json"}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("snippets").join("demo.json"),
+            r#"{
+              "Say": {
+                "prefix": "say",
+                "body": "console.log($1);",
+                "description": "Log a message",
+                "scope": "other"
+              }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("snippets").join("global.code-snippets"),
+            r#"{
+              "Demo Scoped": {"prefix": "dm", "body": "demo()", "scope": "demo"},
+              "Other Scoped": {"prefix": "ot", "body": "other()", "scope": "other"},
+              "Global": {"prefix": "gl", "body": "global()"}
+            }"#,
+        )
+        .unwrap();
+
+        let mut host = ExtensionHost::new();
+        host.load_dir(&dir, "0.1.0").unwrap();
+        assert!(host.snippet_cache.lock().unwrap().is_empty());
+
+        let demo = host.snippets_for_language("demo");
+        assert_eq!(demo.len(), 3);
+        assert!(demo.iter().any(|snippet| {
+            snippet.prefix == "say"
+                && snippet.source == "Snippet Extension"
+                && snippet.language.as_deref() == Some("demo")
+                && snippet.body == "console.log($1);"
+        }));
+        assert!(demo.iter().any(|snippet| snippet.prefix == "dm"));
+        assert!(demo.iter().any(|snippet| snippet.prefix == "gl"));
+        assert!(!demo.iter().any(|snippet| snippet.prefix == "ot"));
+
+        let other = host.snippets_for_language("other");
+        assert_eq!(other.len(), 2);
+        assert!(other.iter().any(|snippet| snippet.prefix == "ot"));
+        assert!(other.iter().any(|snippet| snippet.prefix == "gl"));
+        assert!(!other.iter().any(|snippet| snippet.prefix == "say"));
+        assert!(host.snippets_for_language("  ").is_empty());
+
+        // Parsed files are cached; removing the source file does not re-read
+        // it until the extension host is rebuilt (reloadConfig/root switch).
+        fs::remove_file(dir.join("snippets").join("demo.json")).unwrap();
+        assert!(host
+            .snippets_for_language("demo")
+            .iter()
+            .any(|snippet| snippet.prefix == "say"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

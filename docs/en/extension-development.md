@@ -66,6 +66,7 @@ Parsed fields:
 | `contributes.menus` | Menu contributions: `commandPalette` entries gate built-in/extension command visibility by `when`; `explorer/context` entries use `when` (e.g. `resourceIsFile`, `resourceIsFolder`), sort by `group` and append to Explorer file/folder context menus with `{scheme,path,fsPath,selectedPaths}` resource arguments; unsupported advanced `when` syntax hides entries conservatively |
 | `contributes.configuration` | Settings contributions: an object or array of objects whose `properties` support boolean/integer/number/string/string enum (`minimum`/`maximum`/`multipleOf`/`default`/`description`/`markdownDescription`); rendered as dynamic Settings cards merging extension defaults with user/workspace overrides; array/object schemas are ignored; effective values are readable through `rustcode.config_get` |
 | `contributes.languages` | Language contributions: `id`, `aliases`, `extensions` (normalized with leading dot/lowercase) and exact `filenames`; used for extension-contributed language detection, `onLanguage:<id>` activation, status-bar display names and `lsp.json` routing; exact filenames beat extensions and later extensions override; `firstLine`, `configuration` and custom grammars are not parsed yet |
+| `contributes.snippets` | Extension code snippets: entries are `{ "language"?: "rust", "path": "./snippets/rust.json" }`. A fixed `language` restricts the file to that language and ignores per-entry `scope`; omitting `language` requires a `.code-snippets` file and filters each entry by comma-separated `scope` (empty = all languages, with dotted parent-scope fallback). Supports string/array `prefix`, string/array `body` (joined with `\n`), string/array `description`, and one nested grouping level. Paths must stay inside the extension folder (absolute paths, `..` and symlink escapes are rejected); limits are 64 files/extension, 1 MiB / 2,000 snippets per file, 65,536 body chars, 4,096 results per query. Files parse lazily and cache per host instance, reloading on `rustcode.reloadConfig`. Matching prefixes auto-open the completion popup; `Ctrl+Space` also lists local snippets. Acceptance reuses the existing tabstop/mirror/variable snippet engine and shows name, summary, source and body documentation. Workspace/user snippet files, a separate `Snippets: Insert Snippet` picker, `isFileTemplate`, `include`/`exclude` globs and file watching remain unimplemented |
 | `contributes.problemPatterns` / `contributes.problemMatchers` | Contributes named single/multi-line problem patterns and named matchers, referenced from tasks as `$name`, with `$namedPattern`, built-in pattern references and cross-extension `base` chains |
 | `main` | Relative `.wasm` or `.wat` entry inside the extension directory; absolute paths, `..` and symlink escapes are rejected |
 | `permissions` | Capability declarations; `fs.read` and `fs.write` are exposed. `process.spawn` and `net` are parsed but have no host APIs yet |
@@ -73,6 +74,40 @@ Parsed fields:
 
 Load failures are counted in the startup/reload status bar message. A broken manifest, missing entry or oversized entry in one folder does not prevent other extensions from loading.
 
+
+### Contributing snippets
+
+An extension can contribute snippets without a WASM `main` entry. Declare the language (or reuse a built-in ID such as `rust`) and point `contributes.snippets` at a relative file:
+
+```json
+{
+  "name": "rust-snippets",
+  "displayName": "Rust Snippets",
+  "version": "0.1.0",
+  "engines": { "rustcode": "^0.1" },
+  "contributes": {
+    "snippets": [
+      { "language": "rust", "path": "./snippets/rust.json" }
+    ]
+  }
+}
+```
+
+`snippets/rust.json` uses VS Code's snippet-file format:
+
+```json
+{
+  "Print line": {
+    "prefix": ["pln", "println"],
+    "body": "println!(\"${1:message}\");$0",
+    "description": "Print a line"
+  }
+}
+```
+
+Typing `pl` or `pln` in a Rust document opens the completion popup automatically. Use arrow keys and `Enter`/`Tab` to accept; `Tab`/`Shift+Tab` then move across placeholders, edits update mirrored tabstops, and `Esc` exits. `Ctrl+Space` merges extension snippets with any available LSP completions, and still shows local snippets when the language server is not ready. A `.code-snippets` file without `language` can use per-entry `"scope": "javascript, typescript"` (an empty scope applies globally). Invalid, corrupt or escaping snippet files are ignored without affecting other contributions.
+
+Current boundaries: only extension-contributed snippets are implemented. Workspace `.vscode/*.code-snippets` and user snippet folders, a separate `Snippets: Insert Snippet` picker, file templates (`isFileTemplate`), `include`/`exclude` globs, usage-frequency sorting and watching snippet files are not implemented yet; run `rustcode.reloadConfig` or switch workspaces to reload edited snippet files.
 
 ### Contributing named problem patterns and matchers
 

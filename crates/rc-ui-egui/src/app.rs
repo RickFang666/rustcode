@@ -16,7 +16,7 @@ use rc_core::{
     BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
     SelectionRange, SelectionState, TextBuffer, Transaction,
 };
-use rc_ext::ExtensionHost;
+use rc_ext::{ExtensionHost, ExtensionSnippet};
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
@@ -791,9 +791,9 @@ use crate::find::FindReplaceState;
 use crate::folding::FoldRange;
 use crate::line_ops::{plan_line_op, IndentConfig, LineOp, LineOpPlan, LineSelection};
 use crate::lsp_client::{
-    char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, Diagnostic,
-    LspAction, LspDocumentSymbol, LspLocation, LspManager, LspPositionRange, LspTextEdit,
-    SemanticToken, SemanticTokensLegend,
+    char_column_from_utf16, utf16_column, CodeActionItem, CompletionEditRange, CompletionItem,
+    Diagnostic, LspAction, LspDocumentSymbol, LspLocation, LspManager, LspPositionRange,
+    LspTextEdit, SemanticToken, SemanticTokensLegend,
 };
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
@@ -817,6 +817,8 @@ mod shell;
 
 /// 默认字号；可通过 settings.json 的 editor.fontSize 覆盖。
 const DEFAULT_FONT_SIZE: f32 = 15.0;
+/// 一次补全弹窗最多展示的扩展代码片段数。
+const MAX_EXTENSION_SNIPPET_COMPLETIONS: usize = 128;
 
 /// 内置命令表（id 与 VSCode 命名保持一致，便于后续接入扩展命令）。
 const COMMANDS: &[(&str, &str)] = &[
@@ -3315,6 +3317,9 @@ impl EditorApp {
                 let mut text = String::new();
                 text.push(other);
                 self.insert_text(&text);
+                if !other.is_whitespace() {
+                    self.maybe_show_extension_snippet_completion();
+                }
             }
         }
     }
@@ -9406,28 +9411,174 @@ impl EditorApp {
         }
     }
 
-    fn request_completion(&mut self) {
-        self.lsp.hover = None;
-        let (line, character) = self.lsp_character();
-        let line_text = self.document.buffer.line_text(line as usize);
+    /// Trailing identifier-like prefix before the primary caret.
+    fn completion_word_prefix(&self) -> (String, usize) {
+        let line_text = self
+            .document
+            .buffer
+            .line_text(self.document.cursor.line as usize);
+        let word: String = line_text
+            .chars()
+            .take(self.document.cursor.column as usize)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let count = word.chars().count();
+        (word, count)
+    }
+
+    /// Determine the query and replacement length for extension snippet
+    /// completions. Manual requests on a blank line or after whitespace list
+    /// every snippet for the language; automatic triggers require a typed
+    /// prefix (or non-whitespace punctuation run).
+    fn snippet_completion_query(&self, allow_whitespace_all: bool) -> Option<(String, usize)> {
+        let line_text = self
+            .document
+            .buffer
+            .line_text(self.document.cursor.line as usize);
         let before_cursor: String = line_text
             .chars()
             .take(self.document.cursor.column as usize)
             .collect();
-        let prefix_chars = before_cursor
+        let word: String = before_cursor
             .chars()
             .rev()
             .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
-            .count();
-        let path = self.document.path.clone();
-        if !self
-            .lsp
-            .request_completion(&path, line, character, prefix_chars)
-        {
-            self.status = "LSP 尚未就绪".into();
-        } else {
-            self.status = "正在请求补全…".into();
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !word.is_empty() {
+            let count = word.chars().count();
+            return Some((word.to_lowercase(), count));
         }
+        if allow_whitespace_all
+            && (before_cursor.is_empty()
+                || before_cursor
+                    .chars()
+                    .last()
+                    .is_some_and(char::is_whitespace))
+        {
+            return Some((String::new(), 0));
+        }
+        let tail: String = before_cursor
+            .chars()
+            .rev()
+            .take_while(|ch| !ch.is_whitespace())
+            .take(16)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !tail.is_empty() {
+            let count = tail.chars().count();
+            return Some((tail.to_lowercase(), count));
+        }
+        None
+    }
+
+    fn extension_snippet_completion_items(
+        &self,
+        query_lower: &str,
+        replacement_chars: usize,
+    ) -> Vec<CompletionItem> {
+        let Some(language) = self.document_language_id() else {
+            return Vec::new();
+        };
+        let line = self.document.cursor.line;
+        let line_text = self.document.buffer.line_text(line as usize);
+        let line_chars = line_text.chars().count();
+        let cursor_column = (self.document.cursor.column as usize).min(line_chars);
+        let replacement_start = cursor_column.saturating_sub(replacement_chars);
+        let edit_range = CompletionEditRange {
+            start_line: line,
+            start_character: utf16_column(&line_text, replacement_start),
+            end_line: line,
+            end_character: utf16_column(&line_text, cursor_column),
+        };
+        let mut snippets = self.extensions.snippets_for_language(&language);
+        snippets.retain(|snippet| snippet.prefix.to_lowercase().starts_with(query_lower));
+        snippets.sort_by(|a, b| {
+            a.prefix
+                .to_lowercase()
+                .cmp(&b.prefix.to_lowercase())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.source.to_lowercase().cmp(&b.source.to_lowercase()))
+        });
+        snippets.dedup_by(|a, b| {
+            a.prefix == b.prefix
+                && a.name == b.name
+                && a.extension == b.extension
+                && a.body == b.body
+        });
+        snippets.truncate(MAX_EXTENSION_SNIPPET_COMPLETIONS);
+        snippets
+            .into_iter()
+            .map(|snippet| snippet_completion_item(snippet, edit_range))
+            .collect()
+    }
+
+    /// Open a non-LSP snippet popup while typing when a contributed prefix
+    /// matches. Only runs for an unobstructed single caret; LSP completions
+    /// and active snippet placeholders are never displaced.
+    fn maybe_show_extension_snippet_completion(&mut self) {
+        if self.snippet_session.is_some() || self.has_selection() || self.has_extra_cursors() {
+            return;
+        }
+        if self.lsp.completions.is_some() {
+            if !self.lsp.completions_are_local_only() {
+                return;
+            }
+            // Multiple key events can arrive in one frame before the popup
+            // input pass runs; refresh the local popup and cancel any older
+            // in-flight language-server completion for the previous position.
+            self.lsp.clear_completions();
+        }
+        let Some((query, replacement_chars)) = self.snippet_completion_query(false) else {
+            return;
+        };
+        if query.is_empty() {
+            return;
+        }
+        let items = self.extension_snippet_completion_items(&query, replacement_chars);
+        if items.is_empty() {
+            return;
+        }
+        let count = items.len();
+        let path = self.document.path.clone();
+        self.lsp
+            .set_local_completions(&path, items, replacement_chars);
+        self.status = format!("{count} 个代码片段");
+    }
+
+    fn request_completion(&mut self) {
+        self.lsp.hover = None;
+        let (line, character) = self.lsp_character();
+        let (_word, prefix_chars) = self.completion_word_prefix();
+        let path = self.document.path.clone();
+        let lsp_requested = self
+            .lsp
+            .request_completion(&path, line, character, prefix_chars);
+        let local_items = self
+            .snippet_completion_query(true)
+            .map(|(query, replacement_chars)| {
+                self.extension_snippet_completion_items(&query, replacement_chars)
+            })
+            .unwrap_or_default();
+        let local_count = local_items.len();
+        self.lsp
+            .set_local_completions(&path, local_items, prefix_chars);
+        self.status = match (lsp_requested, local_count) {
+            (true, 0) => "正在请求补全…".into(),
+            (true, count) => format!("正在请求补全…（{count} 个本地代码片段）"),
+            (false, 0) => "LSP 尚未就绪".into(),
+            (false, count) => format!("{count} 个代码片段"),
+        };
     }
 
     fn request_references(&mut self) {
@@ -10164,13 +10315,14 @@ impl EditorApp {
                 .chars()
                 .take_while(|ch| matches!(ch, ' ' | '\t'))
                 .collect();
+            let language_id = self
+                .document_language_id()
+                .or_else(|| self.lsp_language_id.clone());
             let context = SnippetContext::new(
                 Some(&self.document.path),
                 Some(&self.workspace_root),
                 insertion_line as u32,
-                self.lsp_language_id
-                    .as_deref()
-                    .or_else(|| language_for_path(&self.document.path)),
+                language_id.as_deref(),
             );
             let expanded = expand_snippet(&item.insert_text, &context);
             Some(indent_multiline_snippet(&expanded, &base_indent))
@@ -13991,6 +14143,54 @@ fn completion_range_offsets(
             new_text: String::new(),
         },
     )
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn snippet_completion_item(
+    snippet: ExtensionSnippet,
+    edit_range: CompletionEditRange,
+) -> CompletionItem {
+    let detail_core = if snippet.description.trim().is_empty() {
+        snippet.name.as_str()
+    } else {
+        snippet.description.as_str()
+    };
+    let detail = truncate_chars(&format!("{detail_core} ({})", snippet.source), 72);
+    let documentation = format!("{}\n\n{}", snippet.name, snippet.body);
+    let label = if snippet.prefix.is_empty() {
+        snippet.name.clone()
+    } else {
+        snippet.prefix
+    };
+    CompletionItem {
+        label,
+        detail,
+        insert_text: snippet.body,
+        insert_text_format: 2,
+        kind: 15,
+        documentation: Some(documentation),
+        additional_edits: Vec::new(),
+        command: None,
+        edit_range: Some(edit_range),
+        insert_range: None,
+        replace_range: None,
+        commit_characters: Vec::new(),
+        raw: serde_json::Value::Null,
+        // Extension snippets are already complete and must never be sent to
+        // completionItem/resolve on the language server.
+        resolve_attempted: true,
+    }
 }
 
 fn completion_primary_range(
@@ -28390,6 +28590,258 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_snippet_completions_apply_with_tabstops_and_mirrors() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-snippet-apply-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext = root.join(".rustcode/extensions/snippet-ext");
+        std::fs::create_dir_all(ext.join("snippets")).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "snippet-ext",
+              "displayName": "Snippet Extension",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "snippets": [{"language": "rust", "path": "./snippets/rust.json"}]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("snippets/rust.json"),
+            r#"{
+              "Print line": {
+                "prefix": ["pln", "plnt"],
+                "body": "println!(\"${1:message}\"); // $1$0",
+                "description": "Print a line"
+              },
+              "Function": {
+                "prefix": "fnx",
+                "body": "fn ${1:name}() {\n    $0\n}",
+                "description": "Function template"
+              }
+            }"#,
+        )
+        .unwrap();
+        let path = root.join("main.rs");
+        std::fs::write(&path, "pln\n").unwrap();
+        let mut app = EditorApp::new(path);
+        app.document.cursor = Point::new(0, 3);
+        app.document.anchor = app.document.cursor;
+        app.document.view.set_cursor(app.document.cursor);
+
+        app.request_completion();
+        let state = app.lsp.completions.as_ref().expect("local snippet popup");
+        assert_eq!(state.items.len(), 2);
+        let item = &state.items[0];
+        assert_eq!(item.label, "pln");
+        assert_eq!(item.kind, 15);
+        assert_eq!(item.insert_text_format, 2);
+        assert!(item.resolve_attempted);
+        assert!(item.detail.contains("Print a line"));
+        assert!(item.detail.contains("Snippet Extension"));
+        assert!(item
+            .documentation
+            .as_deref()
+            .unwrap_or_default()
+            .contains("println!(\"${1:message}\");"));
+        assert_eq!(
+            item.edit_range,
+            Some(CompletionEditRange {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: 3,
+            })
+        );
+        assert!(!app.status.contains("尚未就绪"));
+        assert!(app.status.contains("代码片段"));
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut warmup = ctx.run_ui(frame(), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        warmup.textures_delta.clear();
+        let mut rendered = ctx.run_ui(frame(), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(shapes.contains("Print a line"), "snippet summary missing");
+        assert!(
+            shapes.contains("Snippet Extension"),
+            "snippet source missing"
+        );
+        assert!(
+            shapes.contains("println!"),
+            "snippet body documentation missing"
+        );
+        assert!(
+            shapes.contains("message"),
+            "snippet body placeholder documentation missing"
+        );
+
+        app.accept_completion();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "println!(\"message\"); // message\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((10, 17)));
+        let session = app
+            .snippet_session
+            .as_ref()
+            .expect("active snippet session");
+        assert_eq!(session.stops[0].mirrors.len(), 1);
+        assert!(app.lsp.completions.is_none());
+
+        app.insert_text("hi");
+        assert_eq!(app.document.buffer.to_string(), "println!(\"hi\"); // hi\n");
+        let session = app
+            .snippet_session
+            .as_ref()
+            .expect("mirrored snippet session");
+        assert_eq!((session.stops[0].start, session.stops[0].end), (10, 12));
+        assert_eq!(
+            (
+                session.stops[0].mirrors[0].start,
+                session.stops[0].mirrors[0].end
+            ),
+            (19, 21)
+        );
+        assert_eq!(app.document.cursor, Point::new(0, 12));
+        app.advance_snippet(true);
+        assert_eq!(
+            app.snippet_session.as_ref().expect("final tabstop").current,
+            1
+        );
+        assert_eq!(app.document.cursor, Point::new(0, 21));
+        app.advance_snippet(true);
+        assert!(app.snippet_session.is_none());
+        assert_eq!(app.document.cursor, Point::new(0, 21));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn typed_extension_snippet_prefix_auto_opens_filters_language_and_accepts() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-snippet-auto-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let ext = root.join(".rustcode/extensions/demo-snippets");
+        std::fs::create_dir_all(ext.join("snippets")).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "demo-snippets",
+              "displayName": "Demo Snippets",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "demo", "aliases": ["Demo Language"], "extensions": [".demo"]
+                }],
+                "snippets": [
+                  {"language": "demo", "path": "./snippets/demo.json"},
+                  {"path": "./snippets/global.code-snippets"}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("snippets/demo.json"),
+            r#"{
+              "Demo Function": {
+                "prefix": "dm",
+                "body": "demo(${1:x})$0",
+                "description": "Call demo"
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("snippets/global.code-snippets"),
+            r#"{
+              "Demo Global": {"prefix": "dg", "body": "global($0)", "scope": "demo"},
+              "Other": {"prefix": "ot", "body": "other($0)", "scope": "other"}
+            }"#,
+        )
+        .unwrap();
+        let path = root.join("sample.demo");
+        std::fs::write(&path, "").unwrap();
+        let mut app = EditorApp::new(path);
+        assert_eq!(app.document_language_id().as_deref(), Some("demo"));
+
+        // Two key events can land in one frame; each typed character refreshes
+        // the auto-opened local popup and narrows the candidates.
+        app.type_char('d');
+        let state = app.lsp.completions.as_ref().expect("auto snippet popup");
+        let labels: Vec<&str> = state.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, vec!["dg", "dm"]);
+        assert_eq!(app.document.buffer.to_string(), "d");
+        assert_eq!(app.status, "2 个代码片段");
+
+        app.type_char('m');
+        let state = app
+            .lsp
+            .completions
+            .as_ref()
+            .expect("refreshed snippet popup");
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].label, "dm");
+        assert_eq!(
+            state.items[0].edit_range,
+            Some(CompletionEditRange {
+                start_line: 0,
+                start_character: 0,
+                end_line: 0,
+                end_character: 2,
+            })
+        );
+        assert_eq!(app.document.buffer.to_string(), "dm");
+
+        app.accept_completion();
+        assert_eq!(app.document.buffer.to_string(), "demo(x)");
+        assert_eq!(app.selection_offsets(), Some((5, 6)));
+        assert!(app.snippet_session.is_some());
+
+        let other = root.join("note.txt");
+        std::fs::write(&other, "").unwrap();
+        app.open_path(other);
+        assert_ne!(app.document_language_id().as_deref(), Some("demo"));
+        app.type_char('d');
+        assert!(
+            app.lsp.completions.is_none(),
+            "snippets must not leak into unrelated languages"
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

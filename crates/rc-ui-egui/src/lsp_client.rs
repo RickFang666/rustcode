@@ -421,6 +421,9 @@ pub struct LspManager {
     rename_prepare_provider: bool,
     completion_path: Option<PathBuf>,
     completion_generation: u64,
+    /// Local completion items (for example extension snippets) merged ahead
+    /// of the next LSP completion response for the current request.
+    local_completion_items: Vec<CompletionItem>,
     document_symbol_provider: bool,
     document_symbols: HashMap<PathBuf, Vec<LspDocumentSymbol>>,
     document_symbols_generation: u64,
@@ -490,6 +493,7 @@ impl LspManager {
             rename_prepare_provider: false,
             completion_path: None,
             completion_generation: 0,
+            local_completion_items: Vec::new(),
             document_symbol_provider: false,
             document_symbols: HashMap::new(),
             document_symbols_generation: 0,
@@ -631,12 +635,59 @@ impl LspManager {
         self.service.as_ref().and_then(|service| service.pid)
     }
 
-    /// Clear the popup and cancel any in-flight lazy completion resolution.
+    /// Clear the popup and cancel any in-flight completion or lazy resolution.
     pub fn clear_completions(&mut self) {
         self.completions = None;
         self.completion_path = None;
+        self.local_completion_items.clear();
+        self.completion_generation = self.completion_generation.wrapping_add(1);
+        self.cancel_family(RequestFamily::Completion);
+        self.cancel_family(RequestFamily::CompletionResolve);
+    }
+
+    /// Whether the popup currently contains only locally produced items and
+    /// no merged LSP suggestions. Used to refresh an auto-opened snippet popup
+    /// as the user keeps typing.
+    pub fn completions_are_local_only(&self) -> bool {
+        let Some(state) = self.completions.as_ref() else {
+            return false;
+        };
+        !self.local_completion_items.is_empty()
+            && state.items.len() == self.local_completion_items.len()
+            && state
+                .items
+                .iter()
+                .zip(self.local_completion_items.iter())
+                .all(|(shown, local)| {
+                    shown.label == local.label && shown.insert_text == local.insert_text
+                })
+    }
+
+    /// Publish locally produced completion items (such as extension snippets)
+    /// immediately, before an optional LSP response arrives. If an LSP request
+    /// is pending, its response will be appended after these items while
+    /// keeping local selection indices stable. Items must already carry an
+    /// explicit edit range when their replacement is not the common prefix.
+    pub fn set_local_completions(
+        &mut self,
+        path: &Path,
+        items: Vec<CompletionItem>,
+        prefix_chars: usize,
+    ) {
+        self.local_completion_items = items;
+        if self.local_completion_items.is_empty() {
+            return;
+        }
         self.completion_generation = self.completion_generation.wrapping_add(1);
         self.cancel_family(RequestFamily::CompletionResolve);
+        self.completion_path = Some(path.to_path_buf());
+        let count = self.local_completion_items.len();
+        self.completions = Some(CompletionState {
+            items: self.local_completion_items.clone(),
+            selected: 0,
+            prefix_chars,
+        });
+        self.status = format!("{count} 个代码片段");
     }
 
     fn clear_semantic_tokens(&mut self) {
@@ -1806,22 +1857,32 @@ impl LspManager {
                 None
             }
             PendingKind::Completion { prefix_chars } => {
-                match result.ok().map(|value| parse_completions(&value)) {
-                    Some(items) if !items.is_empty() => {
-                        self.cancel_family(RequestFamily::CompletionResolve);
-                        self.status = format!("{} 个补全项", items.len());
-                        self.completion_generation = self.completion_generation.wrapping_add(1);
-                        self.completion_path = Some(path);
-                        self.completions = Some(CompletionState {
-                            items,
-                            selected: 0,
-                            prefix_chars,
-                        });
-                    }
-                    _ => {
-                        self.clear_completions();
-                        self.status = "没有补全建议".into();
-                    }
+                let lsp_items = result
+                    .ok()
+                    .map(|value| parse_completions(&value))
+                    .unwrap_or_default();
+                let local_count = self.local_completion_items.len();
+                if lsp_items.is_empty() && local_count == 0 {
+                    self.clear_completions();
+                    self.status = "没有补全建议".into();
+                } else {
+                    self.cancel_family(RequestFamily::CompletionResolve);
+                    self.completion_generation = self.completion_generation.wrapping_add(1);
+                    self.completion_path = Some(path);
+                    let lsp_count = lsp_items.len();
+                    let mut items = self.local_completion_items.clone();
+                    items.extend(lsp_items);
+                    let total = items.len();
+                    self.completions = Some(CompletionState {
+                        items,
+                        selected: 0,
+                        prefix_chars,
+                    });
+                    self.status = if local_count > 0 && lsp_count == 0 && total == local_count {
+                        format!("{local_count} 个代码片段")
+                    } else {
+                        format!("{total} 个补全项")
+                    };
                 }
                 None
             }
@@ -4667,6 +4728,104 @@ mod tests {
         }))));
         assert!(matches!(action, Some(LspAction::SyncActive)));
         assert!(!manager.completion_resolve_provider);
+    }
+
+    #[test]
+    fn local_completions_precede_lsp_results_and_survive_empty_responses() {
+        let document = std::env::temp_dir().join("rc-lsp-local-completion-test.rs");
+        let mut manager = LspManager::disabled("test");
+        manager.ready = true;
+        manager.completion_resolve_provider = true;
+        manager.versions.insert(document.clone(), 2);
+        let mut local = parse_completion_item(&json!({
+            "label": "say",
+            "kind": 15,
+            "detail": "Say (Demo)",
+            "insertText": "println!(\"$0\");",
+            "insertTextFormat": 2,
+            "documentation": "Say\n\nprintln!(\"$0\");"
+        }))
+        .expect("local snippet item");
+        local.resolve_attempted = true;
+
+        manager.pending.insert(
+            90,
+            PendingRequest {
+                kind: PendingKind::Completion { prefix_chars: 3 },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.set_local_completions(&document, vec![local], 3);
+        let state = manager
+            .completions
+            .as_ref()
+            .expect("local completion state");
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].label, "say");
+        assert_eq!(state.items[0].insert_text_format, 2);
+        assert_eq!(state.prefix_chars, 3);
+        assert!(manager.pending.contains_key(&90));
+        assert!(!manager.resolve_selected_completion());
+        assert!(manager.pending.contains_key(&90));
+
+        manager.pending.insert(
+            91,
+            PendingRequest {
+                kind: PendingKind::Completion { prefix_chars: 3 },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 91,
+            result: Ok(json!({"items": [
+                {"label": "push", "kind": 2, "insertText": "push()"},
+                {"label": "println", "kind": 3}
+            ]})),
+        });
+        let state = manager
+            .completions
+            .as_ref()
+            .expect("merged completion state");
+        let labels: Vec<&str> = state.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, vec!["say", "push", "println"]);
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.prefix_chars, 3);
+        assert!(manager.status.contains("3"));
+
+        manager.pending.insert(
+            92,
+            PendingRequest {
+                kind: PendingKind::Completion { prefix_chars: 3 },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.handle_event(ServiceEvent::Response {
+            id: 92,
+            result: Ok(serde_json::Value::Null),
+        });
+        let state = manager
+            .completions
+            .as_ref()
+            .expect("local snippets survive empty LSP result");
+        assert_eq!(state.items.len(), 1);
+        assert_eq!(state.items[0].label, "say");
+        assert!(manager.status.contains("代码片段"));
+
+        manager.pending.insert(
+            93,
+            PendingRequest {
+                kind: PendingKind::Completion { prefix_chars: 3 },
+                path: document.clone(),
+                version: 2,
+            },
+        );
+        manager.clear_completions();
+        assert!(manager.completions.is_none());
+        assert!(manager.local_completion_items.is_empty());
+        assert!(!manager.pending.contains_key(&93));
     }
 
     #[test]

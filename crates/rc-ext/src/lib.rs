@@ -8,6 +8,7 @@ pub mod activation;
 pub mod command;
 pub mod host;
 pub mod manifest;
+pub mod snippets;
 pub mod state;
 
 #[cfg(feature = "wasm")]
@@ -23,7 +24,9 @@ pub use host::{
 pub use manifest::{
     CommandContribution, ConfigurationPropertyContribution, ConfigurationValueKind,
     ExtensionManifest, KeybindingContribution, LanguageContribution, Permission,
+    SnippetContribution,
 };
+pub use snippets::{ExtensionSnippet, SnippetTemplate};
 pub use state::{load_extension_state, persist_extension_state, StateError};
 
 /// 扩展宿主错误。

@@ -1,9 +1,11 @@
 //! 扩展清单（`package.json` 的兼容子集）。
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::snippets::{MAX_SNIPPET_FILES_PER_EXTENSION, SNIPPETS_FILE_EXTENSION};
 
 /// 扩展权限声明。默认无权限，安装时向用户展示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,14 @@ impl LanguageContribution {
                 .iter()
                 .any(|candidate| candidate == &normalized)
     }
+}
+
+/// `contributes.snippets` 中的一项片段文件贡献。
+/// `language` 为空时路径必须是 `.code-snippets` 文件，并通过片段自身的 `scope` 选择语言。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnippetContribution {
+    pub language: Option<String>,
+    pub path: String,
 }
 
 /// 扩展配置项在设置 UI 中使用的控件种类与范围。
@@ -255,6 +265,44 @@ impl ExtensionManifest {
                 extensions,
                 filenames,
             });
+        }
+        out
+    }
+
+    /// 解析 `contributes.snippets`：相对路径、可选固定语言；
+    /// 固定语言时忽略文件内 `scope`，省略语言时只接受 `.code-snippets`。
+    /// 空路径、绝对路径、父目录穿越与非法条目被忽略，每扩展最多 64 个文件。
+    pub fn snippet_contributions(&self) -> Vec<SnippetContribution> {
+        let mut out = Vec::new();
+        let Some(items) = self.contributes.get("snippets").and_then(Value::as_array) else {
+            return out;
+        };
+        for item in items {
+            let Some(raw_path) = item.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            let path = raw_path.trim();
+            if !is_portable_snippet_path(path) {
+                continue;
+            }
+            let language = match item.get("language") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(language)) => {
+                    let language = language.trim();
+                    (!language.is_empty()).then(|| language.to_string())
+                }
+                Some(_) => continue,
+            };
+            if language.is_none() && !path.ends_with(SNIPPETS_FILE_EXTENSION) {
+                continue;
+            }
+            out.push(SnippetContribution {
+                language,
+                path: path.to_string(),
+            });
+            if out.len() >= MAX_SNIPPET_FILES_PER_EXTENSION {
+                break;
+            }
         }
         out
     }
@@ -548,6 +596,26 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn is_portable_snippet_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.split(['/', '\\']).any(|part| part == "..")
+    {
+        return false;
+    }
+    let parsed = Path::new(path);
+    !parsed.is_absolute()
+        && !parsed.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
 }
 
 fn normalize_language_extension(extension: &str) -> String {
@@ -911,6 +979,43 @@ mod tests {
         assert!(languages[1].matches_extension("FOO"));
         assert_eq!(languages[2].display_name(), "Alias Only");
         assert!(languages[2].extensions.is_empty());
+    }
+
+    #[test]
+    fn snippet_contributions_validate_language_and_portable_paths() {
+        let manifest = ExtensionManifest::from_json(
+            r#"{
+              "name": "snippet-demo", "version": "0.1.0",
+              "contributes": {
+                "snippets": [
+                  {"language": "rust", "path": "./snippets/rust.json"},
+                  {"path": "./snippets/global.code-snippets"},
+                  {"language": "  ", "path": "./snippets/scoped.code-snippets"},
+                  {"language": "rust", "path": "./snippets/rust.json"},
+                  {"path": "./snippets/needs-language.json"},
+                  {"language": "rust", "path": "../escape.json"},
+                  {"language": "rust", "path": "/absolute.json"},
+                  {"language": "rust", "path": "C:\\absolute.json"},
+                  {"language": "rust", "path": "  "},
+                  {"language": 3, "path": "./snippets/not-string.code-snippets"},
+                  {"language": "rust"}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let snippets = manifest.snippet_contributions();
+        assert_eq!(snippets.len(), 4);
+        assert_eq!(snippets[0].language.as_deref(), Some("rust"));
+        assert_eq!(snippets[0].path, "./snippets/rust.json");
+        assert!(snippets[1].language.is_none());
+        assert_eq!(snippets[1].path, "./snippets/global.code-snippets");
+        assert_eq!(snippets[2].path, "./snippets/scoped.code-snippets");
+        assert_eq!(snippets[2].language, None);
+        // Duplicate contributions are preserved at manifest level and
+        // deduplicated when the host queries snippets (matching VS Code's
+        // location-keyed snippet-file table).
+        assert_eq!(snippets[3].path, "./snippets/rust.json");
     }
 
     #[test]
