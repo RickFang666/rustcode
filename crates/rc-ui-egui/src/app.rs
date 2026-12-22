@@ -2558,6 +2558,7 @@ impl EditorApp {
         if pair.before_text.is_none()
             && !pair.conditions.not_in_string
             && !pair.conditions.not_in_comment
+            && !pair.conditions.not_in_regex
         {
             return true;
         }
@@ -2571,7 +2572,10 @@ impl EditorApp {
                     return false;
                 }
             }
-            if !pair.conditions.not_in_string && !pair.conditions.not_in_comment {
+            if !pair.conditions.not_in_string
+                && !pair.conditions.not_in_comment
+                && !pair.conditions.not_in_regex
+            {
                 return true;
             }
             let kind = if point.column > 0 {
@@ -2584,6 +2588,7 @@ impl EditorApp {
             match kind {
                 Some(HighlightKind::String) => !pair.conditions.not_in_string,
                 Some(HighlightKind::Comment) => !pair.conditions.not_in_comment,
+                Some(HighlightKind::Regex) => !pair.conditions.not_in_regex,
                 _ => true,
             }
         })
@@ -14713,7 +14718,7 @@ fn bracket_pairs_for_config(
 fn bracket_position_ignored(view: &EditorView, point: Point) -> bool {
     matches!(
         view.highlight_kind_at(point),
-        Some(HighlightKind::String | HighlightKind::Comment)
+        Some(HighlightKind::String | HighlightKind::Comment | HighlightKind::Regex)
     )
 }
 
@@ -30360,6 +30365,114 @@ fn main() {
             app.document_block_comment_tokens(),
             Some(("/*".to_string(), "*/".to_string()))
         );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_regex_tokens_suppress_not_in_regex_pairs_and_brackets() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-regex-not-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/js-regex-pairs");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "js-regex-pairs",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "javascript",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{
+              "autoClosingPairs": [
+                {"open": "\"", "close": "\"", "notIn": ["regex"]},
+                {"open": "{", "close": "}"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let sample = root.join("sample.js");
+        let source = "const re = /[abc{]+/g;\nconst ratio = a / b;\nconst obj = { value: 1 };\n";
+        std::fs::write(&sample, source).unwrap();
+
+        let mut app = EditorApp::new(sample);
+        assert_eq!(app.document_language_id().as_deref(), Some("javascript"));
+        let regex_start = source.find("/[abc").unwrap();
+        let inside_regex = regex_start + 2;
+        let regex_point = app.document.buffer.char_to_point(inside_regex);
+        assert_eq!(
+            app.document.view.highlight_kind_at(regex_point),
+            Some(HighlightKind::Regex)
+        );
+        let brace_in_regex = source.find('{').unwrap();
+        assert_eq!(app.match_bracket_at_offset(brace_in_regex), None);
+
+        let object_open = source.find("{ value").unwrap();
+        let object_close = source.find('}').unwrap();
+        assert_eq!(
+            app.match_bracket_at_offset(object_open),
+            Some(BracketPair {
+                open: object_open,
+                close: object_close,
+                open_len: 1,
+                close_len: 1,
+            })
+        );
+
+        // Typing the quote inside the regex inserts only one literal quote:
+        // the configured `notIn: ["regex"]` pair must not auto-close.
+        let configured = app.document_language_configuration().unwrap();
+        assert!(configured.auto_closing_pairs.iter().any(|pair| {
+            pair.open == "\"" && pair.close == "\"" && pair.conditions.not_in_regex
+        }));
+        let before_regex_quote = app.document.buffer.len_chars();
+        let point = app.document.buffer.char_to_point(inside_regex);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.type_char('"');
+        assert_eq!(
+            app.document.buffer.len_chars(),
+            before_regex_quote + 1,
+            "regex context must suppress auto-closing"
+        );
+        assert!(app
+            .document
+            .buffer
+            .to_string()
+            .starts_with("const re = /[\"abc"));
+
+        // The same pair still auto-closes in ordinary code.
+        let code = root.join("code.js");
+        std::fs::write(&code, "const value = ").unwrap();
+        app.open_path(code);
+        let end = app.document.buffer.len_chars();
+        let point = app.document.buffer.char_to_point(end);
+        app.document.anchor = point;
+        app.document.cursor = point;
+        app.document.extra_selections.clear();
+        app.document.view.set_cursor(point);
+        app.type_char('"');
+        assert_eq!(app.document.buffer.to_string(), "const value = \"\"");
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);

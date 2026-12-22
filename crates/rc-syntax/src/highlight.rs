@@ -11,6 +11,8 @@ pub enum HighlightKind {
     Keyword,
     /// 字符串字面量。
     String,
+    /// 正则表达式字面量（目前由 JS/TS 轻量引擎分类）。
+    Regex,
     /// 注释。
     Comment,
     /// 数字字面量。
@@ -40,6 +42,7 @@ impl HighlightKind {
             HighlightKind::Text => "text",
             HighlightKind::Keyword => "keyword",
             HighlightKind::String => "string",
+            HighlightKind::Regex => "string.regexp",
             HighlightKind::Comment => "comment",
             HighlightKind::Number => "constant.numeric",
             HighlightKind::Function => "entity.name.function",

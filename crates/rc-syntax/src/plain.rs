@@ -59,6 +59,10 @@ impl PlainEngine {
                 | "tsx"
         )
     }
+
+    fn supports_regex_literals(&self) -> bool {
+        self.supports_template_interpolation()
+    }
 }
 
 const MAX_TEMPLATE_NESTING: usize = 64;
@@ -163,6 +167,127 @@ fn skip_quoted_literal(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+fn is_identifier_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Conservative JS/TS context check for distinguishing a regex literal from
+/// division. Identifiers/closing delimiters/strings normally precede division;
+/// expression-introducing operators and keywords allow a regex literal.
+fn regex_literal_can_start(bytes: &[u8], slash: usize) -> bool {
+    let mut pos = slash.min(bytes.len());
+    while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+        pos -= 1;
+    }
+    if pos == 0 {
+        return true;
+    }
+    let previous = bytes[pos - 1];
+    if is_identifier_continue(previous) {
+        let end = pos;
+        let mut start = pos;
+        while start > 0 && is_identifier_continue(bytes[start - 1]) {
+            start -= 1;
+        }
+        return matches!(
+            &bytes[start..end],
+            b"return"
+                | b"throw"
+                | b"case"
+                | b"delete"
+                | b"void"
+                | b"typeof"
+                | b"instanceof"
+                | b"in"
+                | b"of"
+                | b"yield"
+                | b"await"
+                | b"else"
+                | b"do"
+        );
+    }
+    if matches!(previous, b'+' | b'-') && pos >= 2 && bytes[pos - 2] == previous {
+        // Postfix/prefix `++`/`--` is followed by division, not a regex.
+        return false;
+    }
+    matches!(
+        previous,
+        b'(' | b'['
+            | b'{'
+            | b','
+            | b';'
+            | b':'
+            | b'='
+            | b'!'
+            | b'?'
+            | b'&'
+            | b'|'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'%'
+            | b'^'
+            | b'~'
+            | b'<'
+            | b'>'
+    )
+}
+
+fn scan_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'/') {
+        return None;
+    }
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut in_class = false;
+    let mut body_chars = 0usize;
+    while i < len {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= len || matches!(bytes[i], b'\n' | b'\r') {
+                    return None;
+                }
+                i += 1;
+                body_chars += 1;
+            }
+            b'\n' | b'\r' => return None,
+            b'[' => {
+                in_class = true;
+                i += 1;
+                body_chars += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+                body_chars += 1;
+            }
+            b'/' if !in_class => {
+                if body_chars == 0 {
+                    return None;
+                }
+                i += 1;
+                let flags_start = i;
+                while i < len && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                if bytes[flags_start..i]
+                    .iter()
+                    .any(|flag| !b"dgimsuvy".contains(flag))
+                {
+                    return None;
+                }
+                return Some(i);
+            }
+            _ => {
+                i += 1;
+                body_chars += 1;
+            }
+        }
+    }
+    None
+}
+
 impl SyntaxEngine for PlainEngine {
     fn language(&self) -> &'static str {
         self.language
@@ -220,6 +345,16 @@ impl SyntaxEngine for PlainEngine {
                     HighlightKind::Comment,
                 );
                 continue;
+            }
+
+            // JS/TS regex literal: must be checked after `//` and `/*`
+            // comments so those delimiters keep their comment classification.
+            if b == b'/' && self.supports_regex_literals() && regex_literal_can_start(bytes, i) {
+                if let Some(end) = scan_regex_literal(bytes, i) {
+                    push(&mut doc, source, &line_starts, i, end, HighlightKind::Regex);
+                    i = end;
+                    continue;
+                }
             }
 
             // JS/TS template literals keep `${...}` interpolation regions
@@ -450,5 +585,54 @@ mod tests {
                 && highlight.start.column <= y_col
                 && y_col < highlight.end.column
         }));
+    }
+
+    #[test]
+    fn js_regex_literals_are_classified_without_marking_division() {
+        let mut engine = PlainEngine::new("javascript", &[]);
+        let source = "const re = /a[b\"'(]+\\/c/gi; const ratio = a / b / c; if (/x+/.test(s)) {} x++ / 2 / y; const s = \"/no-re/\"; function f() { return /z$/; }";
+        let doc = engine.parse(source);
+        let kind_at = |offset: usize| {
+            doc.highlights
+                .iter()
+                .find(|highlight| {
+                    highlight.start.line == 0
+                        && highlight.start.column as usize <= offset
+                        && offset < highlight.end.column as usize
+                })
+                .map(|highlight| highlight.kind)
+        };
+
+        let regex_start = source.find("/a[").unwrap();
+        assert_eq!(kind_at(regex_start), Some(HighlightKind::Regex));
+        let quote_inside_regex = source[regex_start..].find('"').unwrap() + regex_start;
+        assert_eq!(kind_at(quote_inside_regex), Some(HighlightKind::Regex));
+        let regex_flag = source.find("/gi").unwrap() + 1;
+        assert_eq!(kind_at(regex_flag), Some(HighlightKind::Regex));
+
+        let division = source.find("a / b").unwrap() + 2;
+        assert_ne!(kind_at(division), Some(HighlightKind::Regex));
+        let second_regex = source.find("/x+").unwrap();
+        assert_eq!(kind_at(second_regex), Some(HighlightKind::Regex));
+        let postfix_division = source.find("/ 2 /").unwrap();
+        assert_ne!(kind_at(postfix_division), Some(HighlightKind::Regex));
+        assert_ne!(kind_at(postfix_division + 4), Some(HighlightKind::Regex));
+
+        let string_start = source.find("\"/no-re/\"").unwrap();
+        assert_eq!(kind_at(string_start), Some(HighlightKind::String));
+        assert_eq!(kind_at(string_start + 3), Some(HighlightKind::String));
+
+        let returned_regex = source.find("/z$").unwrap();
+        assert_eq!(kind_at(returned_regex), Some(HighlightKind::Regex));
+    }
+
+    #[test]
+    fn non_script_engines_do_not_classify_regex_literals() {
+        let mut engine = PlainEngine::rust();
+        let doc = engine.parse("let value = /abc/;");
+        assert!(!doc
+            .highlights
+            .iter()
+            .any(|highlight| highlight.kind == HighlightKind::Regex));
     }
 }

@@ -75,6 +75,7 @@ impl Theme {
 
         put(HighlightKind::Keyword, 0xC586C0, false, false);
         put(HighlightKind::String, 0xCE9178, false, false);
+        put(HighlightKind::Regex, 0xD16969, false, false);
         put(HighlightKind::Comment, 0x6A9955, false, true);
         put(HighlightKind::Number, 0xB5CEA8, false, false);
         put(HighlightKind::Function, 0xDCDCAA, false, false);
@@ -677,6 +678,7 @@ const SCOPE_KINDS: &[(&str, HighlightKind)] = &[
     ("storage.modifier", HighlightKind::Keyword),
     ("variable", HighlightKind::Variable),
     ("comment", HighlightKind::Comment),
+    ("string.regexp", HighlightKind::Regex),
     ("string", HighlightKind::String),
     ("keyword", HighlightKind::Keyword),
     ("punctuation", HighlightKind::Punctuation),
@@ -766,6 +768,7 @@ mod tests {
         for kind in [
             HighlightKind::Keyword,
             HighlightKind::String,
+            HighlightKind::Regex,
             HighlightKind::Comment,
             HighlightKind::Number,
             HighlightKind::Function,
