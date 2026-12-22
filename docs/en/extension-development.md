@@ -150,7 +150,7 @@ An extension can contribute snippets without a WASM `main` entry. Declare the la
 }
 ```
 
-Typing `pl` or `pln` in a Rust document opens the completion popup automatically. Use arrow keys and `Enter`/`Tab` to accept; `Tab`/`Shift+Tab` then move across placeholders, edits update mirrored tabstops, and `Esc` exits. `Ctrl+Space` merges extension snippets with any available LSP completions, and still shows local snippets when the language server is not ready. A `.code-snippets` file without `language` can use per-entry `"scope": "javascript, typescript"` (an empty scope applies globally). Invalid, corrupt or escaping snippet files are ignored without affecting other contributions.
+Typing `pl` or `pln` in a Rust document opens the completion popup automatically. Use arrow keys and `Enter`/`Tab` to accept; `Tab`/`Shift+Tab` then move across placeholders, edits update mirrored tabstops, and `Esc` exits. `Ctrl+Space` immediately merges extension snippets with any available LSP completions, and still shows local snippets when the language server is not ready; after a short typing pause the workbench also requests LSP completion automatically and merges it into an open local snippet popup. A `.code-snippets` file without `language` can use per-entry `"scope": "javascript, typescript"` (an empty scope applies globally). Invalid, corrupt or escaping snippet files are ignored without affecting other contributions.
 
 In addition to extension snippets, the workbench loads:
 

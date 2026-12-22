@@ -415,6 +415,8 @@ pub struct LspManager {
     pub completions: Option<CompletionState>,
     pub signature_help: Option<SignatureHelpState>,
     completion_resolve_provider: bool,
+    completion_provider_available: bool,
+    completion_trigger_characters: Vec<String>,
     document_formatting_provider: bool,
     document_range_formatting_provider: bool,
     rename_provider: bool,
@@ -487,6 +489,8 @@ impl LspManager {
             completions: None,
             signature_help: None,
             completion_resolve_provider: false,
+            completion_provider_available: false,
+            completion_trigger_characters: Vec::new(),
             document_formatting_provider: false,
             document_range_formatting_provider: false,
             rename_provider: false,
@@ -878,6 +882,8 @@ impl LspManager {
         self.clear_symbol_caches();
         self.clear_semantic_tokens();
         self.completion_resolve_provider = false;
+        self.completion_provider_available = false;
+        self.completion_trigger_characters.clear();
         self.document_formatting_provider = false;
         self.document_range_formatting_provider = false;
         self.rename_provider = false;
@@ -930,6 +936,8 @@ impl LspManager {
                 self.clear_completions();
                 self.clear_semantic_tokens();
                 self.completion_resolve_provider = false;
+                self.completion_provider_available = false;
+                self.completion_trigger_characters.clear();
                 self.document_formatting_provider = false;
                 self.document_range_formatting_provider = false;
                 self.rename_provider = false;
@@ -1042,7 +1050,11 @@ impl LspManager {
         }
         self.cancel_pending_for(path);
         self.hover = None;
-        self.clear_completions();
+        // The caller invalidates the document immediately on edit, which
+        // clears stale popup state. By the time didChange runs (120 ms
+        // debounce), type-ahead has populated local snippets or an auto
+        // completion request is pending, so keep the popup intact.
+        self.cancel_family(RequestFamily::Completion);
         self.signature_help = None;
         self.document_symbols.remove(path);
         self.folding_ranges.remove(path);
@@ -1231,6 +1243,46 @@ impl LspManager {
         )
     }
 
+    /// Whether the server advertised completion support or trigger characters.
+    /// Manual Ctrl+Space requests still work even when this is false.
+    pub fn supports_completion(&self) -> bool {
+        self.ready
+            && (self.completion_provider_available
+                || !self.completion_trigger_characters.is_empty())
+    }
+
+    pub fn is_completion_trigger_character(&self, ch: char) -> bool {
+        character_list_contains(&self.completion_trigger_characters, ch)
+    }
+
+    pub fn local_completion_count(&self) -> usize {
+        self.local_completion_items.len()
+    }
+
+    /// Send `textDocument/completion` with an explicit trigger context without
+    /// clearing a locally displayed snippet popup. Auto-triggered requests use
+    /// this path so their response can merge behind local items.
+    pub fn request_completion_with_context(
+        &mut self,
+        path: &Path,
+        line: u32,
+        utf16_character: u32,
+        prefix_chars: usize,
+        trigger_character: Option<&str>,
+        trigger_kind: u32,
+    ) -> bool {
+        self.send_request(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": path_to_uri(path) },
+                "position": { "line": line, "character": utf16_character },
+                "context": completion_context(trigger_character, trigger_kind),
+            }),
+            path,
+            PendingKind::Completion { prefix_chars },
+        )
+    }
+
     pub fn request_completion(
         &mut self,
         path: &Path,
@@ -1239,16 +1291,7 @@ impl LspManager {
         prefix_chars: usize,
     ) -> bool {
         self.clear_completions();
-        self.send_request(
-            "textDocument/completion",
-            json!({
-                "textDocument": { "uri": path_to_uri(path) },
-                "position": { "line": line, "character": utf16_character },
-                "context": { "triggerKind": 1 },
-            }),
-            path,
-            PendingKind::Completion { prefix_chars },
-        )
+        self.request_completion_with_context(path, line, utf16_character, prefix_chars, None, 1)
     }
 
     /// Ask for the selected item's lazy details when the server supports
@@ -1734,10 +1777,17 @@ impl LspManager {
                     .unwrap_or(false);
                 self.workspace_symbol_candidates.clear();
                 self.workspace_symbol_query.clear();
+                let completion_provider = capabilities.get("completionProvider");
+                self.completion_provider_available = completion_provider
+                    .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
                 self.completion_resolve_provider = capabilities
                     .pointer("/completionProvider/resolveProvider")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.completion_trigger_characters = completion_provider
+                    .and_then(|provider| provider.get("triggerCharacters"))
+                    .and_then(parse_character_list)
+                    .unwrap_or_default();
                 self.document_formatting_provider = capabilities
                     .get("documentFormattingProvider")
                     .is_some_and(|value| !value.is_null() && value != &Value::Bool(false));
@@ -1785,6 +1835,8 @@ impl LspManager {
                 self.text_document_sync = TextDocumentSyncMode::Full;
                 self.synced_text.clear();
                 self.completion_resolve_provider = false;
+                self.completion_provider_available = false;
+                self.completion_trigger_characters.clear();
                 self.document_formatting_provider = false;
                 self.document_range_formatting_provider = false;
                 self.rename_provider = false;
@@ -1862,6 +1914,12 @@ impl LspManager {
                     .map(|value| parse_completions(&value))
                     .unwrap_or_default();
                 let local_count = self.local_completion_items.len();
+                let previous_local_selected = self
+                    .completions
+                    .as_ref()
+                    .filter(|state| local_count > 0 && state.items.len() == local_count)
+                    .map(|state| state.selected)
+                    .unwrap_or(0);
                 if lsp_items.is_empty() && local_count == 0 {
                     self.clear_completions();
                     self.status = "没有补全建议".into();
@@ -1875,7 +1933,7 @@ impl LspManager {
                     let total = items.len();
                     self.completions = Some(CompletionState {
                         items,
-                        selected: 0,
+                        selected: previous_local_selected.min(total.saturating_sub(1)),
                         prefix_chars,
                     });
                     self.status = if local_count > 0 && lsp_count == 0 && total == local_count {
@@ -2913,6 +2971,14 @@ fn signature_help_context(
         "triggerKind": trigger_kind,
         "isRetrigger": is_retrigger,
     });
+    if let Some(character) = trigger_character {
+        context["triggerCharacter"] = json!(character);
+    }
+    context
+}
+
+fn completion_context(trigger_character: Option<&str>, trigger_kind: u32) -> Value {
+    let mut context = json!({ "triggerKind": trigger_kind });
     if let Some(character) = trigger_character {
         context["triggerCharacter"] = json!(character);
     }
@@ -4444,6 +4510,39 @@ mod tests {
         assert_eq!(change["triggerKind"], json!(3));
         assert_eq!(change["isRetrigger"], json!(true));
         assert!(change.get("triggerCharacter").is_none());
+    }
+
+    #[test]
+    fn completion_capabilities_and_contexts_follow_lsp_3_17() {
+        let mut manager = LspManager::disabled("test");
+        assert!(!manager.supports_completion());
+        assert!(!manager.is_completion_trigger_character('.'));
+
+        let action = manager.handle_event(ServiceEvent::Initialized(Ok(json!({
+            "completionProvider": {
+                "resolveProvider": true,
+                "triggerCharacters": [".", ":", "<"]
+            }
+        }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(manager.supports_completion());
+        assert!(manager.completion_resolve_provider);
+        assert!(manager.is_completion_trigger_character('.'));
+        assert!(manager.is_completion_trigger_character(':'));
+        assert!(manager.is_completion_trigger_character('<'));
+        assert!(!manager.is_completion_trigger_character('('));
+
+        let invoke = completion_context(None, 1);
+        assert_eq!(invoke["triggerKind"], json!(1));
+        assert!(invoke.get("triggerCharacter").is_none());
+        let trigger = completion_context(Some("."), 2);
+        assert_eq!(trigger["triggerKind"], json!(2));
+        assert_eq!(trigger["triggerCharacter"], json!("."));
+
+        manager.handle_event(ServiceEvent::Initialized(Ok(json!({}))));
+        assert!(!manager.supports_completion());
+        assert!(!manager.is_completion_trigger_character('.'));
+        assert!(!manager.completion_resolve_provider);
     }
 
     #[test]

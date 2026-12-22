@@ -147,7 +147,7 @@ fn run_fake_server() {
                         "id": id,
                         "result": {
                             "capabilities": {
-                                "completionProvider": { "resolveProvider": true },
+                                "completionProvider": { "resolveProvider": true, "triggerCharacters": [".", ":"] },
                                 "documentRangeFormattingProvider": true,
                                 "codeActionProvider": true,
                                 "workspaceSymbolProvider": { "resolveProvider": true },
@@ -210,6 +210,46 @@ fn run_fake_server() {
                     }),
                 )
                 .expect("write diagnostics");
+            }
+            "textDocument/completion" => {
+                let context = message
+                    .get("params")
+                    .and_then(|params| params.get("context"));
+                let label = if context
+                    .and_then(|context| context.get("triggerKind"))
+                    .and_then(Value::as_u64)
+                    == Some(2)
+                    && context
+                        .and_then(|context| context.get("triggerCharacter"))
+                        .and_then(Value::as_str)
+                        == Some(".")
+                {
+                    "auto-triggered"
+                } else if context
+                    .and_then(|context| context.get("triggerKind"))
+                    .and_then(Value::as_u64)
+                    == Some(1)
+                {
+                    "manual-invoke"
+                } else {
+                    "wrong-context"
+                };
+                write_message(
+                    &mut writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "isIncomplete": false,
+                            "items": [{
+                                "label": label,
+                                "kind": 3,
+                                "insertText": label
+                            }]
+                        }
+                    }),
+                )
+                .expect("write completion response");
             }
             "textDocument/foldingRange" => {
                 write_message(
@@ -634,8 +674,67 @@ fn main() {
         "configured server range formatting timed out: {}",
         manager.status
     );
+    assert!(manager.supports_completion());
+    assert!(manager.is_completion_trigger_character('.'));
+    assert!(!manager.is_completion_trigger_character('@'));
+    assert!(manager.request_completion_with_context(&sample, 0, 10, 3, Some("."), 2,));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut auto_triggered = false;
+    while Instant::now() < deadline {
+        let _ = manager.recv_timeout(Duration::from_millis(200));
+        if manager.completions.as_ref().is_some_and(|state| {
+            state
+                .items
+                .iter()
+                .any(|item| item.label == "auto-triggered")
+        }) {
+            auto_triggered = true;
+            break;
+        }
+    }
+    assert!(
+        auto_triggered,
+        "configured server auto completion context timed out: {}",
+        manager.status
+    );
+
+    assert!(manager.request_completion(&sample, 0, 10, 3));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut manual_invoke = false;
+    while Instant::now() < deadline {
+        let _ = manager.recv_timeout(Duration::from_millis(200));
+        if manager
+            .completions
+            .as_ref()
+            .is_some_and(|state| state.items.iter().any(|item| item.label == "manual-invoke"))
+        {
+            manual_invoke = true;
+            break;
+        }
+    }
+    assert!(
+        manual_invoke,
+        "configured server manual completion context timed out: {}",
+        manager.status
+    );
+
+    // A debounced didChange sync must preserve the local snippet popup opened
+    // after the edit while canceling pending remote completion requests.
+    let mut local = manager.completions.as_ref().unwrap().items[0].clone();
+    local.label = "local-snippet".into();
+    local.insert_text = "local()".into();
+    local.insert_text_format = 1;
+    manager.set_local_completions(&sample, vec![local], 3);
+    let after_edit = format!("{updated_source}# local edit\n");
+    manager.did_change(&sample, "python", &after_edit);
+    assert_eq!(manager.local_completion_count(), 1);
+    assert!(manager
+        .completions
+        .as_ref()
+        .is_some_and(|state| { state.items.iter().any(|item| item.label == "local-snippet") }));
+
     println!(
-        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds and returned range formatting edits"
+        "configured LSP smoke OK: lsp.json routed python -> configured-fake, external stdio process initialized with rootMarkers/env/initializationOptions, reconstructed an incremental didChange, handled prepareRename, ranked preferred code actions, lazily resolved workspaceSymbol, returned foldingRange kinds, auto/manual completion trigger contexts, preserved local snippets across didChange, and returned range formatting edits"
     );
     drop(manager);
     std::thread::sleep(Duration::from_millis(250));

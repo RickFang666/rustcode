@@ -1146,6 +1146,15 @@ pub(super) struct SnippetSession {
 }
 
 #[derive(Debug, Clone)]
+struct PendingAutoCompletion {
+    due: Instant,
+    cursor: Point,
+    document_len: usize,
+    trigger_character: Option<String>,
+    trigger_kind: u32,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct TaskInputPrompt {
     pub target: String,
     pub stages: Vec<Vec<TaskDefinition>>,
@@ -1470,6 +1479,8 @@ pub struct EditorApp {
     pub(super) lsp_sync_due: Option<Instant>,
     /// 参数提示在同步完成后触发的截止时间与触发字符。
     signature_help_due: Option<Instant>,
+    /// Debounced automatic LSP completion scheduled by direct keyboard typing.
+    completion_auto_due: Option<PendingAutoCompletion>,
     signature_help_trigger: Option<String>,
     signature_help_trigger_kind: u32,
     signature_help_is_retrigger: bool,
@@ -2121,6 +2132,7 @@ impl EditorApp {
             format_on_save_pending: None,
             lsp_sync_due: None,
             signature_help_due: None,
+            completion_auto_due: None,
             signature_help_trigger: None,
             signature_help_trigger_kind: 1,
             signature_help_is_retrigger: false,
@@ -3310,22 +3322,27 @@ impl EditorApp {
             '(' => {
                 self.insert_pair('(', ')');
                 self.maybe_schedule_signature_help('(');
+                self.maybe_schedule_auto_completion('(');
             }
             '[' => {
                 self.insert_pair('[', ']');
                 self.maybe_schedule_signature_help('[');
+                self.maybe_schedule_auto_completion('[');
             }
             '{' => {
                 self.insert_pair('{', '}');
                 self.maybe_schedule_signature_help('{');
+                self.maybe_schedule_auto_completion('{');
             }
             '"' => {
                 self.insert_pair('"', '"');
                 self.maybe_schedule_signature_help('"');
+                self.maybe_schedule_auto_completion('"');
             }
             '\'' => {
                 self.insert_pair('\'', '\'');
                 self.maybe_schedule_signature_help('\'');
+                self.maybe_schedule_auto_completion('\'');
             }
             other => {
                 let mut text = String::new();
@@ -3334,6 +3351,7 @@ impl EditorApp {
                 if !other.is_whitespace() {
                     self.maybe_show_snippet_completion();
                 }
+                self.maybe_schedule_auto_completion(other);
             }
         }
     }
@@ -4179,6 +4197,7 @@ impl EditorApp {
     /// Escape first exits an active snippet, otherwise removes secondary
     /// cursors while preserving the primary selection and caret.
     fn escape_editor(&mut self) {
+        self.completion_auto_due = None;
         if self.snippet_session.is_some() {
             self.cancel_snippet_session();
         } else if !self.document.extra_selections.is_empty() || self.column_selection.is_some() {
@@ -8969,6 +8988,7 @@ impl EditorApp {
 
     fn open_palette(&mut self, mode: PaletteMode) {
         self.explorer_keyboard_active = false;
+        self.completion_auto_due = None;
         if self.palette_mode == PaletteMode::WorkspaceSymbols
             && mode != PaletteMode::WorkspaceSymbols
         {
@@ -9131,6 +9151,7 @@ impl EditorApp {
         self.lsp_language_id = None;
         self.lsp_sync_due = None;
         self.signature_help_due = None;
+        self.completion_auto_due = None;
         self.sync_lsp_document();
     }
 
@@ -9287,6 +9308,7 @@ impl EditorApp {
     }
 
     fn schedule_lsp_sync(&mut self) {
+        self.completion_auto_due = None;
         if self.format_on_save_pending.take().is_some() {
             self.lsp.cancel_formatting();
         }
@@ -9316,6 +9338,36 @@ impl EditorApp {
         self.signature_help_trigger = trigger;
         self.signature_help_trigger_kind = trigger_kind;
         self.signature_help_is_retrigger = is_retrigger;
+    }
+
+    fn maybe_schedule_auto_completion(&mut self, ch: char) {
+        if self.snippet_session.is_some()
+            || self.has_selection()
+            || self.has_extra_cursors()
+            || self.column_selection.is_some()
+        {
+            self.completion_auto_due = None;
+            return;
+        }
+        if self.lsp_language_id.is_none() || !self.lsp.supports_completion() {
+            return;
+        }
+        if self.lsp.completions.is_some() && !self.lsp.completions_are_local_only() {
+            return;
+        }
+        let trigger = self.lsp.is_completion_trigger_character(ch);
+        let word = ch.is_alphanumeric() || ch == '_';
+        if !trigger && !word {
+            self.completion_auto_due = None;
+            return;
+        }
+        self.completion_auto_due = Some(PendingAutoCompletion {
+            due: Instant::now() + Duration::from_millis(180),
+            cursor: self.document.cursor,
+            document_len: self.document.buffer.len_chars(),
+            trigger_character: trigger.then(|| ch.to_string()),
+            trigger_kind: if trigger { 2 } else { 1 },
+        });
     }
 
     fn maybe_schedule_signature_help(&mut self, ch: char) {
@@ -9374,6 +9426,72 @@ impl EditorApp {
                 trigger_kind,
                 is_retrigger,
             );
+        }
+    }
+
+    fn flush_auto_completion_if_due(&mut self) {
+        let Some(pending) = self.completion_auto_due.as_ref() else {
+            return;
+        };
+        if Instant::now() < pending.due {
+            return;
+        }
+        let pending = self
+            .completion_auto_due
+            .take()
+            .expect("auto completion deadline checked above");
+        if self.document.cursor != pending.cursor
+            || self.document.buffer.len_chars() != pending.document_len
+        {
+            return;
+        }
+        if self.snippet_session.is_some()
+            || self.has_selection()
+            || self.has_extra_cursors()
+            || self.lsp_language_id.is_none()
+            || !self.lsp.supports_completion()
+        {
+            return;
+        }
+        if self.lsp.completions.is_some() && !self.lsp.completions_are_local_only() {
+            return;
+        }
+        if self.lsp_sync_due.take().is_some() {
+            self.sync_lsp_document();
+        }
+        if self.lsp_language_id.is_none() || !self.lsp.ready {
+            return;
+        }
+        let path = self.document.path.clone();
+        let prefix_chars = self.completion_word_prefix().1;
+        if self.lsp.completions.is_none() {
+            let local_items = self
+                .snippet_completion_query(false)
+                .map(|(query, replacement_chars)| {
+                    self.snippet_completion_items(&query, replacement_chars)
+                })
+                .unwrap_or_default();
+            self.lsp
+                .set_local_completions(&path, local_items, prefix_chars);
+        }
+        let local_count = self.lsp.local_completion_count();
+        let (line, character) = self.lsp_character();
+        let sent = self.lsp.request_completion_with_context(
+            &path,
+            line,
+            character,
+            prefix_chars,
+            pending.trigger_character.as_deref(),
+            pending.trigger_kind,
+        );
+        if sent {
+            self.status = if local_count > 0 {
+                format!("正在请求补全…（{local_count} 个本地代码片段）")
+            } else {
+                "正在请求补全…".into()
+            };
+        } else if local_count > 0 {
+            self.status = format!("{local_count} 个代码片段");
         }
     }
 
@@ -9617,6 +9735,7 @@ impl EditorApp {
     }
 
     fn request_completion(&mut self) {
+        self.completion_auto_due = None;
         self.lsp.hover = None;
         let (line, character) = self.lsp_character();
         let (_word, prefix_chars) = self.completion_word_prefix();
@@ -10544,6 +10663,7 @@ impl EditorApp {
     }
 
     fn accept_completion(&mut self) {
+        self.completion_auto_due = None;
         let Some(state) = self.lsp.completions.take() else {
             return;
         };
@@ -10689,6 +10809,7 @@ impl EditorApp {
         for action in actions {
             self.handle_lsp_action(action);
         }
+        self.flush_auto_completion_if_due();
         if let Some(path) = self.format_on_save_pending.clone() {
             if !self.lsp.ready {
                 self.format_on_save_pending = None;
@@ -10782,6 +10903,7 @@ impl EditorApp {
         self.find.disable_selection_scope();
         self.lsp_sync_due = None;
         self.signature_help_due = None;
+        self.completion_auto_due = None;
         self.signature_help_trigger = None;
         self.signature_help_trigger_kind = 1;
         self.signature_help_is_retrigger = false;
@@ -12641,6 +12763,7 @@ impl EditorApp {
                                 handled = true;
                             }
                             egui::Key::Escape => {
+                                self.completion_auto_due = None;
                                 self.lsp.clear_completions();
                                 handled = true;
                             }
@@ -12686,6 +12809,7 @@ impl EditorApp {
             if !received_edit_event {
                 return;
             }
+            self.completion_auto_due = None;
             self.lsp.clear_completions();
         }
 
@@ -29133,6 +29257,108 @@ fn main() {
         app.execute_command("editor.action.showSnippets", &ctx);
         assert!(app.palette_open);
         assert_eq!(app.palette_mode, PaletteMode::Snippets);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn typing_schedules_auto_lsp_completion_with_trigger_context_and_preserves_snippets() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-auto-completion-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".vscode")).unwrap();
+        std::fs::write(
+            root.join(".vscode/local.code-snippets"),
+            r#"{
+              "Workspace Foo": {
+                "prefix": "foo",
+                "body": "local($0)",
+                "description": "Local snippet",
+                "scope": "rust"
+              }
+            }"#,
+        )
+        .unwrap();
+        let main = root.join("main.rs");
+        std::fs::write(&main, "").unwrap();
+        let mut app = EditorApp::new(main);
+        app.lsp_language_id = Some("rust".into());
+        let action =
+            app.lsp
+                .handle_event(rc_lsp::ServiceEvent::Initialized(Ok(serde_json::json!({
+                    "completionProvider": { "triggerCharacters": [".", ":"] }
+                }))));
+        assert!(matches!(action, Some(LspAction::SyncActive)));
+        assert!(app.lsp.ready);
+        assert!(app.lsp.supports_completion());
+
+        app.type_char('f');
+        assert!(
+            app.lsp.completions.is_some(),
+            "local snippet popup should open immediately"
+        );
+        let pending = app
+            .completion_auto_due
+            .as_ref()
+            .expect("auto completion scheduled");
+        assert_eq!(pending.cursor, Point::new(0, 1));
+        assert_eq!(pending.trigger_kind, 1);
+        assert!(pending.trigger_character.is_none());
+
+        app.type_char('o');
+        let pending = app
+            .completion_auto_due
+            .as_ref()
+            .expect("auto completion rescheduled");
+        assert_eq!(pending.cursor, Point::new(0, 2));
+        assert_eq!(pending.trigger_kind, 1);
+        let state = app
+            .lsp
+            .completions
+            .as_ref()
+            .expect("workspace snippet popup");
+        assert!(state.items.iter().any(|item| item.label == "foo"));
+        assert!(app.lsp.completions_are_local_only());
+
+        app.completion_auto_due.as_mut().unwrap().due = Instant::now() - Duration::from_millis(1);
+        app.flush_auto_completion_if_due();
+        assert!(app.completion_auto_due.is_none());
+        assert!(app.lsp.completions.is_some());
+        assert_eq!(app.lsp.local_completion_count(), 1);
+
+        // Trigger characters use triggerKind 2 with the triggering character.
+        let trigger = root.join("trigger.rs");
+        std::fs::write(&trigger, "").unwrap();
+        app.open_path(trigger);
+        app.lsp_language_id = Some("rust".into());
+        let _ = app
+            .lsp
+            .handle_event(rc_lsp::ServiceEvent::Initialized(Ok(serde_json::json!({
+                "completionProvider": { "triggerCharacters": [".", ":"] }
+            }))));
+        app.type_char('.');
+        let pending = app
+            .completion_auto_due
+            .as_ref()
+            .expect("trigger character scheduled");
+        assert_eq!(pending.trigger_character.as_deref(), Some("."));
+        assert_eq!(pending.trigger_kind, 2);
+        assert_eq!(app.document.buffer.to_string(), ".");
+
+        app.escape_editor();
+        assert!(app.completion_auto_due.is_none());
+        app.type_char('x');
+        assert!(app.completion_auto_due.is_some());
+        app.request_completion();
+        assert!(app.completion_auto_due.is_none());
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
