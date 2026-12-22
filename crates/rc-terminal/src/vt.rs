@@ -109,6 +109,11 @@ pub struct TerminalEmulator {
     application_cursor_keys: bool,
     bracketed_paste: bool,
     focus_reporting: bool,
+    mouse_x10: bool,
+    mouse_normal: bool,
+    mouse_button: bool,
+    mouse_any: bool,
+    mouse_sgr: bool,
     auto_wrap: bool,
     wrap_pending: bool,
     cursor_visible: bool,
@@ -147,6 +152,11 @@ impl TerminalEmulator {
             application_cursor_keys: false,
             bracketed_paste: false,
             focus_reporting: false,
+            mouse_x10: false,
+            mouse_normal: false,
+            mouse_button: false,
+            mouse_any: false,
+            mouse_sgr: false,
             auto_wrap: true,
             wrap_pending: false,
             cursor_visible: true,
@@ -207,6 +217,96 @@ impl TerminalEmulator {
     /// when the terminal gains or loses focus.
     pub fn focus_reporting_enabled(&self) -> bool {
         self.focus_reporting
+    }
+
+    /// Highest-priority active mouse tracking mode: 0 (off), 9 (X10),
+    /// 1000 (button press/release), 1002 (button-event drag) or 1003 (any motion).
+    pub fn mouse_reporting_mode(&self) -> u16 {
+        if self.mouse_any {
+            1003
+        } else if self.mouse_button {
+            1002
+        } else if self.mouse_normal {
+            1000
+        } else if self.mouse_x10 {
+            9
+        } else {
+            0
+        }
+    }
+
+    /// Whether SGR extended mouse coordinates (`CSI ? 1006 h`) are enabled.
+    pub fn mouse_sgr_extended(&self) -> bool {
+        self.mouse_sgr
+    }
+
+    /// Encode a cell-coordinate mouse event for the active tracking mode.
+    ///
+    /// `button` is 0/1/2 for left/middle/right, 3 for motion with no button,
+    /// and 64..=67 for wheel up/down/left/right. `modifiers` is the xterm
+    /// bitmask (4 Shift, 8 Alt, 16 Ctrl). Coordinates are zero-based cells.
+    pub fn encode_mouse_report(
+        &self,
+        button: u8,
+        motion: bool,
+        pressed: bool,
+        modifiers: u8,
+        col: usize,
+        row: usize,
+    ) -> Option<Vec<u8>> {
+        let mode = self.mouse_reporting_mode();
+        if mode == 0 || modifiers & !0x1c != 0 {
+            return None;
+        }
+        let wheel = matches!(button, 64..=67);
+        if wheel {
+            if motion || mode == 9 {
+                return None;
+            }
+        } else {
+            if button > 3 {
+                return None;
+            }
+            if motion {
+                let allowed = mode == 1003 || (mode == 1002 && pressed && button <= 2);
+                if !allowed {
+                    return None;
+                }
+            } else if !pressed && mode == 9 {
+                return None;
+            }
+        }
+        let modifiers = modifiers & 0x1c;
+        let code = if motion {
+            32u16 + u16::from(if button <= 2 { button } else { 3 }) + u16::from(modifiers)
+        } else if !pressed && !self.mouse_sgr {
+            3u16 + u16::from(modifiers)
+        } else {
+            u16::from(button) + u16::from(modifiers)
+        };
+        if self.mouse_sgr {
+            let final_byte = if pressed || wheel || motion { 'M' } else { 'm' };
+            return Some(
+                format!(
+                    "\x1b[<{code};{};{}{final_byte}",
+                    col.saturating_add(1),
+                    row.saturating_add(1)
+                )
+                .into_bytes(),
+            );
+        }
+        // Legacy X10-compatible reports store coordinates in one byte (1..=223).
+        if col >= 223 || row >= 223 {
+            return None;
+        }
+        Some(vec![
+            0x1b,
+            b'[',
+            b'M',
+            (code.saturating_add(32)).min(255) as u8,
+            (col.saturating_add(33)).min(255) as u8,
+            (row.saturating_add(33)).min(255) as u8,
+        ])
     }
 
     pub fn screen(&self) -> &[Vec<Cell>] {
@@ -298,6 +398,11 @@ impl TerminalEmulator {
         self.application_cursor_keys = false;
         self.bracketed_paste = false;
         self.focus_reporting = false;
+        self.mouse_x10 = false;
+        self.mouse_normal = false;
+        self.mouse_button = false;
+        self.mouse_any = false;
+        self.mouse_sgr = false;
         self.auto_wrap = true;
         self.wrap_pending = false;
         self.cursor_visible = true;
@@ -696,8 +801,13 @@ impl TerminalEmulator {
                 match mode {
                     1 => self.application_cursor_keys = final_ch == 'h',
                     7 => self.auto_wrap = final_ch == 'h',
+                    9 => self.mouse_x10 = final_ch == 'h',
                     25 => self.cursor_visible = final_ch == 'h',
+                    1000 => self.mouse_normal = final_ch == 'h',
+                    1002 => self.mouse_button = final_ch == 'h',
+                    1003 => self.mouse_any = final_ch == 'h',
                     1004 => self.focus_reporting = final_ch == 'h',
+                    1006 => self.mouse_sgr = final_ch == 'h',
                     1048 => {
                         if final_ch == 'h' {
                             self.save_cursor();
@@ -1329,5 +1439,73 @@ mod tests {
         assert!(!terminal.application_cursor_keys());
         assert!(!terminal.bracketed_paste_enabled());
         assert!(!terminal.focus_reporting_enabled());
+    }
+    #[test]
+    fn mouse_reporting_encodes_sgr_legacy_motion_wheel_and_resets() {
+        let mut terminal = TerminalEmulator::new(4, 40);
+        assert_eq!(terminal.mouse_reporting_mode(), 0);
+        assert_eq!(terminal.encode_mouse_report(0, false, true, 0, 0, 0), None);
+
+        terminal.process(b"\x1b[?1000h");
+        assert_eq!(terminal.mouse_reporting_mode(), 1000);
+        assert_eq!(
+            terminal.encode_mouse_report(0, false, true, 0, 0, 0),
+            Some(b"\x1b[M\x20\x21\x21".to_vec())
+        );
+        assert_eq!(
+            terminal.encode_mouse_report(0, false, false, 0, 0, 0),
+            Some(b"\x1b[M\x23\x21\x21".to_vec())
+        );
+        assert_eq!(terminal.encode_mouse_report(0, true, true, 0, 0, 0), None);
+        assert_eq!(
+            terminal.encode_mouse_report(64, false, true, 0, 2, 1),
+            Some(b"\x1b[M\x60\x23\x22".to_vec())
+        );
+        assert_eq!(
+            terminal.encode_mouse_report(0, false, true, 0, 223, 0),
+            None
+        );
+
+        terminal.process(b"\x1b[?1006h");
+        assert!(terminal.mouse_sgr_extended());
+        assert_eq!(
+            terminal.encode_mouse_report(0, false, true, 16, 4, 2),
+            Some(b"\x1b[<16;5;3M".to_vec())
+        );
+        assert_eq!(
+            terminal.encode_mouse_report(0, false, false, 16, 4, 2),
+            Some(b"\x1b[<16;5;3m".to_vec())
+        );
+        assert_eq!(
+            terminal.encode_mouse_report(64, false, true, 0, 199, 99),
+            Some(b"\x1b[<64;200;100M".to_vec())
+        );
+
+        terminal.process(b"\x1b[?1002h");
+        assert_eq!(terminal.mouse_reporting_mode(), 1002);
+        assert_eq!(
+            terminal.encode_mouse_report(0, true, true, 0, 2, 1),
+            Some(b"\x1b[<32;3;2M".to_vec())
+        );
+        assert_eq!(terminal.encode_mouse_report(0, true, false, 0, 2, 1), None);
+        assert_eq!(terminal.encode_mouse_report(3, true, true, 0, 2, 1), None);
+
+        terminal.process(b"\x1b[?1003h");
+        assert_eq!(terminal.mouse_reporting_mode(), 1003);
+        assert_eq!(
+            terminal.encode_mouse_report(3, true, true, 4, 1, 0),
+            Some(b"\x1b[<39;2;1M".to_vec())
+        );
+
+        terminal.process(b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?9h");
+        assert_eq!(terminal.mouse_reporting_mode(), 9);
+        assert_eq!(
+            terminal.encode_mouse_report(0, false, true, 0, 0, 0),
+            Some(b"\x1b[M\x20\x21\x21".to_vec())
+        );
+        assert_eq!(terminal.encode_mouse_report(0, false, false, 0, 0, 0), None);
+        terminal.clear();
+        assert_eq!(terminal.mouse_reporting_mode(), 0);
+        assert!(!terminal.mouse_sgr_extended());
     }
 }

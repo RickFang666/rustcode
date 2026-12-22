@@ -893,7 +893,7 @@ use crate::quick_diff::QuickDiffState;
 use crate::tabs::{remap_path, TabManager};
 use crate::terminals::{
     open_external_url_with_policy, terminal_cwd, terminal_external_uri_scheme, TerminalLinkPolicy,
-    TerminalManager,
+    TerminalManager, TerminalPoint,
 };
 use crate::workspace::{
     discover_workspace_root, filter_files, is_code_workspace_file, relative_display,
@@ -1530,6 +1530,8 @@ pub struct EditorApp {
     pub(super) terminal_focus: bool,
     /// Terminal tab id to which DEC mode 1004 focus-in was most recently sent.
     terminal_focus_reported: Option<u64>,
+    /// Mouse button currently held for DEC 1002/1003 drag reporting.
+    terminal_mouse_button: Option<u8>,
     pub(super) commit_message: String,
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) palette_locations: Vec<LspLocation>,
@@ -2247,6 +2249,7 @@ impl EditorApp {
             terminal_keyboard_active: false,
             terminal_focus: false,
             terminal_focus_reported: None,
+            terminal_mouse_button: None,
             commit_message: String::new(),
             palette_symbols: Vec::new(),
             palette_locations: Vec::new(),
@@ -8452,12 +8455,26 @@ impl EditorApp {
         if previous == focused {
             return;
         }
+        self.terminal_mouse_button = None;
         if let Some(previous_id) = previous {
             let _ = self.terminals.send_focus_report(previous_id, false);
         }
         if let Some(id) = focused {
             let _ = self.terminals.send_focus_report(id, true);
         }
+    }
+
+    pub(super) fn send_terminal_mouse_event(
+        &mut self,
+        point: TerminalPoint,
+        button: u8,
+        motion: bool,
+        pressed: bool,
+        modifiers: u8,
+    ) {
+        let _ = self
+            .terminals
+            .report_mouse_event(point.row, point.col, button, motion, pressed, modifiers);
     }
 
     fn handle_terminal_input(&mut self, events: &[egui::Event], ctx: &egui::Context) {
@@ -16799,6 +16816,29 @@ fn key_chord(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
     Some(chord)
 }
 
+fn terminal_mouse_button_code(button: egui::PointerButton) -> Option<u8> {
+    match button {
+        egui::PointerButton::Primary => Some(0),
+        egui::PointerButton::Middle => Some(1),
+        egui::PointerButton::Secondary => Some(2),
+        _ => None,
+    }
+}
+
+fn terminal_mouse_modifier_bits(modifiers: &egui::Modifiers) -> u8 {
+    let mut bits = 0u8;
+    if modifiers.shift {
+        bits |= 4;
+    }
+    if modifiers.alt {
+        bits |= 8;
+    }
+    if modifiers.ctrl || modifiers.command {
+        bits |= 16;
+    }
+    bits
+}
+
 fn terminal_key_sequence(key: egui::Key, application_cursor_keys: bool) -> Option<&'static [u8]> {
     use egui::Key;
     match key {
@@ -20972,6 +21012,20 @@ fn main() {
             .process(b"\x1b[?1004h");
         assert!(app.terminals.send_focus_report(terminal_id, true));
         assert!(app.terminals.send_focus_report(terminal_id, false));
+        app.terminals
+            .active_mut()
+            .expect("active terminal")
+            .emulator
+            .process(b"\x1b[?1000h\x1b[?1006h");
+        let last_row = app
+            .terminals
+            .active()
+            .expect("active terminal")
+            .rendered_row_count()
+            .saturating_sub(1);
+        assert!(app
+            .terminals
+            .report_mouse_event(last_row, 0, 0, false, true, 0));
         assert!(app
             .terminals
             .active()
@@ -35381,5 +35435,49 @@ fn main() {
         assert_eq!(app.call_hierarchy_calls[0].item.name, "helper");
 
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn terminal_mouse_buttons_and_modifiers_map_to_xterm_codes() {
+        use egui::PointerButton;
+        assert_eq!(terminal_mouse_button_code(PointerButton::Primary), Some(0));
+        assert_eq!(terminal_mouse_button_code(PointerButton::Middle), Some(1));
+        assert_eq!(
+            terminal_mouse_button_code(PointerButton::Secondary),
+            Some(2)
+        );
+        assert_eq!(terminal_mouse_button_code(PointerButton::Extra1), None);
+        assert_eq!(terminal_mouse_button_code(PointerButton::Extra2), None);
+
+        assert_eq!(terminal_mouse_modifier_bits(&egui::Modifiers::default()), 0);
+        assert_eq!(
+            terminal_mouse_modifier_bits(&egui::Modifiers {
+                shift: true,
+                ..Default::default()
+            }),
+            4
+        );
+        assert_eq!(
+            terminal_mouse_modifier_bits(&egui::Modifiers {
+                alt: true,
+                ..Default::default()
+            }),
+            8
+        );
+        assert_eq!(
+            terminal_mouse_modifier_bits(&egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            }),
+            16
+        );
+        assert_eq!(
+            terminal_mouse_modifier_bits(&egui::Modifiers {
+                shift: true,
+                alt: true,
+                ctrl: true,
+                ..Default::default()
+            }),
+            28
+        );
     }
 }

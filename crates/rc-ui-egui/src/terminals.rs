@@ -298,6 +298,25 @@ impl TerminalInstance {
         self.selection?.range_for_row(row, self.emulator.cols())
     }
 
+    /// Convert a rendered row (scrollback prefix + live screen) into live
+    /// screen coordinates for terminal mouse reporting. Scrollback rows are not
+    /// addressable by xterm mouse modes.
+    pub fn mouse_screen_coordinates(
+        &self,
+        rendered_row: usize,
+        col: usize,
+    ) -> Option<(usize, usize)> {
+        let scrollback_rows = self.rendered_scrollback_len();
+        if rendered_row < scrollback_rows {
+            return None;
+        }
+        let row = rendered_row - scrollback_rows;
+        if row >= self.emulator.screen().len() {
+            return None;
+        }
+        Some((row, col.min(self.emulator.cols().saturating_sub(1))))
+    }
+
     /// Copy selected cells into plain text, preserving row breaks and trimming
     /// trailing blank cells. Wide-glyph continuation cells are skipped.
     pub fn selection_text(&self) -> Option<String> {
@@ -559,6 +578,17 @@ impl TerminalManager {
             .is_some_and(|instance| instance.emulator.application_cursor_keys())
     }
 
+    pub fn active_mouse_reporting_mode(&self) -> u16 {
+        self.active()
+            .map(|instance| instance.emulator.mouse_reporting_mode())
+            .unwrap_or(0)
+    }
+
+    pub fn active_mouse_sgr_extended(&self) -> bool {
+        self.active()
+            .is_some_and(|instance| instance.emulator.mouse_sgr_extended())
+    }
+
     pub fn active_mut(&mut self) -> Option<&mut TerminalInstance> {
         self.instances.get_mut(self.active)
     }
@@ -717,6 +747,37 @@ impl TerminalManager {
             .is_some_and(|instance| instance.emulator.bracketed_paste_enabled());
         let payload = terminal_paste_payload(text, bracketed);
         self.write_active(&payload)
+    }
+
+    /// Encode and write one mouse event for the active terminal. Returns true
+    /// when the active emulator's tracking mode accepted and wrote the event.
+    pub fn report_mouse_event(
+        &mut self,
+        rendered_row: usize,
+        col: usize,
+        button: u8,
+        motion: bool,
+        pressed: bool,
+        modifiers: u8,
+    ) -> bool {
+        let Some(instance) = self.active_mut() else {
+            return false;
+        };
+        let Some((screen_row, screen_col)) = instance.mouse_screen_coordinates(rendered_row, col)
+        else {
+            return false;
+        };
+        let Some(report) = instance
+            .emulator
+            .encode_mouse_report(button, motion, pressed, modifiers, screen_col, screen_row)
+        else {
+            return false;
+        };
+        if let Err(error) = instance.write(&report) {
+            instance.error = Some(error);
+            return false;
+        }
+        true
     }
 
     /// Deliver DEC mode 1004 focus-in/out to a specific terminal if it opted in.
@@ -1843,6 +1904,16 @@ mod tests {
             .emulator
             .process(b"\x1b[?1h\x1b[?1004h");
         assert!(manager.active_application_cursor_keys());
+        assert_eq!(manager.active_mouse_reporting_mode(), 0);
+        assert_eq!(
+            manager.active().unwrap().mouse_screen_coordinates(0, 4),
+            Some((0, 4))
+        );
+        assert_eq!(
+            manager.active().unwrap().mouse_screen_coordinates(4, 4),
+            None
+        );
+        assert!(!manager.report_mouse_event(0, 0, 0, false, true, 0));
         assert!(!manager.send_focus_report(7, true));
     }
 }

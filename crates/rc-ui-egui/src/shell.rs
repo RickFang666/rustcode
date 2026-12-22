@@ -4905,7 +4905,135 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     } else {
                         response
                     };
-                    if response.drag_started() {
+                    let shift_down = ui.input(|input| input.modifiers.shift);
+                    let mouse_mode = app.terminals.active_mouse_reporting_mode();
+                    let mouse_captures =
+                        mouse_mode != 0 && !shift_down && !(ctrl_down && hovered_link.is_some());
+                    if mouse_captures {
+                        let events = ui.input(|input| input.events.clone());
+                        let hovered = response.hovered();
+                        for event in events {
+                            match event {
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button,
+                                    pressed,
+                                    modifiers,
+                                } => {
+                                    let Some(button_code) = terminal_mouse_button_code(button)
+                                    else {
+                                        continue;
+                                    };
+                                    if !surface_rect.contains(pos) {
+                                        if !pressed {
+                                            app.terminal_mouse_button = None;
+                                        }
+                                        continue;
+                                    }
+                                    let Some(point) = terminal_point_from_pointer(
+                                        Some(pos),
+                                        &row_rects,
+                                        cell_width,
+                                        terminal_cols,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let modifier_bits = terminal_mouse_modifier_bits(&modifiers);
+                                    if pressed {
+                                        app.terminal_mouse_button = Some(button_code);
+                                        app.send_terminal_mouse_event(
+                                            point,
+                                            button_code,
+                                            false,
+                                            true,
+                                            modifier_bits,
+                                        );
+                                    } else {
+                                        let released = app
+                                            .terminal_mouse_button
+                                            .take()
+                                            .unwrap_or(button_code);
+                                        app.send_terminal_mouse_event(
+                                            point,
+                                            released,
+                                            false,
+                                            false,
+                                            modifier_bits,
+                                        );
+                                    }
+                                }
+                                egui::Event::PointerMoved(pos) => {
+                                    if !hovered && app.terminal_mouse_button.is_none() {
+                                        continue;
+                                    }
+                                    let mode = app.terminals.active_mouse_reporting_mode();
+                                    let (motion, button) = if mode == 1003 {
+                                        (true, app.terminal_mouse_button.unwrap_or(3))
+                                    } else if mode == 1002 {
+                                        match app.terminal_mouse_button {
+                                            Some(button) if button <= 2 => (true, button),
+                                            _ => continue,
+                                        }
+                                    } else {
+                                        continue;
+                                    };
+                                    let Some(point) = terminal_point_from_pointer(
+                                        Some(pos),
+                                        &row_rects,
+                                        cell_width,
+                                        terminal_cols,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let modifier_bits = ui.input(|input| {
+                                        terminal_mouse_modifier_bits(&input.modifiers)
+                                    });
+                                    app.send_terminal_mouse_event(
+                                        point,
+                                        button,
+                                        motion,
+                                        true,
+                                        modifier_bits,
+                                    );
+                                }
+                                egui::Event::MouseWheel {
+                                    delta, modifiers, ..
+                                } => {
+                                    let button = if delta.y > 0.0 {
+                                        64u8
+                                    } else if delta.y < 0.0 {
+                                        65
+                                    } else if delta.x > 0.0 {
+                                        66
+                                    } else if delta.x < 0.0 {
+                                        67
+                                    } else {
+                                        continue;
+                                    };
+                                    let Some(pos) = response.hover_pos() else {
+                                        continue;
+                                    };
+                                    let Some(point) = terminal_point_from_pointer(
+                                        Some(pos),
+                                        &row_rects,
+                                        cell_width,
+                                        terminal_cols,
+                                    ) else {
+                                        continue;
+                                    };
+                                    app.send_terminal_mouse_event(
+                                        point,
+                                        button,
+                                        false,
+                                        true,
+                                        terminal_mouse_modifier_bits(&modifiers),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !mouse_captures && response.drag_started() {
                         // egui only reports drag_started after the pointer passes
                         // its drag threshold; anchor at the original press point so
                         // the first selected characters are not lost.
@@ -4930,7 +5058,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             ctx.memory_mut(|m| m.request_focus(surface_id));
                         }
                     }
-                    if response.dragged() {
+                    if !mouse_captures && response.dragged() {
                         if let Some(point) = terminal_point_from_pointer(
                             response.interact_pointer_pos(),
                             &row_rects,
@@ -4947,7 +5075,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                         }
                     }
-                    if response.drag_stopped() {
+                    if !mouse_captures && response.drag_stopped() {
                         let empty = app
                             .terminals
                             .active_mut()
@@ -4969,13 +5097,17 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                         }
                         if !opened_link {
-                            if response.interact_pointer_pos().is_some() {
+                            if !mouse_captures && response.interact_pointer_pos().is_some() {
                                 app.terminals.clear_selection_active();
                             }
                             app.terminal_keyboard_active = true;
                             app.terminal_focus = false;
                             ctx.memory_mut(|m| m.request_focus(surface_id));
-                            app.status = "终端已聚焦：拖动选择后 Ctrl+Shift+C 复制，Ctrl+F 查找，Ctrl+Click 打开链接，Ctrl+C 中断".into();
+                            app.status = if mouse_captures {
+                                "终端已聚焦：鼠标事件已发送给前台程序；Shift+拖动可选择，Ctrl+Click 打开链接，Ctrl+F 查找".into()
+                            } else {
+                                "终端已聚焦：拖动选择后 Ctrl+Shift+C 复制，Ctrl+F 查找，Ctrl+Click 打开链接，Ctrl+C 中断".into()
+                            };
                         }
                     }
                 }
