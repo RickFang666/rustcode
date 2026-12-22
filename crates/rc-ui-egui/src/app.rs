@@ -38,7 +38,10 @@ pub(super) struct SettingsUiState {
 
 /// Result of matching one key press against the keymap.
 enum KeybindingOutcome {
-    Command(String),
+    Command {
+        command: String,
+        args: Option<serde_json::Value>,
+    },
     Pending,
     NoMatch,
 }
@@ -770,7 +773,7 @@ use rc_syntax::{language_for_path, HighlightKind};
 use rc_ui::{EditorView, Theme};
 use rc_workspace::{
     copy_across_roots, load_task_inputs, load_tasks_with_registry, move_across_roots, Chord,
-    ConditionContext, CrossRootCopy, FileOperations, Keymap, LanguageServerRegistry,
+    ConditionContext, CrossRootCopy, FileOperations, Keybinding, Keymap, LanguageServerRegistry,
     ProblemMatcherRegistry, Settings, TaskDefinition, TaskGroup, TaskInput, TaskInputKind,
 };
 
@@ -1956,7 +1959,7 @@ impl EditorApp {
             }
             format!("{status} · {}", warnings.join(" · "))
         };
-        let keymap = Keymap::load_for_workspace(&workspace_root);
+        let keymap = load_keymap_with_extension_bindings(&workspace_root, &extensions);
         let show_line_numbers = settings.editor.line_numbers.unwrap_or(true);
         let workspace_tasks = load_tasks_with_registry(&workspace_root, &problem_matcher_registry)
             .unwrap_or_default();
@@ -4501,13 +4504,22 @@ impl EditorApp {
     }
 
     fn keybinding_command(&self, key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
+        self.keybinding_command_with_args(key, modifiers)
+            .map(|(command, _)| command)
+    }
+
+    fn keybinding_command_with_args(
+        &self,
+        key: egui::Key,
+        modifiers: &egui::Modifiers,
+    ) -> Option<(String, Option<serde_json::Value>)> {
         let chord = key_chord(key, modifiers)?;
         let context = ConditionContext::new()
             .with("editorTextFocus", true)
             .with("inputFocus", false);
         self.keymap
             .resolve_best(&chord, &context)
-            .map(|binding| binding.command.clone())
+            .map(|binding| (binding.command.clone(), binding.args.clone()))
     }
 
     /// Feed one key press into the keymap, handling multi-chord sequences
@@ -4529,7 +4541,10 @@ impl EditorApp {
             .with("editorTextFocus", true)
             .with("inputFocus", false);
         if let Some(binding) = self.keymap.resolve_sequence_best(&sequence, &context) {
-            return KeybindingOutcome::Command(binding.command.clone());
+            return KeybindingOutcome::Command {
+                command: binding.command.clone(),
+                args: binding.args.clone(),
+            };
         }
         if self.keymap.is_chord_prefix(&sequence, &context) {
             let labels = sequence
@@ -4907,7 +4922,6 @@ impl EditorApp {
         self.context_root = new_root.clone();
         let settings = Settings::load_for_workspace(&new_root);
         self.apply_loaded_settings(settings);
-        self.keymap = Keymap::load_for_workspace(&new_root);
         self.pending_chord.clear();
         self.config_paths = AppConfigPaths::for_workspace(&new_root);
         self.config_monitor = FileMonitor::new();
@@ -4918,6 +4932,7 @@ impl EditorApp {
         let (problem_matcher_registry, matcher_failures) =
             load_workspace_problem_matchers(&extensions);
         self.extensions = extensions;
+        self.keymap = load_keymap_with_extension_bindings(&new_root, &self.extensions);
         self.problem_matcher_registry = problem_matcher_registry;
         self.extension_load_failures = extension_failures
             .into_iter()
@@ -9089,7 +9104,10 @@ impl EditorApp {
             }
             Err(error) => errors.push(format!("settings.json: {error}")),
         }
-        match Keymap::load_from_paths(&self.config_paths.keybindings) {
+        match Keymap::load_from_paths_with_extension_bindings(
+            &self.config_paths.keybindings,
+            extension_keymap_bindings(&self.extensions),
+        ) {
             Ok(keymap) => {
                 if keymap != self.keymap {
                     self.keymap = keymap;
@@ -11528,6 +11546,15 @@ impl EditorApp {
 
     /// 执行一条内置或扩展命令。
     fn execute_command(&mut self, id: &str, ctx: &egui::Context) {
+        self.execute_command_with_args(id, serde_json::Value::Null, ctx);
+    }
+
+    fn execute_command_with_args(
+        &mut self,
+        id: &str,
+        args: serde_json::Value,
+        ctx: &egui::Context,
+    ) {
         match id {
             "workbench.action.save" | "workbench.action.files.save" => self.save(),
             "workbench.action.quickOpen" => self.open_palette(PaletteMode::Files),
@@ -11652,12 +11679,13 @@ impl EditorApp {
             "workbench.action.openGlobalKeybindings" => self.open_user_config_layer(true),
             "rustcode.reloadConfig" => {
                 self.apply_loaded_settings(Settings::load_for_workspace(&self.context_root));
-                self.keymap = Keymap::load_for_workspace(&self.workspace_root);
                 self.pending_chord.clear();
                 self.debug.reload(Some(&self.document.path.clone()));
                 let lsp_reload_error = self.reload_lsp_configuration().err();
                 let (extensions, mut failures) = load_workspace_extensions(&self.workspace_root);
                 self.extensions = extensions;
+                self.keymap =
+                    load_keymap_with_extension_bindings(&self.workspace_root, &self.extensions);
                 let (registry, matcher_failures) =
                     load_workspace_problem_matchers(&self.extensions);
                 self.problem_matcher_registry = registry;
@@ -11818,7 +11846,7 @@ impl EditorApp {
             "workbench.action.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             "workbench.action.cancelExtensionCommand" => self.cancel_extension_command(),
             other if self.extensions.registry().contains(other) => {
-                self.execute_extension_command(other, serde_json::Value::Null)
+                self.execute_extension_command(other, args)
             }
             other => self.status = format!("未知命令: {other}"),
         }
@@ -12186,8 +12214,12 @@ impl EditorApp {
                     if command_chord || !self.pending_chord.is_empty() {
                         let had_pending = !self.pending_chord.is_empty();
                         match self.resolve_keybinding_input(key, &modifiers) {
-                            KeybindingOutcome::Command(command) => {
-                                self.execute_command(&command, ctx);
+                            KeybindingOutcome::Command { command, args } => {
+                                self.execute_command_with_args(
+                                    &command,
+                                    args.unwrap_or(serde_json::Value::Null),
+                                    ctx,
+                                );
                                 continue;
                             }
                             KeybindingOutcome::Pending => continue,
@@ -12195,9 +12227,14 @@ impl EditorApp {
                                 // A pending prefix falls back to the key's own
                                 // single-chord binding when it does not continue.
                                 if had_pending {
-                                    if let Some(command) = self.keybinding_command(key, &modifiers)
+                                    if let Some((command, args)) =
+                                        self.keybinding_command_with_args(key, &modifiers)
                                     {
-                                        self.execute_command(&command, ctx);
+                                        self.execute_command_with_args(
+                                            &command,
+                                            args.unwrap_or(serde_json::Value::Null),
+                                            ctx,
+                                        );
                                         continue;
                                     }
                                 }
@@ -13430,6 +13467,23 @@ fn filtered_commands(query: &str) -> Vec<(&'static str, &'static str)> {
         .copied()
         .filter(|(id, title)| command_matches(&query, id, title))
         .collect()
+}
+
+fn extension_keymap_bindings(extensions: &ExtensionHost) -> Vec<Keybinding> {
+    extensions
+        .keybinding_contributions()
+        .into_iter()
+        .map(|binding| Keybinding {
+            key: binding.key,
+            command: binding.command,
+            when_expr: binding.when_expr,
+            args: binding.args,
+        })
+        .collect()
+}
+
+fn load_keymap_with_extension_bindings(root: &Path, extensions: &ExtensionHost) -> Keymap {
+    Keymap::load_for_workspace_with_extension_bindings(root, extension_keymap_bindings(extensions))
 }
 
 /// 扫描工作区 `.rustcode/extensions` 与用户扩展目录。
@@ -27584,6 +27638,27 @@ fn main() {
             )
             .unwrap();
         }
+        let key_dir = extensions_root.join("key-ext");
+        std::fs::create_dir_all(&key_dir).unwrap();
+        std::fs::write(
+            key_dir.join("package.json"),
+            r#"{
+              "name": "key-ext",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "activationEvents": ["onCommand:key-ext.run"],
+              "contributes": {
+                "commands": [{"command": "key-ext.run", "title": "Run"}],
+                "keybindings": [{
+                  "key": "ctrl+alt+shift+f12",
+                  "command": "key-ext.run",
+                  "when": "editorTextFocus",
+                  "args": {"from": "keybinding"}
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
         std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
         std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(root.join("script.py"), "print('hi')\n").unwrap();
@@ -27624,6 +27699,49 @@ fn main() {
         assert!(!app.extensions.is_activated("scm-view"));
         assert!(!app.extensions.is_activated("debug-ext"));
         assert!(!app.extensions.is_activated("debug-any"));
+        let key_modifiers = egui::Modifiers {
+            alt: true,
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            app.keybinding_command(egui::Key::F12, &key_modifiers)
+                .as_deref(),
+            Some("key-ext.run")
+        );
+        assert!(
+            app.keymap
+                .resolve_best("ctrl+alt+shift+f12", &ConditionContext::new())
+                .is_none(),
+            "when clause must gate the extension keybinding"
+        );
+        let key_args = match app.resolve_keybinding_input(egui::Key::F12, &key_modifiers) {
+            KeybindingOutcome::Command { command, args } => {
+                assert_eq!(command, "key-ext.run");
+                args
+            }
+            KeybindingOutcome::Pending => panic!("unexpected pending chord"),
+            KeybindingOutcome::NoMatch => panic!("extension keybinding did not match"),
+        };
+        assert_eq!(key_args, Some(serde_json::json!({"from": "keybinding"})));
+        assert!(!app.extensions.is_activated("key-ext"));
+        let key_ctx = egui::Context::default();
+        app.execute_command_with_args(
+            "key-ext.run",
+            key_args.unwrap_or(serde_json::Value::Null),
+            &key_ctx,
+        );
+        let key_deadline = Instant::now() + Duration::from_secs(5);
+        while app.extension_command_pending() {
+            app.poll_extension_command();
+            assert!(
+                Instant::now() < key_deadline,
+                "keybinding command timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.extensions.is_activated("key-ext"));
 
         // A command not declared by the activation events is rejected while the
         // extension is dormant, and nothing is dispatched.

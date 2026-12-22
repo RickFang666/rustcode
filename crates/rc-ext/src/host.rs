@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::activation::{manifest_matches, ActivationTrigger};
 use crate::command::{CommandHandler, CommandRegistry, CommandSource};
-use crate::manifest::ExtensionManifest;
+use crate::manifest::{ExtensionManifest, KeybindingContribution};
 #[cfg(feature = "wasm")]
 use crate::wasm::WasmProgram;
 use crate::ExtensionError;
@@ -287,6 +287,14 @@ impl ExtensionHost {
             }
         }
         commands.into_iter().collect()
+    }
+
+    /// 已加载扩展贡献的默认快捷键（按当前平台解析，保持加载顺序）。
+    pub fn keybinding_contributions(&self) -> Vec<KeybindingContribution> {
+        self.extensions
+            .iter()
+            .flat_map(|extension| extension.manifest.keybinding_contributions())
+            .collect()
     }
 
     /// 扩展贡献的命名 problem pattern `(extension name, raw contribution)`。

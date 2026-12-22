@@ -341,7 +341,18 @@ impl Keymap {
     /// 默认快捷键 + 用户配置 + 工作区覆盖（后者优先）。
     /// Invalid layers are skipped; hot reload uses [`Self::load_from_paths`].
     pub fn load_for_workspace(root: &std::path::Path) -> Self {
+        Self::load_for_workspace_with_extension_bindings(root, Vec::new())
+    }
+
+    /// Defaults → extension defaults → user → workspace layers (later entries
+    /// win). Extension bindings carry no file path, so they are inserted before
+    /// user/workspace overrides and can still be overridden by either layer.
+    pub fn load_for_workspace_with_extension_bindings(
+        root: &std::path::Path,
+        extension_bindings: Vec<Keybinding>,
+    ) -> Self {
         let mut map = Self::default_keymap();
+        map.bindings.extend(extension_bindings);
         for path in Self::workspace_paths(root) {
             if !path.is_file() {
                 continue;
@@ -358,7 +369,17 @@ impl Keymap {
     /// Strict layer loader for hot reload: missing files are skipped, but an
     /// unreadable or malformed existing layer returns an error with its path.
     pub fn load_from_paths(paths: &[std::path::PathBuf]) -> Result<Self, String> {
+        Self::load_from_paths_with_extension_bindings(paths, Vec::new())
+    }
+
+    /// Strict layer loader with extension default bindings between built-ins
+    /// and user/workspace files.
+    pub fn load_from_paths_with_extension_bindings(
+        paths: &[std::path::PathBuf],
+        extension_bindings: Vec<Keybinding>,
+    ) -> Result<Self, String> {
         let mut map = Self::default_keymap();
+        map.bindings.extend(extension_bindings);
         for path in paths {
             if !path.is_file() {
                 continue;
@@ -726,6 +747,58 @@ mod tests {
         std::fs::write(&second, r#"[{"key":"ctrl+alt+u","command":"#).unwrap();
         let error = Keymap::load_from_paths(&paths).unwrap_err();
         assert!(error.contains("second.json"), "error={error}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_bindings_apply_between_defaults_and_user_layers() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-keys-extensions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let user = root.join("user.json");
+        std::fs::write(&user, r#"[{"key":"ctrl+alt+u","command":"user.override"}]"#).unwrap();
+        let bindings = vec![
+            Keybinding {
+                key: "ctrl+p".into(),
+                command: "ext.palette".into(),
+                when_expr: None,
+                args: None,
+            },
+            Keybinding {
+                key: "ctrl+alt+u".into(),
+                command: "ext.override".into(),
+                when_expr: None,
+                args: None,
+            },
+            Keybinding {
+                key: "ctrl+alt+e".into(),
+                command: "ext.only".into(),
+                when_expr: None,
+                args: None,
+            },
+        ];
+        let map = Keymap::load_from_paths_with_extension_bindings(&[user], bindings).unwrap();
+        let ctx = ConditionContext::new();
+        assert_eq!(
+            map.resolve_best("ctrl+p", &ctx).unwrap().command,
+            "ext.palette",
+            "extension defaults override built-in defaults"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+alt+e", &ctx).unwrap().command,
+            "ext.only"
+        );
+        assert_eq!(
+            map.resolve_best("ctrl+alt+u", &ctx).unwrap().command,
+            "user.override",
+            "user layers override extension defaults"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

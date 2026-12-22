@@ -56,6 +56,15 @@ impl CommandContribution {
     }
 }
 
+/// `contributes.keybindings` 中按当前平台解析后的默认快捷键。
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeybindingContribution {
+    pub key: String,
+    pub command: String,
+    pub when_expr: Option<String>,
+    pub args: Option<Value>,
+}
+
 /// 扩展清单。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtensionManifest {
@@ -150,6 +159,45 @@ impl ExtensionManifest {
             .unwrap_or(&[])
     }
 
+    /// 解析 `contributes.keybindings`，按平台覆盖（`win`/`mac`/`linux`）
+    /// 选择键位并回退到通用 `key`；缺少命令或有效键位的条目被忽略。
+    pub fn keybinding_contributions(&self) -> Vec<KeybindingContribution> {
+        let mut out = Vec::new();
+        let Some(items) = self
+            .contributes
+            .get("keybindings")
+            .and_then(Value::as_array)
+        else {
+            return out;
+        };
+        for item in items {
+            let Some(command) = item
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|command| !command.is_empty())
+            else {
+                continue;
+            };
+            let Some(key) = platform_keybinding_key(item) else {
+                continue;
+            };
+            let when_expr = item
+                .get("when")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|when| !when.is_empty())
+                .map(ToOwned::to_owned);
+            out.push(KeybindingContribution {
+                key: key.to_string(),
+                command: command.to_string(),
+                when_expr,
+                args: item.get("args").cloned(),
+            });
+        }
+        out
+    }
+
     /// 检查清单是否贡献了指定命令。
     pub fn has_command(&self, id: &str) -> bool {
         self.contributes
@@ -192,6 +240,21 @@ impl ExtensionManifest {
             ))
         }
     }
+}
+
+fn platform_keybinding_key(item: &Value) -> Option<&str> {
+    let platform = if cfg!(target_os = "windows") {
+        "win"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else {
+        "linux"
+    };
+    item.get(platform)
+        .and_then(Value::as_str)
+        .or_else(|| item.get("key").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
 }
 
 /// 极简 semver 匹配（只覆盖 `^x.y.z`），避免引入额外依赖。
@@ -326,6 +389,50 @@ mod tests {
         );
         assert_eq!(manifest.problem_matcher_contributions().len(), 1);
         assert_eq!(manifest.problem_matcher_contributions()[0]["name"], "lint");
+    }
+
+    #[test]
+    fn resolves_platform_keybindings_and_ignores_invalid_entries() {
+        let manifest = ExtensionManifest::from_json(
+            r#"{
+              "name": "keys", "version": "0.1.0",
+              "contributes": {
+                "keybindings": [
+                  {
+                    "key": "ctrl+alt+1",
+                    "win": "ctrl+alt+w",
+                    "mac": "cmd+alt+m",
+                    "linux": "ctrl+alt+l",
+                    "command": "keys.run",
+                    "when": "editorTextFocus",
+                    "args": {"mode": "fast"}
+                  },
+                  {"key": "ctrl+alt+2", "command": "keys.second"},
+                  {"key": "", "command": "keys.invalid"},
+                  {"command": "keys.no-key"},
+                  {"key": "ctrl+alt+3"}
+                ]
+              }
+            }"#,
+        )
+        .unwrap();
+        let bindings = manifest.keybinding_contributions();
+        assert_eq!(bindings.len(), 2);
+        let expected = if cfg!(target_os = "windows") {
+            "ctrl+alt+w"
+        } else if cfg!(target_os = "macos") {
+            "cmd+alt+m"
+        } else {
+            "ctrl+alt+l"
+        };
+        assert_eq!(bindings[0].key, expected);
+        assert_eq!(bindings[0].command, "keys.run");
+        assert_eq!(bindings[0].when_expr.as_deref(), Some("editorTextFocus"));
+        assert_eq!(bindings[0].args, Some(serde_json::json!({"mode": "fast"})));
+        assert_eq!(bindings[1].key, "ctrl+alt+2");
+        assert_eq!(bindings[1].command, "keys.second");
+        assert!(bindings[1].when_expr.is_none());
+        assert!(bindings[1].args.is_none());
     }
 
     #[test]
