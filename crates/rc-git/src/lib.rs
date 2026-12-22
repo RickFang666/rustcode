@@ -4,7 +4,7 @@ pub mod inline;
 
 pub use inline::{inline_diff, InlineDiff};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -394,6 +394,151 @@ impl GitState {
                 }
                 Err(error) => self.error = Some(error),
             }
+        }
+        changed
+    }
+}
+
+/// One workspace repository and its most recently sampled status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRepositoryState {
+    pub root: PathBuf,
+    pub status: GitStatus,
+    pub error: Option<String>,
+}
+
+/// Discover the distinct repository roots represented by workspace folders.
+///
+/// Folder order is preserved, nested folders sharing an ancestor repository are
+/// collapsed, and non-repository folders are ignored.
+pub fn discover_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut repositories = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        let Some(repository) = discover_repo(root) else {
+            continue;
+        };
+        if seen.insert(repository.clone()) {
+            repositories.push(repository);
+        }
+    }
+    repositories
+}
+
+fn repository_status_snapshot(root: PathBuf) -> GitRepositoryState {
+    match status(&root) {
+        Ok(status) => GitRepositoryState {
+            root,
+            status,
+            error: None,
+        },
+        Err(error) => GitRepositoryState {
+            root,
+            status: GitStatus::default(),
+            error: Some(error.to_string()),
+        },
+    }
+}
+
+/// Background status aggregator for every repository in a multi-root workspace.
+pub struct GitWorkspaceState {
+    pub roots: Vec<PathBuf>,
+    pub repositories: Vec<GitRepositoryState>,
+    pub loading: bool,
+    pub error: Option<String>,
+    generation: u64,
+    sender: Sender<(u64, Vec<GitRepositoryState>)>,
+    receiver: Receiver<(u64, Vec<GitRepositoryState>)>,
+}
+
+impl Default for GitWorkspaceState {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            roots: Vec::new(),
+            repositories: Vec::new(),
+            loading: false,
+            error: None,
+            generation: 0,
+            sender,
+            receiver,
+        }
+    }
+}
+
+impl GitWorkspaceState {
+    /// Replace the workspace folder set and begin a background refresh.
+    pub fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.roots = roots;
+        self.repositories.clear();
+        self.error = None;
+        self.refresh();
+    }
+
+    /// Refresh repository discovery and status without blocking the UI thread.
+    pub fn refresh(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.error = None;
+        let candidates: Vec<PathBuf> = self
+            .roots
+            .iter()
+            .filter(|root| {
+                root.ancestors()
+                    .any(|ancestor| ancestor.join(".git").exists())
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            self.loading = false;
+            self.repositories.clear();
+            return;
+        }
+        let sender = self.sender.clone();
+        self.loading = true;
+        let spawned = std::thread::Builder::new()
+            .name("rc-git-workspace".into())
+            .spawn(move || {
+                let repositories = discover_repositories(&candidates);
+                let results = std::thread::scope(|scope| {
+                    let handles: Vec<_> = repositories
+                        .into_iter()
+                        .map(|root| {
+                            let fallback_root = root.clone();
+                            let handle = scope.spawn(move || repository_status_snapshot(root));
+                            (fallback_root, handle)
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|(root, handle)| {
+                            handle.join().unwrap_or_else(|_| GitRepositoryState {
+                                root,
+                                status: GitStatus::default(),
+                                error: Some("Git repository status worker panicked".into()),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let _ = sender.send((generation, results));
+            });
+        if let Err(error) = spawned {
+            self.loading = false;
+            self.error = Some(format!("failed to start workspace Git worker: {error}"));
+        }
+    }
+
+    /// Poll for the latest completed generation.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((generation, repositories)) = self.receiver.try_recv() {
+            if generation != self.generation {
+                continue;
+            }
+            self.loading = false;
+            self.repositories = repositories;
+            self.error = None;
+            changed = true;
         }
         changed
     }
@@ -1667,6 +1812,98 @@ mod tests {
     }
 
     #[test]
+    fn workspace_git_discovers_deduplicates_and_aggregates_repositories() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-git-workspace-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        let nested = frontend.join("packages/web");
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&backend).unwrap();
+        std::fs::create_dir_all(&plain).unwrap();
+        for (repo, file, initial, modified) in [
+            (&frontend, "packages/web/web.txt", "web one\n", "web two\n"),
+            (&backend, "back.txt", "back one\n", "back two\n"),
+        ] {
+            git_ok(repo, &["init"]);
+            git_ok(repo, &["checkout", "-b", "main"]);
+            git_ok(repo, &["config", "user.name", "Workspace Test"]);
+            git_ok(repo, &["config", "user.email", "workspace@example.com"]);
+            git_ok(repo, &["config", "core.autocrlf", "false"]);
+            std::fs::write(repo.join(file), initial).unwrap();
+            git_ok(repo, &["add", "."]);
+            git_ok(repo, &["commit", "-m", "initial"]);
+            std::fs::write(repo.join(file), modified).unwrap();
+        }
+        std::fs::write(plain.join("notes.txt"), "not a repo\n").unwrap();
+        let frontend = std::fs::canonicalize(&frontend).unwrap();
+        let backend = std::fs::canonicalize(&backend).unwrap();
+
+        let mut state = GitWorkspaceState::default();
+        state.set_roots(vec![
+            nested,
+            backend.clone(),
+            frontend.clone(),
+            plain.clone(),
+            backend.clone(),
+        ]);
+        assert!(state.loading);
+        wait_workspace_refresh(&mut state, std::time::Duration::from_secs(20));
+        assert!(state.error.is_none(), "{:?}", state.error);
+        let roots: Vec<_> = state
+            .repositories
+            .iter()
+            .map(|repository| repository.root.clone())
+            .collect();
+        assert_eq!(roots, vec![frontend.clone(), backend.clone()]);
+        assert_eq!(state.repositories.len(), 2);
+        assert!(state
+            .repositories
+            .iter()
+            .all(|repository| repository.error.is_none()));
+        assert_eq!(state.repositories[0].status.branch.as_deref(), Some("main"));
+        assert_eq!(state.repositories[1].status.branch.as_deref(), Some("main"));
+        assert!(state.repositories[0]
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("web.txt")));
+        assert!(!state.repositories[0]
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("back.txt")));
+        assert!(state.repositories[1]
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("back.txt")));
+        assert!(!state.repositories[1]
+            .status
+            .changes
+            .iter()
+            .any(|change| change.path.ends_with("web.txt")));
+
+        // Replacing the workspace root set drops repositories that are no longer
+        // represented and skips spawning a worker when no folder is in a repo.
+        state.set_roots(vec![plain]);
+        assert!(!state.loading);
+        assert!(state.repositories.is_empty());
+        assert!(state.error.is_none());
+        assert!(!state.poll());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn parses_unified_diff_hunks_and_lines() {
         let patch = "diff --git a/src/main.rs b/src/main.rs\nindex 1..2 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1,3 +1,4 @@ fn main()\n fn main() {\n-    old();\n+    new();\n+    more();\n }\n";
         let files = parse_unified_diff(patch, Path::new("/repo"));
@@ -1726,6 +1963,21 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn wait_workspace_refresh(state: &mut GitWorkspaceState, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            state.poll();
+            if !state.loading {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workspace git status refresh timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     fn wait_state_refresh(state: &mut GitState, timeout: std::time::Duration) {
