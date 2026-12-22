@@ -1,12 +1,110 @@
 //! Multi-instance integrated terminal state (PTY + VT emulator per tab).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rc_terminal::{Cell, Pty, PtySession, TerminalConfig, TerminalEmulator, TerminalSize};
+use serde_json::Value;
 
 const TERMINAL_ROWS: usize = 14;
 const TERMINAL_COLS: usize = 120;
 const TERMINAL_HISTORY_RENDER_LIMIT: usize = 2_000;
+/// VS Code-compatible safe defaults for `terminal.integrated.allowedLinkSchemes`.
+pub const DEFAULT_TERMINAL_LINK_SCHEMES: &[&str] = &["file", "http", "https", "mailto"];
+const MAX_TERMINAL_URI_BYTES: usize = 2048;
+
+/// Configured external URI schemes for terminal links. Detection still
+/// recognizes other safe schemes so clicking one can show the explicit
+/// allow-scheme confirmation instead of silently dropping it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalLinkPolicy {
+    schemes: Vec<String>,
+}
+
+impl Default for TerminalLinkPolicy {
+    fn default() -> Self {
+        Self {
+            schemes: DEFAULT_TERMINAL_LINK_SCHEMES
+                .iter()
+                .map(|scheme| (*scheme).to_string())
+                .collect(),
+        }
+    }
+}
+
+impl TerminalLinkPolicy {
+    /// Parse `terminal.integrated.allowedLinkSchemes` from either the flat
+    /// VS Code dotted key or a nested `terminal.integrated` settings object.
+    pub fn from_settings(extra: &Value) -> Self {
+        let raw = extra
+            .get("terminal.integrated.allowedLinkSchemes")
+            .or_else(|| extra.pointer("/terminal/integrated/allowedLinkSchemes"));
+        let Some(values) = raw.and_then(Value::as_array) else {
+            return Self::default();
+        };
+        let mut unique = BTreeSet::new();
+        for value in values {
+            if let Some(scheme) = value.as_str().and_then(normalize_terminal_scheme) {
+                if !is_forbidden_external_scheme(&scheme) {
+                    unique.insert(scheme);
+                }
+            }
+        }
+        Self {
+            schemes: unique.into_iter().collect(),
+        }
+    }
+
+    pub fn schemes(&self) -> &[String] {
+        &self.schemes
+    }
+
+    pub fn allows(&self, scheme: &str) -> bool {
+        normalize_terminal_scheme(scheme).is_some_and(|scheme| self.schemes.contains(&scheme))
+    }
+
+    pub fn with_scheme(&self, scheme: &str) -> Option<Self> {
+        let scheme = normalize_terminal_scheme(scheme)?;
+        if is_forbidden_external_scheme(&scheme) {
+            return None;
+        }
+        let mut next = self.clone();
+        if !next.schemes.contains(&scheme) {
+            next.schemes.push(scheme);
+            next.schemes.sort();
+        }
+        Some(next)
+    }
+
+    pub fn as_json_value(&self) -> Value {
+        Value::Array(
+            self.schemes
+                .iter()
+                .map(|scheme| Value::String(scheme.clone()))
+                .collect(),
+        )
+    }
+}
+
+/// Normalize a URI scheme to lowercase and validate RFC-3986 scheme syntax.
+pub fn normalize_terminal_scheme(raw: &str) -> Option<String> {
+    let scheme = raw.trim().trim_end_matches(':').to_ascii_lowercase();
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !(2..=32).contains(&scheme.len())
+        || !first.is_ascii_alphabetic()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    Some(scheme)
+}
+
+/// Extract and normalize the scheme from a URI string.
+pub fn terminal_uri_scheme(uri: &str) -> Option<String> {
+    let (scheme, _) = uri.trim().split_once(':')?;
+    normalize_terminal_scheme(scheme)
+}
 
 /// A point in the terminal's combined rendered rows (bounded scrollback + screen).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -760,7 +858,32 @@ fn detect_links_in_rows(
     let text: String = logical.iter().map(|cell| cell.ch).collect();
     let lower = text.to_ascii_lowercase();
     let mut url_ranges: Vec<(usize, usize)> = Vec::new();
-    for scheme in ["http://", "https://", "mailto:"] {
+    let mut record_plain_link = |start: usize, end: usize, target: TerminalLinkTarget| {
+        if end <= start {
+            return;
+        }
+        let char_start = text[..start].chars().count();
+        let char_end = text[..end].chars().count();
+        if char_end <= char_start {
+            return;
+        }
+        let overlaps_explicit = explicit_ranges
+            .iter()
+            .any(|(range_start, range_end)| char_start < *range_end && char_end > *range_start);
+        let overlaps_url = url_ranges
+            .iter()
+            .any(|(range_start, range_end)| char_start < *range_end && char_end > *range_start);
+        if overlaps_explicit || overlaps_url {
+            return;
+        }
+        let segments = logical_link_segments(&logical[char_start..char_end]);
+        if !segments.is_empty() {
+            url_ranges.push((char_start, char_end));
+            links.push(TerminalLink { segments, target });
+        }
+    };
+
+    for scheme in ["http://", "https://", "mailto:", "tel:", "file://"] {
         let mut from = 0usize;
         while from < lower.len() {
             let Some(relative) = lower[from..].find(scheme) else {
@@ -772,42 +895,42 @@ fn detect_links_in_rows(
                 from = start + scheme.len();
                 continue;
             }
-            let mut end = start + scheme.len();
-            for ch in text[end..].chars() {
-                if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
-                    break;
-                }
-                end += ch.len_utf8();
-            }
-            while end > start + scheme.len() {
-                let Some(last) = text[..end].chars().next_back() else {
-                    break;
-                };
-                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
-                    end -= last.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let char_start = text[..start].chars().count();
-            let char_end = text[..end].chars().count();
-            if char_end > char_start && is_allowed_external_url(&text[start..end]) {
-                let overlaps_explicit = explicit_ranges.iter().any(|(range_start, range_end)| {
-                    char_start < *range_end && char_end > *range_start
-                });
-                if !overlaps_explicit {
-                    let segments = logical_link_segments(&logical[char_start..char_end]);
-                    if !segments.is_empty() {
-                        url_ranges.push((char_start, char_end));
-                        links.push(TerminalLink {
-                            segments,
-                            target: TerminalLinkTarget::Url(text[start..end].to_string()),
-                        });
-                    }
-                }
+            let end = scan_terminal_uri_end(&text, start + scheme.len());
+            if let Some(target) = terminal_hyperlink_target(&text[start..end]) {
+                record_plain_link(start, end, target);
             }
             from = end.max(start + scheme.len());
         }
+    }
+
+    // Generic scheme:// links are detected too; the configured policy is
+    // checked on activation so unknown schemes can trigger an explicit
+    // allow-scheme confirmation instead of being silently invisible.
+    let mut generic_from = 0usize;
+    while let Some(relative) = lower[generic_from..].find("://") {
+        let colon = generic_from + relative;
+        let mut scheme_start = colon;
+        while scheme_start > 0 {
+            let byte = lower.as_bytes()[scheme_start - 1];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let previous = text[..scheme_start].chars().next_back();
+        let scheme = &lower[scheme_start..colon];
+        let known = matches!(scheme, "http" | "https" | "file");
+        if !known
+            && !previous.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+            && normalize_terminal_scheme(scheme).is_some()
+        {
+            let end = scan_terminal_uri_end(&text, colon + 3);
+            if let Some(target) = terminal_hyperlink_target(&text[scheme_start..end]) {
+                record_plain_link(scheme_start, end, target);
+            }
+        }
+        generic_from = colon + 3;
     }
 
     let chars: Vec<char> = text.chars().collect();
@@ -854,49 +977,93 @@ fn detect_links_in_rows(
     links
 }
 
-fn is_allowed_external_url(uri: &str) -> bool {
+/// Scan a URI token starting at `end`, stopping at whitespace/quote-like
+/// delimiters and trimming sentence punctuation from the right edge.
+fn scan_terminal_uri_end(text: &str, mut end: usize) -> usize {
+    for ch in text[end..].chars() {
+        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+            break;
+        }
+        end += ch.len_utf8();
+    }
+    while end > 0 {
+        let Some(last) = text[..end].chars().next_back() else {
+            break;
+        };
+        if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+            end -= last.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn is_forbidden_external_scheme(scheme: &str) -> bool {
+    matches!(scheme, "javascript" | "data" | "vbscript" | "blob")
+}
+
+/// Validate an external terminal URI and return its normalized scheme.
+pub fn terminal_external_uri_scheme(uri: &str) -> Result<String, String> {
+    validate_external_uri(uri)
+}
+
+/// Validate an external URI's syntax independently of the configured allowlist.
+/// Dangerous script/data schemes and `file:` (handled internally) are rejected.
+fn validate_external_uri(uri: &str) -> Result<String, String> {
     let trimmed = uri.trim();
-    if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_TERMINAL_URI_BYTES
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
     {
-        return trimmed.len() > 7;
+        return Err("终端链接 URI 为空、过长或包含非法空白/控制字符".into());
     }
-    if trimmed
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
-    {
-        return trimmed.len() > 8;
+    let scheme = terminal_uri_scheme(trimmed).ok_or_else(|| "终端链接 URI 协议无效".to_string())?;
+    if is_forbidden_external_scheme(&scheme) || scheme == "file" {
+        return Err(format!("出于安全原因禁止外部打开 {scheme}: URI"));
     }
-    if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("mailto:"))
-    {
-        let address = trimmed[7..].split('?').next().unwrap_or("");
-        return !address.is_empty()
-            && address.contains('@')
-            && !address.chars().any(char::is_whitespace);
+    let rest = trimmed
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or_default();
+    let valid = match scheme.as_str() {
+        "http" | "https" => rest.starts_with("//") && rest.len() > 2,
+        "mailto" => {
+            let address = rest.split('?').next().unwrap_or("");
+            !address.is_empty() && address.contains('@') && !address.contains('/')
+        }
+        "tel" => {
+            !rest.is_empty()
+                && rest.chars().all(|ch| {
+                    ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.' | '(' | ')' | ';')
+                })
+        }
+        _ => !rest.is_empty(),
+    };
+    if !valid {
+        return Err(format!("终端链接 URI 不符合 {scheme}: 协议格式"));
     }
-    false
+    Ok(scheme)
 }
 
 fn terminal_hyperlink_target(uri: &str) -> Option<TerminalLinkTarget> {
     let uri = uri.trim();
-    let scheme = uri.split_once(':')?.0;
-    if scheme.eq_ignore_ascii_case("http")
-        || scheme.eq_ignore_ascii_case("https")
-        || scheme.eq_ignore_ascii_case("mailto")
-    {
-        return is_allowed_external_url(uri).then(|| TerminalLinkTarget::Url(uri.to_string()));
-    }
-    if scheme.eq_ignore_ascii_case("file") {
+    let scheme = terminal_uri_scheme(uri)?;
+    if scheme == "file" {
+        if uri.len() > MAX_TERMINAL_URI_BYTES || uri.chars().any(char::is_control) {
+            return None;
+        }
         return file_uri_to_path(uri).map(|path| TerminalLinkTarget::File {
             path,
             line: None,
             column: None,
         });
     }
-    None
+    validate_external_uri(uri)
+        .ok()
+        .map(|_| TerminalLinkTarget::Url(uri.to_string()))
 }
 
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
@@ -1037,11 +1204,30 @@ fn parse_file_link_token(
     ))
 }
 
-/// Open a URL with the platform's default protocol handler without a shell.
-pub fn open_external_url(url: &str) -> Result<(), String> {
-    if !is_allowed_external_url(url) {
-        return Err("仅支持打开 http/https/mailto 链接".into());
+/// Validate an external terminal URI and require its scheme to be present in
+/// `terminal.integrated.allowedLinkSchemes`.
+pub fn terminal_url_scheme_allowed(
+    url: &str,
+    policy: &TerminalLinkPolicy,
+) -> Result<String, String> {
+    let scheme = validate_external_uri(url)?;
+    if !policy.allows(&scheme) {
+        return Err(format!(
+            "终端链接协议 {scheme} 未在 terminal.integrated.allowedLinkSchemes 中允许"
+        ));
     }
+    Ok(scheme)
+}
+
+/// Open a URL with the platform's default protocol handler without a shell,
+/// using the VS Code-compatible default terminal link scheme allowlist.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    open_external_url_with_policy(url, &TerminalLinkPolicy::default())
+}
+
+/// Open an allowlisted external URI with the platform protocol handler.
+pub fn open_external_url_with_policy(url: &str, policy: &TerminalLinkPolicy) -> Result<(), String> {
+    terminal_url_scheme_allowed(url, policy)?;
     let (command, args) = external_open_command(url);
     let mut child = std::process::Command::new(command)
         .args(args)
@@ -1478,5 +1664,81 @@ mod tests {
             "terminal output={output:?}"
         );
         manager.close(0);
+    }
+    #[test]
+    fn terminal_link_policy_parses_defaults_nested_flat_and_validates_schemes() {
+        let defaults = TerminalLinkPolicy::from_settings(&serde_json::json!({}));
+        assert_eq!(defaults.schemes(), ["file", "http", "https", "mailto"]);
+        assert!(defaults.allows("http"));
+        assert!(defaults.allows("MAILTO:"));
+        assert!(!defaults.allows("ftp"));
+        assert!(!defaults.allows("javascript"));
+
+        let flat = TerminalLinkPolicy::from_settings(&serde_json::json!({
+            "terminal.integrated.allowedLinkSchemes": ["FTP:", " ssh ", "bad scheme", "http", "ftp"]
+        }));
+        assert_eq!(flat.schemes(), ["ftp", "http", "ssh"]);
+        let nested = TerminalLinkPolicy::from_settings(&serde_json::json!({
+            "terminal": { "integrated": { "allowedLinkSchemes": ["tel", "vscode-insiders"] } }
+        }));
+        assert_eq!(nested.schemes(), ["tel", "vscode-insiders"]);
+
+        assert_eq!(
+            normalize_terminal_scheme("vscode-insiders:").as_deref(),
+            Some("vscode-insiders")
+        );
+        assert_eq!(
+            normalize_terminal_scheme("a+b.c"),
+            Some("a+b.c".to_string())
+        );
+        assert_eq!(normalize_terminal_scheme("1bad"), None);
+        assert_eq!(normalize_terminal_scheme(""), None);
+        assert_eq!(
+            terminal_uri_scheme("CUSTOM://Service/Open"),
+            Some("custom".into())
+        );
+    }
+
+    #[test]
+    fn generic_uri_schemes_are_detected_and_gated_by_policy() {
+        let mut manager = TerminalManager::new();
+        manager.push_emulator_for_test("uri-policy", TerminalEmulator::new(4, 260));
+        manager.active_mut().unwrap().emulator.process_text(
+            "\x1b]8;;ssh://host/path\x07remote\x1b]8;;\x07 ftp://example.com/a custom://service/open tel:+1-555-0100 mailto:a@b.test file:///tmp/demo \x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07",
+        );
+        let links = manager.active().unwrap().links_in_row(0);
+        let targets: Vec<_> = links.iter().map(|link| &link.target).collect();
+        assert!(targets.contains(&&TerminalLinkTarget::Url("ssh://host/path".into())));
+        assert!(targets.contains(&&TerminalLinkTarget::Url("ftp://example.com/a".into())));
+        assert!(targets.contains(&&TerminalLinkTarget::Url("custom://service/open".into())));
+        assert!(targets.contains(&&TerminalLinkTarget::Url("tel:+1-555-0100".into())));
+        assert!(targets.contains(&&TerminalLinkTarget::Url("mailto:a@b.test".into())));
+        assert!(targets.iter().any(|target| matches!(target, TerminalLinkTarget::File { path, .. } if path.ends_with("demo"))));
+        assert!(!targets.iter().any(|target| matches!(target, TerminalLinkTarget::Url(url) if url.starts_with("javascript:"))));
+
+        let defaults = TerminalLinkPolicy::default();
+        assert_eq!(
+            terminal_url_scheme_allowed("https://example.com/x", &defaults).unwrap(),
+            "https"
+        );
+        assert!(terminal_url_scheme_allowed("ftp://example.com/a", &defaults).is_err());
+        assert!(terminal_url_scheme_allowed("ssh://host/path", &defaults).is_err());
+        let with_ftp = defaults.with_scheme("ftp").unwrap();
+        assert_eq!(
+            terminal_url_scheme_allowed("ftp://example.com/a", &with_ftp).unwrap(),
+            "ftp"
+        );
+        assert!(terminal_url_scheme_allowed("ssh://host/path", &with_ftp).is_err());
+        for blocked in [
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "file:///tmp/x",
+            "https://example.com/space here",
+        ] {
+            assert!(
+                terminal_url_scheme_allowed(blocked, &defaults).is_err(),
+                "{blocked} must be rejected"
+            );
+        }
     }
 }

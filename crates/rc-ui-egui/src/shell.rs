@@ -237,7 +237,8 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         || app.git_commit_view.is_some()
         || app.git_inline_peek.is_some()
         || app.conflict_compare.is_some()
-        || app.task_close_prompt.is_some();
+        || app.task_close_prompt.is_some()
+        || app.terminal_scheme_prompt.is_some();
     let focused = ctx.memory(|m| m.focused());
     let search_focused = ctx.memory(|m| m.has_focus(query_id) || m.has_focus(replace_id));
 
@@ -263,6 +264,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
         && app.git_inline_peek.is_none()
         && app.conflict_compare.is_none()
         && app.task_close_prompt.is_none()
+        && app.terminal_scheme_prompt.is_none()
         && app.settings_ui.is_none()
     {
         app.handle_input(&ctx);
@@ -328,6 +330,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     render_git_stash_prompt(app, &ctx);
     render_task_input_prompt(app, &ctx);
     render_task_close_prompt(app, &ctx);
+    render_terminal_scheme_prompt(app, &ctx);
     render_breakpoint_editor(app, &ctx);
     render_exception_condition_editor(app, &ctx);
     app.poll_layout_persistence(&ctx);
@@ -7711,6 +7714,69 @@ fn render_external_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
         app.resolve_external_compare(Some(decision));
     } else if close {
         app.resolve_external_compare(None);
+    }
+}
+
+fn render_terminal_scheme_prompt(app: &mut EditorApp, ctx: &egui::Context) {
+    let Some(prompt) = app.terminal_scheme_prompt.clone() else {
+        return;
+    };
+    let mut allow = false;
+    let mut cancel = false;
+    egui::Window::new("允许终端打开外部协议？")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(
+                RichText::new(format!(
+                    "终端输出请求打开 {}: 链接，但该协议不在允许列表中。",
+                    prompt.scheme
+                ))
+                .size(13.0)
+                .color(fg_bright()),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(&prompt.uri)
+                    .monospace()
+                    .size(11.5)
+                    .color(accent_light()),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("打开外部 URI 可能启动系统协议处理程序并带来安全风险。仅在信任来源时允许；允许后会写入 terminal.integrated.allowedLinkSchemes。")
+                    .size(11.5)
+                    .color(warning_orange()),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!("允许 {} 并打开", prompt.scheme))
+                                .color(fg_bright()),
+                        )
+                        .fill(accent()),
+                    )
+                    .clicked()
+                {
+                    allow = true;
+                }
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+            });
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+        });
+    if allow {
+        app.resolve_terminal_scheme_prompt(true);
+    } else if cancel {
+        app.resolve_terminal_scheme_prompt(false);
     }
 }
 

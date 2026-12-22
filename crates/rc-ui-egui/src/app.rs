@@ -750,7 +750,10 @@ use crate::lsp_client::{
 use crate::panels::{append_output_bounded, BottomPanelTab, TaskOutputState, OUTPUT_LIMIT_BYTES};
 use crate::quick_diff::QuickDiffState;
 use crate::tabs::{remap_path, TabManager};
-use crate::terminals::{terminal_cwd, TerminalManager};
+use crate::terminals::{
+    open_external_url_with_policy, terminal_cwd, terminal_external_uri_scheme, TerminalLinkPolicy,
+    TerminalManager,
+};
 use crate::workspace::{discover_workspace_root, filter_files, relative_display};
 use crate::workspace_search::WorkspaceSearchState;
 use crate::workspace_symbols::{
@@ -1128,6 +1131,14 @@ pub(super) struct ExternalChangePrompt {
     pub observed_stamp: Option<FileStamp>,
 }
 
+/// Confirmation shown when a terminal URI uses a scheme not yet listed in
+/// terminal.integrated.allowedLinkSchemes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TerminalSchemePrompt {
+    pub scheme: String,
+    pub uri: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ExternalChangeDecision {
     ReloadFromDisk,
@@ -1259,6 +1270,8 @@ pub struct EditorApp {
     deferred_external_changes: Vec<ExternalFileChange>,
     pub(super) file_monitor: FileMonitor,
     pub(super) terminals: TerminalManager,
+    pub(super) terminal_link_policy: TerminalLinkPolicy,
+    pub(super) terminal_scheme_prompt: Option<TerminalSchemePrompt>,
     pub(super) bottom_panel: Option<BottomPanelTab>,
     pub(super) task_outputs: BTreeMap<String, TaskOutputState>,
     pub(super) running_tasks: Vec<TaskRun>,
@@ -1574,6 +1587,8 @@ impl EditorApp {
             deferred_external_changes: Vec::new(),
             file_monitor,
             terminals: TerminalManager::new(),
+            terminal_link_policy: TerminalLinkPolicy::from_settings(&settings.extra),
+            terminal_scheme_prompt: None,
             bottom_panel: None,
             task_outputs: BTreeMap::new(),
             running_tasks: Vec::new(),
@@ -5716,8 +5731,20 @@ impl EditorApp {
     ) {
         match &link.target {
             crate::terminals::TerminalLinkTarget::Url(url) => {
-                match crate::terminals::open_external_url(url) {
-                    Ok(()) => self.status = format!("已打开链接: {url}"),
+                match terminal_external_uri_scheme(url) {
+                    Ok(scheme) if self.terminal_link_policy.allows(&scheme) => {
+                        match open_external_url_with_policy(url, &self.terminal_link_policy) {
+                            Ok(()) => self.status = format!("已打开链接: {url}"),
+                            Err(error) => self.status = error,
+                        }
+                    }
+                    Ok(scheme) => {
+                        self.status = format!("终端链接请求打开未允许的 {scheme}: 协议，等待确认");
+                        self.terminal_scheme_prompt = Some(TerminalSchemePrompt {
+                            scheme,
+                            uri: url.clone(),
+                        });
+                    }
                     Err(error) => self.status = error,
                 }
             }
@@ -5737,6 +5764,42 @@ impl EditorApp {
             }
         }
     }
+
+    /// Persist an explicitly confirmed terminal URI scheme into the user
+    /// settings layer and update the in-memory policy without restarting.
+    fn allow_terminal_link_scheme(&mut self, scheme: &str) -> Result<(), String> {
+        let next = self
+            .terminal_link_policy
+            .with_scheme(scheme)
+            .ok_or_else(|| format!("不允许启用不安全的 URI 协议 {scheme}:"))?;
+        self.write_user_setting(
+            "terminal.integrated.allowedLinkSchemes",
+            next.as_json_value(),
+        )?;
+        self.terminal_link_policy = next;
+        Ok(())
+    }
+
+    pub(super) fn resolve_terminal_scheme_prompt(&mut self, allow: bool) {
+        let Some(prompt) = self.terminal_scheme_prompt.take() else {
+            return;
+        };
+        if !allow {
+            self.status = format!("已取消打开 {}: 终端链接", prompt.scheme);
+            return;
+        }
+        if let Err(error) = self.allow_terminal_link_scheme(&prompt.scheme) {
+            self.status = format!("无法允许终端链接协议 {}: {error}", prompt.scheme);
+            return;
+        }
+        match open_external_url_with_policy(&prompt.uri, &self.terminal_link_policy) {
+            Ok(()) => {
+                self.status = format!("已允许 {}: 协议并打开终端链接", prompt.scheme);
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
     fn handle_terminal_shortcut(
         &mut self,
         key: egui::Key,
@@ -7557,6 +7620,7 @@ impl EditorApp {
     /// restarting the editor or reloading LSP servers/extensions/tasks.
     fn apply_loaded_settings(&mut self, settings: Settings) {
         let changed = settings != self.settings;
+        self.terminal_link_policy = TerminalLinkPolicy::from_settings(&settings.extra);
         self.settings = settings;
         self.git_blame.configure(&self.settings);
         self.quick_diff.configure(&self.settings);
@@ -24016,6 +24080,135 @@ fn main() {
         assert!(!app.open_external_compare());
         assert!(app.external_change_prompt.is_some());
         assert!(app.status.contains("没有可比较的磁盘内容"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn terminal_uri_policy_prompts_persists_and_reloads_allowed_schemes() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-terminal-scheme-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let file = root.join("main.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+        let settings_path = root.join("config/settings.json");
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{"editor.fontSize": 15, "terminal.integrated.allowedLinkSchemes": ["https"]}"#,
+        )
+        .unwrap();
+        let keybindings_path = root.join("config/keybindings.json");
+        let file = std::fs::canonicalize(&file).unwrap();
+        let mut app = EditorApp::new_with_config_paths(
+            file,
+            vec![settings_path.clone()],
+            vec![keybindings_path],
+        );
+        assert_eq!(app.terminal_link_policy.schemes(), ["https"]);
+
+        let link = crate::terminals::TerminalLink {
+            segments: vec![crate::terminals::TerminalLinkSegment {
+                row: 0,
+                start_col: 0,
+                end_col: 6,
+            }],
+            target: crate::terminals::TerminalLinkTarget::Url(
+                "ftp://example.com/archive.zip".into(),
+            ),
+        };
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        app.open_terminal_link(&link, &ctx);
+        let prompt = app.terminal_scheme_prompt.as_ref().expect("scheme prompt");
+        assert_eq!(prompt.scheme, "ftp");
+        assert_eq!(prompt.uri, "ftp://example.com/archive.zip");
+        assert!(app.status.contains("等待确认"));
+
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+            warmup.textures_delta.clear();
+        }
+        let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        for expected in [
+            "允许终端打开外部协议",
+            "ftp://example.com/archive.zip",
+            "允许 ftp 并打开",
+            "安全风险",
+        ] {
+            assert!(
+                shapes.contains(expected),
+                "missing terminal scheme prompt text {expected:?}"
+            );
+        }
+
+        app.resolve_terminal_scheme_prompt(false);
+        assert!(app.terminal_scheme_prompt.is_none());
+        assert!(app.status.contains("已取消"));
+        assert_eq!(app.terminal_link_policy.schemes(), ["https"]);
+
+        assert!(app.allow_terminal_link_scheme("javascript").is_err());
+        assert!(app.allow_terminal_link_scheme("data").is_err());
+        assert!(!app.terminal_link_policy.allows("javascript"));
+
+        app.open_terminal_link(&link, &ctx);
+        assert!(app.terminal_scheme_prompt.is_some());
+        // Persist the explicit consent without invoking an OS protocol handler.
+        assert!(app.allow_terminal_link_scheme("ftp").is_ok());
+        app.terminal_scheme_prompt = None;
+        assert!(app.terminal_link_policy.allows("ftp"));
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            saved["terminal.integrated.allowedLinkSchemes"],
+            serde_json::json!(["ftp", "https"])
+        );
+        assert_eq!(saved["editor.fontSize"], 15);
+        assert!(crate::terminals::terminal_url_scheme_allowed(
+            "ftp://example.com/archive.zip",
+            &app.terminal_link_policy
+        )
+        .is_ok());
+
+        // Settings hot reload replaces the policy, including nested objects.
+        let updated = Settings::from_jsonc(
+            r#"{"terminal":{"integrated":{"allowedLinkSchemes":["ssh","tel"]}}}"#,
+        )
+        .unwrap();
+        app.apply_loaded_settings(updated);
+        assert_eq!(app.terminal_link_policy.schemes(), ["ssh", "tel"]);
+        assert!(app.terminal_link_policy.allows("ssh"));
+        assert!(app.terminal_link_policy.allows("tel:"));
+        assert!(!app.terminal_link_policy.allows("ftp"));
+
+        // Dangerous schemes are rejected before a prompt can appear.
+        let dangerous = crate::terminals::TerminalLink {
+            segments: vec![crate::terminals::TerminalLinkSegment {
+                row: 0,
+                start_col: 0,
+                end_col: 3,
+            }],
+            target: crate::terminals::TerminalLinkTarget::Url("javascript:alert(1)".into()),
+        };
+        app.open_terminal_link(&dangerous, &ctx);
+        assert!(app.terminal_scheme_prompt.is_none());
+        assert!(app.status.contains("禁止外部打开"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
