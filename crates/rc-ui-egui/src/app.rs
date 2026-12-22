@@ -737,7 +737,7 @@ use crate::brackets::{
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
-use crate::explorer::FileTree;
+use crate::explorer::{ExplorerSelection, FileTree};
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
 use crate::folding::FoldRange;
@@ -992,7 +992,7 @@ pub(super) enum FilePromptKind {
     NewFile,
     NewFolder,
     Rename(PathBuf),
-    Delete(PathBuf),
+    Delete(Vec<PathBuf>),
 }
 
 #[derive(Debug, Clone)]
@@ -1225,7 +1225,15 @@ pub struct EditorApp {
     pub(super) conflict_compare: Option<ConflictCompareView>,
     pub(super) git_stash_prompt: Option<GitStashPrompt>,
     pub(super) palette_stashes: Vec<rc_git::GitStashEntry>,
-    pub(super) explorer_selected: Option<PathBuf>,
+    pub(super) explorer_selection: ExplorerSelection,
+    /// The Explorer has logical keyboard focus after a row click or explicit
+    /// show command; the egui text focus remains on the editor so global
+    /// shortcuts continue to work while arrow/Delete/F2 are intercepted.
+    pub(super) explorer_keyboard_active: bool,
+    explorer_tree_rect: Option<egui::Rect>,
+    pub(super) pending_explorer_reveal: Option<PathBuf>,
+    #[cfg(test)]
+    pub(super) last_explorer_entry_rects: Vec<(PathBuf, egui::Rect)>,
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) close_tab_prompt: Option<usize>,
@@ -1532,7 +1540,12 @@ impl EditorApp {
             conflict_compare: None,
             git_stash_prompt: None,
             palette_stashes: Vec::new(),
-            explorer_selected: None,
+            explorer_selection: ExplorerSelection::default(),
+            explorer_keyboard_active: false,
+            explorer_tree_rect: None,
+            pending_explorer_reveal: None,
+            #[cfg(test)]
+            last_explorer_entry_rects: Vec::new(),
             file_prompt: None,
             rename_prompt: None,
             close_tab_prompt: None,
@@ -4045,11 +4058,16 @@ impl EditorApp {
     }
 
     pub(super) fn begin_file_prompt(&mut self, kind: FilePromptKind) {
-        if matches!(kind, FilePromptKind::Rename(_) | FilePromptKind::Delete(_))
-            && self.explorer_selected.is_none()
-        {
-            self.status = "请先在资源管理器中选择文件或文件夹".into();
-            return;
+        match &kind {
+            FilePromptKind::Delete(paths) if paths.is_empty() => {
+                self.status = "请先在资源管理器中选择文件或文件夹".into();
+                return;
+            }
+            FilePromptKind::Rename(path) if !path.starts_with(&self.workspace_root) => {
+                self.status = "重命名目标不在当前工作区内".into();
+                return;
+            }
+            _ => {}
         }
         let mut input = String::new();
         if let FilePromptKind::Rename(path) = &kind {
@@ -4071,8 +4089,8 @@ impl EditorApp {
             return input.to_path_buf();
         }
         let mut base = self
-            .explorer_selected
-            .as_ref()
+            .explorer_selection
+            .active()
             .and_then(|selected| {
                 selected
                     .strip_prefix(&self.workspace_root)
@@ -4084,6 +4102,17 @@ impl EditorApp {
             base.pop();
         }
         base.join(input)
+    }
+
+    /// Refresh the Explorer after a filesystem mutation, pruning stale
+    /// selections and keeping search, Git, and external-change watches in sync.
+    pub(super) fn refresh_explorer_after_fs_change(&mut self) {
+        self.explorer_selection.prune_missing();
+        self.explorer.refresh();
+        self.workspace_files =
+            list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        self.git.refresh();
+        self.sync_file_monitor_with_open_tabs();
     }
 
     pub(super) fn submit_file_prompt(&mut self, confirm: bool) {
@@ -4132,17 +4161,36 @@ impl EditorApp {
                 to.set_file_name(name);
                 ops.rename(&from, &to).map(Some).map_err(|e| e.to_string())
             }
-            FilePromptKind::Delete(path) => {
-                let relative = path.strip_prefix(&self.workspace_root).unwrap_or(&path);
-                ops.delete(relative)
-                    .map(|()| Some(path))
-                    .map_err(|e| e.to_string())
+            FilePromptKind::Delete(paths) => {
+                let mut deleted = 0usize;
+                let mut failure = None;
+                for path in &paths {
+                    let relative = path.strip_prefix(&self.workspace_root).unwrap_or(path);
+                    match ops.delete(relative) {
+                        Ok(()) => deleted += 1,
+                        Err(error) => {
+                            failure = Some((path.clone(), error));
+                            break;
+                        }
+                    }
+                }
+                match failure {
+                    Some((path, error)) => Err(format!(
+                        "已删除 {deleted} 项；{}: {error}",
+                        relative_display(&path, &self.workspace_root)
+                    )),
+                    None => Ok(None),
+                }
             }
         };
         match result {
             Ok(changed) => {
-                if let Some(path) = changed {
-                    let active_renamed = matches!(&prompt.kind, FilePromptKind::Rename(old) if self.document.path == *old);
+                let selected_after = changed.clone();
+                if let Some(path) = &changed {
+                    let active_renamed = matches!(
+                        &prompt.kind,
+                        FilePromptKind::Rename(old) if self.document.path == *old
+                    );
                     if active_renamed
                         || (path.is_file()
                             && matches!(
@@ -4150,19 +4198,186 @@ impl EditorApp {
                                 FilePromptKind::NewFile | FilePromptKind::Rename(_)
                             ))
                     {
-                        self.open_path(path);
+                        self.open_path(path.clone());
                     }
                 }
-                self.explorer_selected = None;
-                self.explorer.refresh();
-                self.workspace_files =
-                    list_files(&self.workspace_root, &SearchOptions::default()).unwrap_or_default();
-                self.git.refresh();
-                self.sync_file_monitor_with_open_tabs();
-                self.status = "文件操作完成".into();
+                self.explorer_keyboard_active = false;
+                self.refresh_explorer_after_fs_change();
+                if let Some(path) = selected_after {
+                    if path.exists() {
+                        self.explorer_selection.select_single(&path);
+                    }
+                }
+                self.status = match &prompt.kind {
+                    FilePromptKind::Delete(paths) => format!("已删除 {} 项", paths.len()),
+                    FilePromptKind::Rename(_) => "已重命名".into(),
+                    FilePromptKind::NewFile => "已创建文件".into(),
+                    FilePromptKind::NewFolder => "已创建文件夹".into(),
+                };
             }
-            Err(error) => self.status = format!("文件操作失败: {error}"),
+            Err(error) => {
+                self.explorer_keyboard_active = false;
+                self.status = format!("文件操作失败: {error}");
+                // A multi-delete can stop after earlier entries were removed;
+                // refresh even on failure so stale rows/tabs never linger.
+                if matches!(prompt.kind, FilePromptKind::Delete(_)) {
+                    self.refresh_explorer_after_fs_change();
+                }
+            }
         }
+    }
+
+    fn explorer_visible_paths(&self) -> Vec<PathBuf> {
+        self.explorer
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect()
+    }
+
+    fn explorer_entry_is_dir(&self, path: &Path) -> bool {
+        self.explorer
+            .entries()
+            .iter()
+            .find(|entry| entry.path == path)
+            .is_some_and(|entry| entry.is_dir)
+    }
+
+    /// Handle Explorer-only keys while preserving global keybindings. The
+    /// caller keeps editor text focus so Ctrl+P/Ctrl+Shift+E and friends still
+    /// reach the normal keybinding pipeline when this returns false.
+    fn handle_explorer_keyboard(&mut self, events: &[egui::Event], ctx: &egui::Context) -> bool {
+        let visible = self.explorer_visible_paths();
+        let mut handled = false;
+        for event in events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if *key == egui::Key::Escape {
+                        self.explorer_keyboard_active = false;
+                        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+                        return true;
+                    }
+                    if *key == egui::Key::F2 && !modifiers.ctrl && !modifiers.command {
+                        let paths = self.explorer_selection.paths_in_order(&visible);
+                        if paths.len() == 1 {
+                            self.begin_file_prompt(FilePromptKind::Rename(paths[0].clone()));
+                        } else {
+                            self.status = "重命名需要恰好选择一个文件或文件夹".into();
+                        }
+                        return true;
+                    }
+                    if *key == egui::Key::Delete && !modifiers.alt {
+                        let paths = self.explorer_selection.paths_in_order(&visible);
+                        if paths.is_empty() {
+                            self.status = "请先在资源管理器中选择文件或文件夹".into();
+                        } else {
+                            self.begin_file_prompt(FilePromptKind::Delete(paths));
+                        }
+                        return true;
+                    }
+
+                    let command = modifiers.ctrl || modifiers.command;
+                    if command {
+                        if *key == egui::Key::A && !modifiers.shift && !modifiers.alt {
+                            self.explorer_selection.select_all(&visible);
+                            self.status = format!(
+                                "已选择资源管理器中的 {} 项",
+                                self.explorer_selection.len()
+                            );
+                            return true;
+                        }
+                        continue;
+                    }
+                    if modifiers.alt {
+                        continue;
+                    }
+
+                    match key {
+                        egui::Key::ArrowDown
+                        | egui::Key::ArrowUp
+                        | egui::Key::Home
+                        | egui::Key::End => {
+                            if visible.is_empty() {
+                                continue;
+                            }
+                            let current = self
+                                .explorer_selection
+                                .active()
+                                .and_then(|active| visible.iter().position(|path| path == active));
+                            let target_index = match key {
+                                egui::Key::ArrowDown => current
+                                    .map(|index| (index + 1).min(visible.len() - 1))
+                                    .unwrap_or(0),
+                                egui::Key::ArrowUp => current
+                                    .map(|index| index.saturating_sub(1))
+                                    .unwrap_or(visible.len() - 1),
+                                egui::Key::Home => 0,
+                                egui::Key::End => visible.len() - 1,
+                                _ => unreachable!(),
+                            };
+                            let target = visible[target_index].clone();
+                            if modifiers.shift {
+                                self.explorer_selection.click(
+                                    &visible,
+                                    &target,
+                                    crate::explorer::ExplorerSelectMode::Range,
+                                );
+                            } else {
+                                self.explorer_selection.select_single(&target);
+                            }
+                            self.pending_explorer_reveal = Some(target.clone());
+                            if !self.explorer_entry_is_dir(&target) {
+                                self.preview_path(target);
+                            }
+                            handled = true;
+                        }
+                        egui::Key::Enter => {
+                            let Some(target) =
+                                self.explorer_selection.active().map(Path::to_path_buf)
+                            else {
+                                continue;
+                            };
+                            if self.explorer_entry_is_dir(&target) {
+                                self.explorer.toggle(&target);
+                                self.pending_explorer_reveal = Some(target);
+                            } else {
+                                self.open_path(target);
+                                self.explorer_keyboard_active = false;
+                                ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+                            }
+                            return true;
+                        }
+                        egui::Key::Space => {
+                            if let Some(active) =
+                                self.explorer_selection.active().map(Path::to_path_buf)
+                            {
+                                self.explorer_selection.click(
+                                    &visible,
+                                    &active,
+                                    crate::explorer::ExplorerSelectMode::Toggle,
+                                );
+                            }
+                            handled = true;
+                        }
+                        _ => {}
+                    }
+                }
+                // Plain text/paste must not leak into the editor while the
+                // Explorer is logically focused. Global chords arrive as Key
+                // events and were already allowed to fall through above.
+                egui::Event::Text(_)
+                | egui::Event::Paste(_)
+                | egui::Event::Copy
+                | egui::Event::Cut => handled = true,
+                _ => {}
+            }
+        }
+        handled
     }
 
     fn ensure_terminal(&mut self) {
@@ -6488,6 +6703,7 @@ impl EditorApp {
     fn show_explorer(&mut self) {
         self.explorer_open = true;
         self.sidebar_view = SidebarView::Explorer;
+        self.explorer_keyboard_active = true;
     }
 
     fn open_search_hit(&mut self, hit: &rc_search::SearchHit) {
@@ -7039,6 +7255,7 @@ impl EditorApp {
     }
 
     fn open_palette(&mut self, mode: PaletteMode) {
+        self.explorer_keyboard_active = false;
         if self.palette_mode == PaletteMode::WorkspaceSymbols
             && mode != PaletteMode::WorkspaceSymbols
         {
@@ -8736,11 +8953,13 @@ impl EditorApp {
             std::env::current_dir().unwrap_or_default().join(path)
         };
         let absolute = std::fs::canonicalize(&absolute).unwrap_or(absolute);
+        let selection_path = absolute.clone();
         let status = if preview {
             self.tabs.open_preview(absolute, &mut self.document)
         } else {
             self.tabs.open(absolute, &mut self.document)
         };
+        self.explorer_selection.select_single(&selection_path);
         if let Some(status) = status {
             self.status = status;
         }
@@ -9867,6 +10086,16 @@ impl EditorApp {
             && ctx.memory(|m| m.has_focus(terminal_id()))
         {
             self.handle_terminal_input(&events, ctx);
+            return;
+        }
+
+        // 资源管理器获得逻辑键盘焦点时优先处理树导航、全选与文件操作，
+        // 同时让未消费的全局组合键继续走原有快捷键管线。
+        if self.explorer_keyboard_active
+            && self.explorer_open
+            && self.sidebar_view == SidebarView::Explorer
+            && self.handle_explorer_keyboard(&events, ctx)
+        {
             return;
         }
 
@@ -22943,6 +23172,228 @@ fn main() {
         assert_eq!(band.anchor_line, 0);
         assert!(band.active_line >= 5, "band={band:?}");
         assert_eq!(app.document.cursor.line, band.active_line);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn explorer_multi_selection_keyboard_navigation_rename_and_delete() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-explorer-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("empty_dir")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let c = root.join("c.txt");
+        let dir = root.join("empty_dir");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "bravo\n").unwrap();
+        std::fs::write(&c, "charlie\n").unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+
+        fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            }
+        }
+        fn render(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            events: Vec<egui::Event>,
+            _modifiers: egui::Modifiers,
+        ) {
+            let mut output = ctx.run_ui(raw_input(events), |ui| {
+                shell::render_workbench(app, ui);
+            });
+            output.textures_delta.clear();
+        }
+        fn click(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            pos: egui::Pos2,
+            modifiers: egui::Modifiers,
+        ) {
+            render(
+                ctx,
+                app,
+                vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    },
+                ],
+                modifiers,
+            );
+            render(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+        }
+        fn press_key(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            key: egui::Key,
+            modifiers: egui::Modifiers,
+        ) {
+            render(
+                ctx,
+                app,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                modifiers,
+            );
+        }
+        fn row_rect(app: &EditorApp, path: &Path) -> egui::Rect {
+            app.last_explorer_entry_rects
+                .iter()
+                .find(|(entry, _)| entry == path)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing Explorer row for {}", path.display()))
+        }
+
+        render(&ctx, &mut app, Vec::new(), egui::Modifiers::NONE);
+        render(&ctx, &mut app, Vec::new(), egui::Modifiers::NONE);
+        assert!(
+            app.last_explorer_entry_rects
+                .iter()
+                .any(|(path, _)| path == &dir),
+            "entries={:?} rects={:?} root={}",
+            app.explorer.entries(),
+            app.last_explorer_entry_rects,
+            app.workspace_root.display()
+        );
+        assert!(app
+            .last_explorer_entry_rects
+            .iter()
+            .any(|(path, _)| path == &a));
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Plain click previews a file and selects only that row.
+        let b_click = row_rect(&app, &b).center();
+        click(&ctx, &mut app, b_click, egui::Modifiers::NONE);
+        assert_eq!(app.explorer_selection.paths(), vec![b.clone()]);
+        assert_eq!(app.document.path, b);
+        assert!(app.explorer_keyboard_active);
+
+        // Ctrl+click toggles a second row without opening it or moving the anchor.
+        let c_click = row_rect(&app, &c).center();
+        click(&ctx, &mut app, c_click, ctrl);
+        assert_eq!(
+            app.explorer_selection
+                .paths_in_order(&app.explorer_visible_paths()),
+            vec![b.clone(), c.clone()]
+        );
+        assert_eq!(app.explorer_selection.active(), Some(c.as_path()));
+        assert_eq!(app.explorer_selection.anchor(), Some(b.as_path()));
+        assert_eq!(app.document.path, b, "Ctrl+click must not preview the file");
+
+        // Shift+click calculates a range from the stationary plain-click anchor.
+        let a_click = row_rect(&app, &a).center();
+        click(&ctx, &mut app, a_click, shift);
+        assert_eq!(
+            app.explorer_selection
+                .paths_in_order(&app.explorer_visible_paths()),
+            vec![a.clone(), b.clone()]
+        );
+        assert_eq!(app.explorer_selection.active(), Some(a.as_path()));
+
+        // Ctrl+A is owned by the Explorer while it has logical focus and must
+        // not replace the editor's text selection.
+        app.document.anchor = Point::new(0, 1);
+        press_key(&ctx, &mut app, egui::Key::A, ctrl);
+        assert_eq!(app.explorer_selection.len(), 4);
+        assert_eq!(app.document.anchor, Point::new(0, 1));
+        assert!(app.status.contains("已选择资源管理器中的 4 项"));
+
+        // Global shortcuts still reach the normal workbench pipeline.
+        press_key(&ctx, &mut app, egui::Key::P, ctrl);
+        assert!(app.palette_open);
+        press_key(&ctx, &mut app, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!app.palette_open);
+        assert!(!app.explorer_keyboard_active);
+
+        // Arrow navigation previews files, and F2 renames the single focused row.
+        let a_click = row_rect(&app, &a).center();
+        click(&ctx, &mut app, a_click, egui::Modifiers::NONE);
+        press_key(&ctx, &mut app, egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert_eq!(app.explorer_selection.paths(), vec![b.clone()]);
+        assert_eq!(app.explorer_selection.active(), Some(b.as_path()));
+        assert_eq!(app.document.path, b);
+        press_key(&ctx, &mut app, egui::Key::F2, egui::Modifiers::NONE);
+        let prompt = app.file_prompt.as_mut().expect("F2 rename prompt");
+        assert!(matches!(prompt.kind, FilePromptKind::Rename(_)));
+        prompt.input = "b_renamed.txt".into();
+        app.submit_file_prompt(true);
+        let b_renamed = root.join("b_renamed.txt");
+        assert!(!b.exists());
+        assert_eq!(std::fs::read_to_string(&b_renamed).unwrap(), "bravo\n");
+        assert_eq!(app.explorer_selection.paths(), vec![b_renamed.clone()]);
+        assert_eq!(app.document.path, b_renamed);
+        assert_eq!(app.status, "已重命名");
+
+        // Refresh the row rectangles after the rename, then select files/dirs
+        // with Ctrl+click and delete the whole multi-selection with Delete.
+        render(&ctx, &mut app, Vec::new(), egui::Modifiers::NONE);
+        let c_rect = row_rect(&app, &c);
+        let dir_rect = row_rect(&app, &dir);
+        let a_rect = row_rect(&app, &a);
+        click(&ctx, &mut app, c_rect.center(), egui::Modifiers::NONE);
+        click(&ctx, &mut app, dir_rect.center(), ctrl);
+        click(&ctx, &mut app, a_rect.center(), ctrl);
+        assert_eq!(app.explorer_selection.len(), 3);
+        press_key(&ctx, &mut app, egui::Key::Delete, egui::Modifiers::NONE);
+        match app.file_prompt.as_ref().map(|prompt| &prompt.kind) {
+            Some(FilePromptKind::Delete(paths)) => assert_eq!(paths.len(), 3),
+            other => panic!("expected multi-delete prompt, got {other:?}"),
+        }
+        app.submit_file_prompt(true);
+        assert!(!a.exists());
+        assert!(!c.exists());
+        assert!(!dir.exists());
+        assert!(b_renamed.exists());
+        assert!(app.explorer_selection.is_empty());
+        assert_eq!(app.status, "已删除 3 项");
+
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }

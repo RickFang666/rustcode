@@ -158,6 +158,18 @@ fn frame_fill(fill: Color32) -> egui::Frame {
 pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let root_rect = ui.max_rect();
+    if app.explorer_keyboard_active {
+        let clicked_outside = ctx.input(|input| {
+            input.pointer.any_click()
+                && input.pointer.interact_pos().is_some_and(|pos| {
+                    !app.explorer_tree_rect
+                        .is_some_and(|rect| rect.contains(pos))
+                })
+        });
+        if clicked_outside || !app.explorer_open || app.sidebar_view != SidebarView::Explorer {
+            app.explorer_keyboard_active = false;
+        }
+    }
     app.file_monitor.attach_context(&ctx);
     app.lsp_config_monitor.attach_context(&ctx);
     app.config_monitor.attach_context(&ctx);
@@ -2310,16 +2322,39 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
     refresh
 }
 
-fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context) {
+fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut open_file: Option<(PathBuf, bool)> = None;
     let mut toggle_dir: Option<PathBuf> = None;
-    let mut select_after: Option<PathBuf> = None;
     let mut prompt_action: Option<FilePromptKind> = None;
     let mut refresh = false;
     let mut outline_goto: Option<usize> = None;
     let mut outline_toggle: Option<usize> = None;
     let mut outline_open_toggle = false;
-    let selected_before = app.explorer_selected.clone();
+    let mut row_actions: Vec<(PathBuf, bool, egui::Modifiers)> = Vec::new();
+    let render_entries: Vec<(PathBuf, String, usize, bool, bool)> = app
+        .explorer
+        .entries()
+        .iter()
+        .map(|entry| {
+            (
+                entry.path.clone(),
+                entry.name.clone(),
+                entry.depth,
+                entry.is_dir,
+                entry.expanded,
+            )
+        })
+        .collect();
+    let visible_paths: Vec<PathBuf> = render_entries
+        .iter()
+        .map(|(path, _, _, _, _)| path.clone())
+        .collect();
+    let selected_before = app.explorer_selection.clone();
+    let selected_paths_before = selected_before.paths_in_order(&visible_paths);
+    let selected_count = selected_paths_before.len();
+    #[cfg(test)]
+    let mut entry_rects = Vec::new();
+
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
         .default_size(W_SIDEBAR)
@@ -2340,10 +2375,10 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                 if small_icon_button(ui, "new-folder", "新建文件夹").clicked() {
                     prompt_action = Some(FilePromptKind::NewFolder);
                 }
-                let has_selection = selected_before.is_some();
+                let can_rename = selected_count == 1;
                 if ui
                     .add_enabled(
-                        has_selection,
+                        can_rename,
                         egui::Button::new(
                             RichText::new(icon_glyph("rename"))
                                 .font(icon_font(14.0))
@@ -2351,16 +2386,22 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                         )
                         .frame(false),
                     )
-                    .on_hover_text("重命名")
+                    .on_hover_text("重命名 (F2)")
                     .clicked()
                 {
-                    prompt_action = Some(FilePromptKind::Rename(
-                        selected_before.clone().unwrap_or_default(),
-                    ));
+                    if let Some(path) = selected_paths_before.first() {
+                        prompt_action = Some(FilePromptKind::Rename(path.clone()));
+                    }
                 }
+                let can_delete = selected_count > 0;
+                let delete_hover = if selected_count > 1 {
+                    format!("删除所选 {selected_count} 项 (Delete)")
+                } else {
+                    "删除 (Delete)".into()
+                };
                 if ui
                     .add_enabled(
-                        has_selection,
+                        can_delete,
                         egui::Button::new(
                             RichText::new(icon_glyph("trash"))
                                 .font(icon_font(14.0))
@@ -2368,12 +2409,11 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                         )
                         .frame(false),
                     )
-                    .on_hover_text("删除")
+                    .on_hover_text(delete_hover)
                     .clicked()
+                    && can_delete
                 {
-                    prompt_action = Some(FilePromptKind::Delete(
-                        selected_before.clone().unwrap_or_default(),
-                    ));
+                    prompt_action = Some(FilePromptKind::Delete(selected_paths_before.clone()));
                 }
             });
             ui.add_space(2.0);
@@ -2400,19 +2440,22 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
             );
             let outline_height = if app.outline_open { 218.0 } else { 30.0 };
             let tree_height = (ui.available_height() - outline_height).max(100.0);
+            let tree_rect =
+                egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), tree_height));
+            app.explorer_tree_rect = Some(tree_rect);
             egui::ScrollArea::both()
                 .id_salt("vscode-explorer-tree")
                 .max_height(tree_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for entry in app.explorer.entries() {
+                    for (path, name, depth, is_dir, expanded) in &render_entries {
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(ui.available_width().max(260.0), H_ROW),
                             Sense::click(),
                         );
-                        let selected = app.document.path == entry.path
-                            || app.explorer_selected.as_ref() == Some(&entry.path);
+                        let selected = app.explorer_selection.contains(path)
+                            || (app.explorer_selection.is_empty() && app.document.path == *path);
                         if selected {
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::ZERO, bg_selected());
@@ -2420,9 +2463,14 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                             ui.painter()
                                 .rect_filled(rect, CornerRadius::ZERO, bg_hover());
                         }
-                        let x = rect.left() + 10.0 + entry.depth as f32 * 12.0;
-                        if entry.is_dir {
-                            let marker = if entry.expanded {
+                        if app.pending_explorer_reveal.as_ref() == Some(path) {
+                            ui.scroll_to_rect(rect, Some(Align::Center));
+                        }
+                        #[cfg(test)]
+                        entry_rects.push((path.clone(), rect));
+                        let x = rect.left() + 10.0 + *depth as f32 * 12.0;
+                        if *is_dir {
+                            let marker = if *expanded {
                                 "chevron-down"
                             } else {
                                 "chevron-right"
@@ -2435,8 +2483,8 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                                 fg_muted(),
                             );
                         }
-                        let icon = if entry.is_dir {
-                            if entry.expanded {
+                        let icon = if *is_dir {
+                            if *expanded {
                                 "folder-opened"
                             } else {
                                 "folder"
@@ -2449,36 +2497,31 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                             Align2::LEFT_CENTER,
                             icon_glyph(icon),
                             icon_font(14.0),
-                            if entry.is_dir {
-                                accent_light()
-                            } else {
-                                fg_muted()
-                            },
+                            if *is_dir { accent_light() } else { fg_muted() },
                         );
                         let text_color = if selected { fg_bright() } else { fg_primary() };
                         ui.painter().text(
                             egui::pos2(x + 36.0, rect.center().y),
                             Align2::LEFT_CENTER,
-                            &entry.name,
+                            name,
                             FontId::proportional(13.0),
                             text_color,
                         );
-                        let response = response
-                            .on_hover_text(relative_display(&entry.path, &app.workspace_root));
-                        if entry.is_dir {
-                            if response.clicked() {
-                                select_after = Some(entry.path.clone());
-                                toggle_dir = Some(entry.path.clone());
-                            }
-                        } else if response.double_clicked() {
-                            select_after = Some(entry.path.clone());
-                            open_file = Some((entry.path.clone(), false));
+                        let response =
+                            response.on_hover_text(relative_display(path, &app.workspace_root));
+                        let modifiers = ui.input(|input| input.modifiers);
+                        if response.double_clicked() {
+                            row_actions.push((path.clone(), true, modifiers));
                         } else if response.clicked() {
-                            select_after = Some(entry.path.clone());
-                            open_file = Some((entry.path.clone(), true));
+                            row_actions.push((path.clone(), false, modifiers));
                         }
                     }
                 });
+            app.pending_explorer_reveal = None;
+            #[cfg(test)]
+            {
+                app.last_explorer_entry_rects = entry_rects;
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 ui.add_space(6.0);
@@ -2542,16 +2585,49 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Context)
                 }
             }
         });
-    if let Some(path) = select_after {
-        app.explorer_selected = Some(path);
+
+    let had_row_action = !row_actions.is_empty();
+    for (path, double_click, modifiers) in row_actions {
+        let is_dir = render_entries
+            .iter()
+            .find(|(entry_path, _, _, _, _)| entry_path == &path)
+            .is_some_and(|(_, _, _, is_dir, _)| *is_dir);
+        let command = modifiers.ctrl || modifiers.command;
+        if modifiers.shift || command {
+            let mode = if modifiers.shift {
+                crate::explorer::ExplorerSelectMode::Range
+            } else {
+                crate::explorer::ExplorerSelectMode::Toggle
+            };
+            app.explorer_selection.click(&visible_paths, &path, mode);
+            app.explorer_keyboard_active = true;
+        } else if double_click {
+            app.explorer_selection.select_single(&path);
+            if is_dir {
+                toggle_dir = Some(path);
+                app.explorer_keyboard_active = true;
+            } else {
+                open_file = Some((path, false));
+                app.explorer_keyboard_active = false;
+            }
+        } else {
+            app.explorer_selection.select_single(&path);
+            app.explorer_keyboard_active = true;
+            if is_dir {
+                toggle_dir = Some(path);
+            } else {
+                open_file = Some((path, true));
+            }
+        }
+    }
+    if had_row_action {
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
     }
     if let Some(kind) = prompt_action {
         app.begin_file_prompt(kind);
     }
     if refresh {
-        app.explorer.refresh();
-        app.workspace_files =
-            list_files(&app.workspace_root, &SearchOptions::default()).unwrap_or_default();
+        app.refresh_explorer_after_fs_change();
         app.status = "资源管理器已刷新".into();
     }
     if let Some(path) = toggle_dir {
@@ -8066,15 +8142,33 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(400.0);
             if is_delete {
-                if let FilePromptKind::Delete(path) = &prompt.kind {
-                    ui.label(
-                        RichText::new(format!(
+                if let FilePromptKind::Delete(paths) = &prompt.kind {
+                    let summary = if paths.len() == 1 {
+                        format!(
                             "确定删除 {} 吗？",
-                            relative_display(path, &app.workspace_root)
-                        ))
-                        .size(13.0)
-                        .color(fg_bright()),
-                    );
+                            relative_display(&paths[0], &app.workspace_root)
+                        )
+                    } else {
+                        format!("确定删除所选的 {} 项吗？", paths.len())
+                    };
+                    ui.label(RichText::new(summary).size(13.0).color(fg_bright()));
+                    for path in paths.iter().take(6) {
+                        ui.label(
+                            RichText::new(format!(
+                                "  {}",
+                                relative_display(path, &app.workspace_root)
+                            ))
+                            .size(11.5)
+                            .color(fg_primary()),
+                        );
+                    }
+                    if paths.len() > 6 {
+                        ui.label(
+                            RichText::new(format!("  …以及另外 {} 项", paths.len() - 6))
+                                .size(11.0)
+                                .color(fg_muted()),
+                        );
+                    }
                 }
                 ui.label(
                     RichText::new("仅允许删除文件或空目录，不会递归删除。")
