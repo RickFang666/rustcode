@@ -106,6 +106,9 @@ pub struct TerminalEmulator {
     saved_cursor: Option<(usize, usize)>,
     style: CellStyle,
     insert_mode: bool,
+    application_cursor_keys: bool,
+    bracketed_paste: bool,
+    focus_reporting: bool,
     auto_wrap: bool,
     wrap_pending: bool,
     cursor_visible: bool,
@@ -141,6 +144,9 @@ impl TerminalEmulator {
             saved_cursor: None,
             style: CellStyle::default(),
             insert_mode: false,
+            application_cursor_keys: false,
+            bracketed_paste: false,
+            focus_reporting: false,
             auto_wrap: true,
             wrap_pending: false,
             cursor_visible: true,
@@ -184,6 +190,23 @@ impl TerminalEmulator {
 
     pub fn is_alternate_screen(&self) -> bool {
         self.saved_main.is_some()
+    }
+
+    /// DECCKM (`CSI ? 1 h`): cursor keys emit SS3 (`ESC O A`-style) sequences.
+    pub fn application_cursor_keys(&self) -> bool {
+        self.application_cursor_keys
+    }
+
+    /// DEC private mode 2004: pasted text should be wrapped in `ESC[200~` /
+    /// `ESC[201~` so shells and TUI editors can distinguish paste from typing.
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.bracketed_paste
+    }
+
+    /// DEC private mode 1004: the application receives `ESC[I` / `ESC[O`
+    /// when the terminal gains or loses focus.
+    pub fn focus_reporting_enabled(&self) -> bool {
+        self.focus_reporting
     }
 
     pub fn screen(&self) -> &[Vec<Cell>] {
@@ -272,6 +295,9 @@ impl TerminalEmulator {
         self.saved_cursor = None;
         self.style = CellStyle::default();
         self.insert_mode = false;
+        self.application_cursor_keys = false;
+        self.bracketed_paste = false;
+        self.focus_reporting = false;
         self.auto_wrap = true;
         self.wrap_pending = false;
         self.cursor_visible = true;
@@ -668,8 +694,18 @@ impl TerminalEmulator {
         if private == Some('?') {
             for mode in &params {
                 match mode {
-                    25 => self.cursor_visible = final_ch == 'h',
+                    1 => self.application_cursor_keys = final_ch == 'h',
                     7 => self.auto_wrap = final_ch == 'h',
+                    25 => self.cursor_visible = final_ch == 'h',
+                    1004 => self.focus_reporting = final_ch == 'h',
+                    1048 => {
+                        if final_ch == 'h' {
+                            self.save_cursor();
+                        } else if final_ch == 'l' {
+                            self.restore_cursor();
+                        }
+                    }
+                    2004 => self.bracketed_paste = final_ch == 'h',
                     47 | 1047 | 1049 => {
                         if final_ch == 'h' {
                             self.enter_alternate_screen();
@@ -1270,5 +1306,28 @@ mod tests {
         term.process_text("abc\r\ndef");
         assert!(!term.screen_row_wrapped(0));
         assert!(!term.screen_row_wrapped(1));
+    }
+    #[test]
+    fn terminal_input_modes_follow_private_csi_sequences() {
+        let mut terminal = TerminalEmulator::new(4, 40);
+        assert!(!terminal.application_cursor_keys());
+        assert!(!terminal.bracketed_paste_enabled());
+        assert!(!terminal.focus_reporting_enabled());
+
+        terminal.process(b"\x1b[?1;1004;2004h");
+        assert!(terminal.application_cursor_keys());
+        assert!(terminal.bracketed_paste_enabled());
+        assert!(terminal.focus_reporting_enabled());
+
+        terminal.process(b"\x1b[?2004l\x1b[?1l\x1b[?1004l");
+        assert!(!terminal.application_cursor_keys());
+        assert!(!terminal.bracketed_paste_enabled());
+        assert!(!terminal.focus_reporting_enabled());
+
+        terminal.process(b"\x1b[?1h\x1b[?1004h\x1b[?2004h");
+        terminal.clear();
+        assert!(!terminal.application_cursor_keys());
+        assert!(!terminal.bracketed_paste_enabled());
+        assert!(!terminal.focus_reporting_enabled());
     }
 }

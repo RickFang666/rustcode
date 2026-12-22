@@ -1524,6 +1524,8 @@ pub struct EditorApp {
     palette_task_scope: Option<TaskGroup>,
     pub(super) terminal_keyboard_active: bool,
     pub(super) terminal_focus: bool,
+    /// Terminal tab id to which DEC mode 1004 focus-in was most recently sent.
+    terminal_focus_reported: Option<u64>,
     pub(super) commit_message: String,
     pub(super) palette_symbols: Vec<rc_syntax::DocumentSymbol>,
     pub(super) palette_locations: Vec<LspLocation>,
@@ -2231,6 +2233,7 @@ impl EditorApp {
             palette_task_scope: None,
             terminal_keyboard_active: false,
             terminal_focus: false,
+            terminal_focus_reported: None,
             commit_message: String::new(),
             palette_symbols: Vec::new(),
             palette_locations: Vec::new(),
@@ -8368,6 +8371,10 @@ impl EditorApp {
                     ctx.memory_mut(|m| m.request_focus(editor_id()));
                     true
                 }
+                egui::Key::V => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    true
+                }
                 egui::Key::U => {
                     self.toggle_output_panel();
                     self.terminal_keyboard_active = false;
@@ -8391,6 +8398,10 @@ impl EditorApp {
                     self.open_terminal_search();
                     true
                 }
+                egui::Key::V => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    true
+                }
                 egui::Key::P => {
                     self.terminal_keyboard_active = false;
                     self.open_palette(PaletteMode::Files);
@@ -8407,7 +8418,31 @@ impl EditorApp {
         }
     }
 
+    /// Mirror xterm DEC mode 1004 focus notifications when keyboard focus enters,
+    /// leaves or switches between integrated terminal tabs.
+    fn sync_terminal_focus_reporting(&mut self, ctx: &egui::Context) {
+        let focused = if self.bottom_panel == Some(BottomPanelTab::Terminal)
+            && self.terminal_keyboard_active
+            && ctx.memory(|memory| memory.has_focus(terminal_id()))
+        {
+            self.terminals.active_id()
+        } else {
+            None
+        };
+        let previous = std::mem::replace(&mut self.terminal_focus_reported, focused);
+        if previous == focused {
+            return;
+        }
+        if let Some(previous_id) = previous {
+            let _ = self.terminals.send_focus_report(previous_id, false);
+        }
+        if let Some(id) = focused {
+            let _ = self.terminals.send_focus_report(id, true);
+        }
+    }
+
     fn handle_terminal_input(&mut self, events: &[egui::Event], ctx: &egui::Context) {
+        let application_cursor_keys = self.terminals.active_application_cursor_keys();
         for event in events {
             match event {
                 egui::Event::Text(text) => {
@@ -8417,7 +8452,7 @@ impl EditorApp {
                 }
                 egui::Event::Paste(text) => {
                     if !text.is_empty() {
-                        self.write_terminal(text.as_bytes());
+                        let _ = self.terminals.paste_active(text);
                     }
                 }
                 egui::Event::Key {
@@ -8434,7 +8469,9 @@ impl EditorApp {
                         if let Some(byte) = terminal_ctrl_byte(*key) {
                             self.write_terminal(&[byte]);
                         }
-                    } else if let Some(sequence) = terminal_key_sequence(*key) {
+                    } else if let Some(sequence) =
+                        terminal_key_sequence(*key, application_cursor_keys)
+                    {
                         self.write_terminal(sequence);
                     }
                 }
@@ -15972,6 +16009,7 @@ impl eframe::App for EditorApp {
             self.handle_close_request(&ctx);
         }
         shell::render_workbench(self, ui);
+        self.sync_terminal_focus_reporting(&ctx);
     }
 }
 
@@ -16485,19 +16523,43 @@ fn key_chord(key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
     Some(chord)
 }
 
-fn terminal_key_sequence(key: egui::Key) -> Option<&'static [u8]> {
+fn terminal_key_sequence(key: egui::Key, application_cursor_keys: bool) -> Option<&'static [u8]> {
     use egui::Key;
     match key {
         Key::Enter => Some(b"\r"),
         Key::Backspace => Some(b"\x7f"),
         Key::Tab => Some(b"\t"),
         Key::Escape => Some(b"\x1b"),
-        Key::ArrowUp => Some(b"\x1b[A"),
-        Key::ArrowDown => Some(b"\x1b[B"),
-        Key::ArrowRight => Some(b"\x1b[C"),
-        Key::ArrowLeft => Some(b"\x1b[D"),
-        Key::Home => Some(b"\x1b[H"),
-        Key::End => Some(b"\x1b[F"),
+        Key::ArrowUp => Some(if application_cursor_keys {
+            b"\x1bOA"
+        } else {
+            b"\x1b[A"
+        }),
+        Key::ArrowDown => Some(if application_cursor_keys {
+            b"\x1bOB"
+        } else {
+            b"\x1b[B"
+        }),
+        Key::ArrowRight => Some(if application_cursor_keys {
+            b"\x1bOC"
+        } else {
+            b"\x1b[C"
+        }),
+        Key::ArrowLeft => Some(if application_cursor_keys {
+            b"\x1bOD"
+        } else {
+            b"\x1b[D"
+        }),
+        Key::Home => Some(if application_cursor_keys {
+            b"\x1bOH"
+        } else {
+            b"\x1b[H"
+        }),
+        Key::End => Some(if application_cursor_keys {
+            b"\x1bOF"
+        } else {
+            b"\x1b[F"
+        }),
         Key::Delete => Some(b"\x1b[3~"),
         Key::PageUp => Some(b"\x1b[5~"),
         Key::PageDown => Some(b"\x1b[6~"),
@@ -20237,17 +20299,20 @@ fn main() {
 
     #[test]
     fn terminal_key_mapping_emits_xterm_sequences_and_control_bytes() {
-        assert_eq!(terminal_key_sequence(egui::Key::Enter), Some(&b"\r"[..]));
         assert_eq!(
-            terminal_key_sequence(egui::Key::Backspace),
+            terminal_key_sequence(egui::Key::Enter, false),
+            Some(&b"\r"[..])
+        );
+        assert_eq!(
+            terminal_key_sequence(egui::Key::Backspace, false),
             Some(&b"\x7f"[..])
         );
         assert_eq!(
-            terminal_key_sequence(egui::Key::ArrowUp),
+            terminal_key_sequence(egui::Key::ArrowUp, false),
             Some(&b"\x1b[A"[..])
         );
         assert_eq!(
-            terminal_key_sequence(egui::Key::Delete),
+            terminal_key_sequence(egui::Key::Delete, false),
             Some(&b"\x1b[3~"[..])
         );
         assert_eq!(terminal_ctrl_byte(egui::Key::C), Some(0x03));
@@ -20617,6 +20682,19 @@ fn main() {
             "terminal output did not contain command result: {output:?}, error={:?}",
             app.terminals.active().and_then(|instance| instance.error())
         );
+        let terminal_id = app.terminals.active_id().expect("active terminal id");
+        app.terminals
+            .active_mut()
+            .expect("active terminal")
+            .emulator
+            .process(b"\x1b[?1004h");
+        assert!(app.terminals.send_focus_report(terminal_id, true));
+        assert!(app.terminals.send_focus_report(terminal_id, false));
+        assert!(app
+            .terminals
+            .active()
+            .and_then(|instance| instance.error())
+            .is_none());
         drop(app);
         std::thread::sleep(std::time::Duration::from_millis(120));
         let _ = std::fs::remove_dir_all(root);
@@ -34840,5 +34918,71 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn terminal_key_sequences_respect_decckm_application_cursor_mode() {
+        use egui::Key;
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowUp, false),
+            Some(b"\x1b[A".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowDown, false),
+            Some(b"\x1b[B".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowRight, false),
+            Some(b"\x1b[C".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowLeft, false),
+            Some(b"\x1b[D".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::Home, false),
+            Some(b"\x1b[H".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::End, false),
+            Some(b"\x1b[F".as_slice())
+        );
+
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowUp, true),
+            Some(b"\x1bOA".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowDown, true),
+            Some(b"\x1bOB".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowRight, true),
+            Some(b"\x1bOC".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::ArrowLeft, true),
+            Some(b"\x1bOD".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::Home, true),
+            Some(b"\x1bOH".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::End, true),
+            Some(b"\x1bOF".as_slice())
+        );
+
+        assert_eq!(
+            terminal_key_sequence(Key::Delete, true),
+            Some(b"\x1b[3~".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::Enter, true),
+            Some(b"\r".as_slice())
+        );
+        assert_eq!(
+            terminal_key_sequence(Key::PageUp, true),
+            Some(b"\x1b[5~".as_slice())
+        );
     }
 }

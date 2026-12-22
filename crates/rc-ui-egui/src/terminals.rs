@@ -550,6 +550,15 @@ impl TerminalManager {
         self.instances.get(self.active)
     }
 
+    pub fn active_id(&self) -> Option<u64> {
+        self.active().map(|instance| instance.id)
+    }
+
+    pub fn active_application_cursor_keys(&self) -> bool {
+        self.active()
+            .is_some_and(|instance| instance.emulator.application_cursor_keys())
+    }
+
     pub fn active_mut(&mut self) -> Option<&mut TerminalInstance> {
         self.instances.get_mut(self.active)
     }
@@ -695,6 +704,35 @@ impl TerminalManager {
             instance.error = Some(error.clone());
         }
         result
+    }
+
+    /// Paste into the active terminal, enabling xterm bracketed-paste mode 2004
+    /// when the foreground application requested it.
+    pub fn paste_active(&mut self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let bracketed = self
+            .active()
+            .is_some_and(|instance| instance.emulator.bracketed_paste_enabled());
+        let payload = terminal_paste_payload(text, bracketed);
+        self.write_active(&payload)
+    }
+
+    /// Deliver DEC mode 1004 focus-in/out to a specific terminal if it opted in.
+    /// Returns true only when a report was actually written.
+    pub fn send_focus_report(&mut self, id: u64, focused: bool) -> bool {
+        let Some(instance) = self.instances.iter_mut().find(|instance| instance.id == id) else {
+            return false;
+        };
+        if !instance.emulator.focus_reporting_enabled() || !instance.is_connected() {
+            return false;
+        }
+        let report: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+        if let Err(error) = instance.write(report) {
+            instance.error = Some(error);
+        }
+        true
     }
 
     pub fn clear_active(&mut self) {
@@ -1264,6 +1302,26 @@ pub fn terminal_cwd(workspace_root: &Path) -> PathBuf {
     workspace_root.to_path_buf()
 }
 
+/// Encode pasted text for the PTY. In bracketed mode, strip any embedded end
+/// marker so clipboard contents cannot terminate the paste early.
+pub(super) fn terminal_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let mut sanitized = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find("\x1b[201~") {
+        sanitized.push_str(&rest[..index]);
+        rest = &rest[index + "\x1b[201~".len()..];
+    }
+    sanitized.push_str(rest);
+    let mut payload = Vec::with_capacity(sanitized.len() + 12);
+    payload.extend_from_slice(b"\x1b[200~");
+    payload.extend_from_slice(sanitized.as_bytes());
+    payload.extend_from_slice(b"\x1b[201~");
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1740,5 +1798,51 @@ mod tests {
                 "{blocked} must be rejected"
             );
         }
+    }
+    #[test]
+    fn terminal_paste_encodes_bracketed_mode_and_neutralizes_embedded_terminator() {
+        assert_eq!(terminal_paste_payload("echo hi\r", false), b"echo hi\r");
+        assert_eq!(
+            terminal_paste_payload("echo hi\r", true),
+            b"\x1b[200~echo hi\r\x1b[201~"
+        );
+        let malicious = "a\x1b[201~b\x1b[201~c";
+        let payload = terminal_paste_payload(malicious, true);
+        assert_eq!(payload, b"\x1b[200~abc\x1b[201~");
+        assert_eq!(
+            payload
+                .windows(b"\x1b[201~".len())
+                .filter(|window| *window == b"\x1b[201~")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn terminal_manager_tracks_application_cursor_and_focus_modes() {
+        let mut manager = TerminalManager {
+            instances: vec![TerminalInstance {
+                id: 7,
+                label: "test".into(),
+                session: None,
+                emulator: rc_terminal::TerminalEmulator::new(4, 30),
+                error: None,
+                exited: false,
+                exit_code: None,
+                cwd: None,
+                probe_tail: Vec::new(),
+                selection: None,
+                search: TerminalSearchState::default(),
+            }],
+            active: 0,
+            ..Default::default()
+        };
+        assert_eq!(manager.active_id(), Some(7));
+        assert!(!manager.active_application_cursor_keys());
+        manager.instances[0]
+            .emulator
+            .process(b"\x1b[?1h\x1b[?1004h");
+        assert!(manager.active_application_cursor_keys());
+        assert!(!manager.send_focus_report(7, true));
     }
 }
