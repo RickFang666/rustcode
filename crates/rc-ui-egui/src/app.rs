@@ -1,8 +1,10 @@
 //! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -16,7 +18,7 @@ use rc_core::{
     BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
     SelectionRange, SelectionState, TextBuffer, Transaction,
 };
-use rc_ext::{AutoClosingPair, ExtensionHost};
+use rc_ext::{AutoClosingPair, ExtensionHost, LanguageConfigurationContribution};
 use rc_git::{GitCommitDetails, GitState};
 use rc_tasks::{
     build_task_plan, default_build_task, resolve_task, task_input_references, OutputStream,
@@ -28,6 +30,16 @@ use crate::snippet::{
     expand_snippet, indent_multiline_snippet, SnippetContext, SnippetMirror, SnippetStop,
 };
 use crate::snippet_catalog::{DocumentSnippet, SnippetCatalog, SnippetOrigin};
+
+/// Cached result of document language detection. The cache is validated against
+/// the active path, captured first line and `ExtensionHost::revision()`.
+#[derive(Debug)]
+struct DocumentLanguageCache {
+    extensions_revision: u64,
+    path: PathBuf,
+    initial_first_line: Option<String>,
+    language: Option<String>,
+}
 
 /// State of the interactive Settings window.
 #[derive(Debug, Clone, Default)]
@@ -1533,6 +1545,8 @@ pub struct EditorApp {
     pub(super) visible_lines: std::ops::Range<u32>,
     /// 工作区与用户目录中的 WASM 扩展宿主。
     extensions: ExtensionHost,
+    /// Cached language detection and extension revision for the active document.
+    document_language_cache: RefCell<Option<DocumentLanguageCache>>,
     /// 最近一次触发 `onLanguage` 激活的文档语言。
     extension_language: Option<String>,
     /// 上一帧可见的工作台视图 ID，用于触发 `onView:<id>`（固定槽位，避免每帧分配）。
@@ -2184,6 +2198,7 @@ impl EditorApp {
             pending_editor_scroll: None,
             visible_lines: 0..0,
             extensions,
+            document_language_cache: RefCell::new(None),
             extension_language,
             extension_views: [None; 8],
             extension_load_failures,
@@ -2381,21 +2396,24 @@ impl EditorApp {
         }
     }
 
+    fn document_language_configuration(&self) -> Option<Arc<LanguageConfigurationContribution>> {
+        let language = self.document_language_id()?;
+        self.extensions.language_configuration_arc(&language)
+    }
+
     fn document_auto_closing_pairs(&self) -> Vec<AutoClosingPair> {
-        if let Some(language) = self.document_language_id() {
-            if let Some(config) = self.extensions.language_configuration(&language) {
-                if !config.auto_closing_pairs.is_empty() {
-                    return config.auto_closing_pairs;
-                }
-                if !config.brackets.is_empty() {
-                    return config
-                        .brackets
-                        .into_iter()
-                        .map(|(open, close)| {
-                            AutoClosingPair::unconditional(open.to_string(), close.to_string())
-                        })
-                        .collect();
-                }
+        if let Some(config) = self.document_language_configuration() {
+            if !config.auto_closing_pairs.is_empty() {
+                return config.auto_closing_pairs.clone();
+            }
+            if !config.brackets.is_empty() {
+                return config
+                    .brackets
+                    .iter()
+                    .map(|&(open, close)| {
+                        AutoClosingPair::unconditional(open.to_string(), close.to_string())
+                    })
+                    .collect();
             }
         }
         DEFAULT_AUTO_CLOSING_PAIRS
@@ -2408,27 +2426,18 @@ impl EditorApp {
     }
 
     fn document_surrounding_pairs(&self) -> Vec<(char, char)> {
-        if let Some(language) = self.document_language_id() {
-            if let Some(config) = self.extensions.language_configuration(&language) {
-                if !config.surrounding_pairs.is_empty() {
-                    return config.surrounding_pairs;
-                }
+        if let Some(config) = self.document_language_configuration() {
+            if !config.surrounding_pairs.is_empty() {
+                return config.surrounding_pairs.clone();
             }
         }
         self.document_auto_closing_pairs()
             .into_iter()
             .filter_map(|pair| {
-                let mut open_chars = pair.open.chars();
-                let open = open_chars.next()?;
-                if open_chars.next().is_some() {
-                    return None;
-                }
-                let mut close_chars = pair.close.chars();
-                let close = close_chars.next()?;
-                if close_chars.next().is_some() {
-                    return None;
-                }
-                Some((open, close))
+                Some((
+                    single_char_token(&pair.open)?,
+                    single_char_token(&pair.close)?,
+                ))
             })
             .collect()
     }
@@ -2498,14 +2507,9 @@ impl EditorApp {
     }
 
     fn document_bracket_pairs(&self) -> Vec<(char, char)> {
-        if let Some(language) = self.document_language_id() {
-            if let Some(pairs) = self
-                .extensions
-                .language_configuration(&language)
-                .map(|config| config.brackets)
-                .filter(|pairs| !pairs.is_empty())
-            {
-                return pairs;
+        if let Some(config) = self.document_language_configuration() {
+            if !config.brackets.is_empty() {
+                return config.brackets.clone();
             }
         }
         DEFAULT_BRACKET_PAIRS.to_vec()
@@ -3502,11 +3506,31 @@ impl EditorApp {
     fn type_char(&mut self, ch: char) {
         self.column_selection = None;
         self.column_drag_origin = None;
-        let auto_pairs = self.document_auto_closing_pairs();
-        let is_closing = auto_pairs.iter().any(|pair| {
-            let mut close = pair.close.chars();
-            close.next() == Some(ch) && close.next().is_none()
-        });
+        let language_config = self.document_language_configuration();
+        let configured_pairs = language_config
+            .as_deref()
+            .map(|config| config.auto_closing_pairs.as_slice())
+            .filter(|pairs| !pairs.is_empty());
+        let bracket_pairs = if configured_pairs.is_none() {
+            language_config
+                .as_deref()
+                .map(|config| config.brackets.as_slice())
+                .filter(|pairs| !pairs.is_empty())
+        } else {
+            None
+        };
+        let is_closing = if let Some(pairs) = configured_pairs {
+            pairs.iter().any(|pair| {
+                let mut close = pair.close.chars();
+                close.next() == Some(ch) && close.next().is_none()
+            })
+        } else if let Some(pairs) = bracket_pairs {
+            pairs.iter().any(|(_, close)| *close == ch)
+        } else {
+            DEFAULT_AUTO_CLOSING_PAIRS
+                .iter()
+                .any(|(_, close)| *close == ch)
+        };
         if is_closing && !self.has_selection() {
             let offsets = self.all_selection_offsets();
             if !offsets.is_empty()
@@ -3532,26 +3556,46 @@ impl EditorApp {
                 self.maybe_schedule_auto_completion(open);
                 return;
             }
-        } else if let Some(pair) = auto_pairs
-            .iter()
-            .filter(|pair| pair.open.ends_with(ch))
-            .filter(|pair| {
-                pair.open
-                    .strip_suffix(ch)
-                    .is_some_and(|prefix| self.auto_closing_open_prefix_matches(prefix))
-            })
-            .max_by_key(|pair| pair.open.chars().count())
-            .filter(|pair| self.auto_closing_pair_allowed(pair, ch))
-        {
+        } else if let Some(pair) = configured_pairs.and_then(|pairs| {
+            pairs
+                .iter()
+                .filter(|pair| pair.open.ends_with(ch))
+                .filter(|pair| {
+                    pair.open
+                        .strip_suffix(ch)
+                        .is_some_and(|prefix| self.auto_closing_open_prefix_matches(prefix))
+                })
+                .max_by_key(|pair| pair.open.chars().count())
+                .filter(|pair| self.auto_closing_pair_allowed(pair, ch))
+        }) {
             self.insert_auto_closing_suffix(ch, &pair.open, &pair.close);
             self.maybe_schedule_signature_help(ch);
             self.maybe_schedule_auto_completion(ch);
             return;
+        } else if !self.has_selection() && self.auto_closing_open_prefix_matches("") {
+            let fallback =
+                bracket_pairs.and_then(|pairs| pairs.iter().copied().find(|(open, _)| *open == ch));
+            let fallback = fallback.or_else(|| {
+                (configured_pairs.is_none() && bracket_pairs.is_none())
+                    .then(|| {
+                        DEFAULT_AUTO_CLOSING_PAIRS
+                            .iter()
+                            .copied()
+                            .find(|(open, _)| *open == ch)
+                    })
+                    .flatten()
+            });
+            if let Some((open, close)) = fallback {
+                self.insert_pair(open, close);
+                self.maybe_schedule_signature_help(open);
+                self.maybe_schedule_auto_completion(open);
+                return;
+            }
         }
 
-        let mut text = String::new();
-        text.push(ch);
-        self.insert_text(&text);
+        let mut buffer = [0u8; 4];
+        let text = ch.encode_utf8(&mut buffer);
+        self.insert_text(text);
         if !ch.is_whitespace() {
             self.maybe_show_snippet_completion();
         }
@@ -4963,11 +5007,33 @@ impl EditorApp {
     /// 当前文档语言 id：精确文件名/最长扩展名关联优先，其次内置扩展名，
     /// 最后才回退扩展与内置的 firstLine（shebang）检测，匹配 VS Code 优先级。
     pub(super) fn document_language_id(&self) -> Option<String> {
-        detect_document_language(
+        let revision = self.extensions.revision();
+        let cached = {
+            let cache = self.document_language_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|cached| {
+                    cached.extensions_revision == revision
+                        && cached.path == self.document.path
+                        && cached.initial_first_line == self.document.initial_first_line
+                })
+                .map(|cached| cached.language.clone())
+        };
+        if let Some(language) = cached {
+            return language;
+        }
+        let language = detect_document_language(
             &self.extensions,
             &self.document.path,
             self.document.initial_first_line.as_deref(),
-        )
+        );
+        *self.document_language_cache.borrow_mut() = Some(DocumentLanguageCache {
+            extensions_revision: revision,
+            path: self.document.path.clone(),
+            initial_first_line: self.document.initial_first_line.clone(),
+            language: language.clone(),
+        });
+        language
     }
 
     /// 当前文档的行注释前缀：优先读取扩展语言配置的
@@ -4975,12 +5041,10 @@ impl EditorApp {
     fn document_comment_prefix(&self) -> Option<String> {
         let language = self.document_language_id();
         if let Some(language) = language.as_deref() {
-            if let Some(prefix) = self
-                .extensions
-                .language_configuration(language)
-                .and_then(|config| config.line_comment)
-            {
-                return Some(prefix);
+            if let Some(config) = self.extensions.language_configuration_arc(language) {
+                if let Some(prefix) = &config.line_comment {
+                    return Some(prefix.clone());
+                }
             }
             if let Some(prefix) = comment_prefix_for_language(language) {
                 return Some(prefix.to_string());
@@ -4993,12 +5057,10 @@ impl EditorApp {
     fn document_block_comment_tokens(&self) -> Option<(String, String)> {
         let language = self.document_language_id();
         if let Some(language) = language.as_deref() {
-            if let Some(tokens) = self
-                .extensions
-                .language_configuration(language)
-                .and_then(|config| config.block_comment)
-            {
-                return Some(tokens);
+            if let Some(config) = self.extensions.language_configuration_arc(language) {
+                if let Some(tokens) = &config.block_comment {
+                    return Some(tokens.clone());
+                }
             }
             if let Some((open, close)) = builtin_block_comment_tokens(language) {
                 return Some((open.to_string(), close.to_string()));
@@ -14217,6 +14279,12 @@ fn normalize_clipboard_newlines(text: &str) -> String {
 fn split_clipboard_lines(text: &str) -> Vec<String> {
     let text = text.strip_suffix('\n').unwrap_or(text);
     text.split('\n').map(str::to_string).collect()
+}
+
+fn single_char_token(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 /// 取前 count 个字符。

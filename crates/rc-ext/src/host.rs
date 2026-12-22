@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -30,6 +30,15 @@ use crate::ExtensionError;
 /// Maximum number of characters from the first document line inspected by
 /// extension `firstLine` regexes.
 const MAX_FIRST_LINE_CHARS: usize = 4_096;
+
+/// Monotonic identifier for host configuration revisions. Every new host and
+/// every loaded extension receives a fresh revision so UI-side caches never
+/// survive a host replacement or contribution update.
+static NEXT_EXTENSION_HOST_REVISION: AtomicU64 = AtomicU64::new(1);
+
+fn next_extension_host_revision() -> u64 {
+    NEXT_EXTENSION_HOST_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Look up a setting by flat dotted key first, then by nested object path.
 pub(crate) fn lookup_configuration_value<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
@@ -189,7 +198,12 @@ pub struct ExtensionHost {
     first_line_patterns: Mutex<BTreeMap<String, Option<Regex>>>,
     /// Parsed extension language-configuration files keyed by joined path.
     language_configuration_cache:
-        Mutex<BTreeMap<PathBuf, Option<LanguageConfigurationContribution>>>,
+        Mutex<BTreeMap<PathBuf, Option<Arc<LanguageConfigurationContribution>>>>,
+    /// Winning `(extension dir, relative config path)` for each language id;
+    /// `None` caches a miss so typing does not rescan manifests.
+    language_configuration_winners: Mutex<BTreeMap<String, Option<(PathBuf, String)>>>,
+    /// Changes whenever this host is created or an extension is loaded.
+    revision: u64,
     startup_finished: bool,
     /// 持久状态目录；未设置时扩展状态仅在当前宿主进程内共享。
     state_dir: Option<PathBuf>,
@@ -214,6 +228,8 @@ impl ExtensionHost {
             snippet_cache: Mutex::new(BTreeMap::new()),
             first_line_patterns: Mutex::new(BTreeMap::new()),
             language_configuration_cache: Mutex::new(BTreeMap::new()),
+            language_configuration_winners: Mutex::new(BTreeMap::new()),
+            revision: next_extension_host_revision(),
             startup_finished: false,
             state_dir: None,
         }
@@ -294,6 +310,15 @@ impl ExtensionHost {
         }
 
         self.extensions.push(entry);
+        self.revision = next_extension_host_revision();
+        self.language_configuration_winners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.language_configuration_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         Ok(self.extensions.last().expect("just pushed"))
     }
 
@@ -453,47 +478,97 @@ impl ExtensionHost {
             .is_some_and(|regex| regex.is_match(first_line))
     }
 
-    /// Load the consumed subset of an extension language-configuration file
-    /// (currently `comments.lineComment`). Files parse lazily and are cached;
-    /// the first valid configuration for a language id wins in reverse load
-    /// order, and unsafe/missing files fall through to earlier contributions.
-    pub fn language_configuration(
+    /// Monotonic revision for UI-side caches keyed by extension state.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Load the consumed subset of an extension language-configuration file.
+    ///
+    /// Results are parsed lazily and cached as shared `Arc`s; the winning
+    /// contribution for each language id is resolved once (including misses and
+    /// unsafe/missing file fall-through). Later lookups avoid scanning every
+    /// extension manifest and avoid cloning compiled patterns while typing.
+    pub fn language_configuration_arc(
         &self,
         language_id: &str,
-    ) -> Option<LanguageConfigurationContribution> {
+    ) -> Option<Arc<LanguageConfigurationContribution>> {
         let language_id = language_id.trim();
-        if language_id.is_empty() {
+        if language_id.is_empty() || self.extensions.is_empty() {
             return None;
         }
-        for extension in self.extensions.iter().rev() {
-            let languages = extension.manifest.language_contributions();
-            for language in languages.iter().rev() {
+        let cached = {
+            let winners = self
+                .language_configuration_winners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            winners.get(language_id).cloned()
+        };
+        if let Some(winner) = cached {
+            return match winner {
+                Some((extension_dir, relative_path)) => {
+                    self.cached_language_configuration(&extension_dir, &relative_path)
+                }
+                None => None,
+            };
+        }
+
+        let mut winner = None;
+        let mut loaded = None;
+        'scan: for extension in self.extensions.iter().rev() {
+            for language in extension.manifest.language_contributions().iter().rev() {
                 if language.id != language_id {
                     continue;
                 }
                 let Some(path) = language.configuration.as_deref() else {
                     continue;
                 };
-                let key = extension.dir.join(path);
-                let loaded = {
-                    let mut cache = self
-                        .language_configuration_cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if let Some(cached) = cache.get(&key) {
-                        (*cached).clone()
-                    } else {
-                        let loaded = load_language_configuration_in_dir(&extension.dir, path);
-                        cache.insert(key, loaded.clone());
-                        loaded
-                    }
-                };
-                if loaded.is_some() {
-                    return loaded;
+                if let Some(config) = self.cached_language_configuration(&extension.dir, path) {
+                    winner = Some((extension.dir.clone(), path.to_string()));
+                    loaded = Some(config);
+                    break 'scan;
                 }
             }
         }
-        None
+        self.language_configuration_winners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(language_id.to_string(), winner);
+        loaded
+    }
+
+    fn cached_language_configuration(
+        &self,
+        extension_dir: &Path,
+        relative_path: &str,
+    ) -> Option<Arc<LanguageConfigurationContribution>> {
+        let key = extension_dir.join(relative_path);
+        {
+            let cache = self
+                .language_configuration_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
+        let loaded = load_language_configuration_in_dir(extension_dir, relative_path).map(Arc::new);
+        let mut cache = self
+            .language_configuration_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.insert(key, loaded.clone());
+        loaded
+    }
+
+    /// Clone-friendly configuration lookup retained for callers that need an
+    /// owned value; hot editor paths should prefer [`Self::language_configuration_arc`].
+    pub fn language_configuration(
+        &self,
+        language_id: &str,
+    ) -> Option<LanguageConfigurationContribution> {
+        self.language_configuration_arc(language_id)
+            .map(|configuration| (*configuration).clone())
     }
 
     /// First alias for a contributed language id, or `None` when the id is not
@@ -1585,6 +1660,23 @@ mod tests {
         assert!(host.language_configuration("archive").is_none());
         assert!(host.language_configuration("bad-config").is_none());
         assert!(host.language_configuration("  ").is_none());
+
+        let first_arc = host
+            .language_configuration_arc("shell-script")
+            .expect("cached configuration arc");
+        let second_arc = host
+            .language_configuration_arc("shell-script")
+            .expect("second cached configuration arc");
+        assert!(Arc::ptr_eq(&first_arc, &second_arc));
+        let before_revision = host.revision();
+        let extra = temp_extension("language-config-revision");
+        host.load_dir(&extra, "0.1.0").unwrap();
+        assert_ne!(host.revision(), before_revision);
+        let reloaded = host
+            .language_configuration_arc("shell-script")
+            .expect("configuration after host revision bump");
+        assert_eq!(reloaded.line_comment.as_deref(), Some(";;"));
+        let _ = fs::remove_dir_all(&extra);
 
         // Configuration files are cached lazily until the host is rebuilt.
         fs::remove_file(first.join("shell-config.json")).unwrap();
