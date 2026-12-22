@@ -190,20 +190,103 @@ pub(super) fn plan_decrease_indent_on_type(
             buffer.line_to_char(line),
             selection.start,
             replacement,
+            0,
             selection.primary,
         ));
     }
+    Some(finish_type_indent_plan(buffer, edits))
+}
+
+/// Plan VS Code's `getIndentActionForType` special case for typing an
+/// auto-closing opener on a whitespace-only line immediately after an
+/// `indentNextLinePattern` header. The inherited indentation is returned
+/// without adding another indentation unit because the typed opener itself
+/// starts the new block. When `auto_close` is present, its closer is appended
+/// and every caret is placed between the typed opener and closer in the same
+/// transaction.
+pub(super) fn plan_indent_next_line_on_type(
+    buffer: &TextBuffer,
+    selections: &[LineSelection],
+    typed: char,
+    indent: &IndentConfig,
+    rules: &IndentationRules,
+    auto_close: Option<&str>,
+) -> Option<TypeIndentPlan> {
+    if selections.is_empty() {
+        return None;
+    }
+    let indent_next_pattern = rules.indent_next_line_pattern.as_ref()?;
+    let close = auto_close.unwrap_or_default();
+    let close_len = close.chars().count();
+    let mut edits = Vec::with_capacity(selections.len());
+    let mut lines = Vec::with_capacity(selections.len());
+
+    for selection in selections {
+        if selection.start != selection.end {
+            return None;
+        }
+        let point = buffer.char_to_point(selection.start);
+        let line = point.line as usize;
+        if line == 0 || lines.contains(&line) {
+            return None;
+        }
+        let line_text = buffer.line_text(line);
+        if !line_text.chars().all(char::is_whitespace) {
+            return None;
+        }
+        let previous_line = buffer.line_text(line - 1);
+        if !indent_next_pattern.is_match(&previous_line) {
+            return None;
+        }
+
+        let column = point.column as usize;
+        let before: String = line_text.chars().take(column).collect();
+        let after: String = line_text.chars().skip(column).collect();
+        let mut new_context = before;
+        new_context.push(typed);
+        new_context.push_str(&after);
+        if !rules.increase_indent_pattern.is_match(&new_context) {
+            return None;
+        }
+
+        let inherited = inherit_indent_for_line(buffer, line, rules, false, None)?;
+        let actual_indentation = leading_whitespace(&line_text);
+        let inferred_indentation = shift_indent(&inherited.indentation, indent);
+        if inferred_indentation != actual_indentation {
+            return None;
+        }
+
+        let mut replacement = inherited.indentation;
+        replacement.push(typed);
+        replacement.push_str(close);
+        lines.push(line);
+        edits.push((
+            buffer.line_to_char(line),
+            selection.start,
+            replacement,
+            close_len,
+            selection.primary,
+        ));
+    }
+
+    Some(finish_type_indent_plan(buffer, edits))
+}
+
+fn finish_type_indent_plan(
+    buffer: &TextBuffer,
+    mut edits: Vec<(usize, usize, String, usize, bool)>,
+) -> TypeIndentPlan {
     edits.sort_by_key(|edit| edit.0);
     let mut transaction_edits = Vec::with_capacity(edits.len());
     let mut extras = Vec::new();
     let mut primary = None;
     let mut shift = 0isize;
-    for (start, end, new_text, is_primary) in edits {
+    for (start, end, new_text, caret_before_end, is_primary) in edits {
         let old_text = buffer.text_range(start..end);
         let old_len = old_text.chars().count();
         let new_len = new_text.chars().count();
         let new_start = (start as isize + shift).max(0) as usize;
-        let caret = new_start + new_len;
+        let caret = new_start + new_len.saturating_sub(caret_before_end);
         if is_primary && primary.is_none() {
             primary = Some(caret);
         } else {
@@ -219,11 +302,11 @@ pub(super) fn plan_decrease_indent_on_type(
             extras.remove(0)
         }
     });
-    Some(TypeIndentPlan {
+    TypeIndentPlan {
         transaction: Transaction::from_edits(transaction_edits),
         primary,
         extras,
-    })
+    }
 }
 
 fn selections_conflict(a: &LineSelection, b: &LineSelection) -> bool {
@@ -1074,6 +1157,156 @@ mod tests {
         assert_eq!(
             post.char_to_point(plan.extras[0]),
             rc_core::Point::new(3, 5)
+        );
+    }
+    #[test]
+    fn indent_next_line_opener_outdents_to_inherited_level_with_auto_close() {
+        let cfg = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^\\s*(?:\\{|\\[|\\()",
+                "decreaseIndentPattern": "^\\s*(?:\\}|\\]|\\))",
+                "indentNextLinePattern": "^\\s*(?:if|while|for)\\b.*$"
+              }
+            }"#,
+        );
+        let rules = cfg.indentation_rules.as_ref().unwrap();
+
+        let (buffer, caret) = marked("if ready\n    |");
+        let plan = plan_indent_next_line_on_type(
+            &buffer,
+            &single(caret),
+            '{',
+            &indent(),
+            rules,
+            Some("}"),
+        )
+        .expect("opener after indentNextLine header should outdent");
+        assert_eq!(plan.transaction.edits[0].new_text, "{}");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "if ready\n{}");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 1));
+
+        let (buffer, caret) = marked("if ready\n    |");
+        let plan =
+            plan_indent_next_line_on_type(&buffer, &single(caret), '{', &indent(), rules, None)
+                .expect("pair existence should still adjust indentation without auto-close");
+        assert_eq!(plan.transaction.edits[0].new_text, "{");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "if ready\n{");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 1));
+
+        let (buffer, caret) =
+            marked("fn f() {\n    if outer\n        if inner\n            |\n}\n");
+        let plan = plan_indent_next_line_on_type(
+            &buffer,
+            &single(caret),
+            '[',
+            &indent(),
+            rules,
+            Some("]"),
+        )
+        .expect("nested indentNextLine chain should resolve to the outer header level");
+        assert_eq!(plan.transaction.edits[0].new_text, "        []");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(
+            post.to_string(),
+            "fn f() {\n    if outer\n        if inner\n        []\n}\n"
+        );
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(3, 9));
+
+        let (wrong_indent, caret) = marked("if ready\n  |");
+        assert!(plan_indent_next_line_on_type(
+            &wrong_indent,
+            &single(caret),
+            '{',
+            &indent(),
+            rules,
+            Some("}")
+        )
+        .is_none());
+        let (content, caret) = marked("if ready\n    x|");
+        assert!(plan_indent_next_line_on_type(
+            &content,
+            &single(caret),
+            '{',
+            &indent(),
+            rules,
+            Some("}")
+        )
+        .is_none());
+        let (no_header, caret) = marked("fn f()\n    |");
+        assert!(plan_indent_next_line_on_type(
+            &no_header,
+            &single(caret),
+            '{',
+            &indent(),
+            rules,
+            Some("}")
+        )
+        .is_none());
+        let (buffer, caret) = marked("if ready\n    |");
+        assert!(plan_indent_next_line_on_type(
+            &buffer,
+            &single(caret),
+            'x',
+            &indent(),
+            rules,
+            Some("}")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn indent_next_line_auto_close_is_atomic_for_multiple_carets() {
+        let cfg = config(
+            r#"{
+              "indentationRules": {
+                "increaseIndentPattern": "^\\s*(?:\\{|\\[|\\()",
+                "decreaseIndentPattern": "^\\s*(?:\\}|\\]|\\))",
+                "indentNextLinePattern": "^\\s*if\\b.*$"
+              }
+            }"#,
+        );
+        let rules = cfg.indentation_rules.as_ref().unwrap();
+        let buffer = TextBuffer::from_str("if a\n    \n    if b\n        \n");
+        let primary = buffer.point_to_char(rc_core::Point::new(1, 4));
+        let extra = buffer.point_to_char(rc_core::Point::new(3, 8));
+        let selections = vec![
+            LineSelection {
+                start: primary,
+                end: primary,
+                reverse: false,
+                primary: true,
+            },
+            LineSelection {
+                start: extra,
+                end: extra,
+                reverse: false,
+                primary: false,
+            },
+        ];
+        let plan =
+            plan_indent_next_line_on_type(&buffer, &selections, '{', &indent(), rules, Some("}"))
+                .expect("both carets should outdent and auto-close atomically");
+        let mut post = buffer.clone();
+        post.apply(&plan.transaction);
+        assert_eq!(post.to_string(), "if a\n{}\n    if b\n    {}\n");
+        assert_eq!(post.char_to_point(plan.primary), rc_core::Point::new(1, 1));
+        assert_eq!(plan.extras.len(), 1);
+        assert_eq!(
+            post.char_to_point(plan.extras[0]),
+            rc_core::Point::new(3, 5)
+        );
+
+        let mut mixed = selections;
+        mixed[1].end = mixed[1].start + 1;
+        assert!(
+            plan_indent_next_line_on_type(&buffer, &mixed, '{', &indent(), rules, Some("}"))
+                .is_none()
         );
     }
 }

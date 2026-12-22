@@ -842,7 +842,9 @@ use crate::brackets::{
 use crate::debug::{DebugManager, DebugStopLocation};
 use crate::document::DocumentState;
 
-use crate::enter_rules::{plan_decrease_indent_on_type, plan_enter, TypeIndentPlan};
+use crate::enter_rules::{
+    plan_decrease_indent_on_type, plan_enter, plan_indent_next_line_on_type, TypeIndentPlan,
+};
 use crate::explorer::{ExplorerSelection, WorkspaceFileTree};
 use crate::file_monitor::{file_stamp, ExternalFileChange, FileMonitor, FileStamp};
 use crate::find::FindReplaceState;
@@ -3690,15 +3692,34 @@ impl EditorApp {
                         .is_some_and(|prefix| self.auto_closing_open_prefix_matches(prefix))
                 })
                 .max_by_key(|pair| pair.open.chars().count())
-                .filter(|pair| self.auto_closing_pair_allowed(pair, ch))
         }) {
-            self.insert_auto_closing_suffix(ch, &pair.open, &pair.close);
-            self.maybe_schedule_signature_help(ch);
-            self.maybe_schedule_auto_completion(ch);
-            return;
+            let allowed = self.auto_closing_pair_allowed(pair, ch);
+            let auto_close = allowed.then_some(pair.close.as_str());
+            if self.try_apply_indent_next_line_type(
+                language_config.as_deref(),
+                ch,
+                &pair.open,
+                auto_close,
+            ) {
+                return;
+            }
+            if allowed {
+                self.insert_auto_closing_suffix(ch, &pair.open, &pair.close);
+                self.maybe_schedule_signature_help(ch);
+                self.maybe_schedule_auto_completion(ch);
+                return;
+            }
         } else if let Some(pair) =
             bracket_pairs.and_then(|pairs| self.matching_character_pair(ch, pairs, false))
         {
+            if self.try_apply_indent_next_line_type(
+                language_config.as_deref(),
+                ch,
+                &pair.open,
+                Some(&pair.close),
+            ) {
+                return;
+            }
             self.insert_auto_closing_suffix(ch, &pair.open, &pair.close);
             self.maybe_schedule_signature_help(ch);
             self.maybe_schedule_auto_completion(ch);
@@ -3713,6 +3734,14 @@ impl EditorApp {
             {
                 let open = open.to_string();
                 let close = close.to_string();
+                if self.try_apply_indent_next_line_type(
+                    language_config.as_deref(),
+                    ch,
+                    &open,
+                    Some(&close),
+                ) {
+                    return;
+                }
                 self.insert_pair(&open, &open, &close);
                 self.maybe_schedule_signature_help(ch);
                 self.maybe_schedule_auto_completion(ch);
@@ -3737,7 +3766,7 @@ impl EditorApp {
                     &indent,
                     rules,
                 ) {
-                    self.apply_type_indent_plan(plan, ch);
+                    self.apply_type_indent_plan(plan, ch, None);
                     return;
                 }
             }
@@ -3774,7 +3803,45 @@ impl EditorApp {
         })
     }
 
-    fn apply_type_indent_plan(&mut self, plan: TypeIndentPlan, typed: char) {
+    fn try_apply_indent_next_line_type(
+        &mut self,
+        language_config: Option<&LanguageConfigurationContribution>,
+        typed: char,
+        open: &str,
+        auto_close: Option<&str>,
+    ) -> bool {
+        let Some(rules) = language_config.and_then(|config| config.indentation_rules.as_ref())
+        else {
+            return false;
+        };
+        let selections = self.line_op_selections();
+        let indent = IndentConfig {
+            tab_size: self.settings.editor.tab_size.unwrap_or(4).clamp(1, 16) as usize,
+            tab_stop: self.tab_stop(),
+        };
+        let Some(plan) = plan_indent_next_line_on_type(
+            &self.document.buffer,
+            &selections,
+            typed,
+            &indent,
+            rules,
+            auto_close,
+        ) else {
+            return false;
+        };
+        self.apply_type_indent_plan(plan, typed, auto_close.map(|close| (open, close)));
+        if auto_close.is_none() {
+            self.status = format!("自动调整缩进并输入 {typed}");
+        }
+        true
+    }
+
+    fn apply_type_indent_plan(
+        &mut self,
+        plan: TypeIndentPlan,
+        typed: char,
+        auto_close: Option<(&str, &str)>,
+    ) {
         let multiple_cursors = plan.extras.len() + 1 > 1;
         self.document.buffer.apply(&plan.transaction);
         let transaction =
@@ -3784,8 +3851,15 @@ impl EditorApp {
         let primary = SelectionRange::caret(plan.primary);
         let extras = plan.extras.into_iter().map(SelectionRange::caret).collect();
         self.set_primary_aware_selections(primary, false, extras);
-        self.status = format!("自动减少缩进并输入 {typed}");
+        if let Some((open, close)) = auto_close {
+            self.status = format!("自动缩进并配对 {open}{close}");
+        } else {
+            self.status = format!("自动减少缩进并输入 {typed}");
+        }
         self.refresh_view_with_transaction(&transaction);
+        if auto_close.is_some() {
+            self.maybe_schedule_signature_help(typed);
+        }
         self.maybe_schedule_auto_completion(typed);
     }
 
@@ -31678,6 +31752,53 @@ fn main() {
         assert_eq!(mid.document.buffer.to_string(), mid_original);
         drop(mid);
 
+        let opener_path = root.join("indent-next-opener.rs");
+        let opener_original = "fn a() {\n    if ready\n        \n}\n";
+        std::fs::write(&opener_path, opener_original).unwrap();
+        let mut opener = EditorApp::new(opener_path);
+        let opener_offset = opener.document.buffer.point_to_char(Point::new(2, 8));
+        let point = opener.document.buffer.char_to_point(opener_offset);
+        opener.document.anchor = point;
+        opener.document.cursor = point;
+        opener.document.extra_selections.clear();
+        opener.document.view.set_cursor(point);
+        opener.type_char('{');
+        assert_eq!(
+            opener.document.buffer.to_string(),
+            "fn a() {\n    if ready\n    {}\n}\n"
+        );
+        assert_eq!(opener.document.cursor, Point::new(2, 5));
+        assert!(opener.status.contains("自动缩进并配对"));
+        opener.undo_once();
+        assert_eq!(opener.document.buffer.to_string(), opener_original);
+        drop(opener);
+
+        let intentional_path = root.join("indent-next-opening-intentional.rs");
+        let intentional_original = "fn a() {\n    if ready\n      \n}\n";
+        std::fs::write(&intentional_path, intentional_original).unwrap();
+        let mut intentional = EditorApp::new(intentional_path);
+        let intentional_offset = intentional.document.buffer.point_to_char(Point::new(2, 6));
+        let point = intentional
+            .document
+            .buffer
+            .char_to_point(intentional_offset);
+        intentional.document.anchor = point;
+        intentional.document.cursor = point;
+        intentional.document.extra_selections.clear();
+        intentional.document.view.set_cursor(point);
+        intentional.type_char('{');
+        assert_eq!(
+            intentional.document.buffer.to_string(),
+            "fn a() {\n    if ready\n      {}\n}\n"
+        );
+        assert_eq!(intentional.document.cursor, Point::new(2, 7));
+        intentional.undo_once();
+        assert_eq!(
+            intentional.document.buffer.to_string(),
+            intentional_original
+        );
+        drop(intentional);
+
         let multi_path = root.join("multi.rs");
         let multi_original = "fn a() {\n    one\nfn b() {\n    two\n";
         std::fs::write(&multi_path, multi_original).unwrap();
@@ -31713,6 +31834,95 @@ fn main() {
 
         drop(multi);
         drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indent_next_line_opener_respects_auto_closing_pair_conditions() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-indent-next-auto-close-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/rust-indent-next-auto-close");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "rust-indent-next-auto-close",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "rust",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{
+              "autoClosingPairs": [
+                {
+                  "open": "{",
+                  "close": "}",
+                  "beforeText": "^        \\{$"
+                }
+              ],
+              "indentationRules": {
+                "increaseIndentPattern": "^\\s*\\{",
+                "decreaseIndentPattern": "^\\s*\\}",
+                "indentNextLinePattern": "^\\s*if\\b.*$"
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let disallowed_path = root.join("disallowed.rs");
+        let disallowed_original = "if ready\n    \n";
+        std::fs::write(&disallowed_path, disallowed_original).unwrap();
+        let mut disallowed = EditorApp::new(disallowed_path);
+        let offset = disallowed.document.buffer.point_to_char(Point::new(1, 4));
+        let point = disallowed.document.buffer.char_to_point(offset);
+        disallowed.document.anchor = point;
+        disallowed.document.cursor = point;
+        disallowed.document.view.set_cursor(point);
+        disallowed.type_char('{');
+        assert_eq!(disallowed.document.buffer.to_string(), "if ready\n{\n");
+        assert_eq!(disallowed.document.cursor, Point::new(1, 1));
+        assert!(disallowed.status.contains("自动调整缩进"));
+        disallowed.undo_once();
+        assert_eq!(disallowed.document.buffer.to_string(), disallowed_original);
+        drop(disallowed);
+
+        let allowed_path = root.join("allowed.rs");
+        let allowed_original = "    if nested\n        \n";
+        std::fs::write(&allowed_path, allowed_original).unwrap();
+        let mut allowed = EditorApp::new(allowed_path);
+        let offset = allowed.document.buffer.point_to_char(Point::new(1, 8));
+        let point = allowed.document.buffer.char_to_point(offset);
+        allowed.document.anchor = point;
+        allowed.document.cursor = point;
+        allowed.document.view.set_cursor(point);
+        allowed.type_char('{');
+        assert_eq!(
+            allowed.document.buffer.to_string(),
+            "    if nested\n    {}\n"
+        );
+        assert_eq!(allowed.document.cursor, Point::new(1, 5));
+        assert!(allowed.status.contains("自动缩进并配对"));
+        assert!(allowed.status.contains("{}"));
+        allowed.undo_once();
+        assert_eq!(allowed.document.buffer.to_string(), allowed_original);
+        drop(allowed);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
