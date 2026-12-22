@@ -4,6 +4,7 @@
 //! 启用 `wasm` feature 后，扩展命令在 wasmi 沙箱中执行，只能通过宿主导入的
 //! 有限 API 访问工作区资源。
 
+pub mod activation;
 pub mod command;
 pub mod host;
 pub mod manifest;
@@ -11,6 +12,7 @@ pub mod manifest;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+pub use activation::{manifest_matches, workspace_contains_matches, ActivationTrigger};
 pub use command::{CommandEntry, CommandRegistry};
 pub use host::{
     ExtensionHost, ExtensionLoadFailure, ExtensionLoadReport, LoadedExtension, WasmLog,

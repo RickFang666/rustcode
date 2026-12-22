@@ -1,6 +1,6 @@
 //! 扩展宿主：发现扩展、注册贡献命令、隔离执行并收集日志。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::Value;
 
+use crate::activation::{manifest_matches, ActivationTrigger};
 use crate::command::{CommandRegistry, CommandSource};
 use crate::manifest::ExtensionManifest;
 #[cfg(feature = "wasm")]
@@ -64,6 +65,9 @@ pub struct ExtensionHost {
     registry: CommandRegistry,
     extensions: Vec<LoadedExtension>,
     logs: Arc<Mutex<Vec<WasmLog>>>,
+    /// 已触发激活事件的扩展名（同一次运行内保持激活）。
+    activated: BTreeSet<String>,
+    startup_finished: bool,
 }
 
 impl Default for ExtensionHost {
@@ -78,6 +82,8 @@ impl ExtensionHost {
             registry: CommandRegistry::new(),
             extensions: Vec::new(),
             logs: Arc::new(Mutex::new(Vec::new())),
+            activated: BTreeSet::new(),
+            startup_finished: false,
         }
     }
 
@@ -253,8 +259,112 @@ impl ExtensionHost {
         std::mem::take(&mut *logs)
     }
 
-    /// 执行命令（内置或扩展贡献的）。
-    pub fn execute(&self, id: &str, args: Value) -> Result<Value, ExtensionError> {
+    /// 扩展是否已由某个激活事件（或显式调用）激活。
+    pub fn is_activated(&self, extension_name: &str) -> bool {
+        self.activated.contains(extension_name)
+    }
+
+    pub fn activated_extensions(&self) -> Vec<String> {
+        self.activated.iter().cloned().collect()
+    }
+
+    /// 是否已触发过启动完成阶段（`activate_startup`）。
+    pub fn is_startup_finished(&self) -> bool {
+        self.startup_finished
+    }
+
+    /// 触发 `*` 与 `onStartupFinished` 激活事件，返回本次新激活的扩展名。
+    pub fn activate_startup(&mut self) -> Vec<String> {
+        self.startup_finished = true;
+        self.activate_matching(|manifest| {
+            manifest_matches(
+                &manifest.activation_events,
+                ActivationTrigger::StartupFinished,
+            )
+        })
+    }
+
+    /// 触发 `onLanguage:<id>` / `*` 激活事件，返回本次新激活的扩展名。
+    pub fn activate_for_language(&mut self, language_id: &str) -> Vec<String> {
+        let language = language_id.trim();
+        if language.is_empty() {
+            return Vec::new();
+        }
+        self.activate_matching(|manifest| {
+            manifest_matches(
+                &manifest.activation_events,
+                ActivationTrigger::Language(language),
+            )
+        })
+    }
+
+    /// 用相对工作区根的文件路径触发 `workspaceContains:<glob>` / `*` 激活事件。
+    pub fn activate_for_workspace_files(&mut self, relative_files: &[PathBuf]) -> Vec<String> {
+        if relative_files.is_empty() {
+            return Vec::new();
+        }
+        self.activate_matching(|manifest| {
+            relative_files.iter().any(|file| {
+                let relative = file.to_string_lossy();
+                manifest_matches(
+                    &manifest.activation_events,
+                    ActivationTrigger::WorkspaceFile(&relative),
+                )
+            })
+        })
+    }
+
+    /// 显式激活指定扩展；未知扩展或已激活时返回 false。
+    pub fn activate_extension(&mut self, extension_name: &str) -> bool {
+        let Some(extension) = self
+            .extensions
+            .iter()
+            .find(|extension| extension.manifest.name == extension_name)
+        else {
+            return false;
+        };
+        self.activated.insert(extension.manifest.name.clone())
+    }
+
+    fn activate_matching(&mut self, predicate: impl Fn(&ExtensionManifest) -> bool) -> Vec<String> {
+        let mut newly = Vec::new();
+        for extension in &self.extensions {
+            let manifest = &extension.manifest;
+            if self.activated.contains(&manifest.name) || !predicate(manifest) {
+                continue;
+            }
+            self.activated.insert(manifest.name.clone());
+            newly.push(manifest.name.clone());
+        }
+        newly
+    }
+
+    /// 执行命令（内置或扩展贡献的）。扩展命令需要其扩展已激活，或清单的
+    /// `activationEvents` 允许由本次命令触发（`*`、`onCommand:<id>`、`onCommand:*`）；
+    /// 未声明任何激活事件的旧式清单按 VSCode 规则隐式允许命令激活。
+    pub fn execute(&mut self, id: &str, args: Value) -> Result<Value, ExtensionError> {
+        if let Some(index) = self
+            .extensions
+            .iter()
+            .rposition(|extension| extension.manifest.has_command(id))
+        {
+            let extension = &self.extensions[index];
+            let name = extension.manifest.name.clone();
+            if !self.activated.contains(&name) {
+                let implicit = extension.manifest.activation_events.is_empty();
+                let command_event = manifest_matches(
+                    &extension.manifest.activation_events,
+                    ActivationTrigger::Command(id),
+                );
+                if !implicit && !command_event {
+                    return Err(ExtensionError::CommandFailed(format!(
+                        "extension `{name}` is not activated for `{id}` (activationEvents: {})",
+                        extension.manifest.activation_events.join(", ")
+                    )));
+                }
+                self.activated.insert(name);
+            }
+        }
         self.registry
             .execute(id, args)
             .map_err(ExtensionError::CommandFailed)
@@ -300,6 +410,136 @@ mod tests {
         assert!(host.extension_for_command("demo.hello").is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activation_events_gate_extension_commands_and_lazy_activate_on_command() {
+        let dir = temp_extension("activation-gating");
+        fs::write(
+            dir.join("package.json"),
+            r#"{
+              "name": "gated",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onCommand:gated.run"],
+              "contributes": { "commands": [
+                { "command": "gated.run", "title": "Run" },
+                { "command": "gated.other", "title": "Other" }
+              ] }
+            }"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&dir, "0.1.0").unwrap();
+        assert!(!host.is_activated("gated"));
+
+        // The declared onCommand event lazily activates the extension so the
+        // command reaches the registry (which reports the missing WASM entry).
+        let error = host
+            .execute("gated.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no WASM implementation"), "{error}");
+        assert!(host.is_activated("gated"));
+        assert_eq!(host.activated_extensions(), vec!["gated".to_string()]);
+
+        // Once activated, sibling commands pass the gate too.
+        let error = host
+            .execute("gated.other", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no WASM implementation"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activation_gates_reject_commands_until_language_workspace_or_startup_events() {
+        let triggers = temp_extension("activation-triggers");
+        fs::write(
+            triggers.join("package.json"),
+            r#"{
+              "name": "triggers",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onLanguage:rust", "workspaceContains:**/Cargo.toml"],
+              "contributes": { "commands": [{ "command": "triggers.check", "title": "Check" }] }
+            }"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&triggers, "0.1.0").unwrap();
+        let error = host
+            .execute("triggers.check", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not activated"), "{error}");
+        assert!(!host.is_activated("triggers"));
+        assert!(host.activate_for_language("python").is_empty());
+        assert!(host
+            .activate_for_workspace_files(&[PathBuf::from("README.md")])
+            .is_empty());
+        assert_eq!(
+            host.activate_for_workspace_files(&[PathBuf::from("crates/demo/Cargo.toml")]),
+            vec!["triggers".to_string()]
+        );
+        assert!(host.is_activated("triggers"));
+        let error = host
+            .execute("triggers.check", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no WASM implementation"), "{error}");
+
+        let language = temp_extension("activation-language");
+        fs::write(
+            language.join("package.json"),
+            r#"{
+              "name": "lang",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onLanguage:rust"],
+              "contributes": { "commands": [{ "command": "lang.check", "title": "Check" }] }
+            }"#,
+        )
+        .unwrap();
+        let startup = temp_extension("activation-startup");
+        fs::write(
+            startup.join("package.json"),
+            r#"{
+              "name": "startup",
+              "version": "0.1.0",
+              "engines": { "rustcode": "^0.1" },
+              "activationEvents": ["onStartupFinished"],
+              "contributes": { "commands": [{ "command": "startup.check", "title": "Check" }] }
+            }"#,
+        )
+        .unwrap();
+        let mut host = ExtensionHost::new();
+        host.load_dir(&language, "0.1.0").unwrap();
+        host.load_dir(&startup, "0.1.0").unwrap();
+        assert!(!host.is_startup_finished());
+        assert!(host
+            .execute("startup.check", Value::Null)
+            .unwrap_err()
+            .to_string()
+            .contains("not activated"));
+        assert!(host
+            .execute("lang.check", Value::Null)
+            .unwrap_err()
+            .to_string()
+            .contains("not activated"));
+        assert_eq!(host.activate_for_language("rust"), vec!["lang".to_string()]);
+        assert!(host.is_activated("lang"));
+        assert!(!host.is_activated("startup"));
+        assert_eq!(host.activate_startup(), vec!["startup".to_string()]);
+        assert!(host.is_startup_finished());
+        for command in ["lang.check", "startup.check"] {
+            let error = host.execute(command, Value::Null).unwrap_err().to_string();
+            assert!(error.contains("no WASM implementation"), "{error}");
+        }
+        assert!(!host.activate_extension("missing"));
+        let _ = fs::remove_dir_all(triggers);
+        let _ = fs::remove_dir_all(language);
+        let _ = fs::remove_dir_all(startup);
     }
 
     #[test]

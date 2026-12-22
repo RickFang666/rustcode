@@ -1467,6 +1467,8 @@ pub struct EditorApp {
     pub(super) visible_lines: std::ops::Range<u32>,
     /// 工作区与用户目录中的 WASM 扩展宿主。
     extensions: ExtensionHost,
+    /// 最近一次触发 `onLanguage` 激活的文档语言。
+    extension_language: Option<String>,
     /// 启动/重载时加载失败的扩展说明。
     extension_load_failures: Vec<String>,
     /// 当前正在拖拽重排的标签索引。
@@ -1714,7 +1716,21 @@ impl EditorApp {
             GitBlameState::new(workspace_root.clone(), document.path.clone(), &settings);
         let quick_diff =
             QuickDiffState::new(workspace_root.clone(), document.path.clone(), &settings);
-        let (extensions, mut extension_load_failures) = load_workspace_extensions(&workspace_root);
+        let (mut extensions, mut extension_load_failures) =
+            load_workspace_extensions(&workspace_root);
+        extensions.activate_startup();
+        let relative_workspace_files: Vec<PathBuf> = workspace_files
+            .iter()
+            .filter_map(|file| {
+                let root = workspace_root_for(&workspace_roots, &workspace_root, file);
+                file.strip_prefix(root).ok().map(Path::to_path_buf)
+            })
+            .collect();
+        extensions.activate_for_workspace_files(&relative_workspace_files);
+        let extension_language = language_for_path(&document.path).map(str::to_string);
+        if let Some(language) = &extension_language {
+            extensions.activate_for_language(language);
+        }
         let (problem_matcher_registry, matcher_failures) =
             load_workspace_problem_matchers(&extensions);
         extension_load_failures.extend(matcher_failures);
@@ -1899,6 +1915,7 @@ impl EditorApp {
             pending_editor_scroll: None,
             visible_lines: 0..0,
             extensions,
+            extension_language,
             extension_load_failures,
             tab_drag: None,
             tab_drag_group: EditorGroupSide::Left,
@@ -4427,6 +4444,35 @@ impl EditorApp {
         })
     }
 
+    /// 启动完成后按工作区文件与当前文档语言触发扩展激活事件。
+    fn activate_workspace_extensions(&mut self) {
+        self.extensions.activate_startup();
+        let relative_files: Vec<PathBuf> = self
+            .workspace_files
+            .iter()
+            .filter_map(|file| {
+                self.workspace_root_for_path(file)
+                    .and_then(|root| file.strip_prefix(root).ok())
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        self.extensions
+            .activate_for_workspace_files(&relative_files);
+        self.extension_language = None;
+        self.sync_extension_language_activation();
+    }
+
+    /// 文档语言变化时触发 `onLanguage:<id>` 激活事件（每帧廉价检查）。
+    pub(super) fn sync_extension_language_activation(&mut self) {
+        let language = language_for_path(&self.document.path).map(str::to_string);
+        if language != self.extension_language {
+            if let Some(language) = &language {
+                self.extensions.activate_for_language(language);
+            }
+            self.extension_language = language;
+        }
+    }
+
     fn submit_add_workspace_folder(&mut self, input: &str) {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -4583,6 +4629,7 @@ impl EditorApp {
             .into_iter()
             .chain(matcher_failures)
             .collect();
+        self.activate_workspace_extensions();
         let _ = self.reload_workspace_tasks();
         self.debug
             .set_workspace_root(new_root.clone(), Some(&self.document.path));
@@ -11125,6 +11172,7 @@ impl EditorApp {
                 self.problem_matcher_registry = registry;
                 failures.extend(matcher_failures);
                 self.extension_load_failures = failures;
+                self.activate_workspace_extensions();
                 let _ = self.reload_workspace_tasks();
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
@@ -26849,6 +26897,117 @@ fn main() {
         app.apply_pending_workspace_open();
         assert_eq!(app.workspace_file.as_deref(), Some(ws_a.as_path()));
         assert_eq!(app.workspace_roots, vec![root.join("ws-a/one")]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extension_activation_events_gate_commands_and_trigger_by_language_and_workspace() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-ext-activation-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let extensions_root = root.join(".rustcode/extensions");
+        let manifests: [(&str, &str, &str); 5] = [
+            (
+                "cmd-ext",
+                r#"["onCommand:cmd-ext.run"]"#,
+                r#"[{"command":"cmd-ext.run","title":"Run"},{"command":"cmd-ext.blk","title":"Blocked"}]"#,
+            ),
+            (
+                "lang-ext",
+                r#"["onLanguage:rust"]"#,
+                r#"[{"command":"lang-ext.check","title":"Check"}]"#,
+            ),
+            (
+                "ws-ext",
+                r#"["workspaceContains:**/Cargo.toml"]"#,
+                r#"[{"command":"ws-ext.check","title":"Check"}]"#,
+            ),
+            (
+                "py-ext",
+                r#"["onLanguage:python"]"#,
+                r#"[{"command":"py-ext.check","title":"Check"}]"#,
+            ),
+            (
+                "star-ext",
+                r#"["*"]"#,
+                r#"[{"command":"star-ext.check","title":"Check"}]"#,
+            ),
+        ];
+        for (name, activation, commands) in manifests {
+            let dir = extensions_root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"0.1.0","engines":{{"rustcode":"^0.1"}},"activationEvents":{activation},"contributes":{{"commands":{commands}}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("script.py"), "print('hi')\n").unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let mut app = EditorApp::new(root.join("src/main.rs"));
+
+        // Startup activates `*`; workspaceContains matches Cargo.toml; rust matches
+        // the active document's language. Command/python extensions stay dormant.
+        assert!(app.extensions.is_activated("star-ext"));
+        assert!(app.extensions.is_activated("ws-ext"));
+        assert!(app.extensions.is_activated("lang-ext"));
+        assert!(!app.extensions.is_activated("cmd-ext"));
+        assert!(!app.extensions.is_activated("py-ext"));
+
+        // A command not declared by the activation events is rejected while the
+        // extension is dormant, and nothing is dispatched.
+        let error = app
+            .invoke_extension_command("cmd-ext.blk", serde_json::Value::Null, false)
+            .unwrap_err();
+        assert!(error.contains("not activated"), "{error}");
+        assert!(!app.extensions.is_activated("cmd-ext"));
+
+        // Executing the declared onCommand event lazily activates the extension
+        // and reaches dispatch (the fixture has no WASM main, so it reports that).
+        let error = app
+            .invoke_extension_command("cmd-ext.run", serde_json::Value::Null, false)
+            .unwrap_err();
+        assert!(error.contains("no WASM implementation"), "{error}");
+        assert!(app.extensions.is_activated("cmd-ext"));
+        let error = app
+            .invoke_extension_command("cmd-ext.blk", serde_json::Value::Null, false)
+            .unwrap_err();
+        assert!(!error.contains("not activated"), "{error}");
+
+        // Opening a Python document and rendering a workbench frame fires the
+        // onLanguage:python event; already-active extensions stay active.
+        app.open_path(root.join("script.py"));
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        assert!(app.extensions.is_activated("py-ext"));
+        assert!(app.extensions.is_activated("lang-ext"));
+        let error = app
+            .invoke_extension_command("py-ext.check", serde_json::Value::Null, false)
+            .unwrap_err();
+        assert!(error.contains("no WASM implementation"), "{error}");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
