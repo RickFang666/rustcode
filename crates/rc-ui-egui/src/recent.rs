@@ -44,7 +44,7 @@ fn sanitize_recent_workspaces(entries: Vec<RecentWorkspace>) -> Vec<RecentWorksp
         if !seen.insert(normalized_key(&canonical)) {
             continue;
         }
-        entry.path = canonical;
+        entry.path = user_facing_path(&canonical);
         if entry.name.trim().is_empty() {
             entry.name = workspace_name(&entry.path);
         }
@@ -56,8 +56,25 @@ fn sanitize_recent_workspaces(entries: Vec<RecentWorkspace>) -> Vec<RecentWorksp
     sanitized
 }
 
+/// Windows `canonicalize` returns verbatim paths such as `\\?\C:\...`;
+/// store and display the ordinary drive/UNC form so users see readable paths
+/// while reopening still resolves through `canonicalize`.
+fn user_facing_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 fn normalized_key(path: &Path) -> String {
-    let key = path.to_string_lossy().replace('\\', "/");
+    let key = user_facing_path(path).to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
         key.to_lowercase()
     } else {
@@ -96,7 +113,7 @@ pub fn record_recent_workspace_at(
         0,
         RecentWorkspace {
             name: workspace_name(&canonical),
-            path: canonical,
+            path: user_facing_path(&canonical),
         },
     );
     entries.truncate(MAX_RECENT_WORKSPACES);
@@ -143,6 +160,10 @@ fn write_recent_workspaces(state_path: &Path, entries: &[RecentWorkspace]) -> Re
 mod tests {
     use super::*;
 
+    fn stored_path(path: &Path) -> PathBuf {
+        user_facing_path(&std::fs::canonicalize(path).unwrap())
+    }
+
     fn temp_state(name: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "rc-recent-workspaces-{name}-{}-{}",
@@ -171,26 +192,20 @@ mod tests {
         }
         let entries = load_recent_workspaces_from(&state);
         assert_eq!(entries.len(), MAX_RECENT_WORKSPACES);
-        assert_eq!(
-            entries[0].path,
-            std::fs::canonicalize(&workspaces[11]).unwrap()
-        );
+        assert_eq!(entries[0].path, stored_path(&workspaces[11]));
         assert_eq!(entries[0].name, "ws11");
         assert!(entries
             .iter()
-            .all(|entry| entry.path != std::fs::canonicalize(&workspaces[0]).unwrap()));
+            .all(|entry| entry.path != stored_path(&workspaces[0])));
 
         // Re-recording an older entry moves it to the top without duplication.
         let updated = record_recent_workspace_at(&state, &workspaces[3]).unwrap();
         assert_eq!(updated.len(), MAX_RECENT_WORKSPACES);
-        assert_eq!(
-            updated[0].path,
-            std::fs::canonicalize(&workspaces[3]).unwrap()
-        );
+        assert_eq!(updated[0].path, stored_path(&workspaces[3]));
         assert_eq!(
             updated
                 .iter()
-                .filter(|entry| entry.path == std::fs::canonicalize(&workspaces[3]).unwrap())
+                .filter(|entry| entry.path == stored_path(&workspaces[3]))
                 .count(),
             1
         );

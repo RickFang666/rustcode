@@ -26756,8 +26756,8 @@ fn main() {
         crate::recent::record_recent_workspace_at(&store, &ws_a).unwrap();
         let entries = crate::recent::record_recent_workspace_at(&store, &ws_b).unwrap();
         assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].path, ws_b);
-        assert_eq!(entries[1].path, ws_a);
+        assert_eq!(std::fs::canonicalize(&entries[0].path).unwrap(), ws_b);
+        assert_eq!(std::fs::canonicalize(&entries[1].path).unwrap(), ws_a);
 
         app.open_recent_workspace_palette_with(entries);
         assert!(app.palette_open);
@@ -26793,7 +26793,10 @@ fn main() {
         app.palette_query = "b.code".into();
         let indices = app.recent_workspace_indices();
         assert_eq!(indices.len(), 1);
-        assert_eq!(app.palette_recent_workspaces[indices[0]].path, ws_b);
+        assert_eq!(
+            std::fs::canonicalize(&app.palette_recent_workspaces[indices[0]].path).unwrap(),
+            ws_b
+        );
 
         // Selecting the current or a missing workspace is rejected.
         app.request_open_workspace(ws_a.clone());
@@ -26823,7 +26826,10 @@ fn main() {
         };
         let mut enter_output = ctx.run_ui(enter, |ui| super::shell::render_workbench(&mut app, ui));
         enter_output.textures_delta.clear();
-        assert_eq!(app.pending_workspace_open.as_deref(), Some(ws_b.as_path()));
+        assert_eq!(
+            std::fs::canonicalize(app.pending_workspace_open.as_deref().unwrap()).unwrap(),
+            ws_b
+        );
         app.apply_pending_workspace_open();
         assert_eq!(app.workspace_file.as_deref(), Some(ws_b.as_path()));
         assert_eq!(app.workspace_roots, vec![root.join("ws-b/two")]);
