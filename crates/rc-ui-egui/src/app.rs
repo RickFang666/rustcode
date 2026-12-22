@@ -6356,9 +6356,16 @@ impl EditorApp {
     fn enable_workspace_state_persistence(&mut self) {
         let state_path =
             rc_workspace::settings::user_config_dir().join(crate::layout::WORKSPACE_STATE_FILE);
+        self.enable_workspace_state_persistence_at(state_path);
+    }
+
+    /// Persistence entry point with an explicit state file (also used by tests).
+    fn enable_workspace_state_persistence_at(&mut self, state_path: PathBuf) {
         self.workspace_state_path = Some(state_path);
-        self.restore_workspace_layout();
-        self.layout_fingerprint = Some(self.layout_fingerprint());
+        let restored = self.restore_workspace_layout();
+        // A restored layout is already on disk; a fresh workspace keeps the
+        // baseline unset so the first rendered frame schedules an initial save.
+        self.layout_fingerprint = restored.then(|| self.layout_fingerprint());
     }
 
     /// Track layout changes and write the session file after a short debounce.
@@ -17070,6 +17077,53 @@ fn main() {
         assert!(!saved.split);
 
         drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enable_workspace_persistence_schedules_initial_save_but_not_after_restore() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-layout-enable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let a = root.join("a.rs");
+        let b = root.join("b.rs");
+        std::fs::write(&a, "fn a() {}\n").unwrap();
+        std::fs::write(&b, "fn b() {}\n").unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let state_path = root.join("state/workspace-state.json");
+        let ctx = egui::Context::default();
+
+        // Fresh workspace: the first frame schedules an initial save so the
+        // session file is created even before the user changes the layout.
+        let mut fresh = EditorApp::new(a.clone());
+        fresh.enable_workspace_state_persistence_at(state_path.clone());
+        assert!(fresh.layout_fingerprint.is_none());
+        fresh.poll_layout_persistence(&ctx);
+        assert!(fresh.layout_save_due.is_some());
+        fresh.save_workspace_layout();
+
+        // Restored workspace: the baseline matches the restored layout, so
+        // polling must not schedule a redundant rewrite.
+        let mut restored = EditorApp::new(b.clone());
+        restored.enable_workspace_state_persistence_at(state_path.clone());
+        assert!(restored.layout_fingerprint.is_some());
+        assert_eq!(restored.tabs.paths(), vec![a.clone(), b.clone()]);
+        assert_eq!(restored.document.path, b);
+        restored.poll_layout_persistence(&ctx);
+        assert!(
+            restored.layout_save_due.is_none(),
+            "restored layout must not be marked dirty immediately"
+        );
+
+        drop(fresh);
+        drop(restored);
         let _ = std::fs::remove_dir_all(root);
     }
 }
