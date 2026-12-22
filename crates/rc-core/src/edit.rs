@@ -277,24 +277,22 @@ impl TextBuffer {
         tx
     }
 
-    /// Toggle a block comment around a non-empty selection or at an empty
-    /// caret. Returns the transaction plus the post-edit selection/caret range.
-    /// Non-empty ranges inspect tokens immediately outside the selection;
-    /// empty carets inspect the current line and fall back to inserting
-    /// `open + "  " + close` with the caret between the two spaces.
-    pub fn toggle_block_comment(
-        &mut self,
+    /// Plan a block-comment toggle without mutating the buffer. Returns the
+    /// edits in original coordinates plus the resulting selection/caret range
+    /// in post-edit coordinates for this single range.
+    pub fn plan_block_comment_toggle(
+        &self,
         range: Range<usize>,
         open: &str,
         close: &str,
-    ) -> (Transaction, Range<usize>) {
+    ) -> (Vec<Edit>, Range<usize>) {
         let len = self.len_chars();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
         let open_len = open.chars().count();
         let close_len = close.chars().count();
         if open_len == 0 || close_len == 0 {
-            return (Transaction::new(), start..end);
+            return (Vec::new(), start..end);
         }
 
         if start < end {
@@ -329,19 +327,13 @@ impl TextBuffer {
                         self.text_range(end..end + suffix_len),
                     ),
                 ];
-                let transaction = Transaction::from_edits(edits);
-                self.apply(&transaction);
-                return (transaction, (start - prefix_len)..(end - prefix_len));
+                return (edits, (start - prefix_len)..(end - prefix_len));
             }
             let prefix = format!("{open} ");
             let suffix = format!(" {close}");
             let prefix_len = prefix.chars().count();
-            let transaction = Transaction::from_edits(vec![
-                Edit::insert(start, prefix),
-                Edit::insert(end, suffix),
-            ]);
-            self.apply(&transaction);
-            return (transaction, (start + prefix_len)..(end + prefix_len));
+            let edits = vec![Edit::insert(start, prefix), Edit::insert(end, suffix)];
+            return (edits, (start + prefix_len)..(end + prefix_len));
         }
 
         let line_index = self.char_to_line(start);
@@ -369,8 +361,8 @@ impl TextBuffer {
             let absolute_prefix_end = line_start + prefix_end;
             let absolute_suffix_start = line_start + suffix_start;
             let absolute_suffix_end = line_start + suffix_end;
-            let transaction = if prefix_end <= suffix_start {
-                Transaction::from_edits(vec![
+            let edits = if prefix_end <= suffix_start {
+                vec![
                     Edit::delete(
                         absolute_start,
                         absolute_prefix_end,
@@ -381,24 +373,41 @@ impl TextBuffer {
                         absolute_suffix_end,
                         self.text_range(absolute_suffix_start..absolute_suffix_end),
                     ),
-                ])
+                ]
             } else {
-                Transaction::from_edits(vec![Edit::delete(
+                vec![Edit::delete(
                     absolute_start,
                     absolute_suffix_end,
                     self.text_range(absolute_start..absolute_suffix_end),
-                )])
+                )]
             };
-            self.apply(&transaction);
             let caret = line_start + mapped;
-            return (transaction, caret..caret);
+            return (edits, caret..caret);
         }
 
         let wrapper = format!("{open}  {close}");
-        let transaction = Transaction::insert(start, wrapper);
-        self.apply(&transaction);
+        let edits = vec![Edit::insert(start, wrapper)];
         let caret = start + open_len + 1;
-        (transaction, caret..caret)
+        (edits, caret..caret)
+    }
+
+    /// Toggle a block comment around a non-empty selection or at an empty
+    /// caret. Returns the transaction plus the post-edit selection/caret range.
+    /// Non-empty ranges inspect tokens immediately outside the selection;
+    /// empty carets inspect the current line and fall back to inserting
+    /// `open + "  " + close` with the caret between the two spaces.
+    pub fn toggle_block_comment(
+        &mut self,
+        range: Range<usize>,
+        open: &str,
+        close: &str,
+    ) -> (Transaction, Range<usize>) {
+        let (edits, selection) = self.plan_block_comment_toggle(range, open, close);
+        let transaction = Transaction::from_edits(edits);
+        if !transaction.is_empty() {
+            self.apply(&transaction);
+        }
+        (transaction, selection)
     }
 }
 
@@ -624,6 +633,18 @@ mod tests {
         let (_, unwrapped) = html.toggle_block_comment(wrapped, "<!--", "-->");
         assert_eq!(html.to_string(), "hello\n");
         assert_eq!(unwrapped, 0..5);
+    }
+
+    #[test]
+    fn block_comment_planner_is_pure_and_returns_composable_edits() {
+        let buffer = TextBuffer::from_str("let value = 1;\n");
+        let (edits, selection) = buffer.plan_block_comment_toggle(4..9, "/*", "*/");
+        assert_eq!(buffer.to_string(), "let value = 1;\n");
+        assert_eq!(selection, 7..12);
+        let transaction = Transaction::from_edits(edits);
+        let mut applied = buffer.clone();
+        applied.apply(&transaction);
+        assert_eq!(applied.to_string(), "let /* value */ = 1;\n");
     }
 
     #[test]

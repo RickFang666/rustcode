@@ -412,6 +412,23 @@ struct BracketHighlightCache {
     pairs: Vec<BracketPair>,
 }
 
+#[derive(Debug, Clone)]
+struct BlockCommentSelectionPlan {
+    original_range: (usize, usize),
+    new_range: (usize, usize),
+    edits: Vec<Edit>,
+    is_primary: bool,
+}
+
+/// Reject two per-selection comment plans whose edits overlap or touch at the
+/// same boundary, so they can be committed as one sorted transaction.
+fn block_comment_edits_conflict(left: &Edit, right: &Edit) -> bool {
+    if left.start == left.end && right.start == right.end {
+        return left.start == right.start;
+    }
+    left.start <= right.end && right.start <= left.end
+}
+
 /// One visual editor row: either a real buffer line or a virtual removed line
 /// from a Quick Diff hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5276,31 +5293,126 @@ impl EditorApp {
 
     fn toggle_block_comment(&mut self) {
         self.snippet_session = None;
+        self.column_selection = None;
+        self.column_drag_origin = None;
         let Some((open, close)) = self.document_block_comment_tokens() else {
             self.status = "当前语言没有块注释语法".into();
             return;
         };
-        let (range_start, range_end) = self.selection_offsets().unwrap_or_else(|| {
+        let primary_range = self.selection_offsets().unwrap_or_else(|| {
             let offset = self.document.buffer.point_to_char(self.document.cursor);
             (offset, offset)
         });
-        let (transaction, new_range) =
-            self.document
-                .buffer
-                .toggle_block_comment(range_start..range_end, &open, &close);
-        if transaction.is_empty() {
+        let normalized = self.all_selection_offsets();
+        if normalized.is_empty() {
             return;
         }
-        self.document.history.push(transaction.clone(), Merge::None);
+        let primary_cursor = self.document.buffer.point_to_char(self.document.cursor);
+        let primary_index = normalized
+            .iter()
+            .position(|&range| range == primary_range)
+            .or_else(|| {
+                normalized
+                    .iter()
+                    .position(|&(start, end)| start <= primary_cursor && primary_cursor <= end)
+            })
+            .unwrap_or(normalized.len() - 1);
+        let mut ordered = Vec::with_capacity(normalized.len());
+        ordered.push((normalized[primary_index], true));
+        for (index, &range) in normalized.iter().enumerate() {
+            if index != primary_index {
+                ordered.push((range, false));
+            }
+        }
+
+        let mut plans: Vec<BlockCommentSelectionPlan> = Vec::new();
+        for (range, is_primary) in ordered {
+            let (edits, new_range) =
+                self.document
+                    .buffer
+                    .plan_block_comment_toggle(range.0..range.1, &open, &close);
+            if edits.is_empty() {
+                continue;
+            }
+            let conflicts = edits.iter().any(|candidate| {
+                plans.iter().any(|plan| {
+                    plan.edits
+                        .iter()
+                        .any(|existing| block_comment_edits_conflict(candidate, existing))
+                })
+            });
+            if conflicts {
+                continue;
+            }
+            plans.push(BlockCommentSelectionPlan {
+                original_range: range,
+                new_range: (new_range.start, new_range.end),
+                edits,
+                is_primary,
+            });
+        }
+        if plans.is_empty() {
+            return;
+        }
+
+        let before_selections = self.capture_selection_state();
+        let old_len = self.document.buffer.len_chars();
+        let mut all_edits: Vec<Edit> = plans
+            .iter()
+            .flat_map(|plan| plan.edits.iter().cloned())
+            .collect();
+        all_edits.sort_by_key(|edit| (edit.start, edit.end));
+        let transaction = Transaction::from_edits(all_edits);
+        let total_delta: isize = transaction.edits.iter().map(Edit::delta).sum();
+        let new_len = (old_len as isize + total_delta).max(0) as usize;
+        self.document.buffer.apply(&transaction);
         self.document.dirty = true;
-        self.document.extra_selections.clear();
-        let anchor = self.document.buffer.char_to_point(new_range.start);
-        let cursor = self.document.buffer.char_to_point(new_range.end);
-        self.document.anchor = anchor;
-        self.document.cursor = cursor;
-        self.document.view.set_cursor(cursor);
+
+        let mapped: Vec<(SelectionRange, bool)> = plans
+            .iter()
+            .enumerate()
+            .map(|(index, plan)| {
+                let delta_before: isize = plans
+                    .iter()
+                    .enumerate()
+                    .filter(|(other_index, _)| *other_index != index)
+                    .flat_map(|(_, other)| other.edits.iter())
+                    .filter(|edit| edit.end <= plan.original_range.0)
+                    .map(Edit::delta)
+                    .sum();
+                let map_offset =
+                    |offset: usize| ((offset as isize + delta_before).max(0) as usize).min(new_len);
+                (
+                    SelectionRange::new(map_offset(plan.new_range.0), map_offset(plan.new_range.1)),
+                    plan.is_primary,
+                )
+            })
+            .collect();
+        let primary_mapped = mapped
+            .iter()
+            .position(|(_, is_primary)| *is_primary)
+            .unwrap_or(0);
+        let primary = mapped[primary_mapped].0;
+        let extras: Vec<SelectionRange> = mapped
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != primary_mapped)
+            .map(|(_, (range, _))| *range)
+            .collect();
+        self.set_primary_aware_selections(primary, false, extras);
+        let after_selections = self.capture_selection_state();
+        self.document.history.push_with_selection_states(
+            transaction.clone(),
+            Merge::None,
+            before_selections,
+            after_selections,
+        );
         self.ensure_cursor_visible = true;
-        self.status = "切换块注释".into();
+        self.status = if plans.len() > 1 {
+            format!("切换块注释（{} 处）", plans.len())
+        } else {
+            "切换块注释".into()
+        };
         self.refresh_view_with_transaction(&transaction);
     }
 
@@ -30642,6 +30754,142 @@ fn main() {
 
         drop(app);
         drop(gg);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_cursor_block_comment_toggles_multiple_selections_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-block-comment-selections-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("comments.rs");
+        let source = "alpha beta gamma\n";
+        std::fs::write(&path, source).unwrap();
+
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        let place_primary = |app: &mut EditorApp, start: usize, end: usize| {
+            app.document.anchor = app.document.buffer.char_to_point(start);
+            app.document.cursor = app.document.buffer.char_to_point(end);
+            app.document.view.set_cursor(app.document.cursor);
+        };
+        app.document.extra_selections = vec![(0, 5)];
+        place_primary(&mut app, 11, 16);
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "/* alpha */ beta /* gamma */\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((20, 25)));
+        assert_eq!(app.all_selection_offsets(), vec![(3, 8), (20, 25)]);
+        assert_eq!(app.document.extra_selections, vec![(3, 8)]);
+
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.selection_offsets(), Some((11, 16)));
+        assert_eq!(app.all_selection_offsets(), vec![(0, 5), (11, 16)]);
+
+        app.redo_once();
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "/* alpha */ beta /* gamma */\n"
+        );
+        assert_eq!(app.selection_offsets(), Some((20, 25)));
+        assert_eq!(app.all_selection_offsets(), vec![(3, 8), (20, 25)]);
+
+        // A second toggle unwraps both selected comments in one transaction.
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.selection_offsets(), Some((11, 16)));
+        assert_eq!(app.all_selection_offsets(), vec![(0, 5), (11, 16)]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_cursor_block_comment_wraps_and_unwraps_carets_atomically() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-block-comment-carets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("carets.rs");
+        let source = "one\ntwo\n";
+        std::fs::write(&path, source).unwrap();
+
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        app.document.extra_selections = vec![(0, 0)];
+        let primary = app.document.buffer.char_to_point(4);
+        app.document.anchor = primary;
+        app.document.cursor = primary;
+        app.document.view.set_cursor(primary);
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "/*  */one\n/*  */two\n");
+        assert_eq!(app.all_selection_offsets(), vec![(3, 3), (13, 13)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(13));
+
+        // Re-running at the mapped carets unwraps both wrappers together.
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.all_selection_offsets(), vec![(0, 0), (4, 4)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(4));
+
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), "/*  */one\n/*  */two\n");
+        assert_eq!(app.all_selection_offsets(), vec![(3, 3), (13, 13)]);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_cursor_block_comment_skips_conflicting_carets_but_keeps_primary() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-block-comment-conflict-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("conflict.rs");
+        let source = "/* hello */\n";
+        std::fs::write(&path, source).unwrap();
+
+        let mut app = EditorApp::new(path);
+        let ctx = egui::Context::default();
+        app.document.extra_selections = vec![(8, 8)];
+        let primary = app.document.buffer.char_to_point(5);
+        app.document.anchor = primary;
+        app.document.cursor = primary;
+        app.document.view.set_cursor(primary);
+        app.execute_command("editor.action.blockComment", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "hello\n");
+        assert_eq!(app.all_selection_offsets(), vec![(2, 2)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(2));
+
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), source);
+        assert_eq!(app.all_selection_offsets(), vec![(5, 5), (8, 8)]);
+        assert_eq!(app.document.cursor, app.document.buffer.char_to_point(5));
+
+        drop(app);
         let _ = std::fs::remove_dir_all(&root);
     }
 
