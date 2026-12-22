@@ -1262,6 +1262,8 @@ pub struct EditorApp {
     pub(super) explorer_drop_target: Option<PathBuf>,
     #[cfg(test)]
     pub(super) last_explorer_entry_rects: Vec<(PathBuf, egui::Rect)>,
+    #[cfg(test)]
+    pub(super) last_explorer_root_rect: Option<egui::Rect>,
     pub(super) file_prompt: Option<FilePrompt>,
     pub(super) rename_prompt: Option<RenamePrompt>,
     pub(super) close_tab_prompt: Option<usize>,
@@ -1393,6 +1395,11 @@ pub struct EditorApp {
     pub(super) tab_drag_group: EditorGroupSide,
     #[cfg(test)]
     pub(super) last_tab_pane_rects: Option<(egui::Rect, egui::Rect)>,
+}
+
+fn clean_path_for_clipboard(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    raw.strip_prefix("\\\\?\\").unwrap_or(&raw).to_string()
 }
 
 impl EditorApp {
@@ -1579,6 +1586,8 @@ impl EditorApp {
             explorer_drop_target: None,
             #[cfg(test)]
             last_explorer_entry_rects: Vec::new(),
+            #[cfg(test)]
+            last_explorer_root_rect: None,
             file_prompt: None,
             rename_prompt: None,
             close_tab_prompt: None,
@@ -6944,6 +6953,41 @@ impl EditorApp {
         }
     }
 
+    fn explorer_auto_reveal_enabled(&self) -> bool {
+        self.settings
+            .extra
+            .get("explorer.autoReveal")
+            .and_then(serde_json::Value::as_bool)
+            .or_else(|| {
+                self.settings
+                    .extra
+                    .pointer("/explorer/autoReveal")
+                    .and_then(serde_json::Value::as_bool)
+            })
+            .unwrap_or(true)
+    }
+
+    /// Copy an absolute or workspace-relative Explorer path to the system
+    /// clipboard using a clean path without the Windows verbatim prefix.
+    pub(super) fn copy_explorer_path(&mut self, path: &Path, relative: bool, ctx: &egui::Context) {
+        let text = if relative {
+            let value = relative_display(path, &self.workspace_root);
+            if value.is_empty() {
+                ".".to_string()
+            } else {
+                value
+            }
+        } else {
+            clean_path_for_clipboard(path)
+        };
+        ctx.copy_text(text.clone());
+        self.status = if relative {
+            format!("已复制相对路径: {text}")
+        } else {
+            format!("已复制路径: {text}")
+        };
+    }
+
     fn open_search_hit(&mut self, hit: &rc_search::SearchHit) {
         self.open_path(hit.path.clone());
         let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
@@ -9199,6 +9243,16 @@ impl EditorApp {
             self.tabs.open(absolute, &mut self.document)
         };
         self.explorer_selection.select_single(&selection_path);
+        if self.explorer_auto_reveal_enabled() && selection_path.starts_with(&self.workspace_root) {
+            let visible = self
+                .explorer
+                .entries()
+                .iter()
+                .any(|entry| entry.path == selection_path);
+            if visible || self.explorer.reveal(&selection_path) {
+                self.pending_explorer_reveal = Some(selection_path.clone());
+            }
+        }
         if let Some(status) = status {
             self.status = status;
         }
@@ -23714,7 +23768,7 @@ fn main() {
         let mut app = EditorApp::new(a.clone());
         app.open_path(b.clone());
         app.open_path(a.clone());
-        app.explorer.toggle(&src);
+        app.explorer.expand(&src);
         let ctx = egui::Context::default();
         shell::configure_style(&ctx);
 
@@ -24209,6 +24263,237 @@ fn main() {
         app.open_terminal_link(&dangerous, &ctx);
         assert!(app.terminal_scheme_prompt.is_none());
         assert!(app.status.contains("禁止外部打开"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn explorer_context_menu_path_clipboard_and_auto_reveal_setting() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-explorer-context-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let src = root.join("src");
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        let nested = src.join("nested/c.txt");
+        let hidden = src.join("nested/d.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        std::fs::write(&b, "bravo\n").unwrap();
+        std::fs::write(&nested, "nested\n").unwrap();
+        std::fs::write(&hidden, "hidden\n").unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        fn raw_input(events: Vec<egui::Event>) -> egui::RawInput {
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                events,
+                ..Default::default()
+            }
+        }
+        fn render(
+            ctx: &egui::Context,
+            app: &mut EditorApp,
+            events: Vec<egui::Event>,
+        ) -> egui::FullOutput {
+            let mut output = ctx.run_ui(raw_input(events), |ui| shell::render_workbench(app, ui));
+            output.textures_delta.clear();
+            output
+        }
+        fn row_rect(app: &EditorApp, path: &Path) -> egui::Rect {
+            app.last_explorer_entry_rects
+                .iter()
+                .find(|(entry, _)| entry == path)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| panic!("missing Explorer row for {}", path.display()))
+        }
+        fn secondary_click(ctx: &egui::Context, app: &mut EditorApp, pos: egui::Pos2) {
+            render(
+                ctx,
+                app,
+                vec![
+                    egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            render(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+        fn capture_menu_shapes(ctx: &egui::Context, app: &mut EditorApp) -> String {
+            for _ in 0..2 {
+                render(ctx, app, Vec::new());
+            }
+            let output = render(ctx, app, Vec::new());
+            format!("{:?}", output.shapes)
+        }
+        fn press_escape(ctx: &egui::Context, app: &mut EditorApp) {
+            render(
+                ctx,
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            for _ in 0..2 {
+                render(ctx, app, Vec::new());
+            }
+        }
+
+        render(&ctx, &mut app, Vec::new());
+        render(&ctx, &mut app, Vec::new());
+
+        // Right-clicking an unselected row makes it the sole selection without
+        // opening it, then shows VS Code-style path/edit actions.
+        let b_pos = row_rect(&app, &b).center();
+        secondary_click(&ctx, &mut app, b_pos);
+        let shapes = capture_menu_shapes(&ctx, &mut app);
+        assert_eq!(app.explorer_selection.paths(), vec![b.clone()]);
+        assert_eq!(app.document.path, a, "right-click must not open the file");
+        for expected in ["复制路径", "复制相对路径", "重命名 (F2)", "删除 (Delete)"]
+        {
+            assert!(
+                shapes.contains(expected),
+                "missing row menu item {expected:?}"
+            );
+        }
+        press_escape(&ctx, &mut app);
+
+        // The workspace root header has its own creation/reveal/copy menu.
+        let root_pos = app.last_explorer_root_rect.expect("root row rect").center();
+        secondary_click(&ctx, &mut app, root_pos);
+        let root_shapes = capture_menu_shapes(&ctx, &mut app);
+        for expected in [
+            "新建文件",
+            "新建文件夹",
+            "在资源管理器中显示活动文件",
+            "复制工作区路径",
+        ] {
+            assert!(
+                root_shapes.contains(expected),
+                "missing root menu item {expected:?}"
+            );
+        }
+        press_escape(&ctx, &mut app);
+
+        // Copy actions normalize the Windows verbatim prefix and use forward
+        // slash relative paths.
+        let mut copied = String::new();
+        let mut output = ctx.run_ui(raw_input(Vec::new()), |ui| {
+            app.copy_explorer_path(&nested, false, ui.ctx());
+            copied = ui.ctx().output(|output| {
+                output
+                    .commands
+                    .iter()
+                    .rev()
+                    .find_map(|command| match command {
+                        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(copied, clean_path_for_clipboard(&nested));
+        assert!(!copied.contains("\\?\\"));
+        assert!(app.status.contains("已复制路径"));
+        let mut relative_copied = String::new();
+        let mut output = ctx.run_ui(raw_input(Vec::new()), |ui| {
+            app.copy_explorer_path(&nested, true, ui.ctx());
+            relative_copied = ui.ctx().output(|output| {
+                output
+                    .commands
+                    .iter()
+                    .rev()
+                    .find_map(|command| match command {
+                        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            });
+        });
+        output.textures_delta.clear();
+        assert_eq!(relative_copied, "src/nested/c.txt");
+        assert!(app.status.contains("已复制相对路径"));
+
+        // autoReveal defaults to true: opening a hidden nested file expands its
+        // ancestors, selects it and queues scroll-to-row.
+        assert!(app.explorer_auto_reveal_enabled());
+        app.pending_explorer_reveal = None;
+        app.open_path(nested.clone());
+        assert!(app
+            .explorer
+            .entries()
+            .iter()
+            .any(|entry| entry.path == nested));
+        assert_eq!(app.explorer_selection.active(), Some(nested.as_path()));
+        assert_eq!(app.pending_explorer_reveal, Some(nested.clone()));
+
+        // Flat and nested false values disable automatic expansion.
+        app.apply_loaded_settings(
+            Settings::from_jsonc(r#"{"explorer.autoReveal":false}"#).unwrap(),
+        );
+        assert!(!app.explorer_auto_reveal_enabled());
+        app.explorer.toggle(&src);
+        assert!(!app
+            .explorer
+            .entries()
+            .iter()
+            .any(|entry| entry.path == hidden));
+        app.pending_explorer_reveal = None;
+        app.open_path(hidden.clone());
+        assert!(!app
+            .explorer
+            .entries()
+            .iter()
+            .any(|entry| entry.path == hidden));
+        assert!(app.pending_explorer_reveal.is_none());
+        assert_eq!(app.explorer_selection.active(), Some(hidden.as_path()));
+
+        app.apply_loaded_settings(
+            Settings::from_jsonc(r#"{"explorer":{"autoReveal":false}}"#).unwrap(),
+        );
+        assert!(!app.explorer_auto_reveal_enabled());
+        app.apply_loaded_settings(Settings::from_jsonc(r#"{"explorer.autoReveal":true}"#).unwrap());
+        assert!(app.explorer_auto_reveal_enabled());
+        app.pending_explorer_reveal = None;
+        app.open_path(nested.clone());
+        assert!(app
+            .explorer
+            .entries()
+            .iter()
+            .any(|entry| entry.path == nested));
+        assert_eq!(app.pending_explorer_reveal, Some(nested.clone()));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);

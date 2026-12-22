@@ -105,6 +105,14 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
         kind: SettingKind::Bool,
     },
     SettingSpec {
+        key: "explorer.autoReveal",
+        label: "自动在资源管理器中显示",
+        description:
+            "打开文件时自动展开所在目录并滚动定位；关闭后仍可手动执行“在资源管理器中显示活动文件”",
+        category: "资源管理器",
+        kind: SettingKind::Bool,
+    },
+    SettingSpec {
         key: "scm.diffDecorations",
         label: "源代码管理差异装饰",
         description: "Git Quick Diff 在 gutter / 行内 / 概览标尺中的显示范围",
@@ -172,6 +180,17 @@ impl SettingSpec {
                     .unwrap_or(false),
             ),
             "editor.formatOnSave" => Value::Bool(settings.editor.format_on_save.unwrap_or(false)),
+            "explorer.autoReveal" => Value::Bool(
+                extra
+                    .get("explorer.autoReveal")
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        extra
+                            .pointer("/explorer/autoReveal")
+                            .and_then(Value::as_bool)
+                    })
+                    .unwrap_or(true),
+            ),
             "scm.diffDecorations" => Value::String(
                 extra
                     .get("scm.diffDecorations")
@@ -284,6 +303,10 @@ mod tests {
             Value::Bool(false)
         );
         assert_eq!(
+            spec("explorer.autoReveal").effective_value(&defaults),
+            Value::Bool(true)
+        );
+        assert_eq!(
             spec("editor.folding").effective_value(&defaults),
             Value::Bool(true)
         );
@@ -316,6 +339,7 @@ mod tests {
                 "editor.folding": false,
                 "editor.columnSelection": true,
                 "editor.matchBrackets": "near",
+                "explorer.autoReveal": false,
                 "scm.diffDecorations": "none",
                 "diffEditor.renderSideBySide": false,
                 "merge-conflict.autoNavigateNextConflict.enabled": true
@@ -344,6 +368,15 @@ mod tests {
             Value::Bool(true)
         );
         assert_eq!(
+            spec("explorer.autoReveal").effective_value(&custom),
+            Value::Bool(false)
+        );
+        let nested = Settings::from_jsonc(r#"{"explorer":{"autoReveal":false}}"#).unwrap();
+        assert_eq!(
+            spec("explorer.autoReveal").effective_value(&nested),
+            Value::Bool(false)
+        );
+        assert_eq!(
             spec("scm.diffDecorations").effective_value(&custom),
             Value::String("none".into())
         );
@@ -370,7 +403,13 @@ mod tests {
         assert!(setting_matches_query(decorations, "git"));
         assert!(setting_matches_query(decorations, "差异"));
         assert!(setting_matches_query(decorations, "gutter"));
-        assert_eq!(setting_categories(), vec!["编辑器", "Git 与差异"]);
+        let explorer = spec("explorer.autoReveal");
+        assert!(setting_matches_query(explorer, "资源管理器"));
+        assert!(setting_matches_query(explorer, "自动"));
+        assert_eq!(
+            setting_categories(),
+            vec!["编辑器", "资源管理器", "Git 与差异"]
+        );
     }
 
     #[test]
