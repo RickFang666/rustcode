@@ -53,6 +53,16 @@ struct ColumnSelectionBand {
     active_visible_column: u32,
 }
 
+/// In-memory identity for text copied from this editor. It mirrors the small
+/// metadata record VS Code keeps beside the system clipboard so rectangular and
+/// per-cursor copies paste back into the same shape even after focus changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditorClipboardMetadata {
+    text: String,
+    is_block: bool,
+    multicursor_text: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FoldAction {
     Fold,
@@ -1246,6 +1256,8 @@ pub struct EditorApp {
     column_selection: Option<ColumnSelectionBand>,
     /// Anchor `(buffer line, visible column)` captured on Alt/Shift+Alt press.
     column_drag_origin: Option<(u32, u32)>,
+    /// Metadata for the last text copied/cut from this editor.
+    clipboard_metadata: Option<EditorClipboardMetadata>,
     /// 输入法组合中的预编辑文本。
     preedit: String,
     /// 光标行最后一次渲染的矩形（用于 IME 候选窗定位）。
@@ -1572,6 +1584,7 @@ impl EditorApp {
             pending_cursor: None,
             column_selection: None,
             column_drag_origin: None,
+            clipboard_metadata: None,
             preedit: String::new(),
             last_cursor_rect: None,
             palette_open: false,
@@ -2371,6 +2384,320 @@ impl EditorApp {
             (true, false) => "已向下复制行",
         }
         .into();
+    }
+
+    /// Copy the current selections (or whole lines for empty carets) and
+    /// optionally cut them in one undoable transaction. Rectangular selections
+    /// keep the copied row identity for block paste after focus changes.
+    fn copy_selection(&mut self, ctx: &egui::Context, cut: bool) {
+        let newline = self.document.buffer.newline().to_string();
+        let offsets = self.all_selection_offsets();
+        if offsets.is_empty() {
+            return;
+        }
+        let is_block = self.column_selection.is_some();
+        let has_non_empty = offsets.iter().any(|&(start, end)| start < end);
+        let has_empty = offsets.iter().any(|&(start, end)| start == end);
+        let mut texts = Vec::new();
+        let mut delete_ranges = Vec::new();
+        if !has_non_empty && has_empty {
+            let mut previous_line = None;
+            for &(start, _) in &offsets {
+                let point = self.document.buffer.char_to_point(start);
+                if previous_line == Some(point.line) {
+                    continue;
+                }
+                previous_line = Some(point.line);
+                let line_text = self.document.buffer.line_text(point.line as usize);
+                texts.push(format!("{line_text}{newline}"));
+                delete_ranges.push(clipboard_line_range(
+                    &self.document.buffer,
+                    point.line as usize,
+                ));
+            }
+        } else {
+            for &(start, end) in &offsets {
+                if start < end {
+                    texts.push(self.document.buffer.text_range(start..end));
+                    delete_ranges.push(SelectionRange::new(start, end));
+                } else {
+                    let point = self.document.buffer.char_to_point(start);
+                    let line_text = self.document.buffer.line_text(point.line as usize);
+                    texts.push(format!("{line_text}{newline}"));
+                    delete_ranges.push(clipboard_line_range(
+                        &self.document.buffer,
+                        point.line as usize,
+                    ));
+                }
+            }
+        }
+        if texts.is_empty() {
+            return;
+        }
+        let multicursor_text = (texts.len() > 1).then(|| texts.clone());
+        let text = if !has_non_empty && has_empty {
+            texts.concat()
+        } else {
+            texts.join(&newline)
+        };
+        self.clipboard_metadata = Some(EditorClipboardMetadata {
+            text: text.clone(),
+            is_block,
+            multicursor_text,
+        });
+        let copied_units = texts.len();
+        ctx.copy_text(text);
+        if !cut {
+            self.status = if copied_units == 1 && !has_non_empty {
+                "已复制当前行".into()
+            } else {
+                format!("已复制 {copied_units} 处选区")
+            };
+            return;
+        }
+        let normalized = normalize_selections(&delete_ranges, self.document.buffer.len_chars());
+        let before = self.capture_selection_state();
+        let result = replace_selections(&mut self.document.buffer, &normalized, "");
+        if result.transaction.is_empty() {
+            return;
+        }
+        let transaction = result.transaction;
+        let mut after_cursors = result.cursors.clone();
+        let primary_cursor = after_cursors.pop().unwrap_or(0);
+        let after = SelectionState {
+            primary: Selection::caret(primary_cursor),
+            extras: after_cursors
+                .iter()
+                .map(|&offset| Selection::caret(offset))
+                .collect(),
+        };
+        self.document.history.push_with_selection_states(
+            transaction.clone(),
+            Merge::None,
+            before,
+            after,
+        );
+        self.document.dirty = true;
+        self.apply_multi_cursors(&result.cursors);
+        self.refresh_view_with_transaction(&transaction);
+        self.status = if normalized.len() == 1 && !has_non_empty {
+            "已剪切当前行".into()
+        } else {
+            format!("已剪切 {} 处选区", normalized.len())
+        };
+    }
+
+    /// Paste clipboard text. Rectangular metadata/current column selection uses
+    /// block distribution; multiple cursors spread matching line counts and
+    /// otherwise receive the complete text at every selection.
+    fn paste_text(&mut self, clipboard: &str) {
+        if clipboard.is_empty() {
+            return;
+        }
+        let normalized_clipboard = normalize_clipboard_newlines(clipboard);
+        let metadata = self.clipboard_metadata.clone().filter(|metadata| {
+            metadata.text == clipboard
+                || normalize_clipboard_newlines(&metadata.text) == normalized_clipboard
+        });
+        if metadata.is_none() {
+            self.clipboard_metadata = None;
+        }
+        let lf_text = normalized_clipboard;
+        let document_newline = self.document.buffer.newline().to_string();
+        let selections = self.all_selection_offsets();
+        let is_block = self.column_selection.is_some()
+            || metadata.as_ref().is_some_and(|metadata| metadata.is_block);
+        let pasted_lines = split_clipboard_lines(&lf_text);
+        if is_block && lf_text.contains('\n') && self.paste_block_lines(&pasted_lines) {
+            self.status = format!("已粘贴列块（{} 行）", pasted_lines.len());
+            return;
+        }
+        if selections.len() > 1
+            && pasted_lines.len() == selections.len()
+            && self.paste_distributed_lines(&pasted_lines)
+        {
+            self.status = format!("已向 {} 个光标分发粘贴", pasted_lines.len());
+            return;
+        }
+        let normalized = if document_newline == "\r\n" {
+            lf_text.replace('\n', "\r\n")
+        } else {
+            lf_text
+        };
+        self.insert_text(&normalized);
+        self.status = format!("已粘贴 {} 个字符", normalized.chars().count());
+    }
+
+    fn paste_distributed_lines(&mut self, lines: &[String]) -> bool {
+        let ranges = self.all_selection_offsets();
+        if ranges.len() != lines.len() || ranges.is_empty() {
+            return false;
+        }
+        let newline = self.document.buffer.newline().to_string();
+        let mut edits = Vec::with_capacity(ranges.len());
+        let mut cursors = Vec::with_capacity(ranges.len());
+        let mut shift = 0isize;
+        for ((start, end), line) in ranges.iter().copied().zip(lines.iter()) {
+            let replacement = if newline == "\r\n" {
+                line.replace('\n', "\r\n")
+            } else {
+                line.clone()
+            };
+            let old_text = self.document.buffer.text_range(start..end);
+            let new_start = (start as isize + shift) as usize;
+            cursors.push(new_start + replacement.chars().count());
+            shift += replacement.chars().count() as isize - old_text.chars().count() as isize;
+            edits.push(Edit::replace(start, end, old_text, replacement));
+        }
+        let transaction = Transaction::from_edits(edits);
+        if transaction.is_empty() {
+            return false;
+        }
+        self.document.buffer.apply(&transaction);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        self.apply_multi_cursors(&cursors);
+        self.refresh_view_with_transaction(&transaction);
+        true
+    }
+
+    fn paste_block_lines(&mut self, lines: &[String]) -> bool {
+        if lines.is_empty() {
+            return false;
+        }
+        let tab_size = self.tab_size();
+        let newline = self.document.buffer.newline().to_string();
+        let current_selections = self.all_selection_offsets();
+        let (target_start_line, base_visible_column, mut selections_by_line) = if let Some(band) =
+            self.column_selection
+        {
+            let first_line = band.anchor_line.min(band.active_line);
+            let last_line = band.anchor_line.max(band.active_line);
+            let base_visible = band.anchor_visible_column.min(band.active_visible_column);
+            let mut by_line = BTreeMap::new();
+            for &(start, end) in &current_selections {
+                let point = self.document.buffer.char_to_point(start);
+                if point.line >= first_line && point.line <= last_line {
+                    by_line.insert(point.line, SelectionRange::new(start, end));
+                }
+            }
+            (first_line, base_visible, by_line)
+        } else {
+            let start_offset = self
+                .selection_offsets()
+                .map(|(start, _)| start)
+                .unwrap_or_else(|| self.document.buffer.point_to_char(self.document.cursor));
+            let start_point = self.document.buffer.char_to_point(start_offset);
+            let line_text = self.document.buffer.line_text(start_point.line as usize);
+            let base_visible =
+                visible_column_from_char_column(&line_text, start_point.column as usize, tab_size);
+            let mut by_line = BTreeMap::new();
+            if let Some((start, end)) = self.selection_offsets() {
+                by_line.insert(start_point.line, SelectionRange::new(start, end));
+            }
+            (start_point.line, base_visible, by_line)
+        };
+
+        let buffer = &self.document.buffer;
+        let last_line = buffer.len_lines().saturating_sub(1);
+        let mut edits = Vec::new();
+        let mut overflow_lines = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            let target_line = target_start_line as usize + index;
+            let replacement = if newline == "\r\n" {
+                line.replace('\n', "\r\n")
+            } else {
+                line.clone()
+            };
+            if target_line > last_line {
+                overflow_lines.push(replacement);
+                continue;
+            }
+            if let Some(range) = selections_by_line.remove(&(target_line as u32)) {
+                if !range.is_empty() {
+                    let old_text = buffer.text_range(range.start..range.end);
+                    edits.push(Edit::replace(range.start, range.end, old_text, replacement));
+                    continue;
+                }
+                let point = buffer.char_to_point(range.start);
+                let line_text = buffer.line_text(target_line);
+                let end_visible =
+                    visible_column_from_char_column(&line_text, point.column as usize, tab_size);
+                let padding = if point.column as usize >= line_text.chars().count()
+                    && end_visible < base_visible_column
+                {
+                    " ".repeat((base_visible_column - end_visible) as usize)
+                } else {
+                    String::new()
+                };
+                edits.push(Edit::replace(
+                    range.start,
+                    range.start,
+                    String::new(),
+                    format!("{padding}{replacement}"),
+                ));
+            } else {
+                let line_text = buffer.line_text(target_line);
+                let column =
+                    char_column_from_visible_column(&line_text, base_visible_column, tab_size);
+                let offset = buffer.point_to_char(Point::new(target_line as u32, column));
+                let end_visible =
+                    visible_column_from_char_column(&line_text, column as usize, tab_size);
+                let padding = if column as usize >= line_text.chars().count()
+                    && end_visible < base_visible_column
+                {
+                    " ".repeat((base_visible_column - end_visible) as usize)
+                } else {
+                    String::new()
+                };
+                edits.push(Edit::replace(
+                    offset,
+                    offset,
+                    String::new(),
+                    format!("{padding}{replacement}"),
+                ));
+            }
+        }
+        if !overflow_lines.is_empty() {
+            let padding = " ".repeat(base_visible_column as usize);
+            let mut tail = String::new();
+            for line in overflow_lines {
+                tail.push_str(&newline);
+                tail.push_str(&padding);
+                tail.push_str(&line);
+            }
+            let end = buffer.len_chars();
+            edits.push(Edit::replace(end, end, String::new(), tail));
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|edit| (edit.start, edit.end));
+        if edits.windows(2).any(|pair| pair[0].end > pair[1].start) {
+            return false;
+        }
+        let mut shift = 0isize;
+        let mut final_cursor = 0usize;
+        for edit in &edits {
+            final_cursor = (edit.start as isize + shift) as usize + edit.new_text.chars().count();
+            shift +=
+                edit.new_text.chars().count() as isize - edit.old_text.chars().count() as isize;
+        }
+        let transaction = Transaction::from_edits(edits);
+        self.document.buffer.apply(&transaction);
+        self.document.history.push(transaction.clone(), Merge::None);
+        self.document.dirty = true;
+        let point = self.document.buffer.char_to_point(final_cursor);
+        self.column_selection = None;
+        self.column_drag_origin = None;
+        self.document.extra_selections.clear();
+        self.document.cursor = point;
+        self.document.anchor = point;
+        self.document.view.set_cursor(point);
+        self.ensure_cursor_visible = true;
+        self.refresh_view_with_transaction(&transaction);
+        self.document.view.set_cursor(self.document.cursor);
+        true
     }
 
     /// 在所有光标/选区处插入同一段文本；单个事务，可一次撤销。
@@ -9415,7 +9742,15 @@ impl EditorApp {
                         }
                         received_edit_event = true;
                     }
-                    egui::Event::Ime(_) => {
+                    egui::Event::Copy => {
+                        self.copy_selection(ctx, false);
+                        handled = true;
+                    }
+                    egui::Event::Cut => {
+                        self.copy_selection(ctx, true);
+                        handled = true;
+                    }
+                    egui::Event::Paste(_) | egui::Event::Ime(_) => {
                         received_edit_event = true;
                     }
                     _ => {}
@@ -9484,6 +9819,9 @@ impl EditorApp {
 
         for event in events {
             match event {
+                egui::Event::Copy => self.copy_selection(ctx, false),
+                egui::Event::Cut => self.copy_selection(ctx, true),
+                egui::Event::Paste(text) => self.paste_text(&text),
                 egui::Event::Key {
                     key,
                     pressed: true,
@@ -10269,6 +10607,33 @@ fn char_column_from_visible_column(text: &str, visible_column: u32, tab_size: u3
         before_char = after_char;
     }
     text.chars().count() as u32
+}
+
+fn clipboard_line_range(buffer: &TextBuffer, line: usize) -> SelectionRange {
+    let start = buffer.line_to_char(line);
+    let end = buffer.line_to_char(line.saturating_add(1));
+    if start == end && start > 0 {
+        let rope = buffer.rope();
+        let newline_start = if start >= 2
+            && rope.get_char(start - 2) == Some('\r')
+            && rope.get_char(start - 1) == Some('\n')
+        {
+            start - 2
+        } else {
+            start - 1
+        };
+        return SelectionRange::new(newline_start, start);
+    }
+    SelectionRange::new(start, end)
+}
+
+fn normalize_clipboard_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn split_clipboard_lines(text: &str) -> Vec<String> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.split('\n').map(str::to_string).collect()
 }
 
 /// 取前 count 个字符。
@@ -21751,6 +22116,231 @@ fn main() {
             app.document.folding.range_starting_at(5),
             Some(FoldRange { start: 5, end: 6 })
         );
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn clipboard_copy_command(ctx: &egui::Context, app: &mut EditorApp, cut: bool) -> String {
+        let frame = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let mut copied = String::new();
+        let mut output = ctx.run_ui(frame, |ui| {
+            app.copy_selection(ui.ctx(), cut);
+            copied = ui.ctx().output(|output| {
+                output
+                    .commands
+                    .iter()
+                    .rev()
+                    .find_map(|command| match command {
+                        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+            });
+        });
+        output.textures_delta.clear();
+        copied
+    }
+
+    #[test]
+    fn editor_clipboard_copies_selections_whole_lines_and_rectangular_blocks() {
+        let source = "one two\nthree four\nfive six\n";
+        let (mut app, root) = column_test_app("clipboard-copy", source);
+        let ctx = egui::Context::default();
+
+        app.document.anchor = Point::new(0, 4);
+        app.document.cursor = Point::new(0, 7);
+        app.document.view.set_cursor(app.document.cursor);
+        assert_eq!(clipboard_copy_command(&ctx, &mut app, false), "two");
+        let metadata = app.clipboard_metadata.as_ref().unwrap();
+        assert_eq!(metadata.text, "two");
+        assert!(!metadata.is_block);
+        assert!(metadata.multicursor_text.is_none());
+
+        app.document.anchor = Point::new(1, 2);
+        app.document.cursor = Point::new(1, 2);
+        app.document.extra_selections.clear();
+        assert_eq!(
+            clipboard_copy_command(&ctx, &mut app, false),
+            "three four\n"
+        );
+        assert_eq!(app.status, "已复制当前行");
+
+        app.document.anchor = Point::new(0, 0);
+        app.document.cursor = Point::new(0, 0);
+        app.document.extra_selections.clear();
+        app.column_selection = None;
+        app.run_column_selection_command(1, 0);
+        app.run_column_selection_command(0, 1);
+        app.run_column_selection_command(0, 1);
+        app.run_column_selection_command(0, 1);
+        let copied = clipboard_copy_command(&ctx, &mut app, false);
+        assert_eq!(copied, "one\nthr");
+        let metadata = app.clipboard_metadata.as_ref().unwrap();
+        assert!(metadata.is_block);
+        assert_eq!(
+            metadata.multicursor_text.as_deref(),
+            Some(&["one".to_string(), "thr".to_string()][..])
+        );
+
+        // Column cut copies the same block and deletes every column selection
+        // in one undoable transaction.
+        let cut = clipboard_copy_command(&ctx, &mut app, true);
+        assert_eq!(cut, "one\nthr");
+        assert_eq!(app.document.buffer.to_string(), " two\nee four\nfive six\n");
+        assert_eq!(app.document.history.undo_len(), 1);
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+        app.execute_command("edit.redo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), " two\nee four\nfive six\n");
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), source);
+
+        // A zero-width column selection keeps whole-line copy semantics but
+        // still records rectangular clipboard identity.
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections.clear();
+        app.column_selection = None;
+        app.run_column_selection_command(1, 0);
+        let whole_lines = clipboard_copy_command(&ctx, &mut app, false);
+        assert_eq!(whole_lines, "one two\nthree four\n");
+        let metadata = app.clipboard_metadata.as_ref().unwrap();
+        assert!(metadata.is_block);
+        assert_eq!(
+            metadata.multicursor_text.as_deref(),
+            Some(&["one two\n".to_string(), "three four\n".to_string()][..])
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn editor_clipboard_pastes_matrix_blocks_and_distributed_cursor_lines() {
+        let (mut app, root) = column_test_app("clipboard-paste-block", "abcdef\nabcdef\nabcdef\n");
+        let ctx = egui::Context::default();
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.run_column_selection_command(1, 0);
+        app.run_column_selection_command(1, 0);
+        app.run_column_selection_command(0, 1);
+        app.run_column_selection_command(0, 1);
+        app.paste_text("11\n22\n33");
+        assert_eq!(app.document.buffer.to_string(), "a11def\na22def\na33def\n");
+        assert_eq!(app.document.history.undo_len(), 1);
+        assert!(app.column_selection.is_none());
+        assert!(app.document.extra_selections.is_empty());
+        assert_eq!(app.document.cursor, Point::new(2, 3));
+        app.execute_command("edit.undo", &ctx);
+        assert_eq!(app.document.buffer.to_string(), "abcdef\nabcdef\nabcdef\n");
+
+        // Copy a block, leave column mode, and paste the same clipboard shape at
+        // a single caret: rows are inserted at the captured visible column.
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.run_column_selection_command(1, 0);
+        app.run_column_selection_command(1, 0);
+        app.run_column_selection_command(0, 1);
+        app.run_column_selection_command(0, 1);
+        let block = clipboard_copy_command(&ctx, &mut app, false);
+        assert_eq!(block, "bc\nbc\nbc");
+        app.escape_editor();
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections.clear();
+        app.paste_text(&block);
+        assert_eq!(
+            app.document.buffer.to_string(),
+            "bcabcdef\nbcabcdef\nbcabcdef\n"
+        );
+        assert_eq!(app.document.cursor, Point::new(2, 2));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+
+        let (mut app, root) = column_test_app("clipboard-paste-spread", "a\nb\nc\n");
+        app.document.cursor = Point::new(0, 0);
+        app.document.anchor = app.document.cursor;
+        app.document.extra_selections = vec![
+            (
+                app.document.buffer.line_to_char(1),
+                app.document.buffer.line_to_char(1),
+            ),
+            (
+                app.document.buffer.line_to_char(2),
+                app.document.buffer.line_to_char(2),
+            ),
+        ];
+        app.paste_text("X\nY\nZ");
+        assert_eq!(app.document.buffer.to_string(), "Xa\nYb\nZc\n");
+        assert_eq!(app.document.history.undo_len(), 1);
+        assert_eq!(app.document.extra_selections.len(), 2);
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+
+        let (mut app, root) = column_test_app("clipboard-paste-crlf", "a\r\nb\r\n");
+        app.document.cursor = Point::new(0, 1);
+        app.document.anchor = app.document.cursor;
+        app.paste_text("X\r\nY");
+        assert_eq!(app.document.buffer.to_string(), "aX\r\nY\r\nb\r\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn editor_clipboard_events_dispatch_through_headless_workbench() {
+        let (mut app, root) = column_test_app("clipboard-events", "alpha\nbeta\n");
+        app.keymap = Keymap::default_keymap();
+        app.document.anchor = Point::new(0, 0);
+        app.document.cursor = Point::new(0, 3);
+        app.document.view.set_cursor(app.document.cursor);
+        let ctx = egui::Context::default();
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(Vec::new()), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![egui::Event::Copy]), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "alp")
+        }));
+
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![egui::Event::Paste("ZZ".into())]), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        assert_eq!(app.document.buffer.to_string(), "ZZha\nbeta\n");
+
+        app.document.anchor = Point::new(0, 0);
+        app.document.cursor = Point::new(0, 2);
+        app.document.view.set_cursor(app.document.cursor);
+        ctx.memory_mut(|memory| memory.request_focus(editor_id()));
+        let mut output = ctx.run_ui(frame(vec![egui::Event::Cut]), |ui| {
+            shell::render_workbench(&mut app, ui);
+        });
+        output.textures_delta.clear();
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "ZZ")
+        }));
+        assert_eq!(app.document.buffer.to_string(), "ha\nbeta\n");
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
