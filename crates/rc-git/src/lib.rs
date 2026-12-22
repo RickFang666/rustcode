@@ -270,9 +270,11 @@ pub struct GitState {
     pub action_loading: bool,
     pub error: Option<String>,
     pub workspace: PathBuf,
+    /// Top-level repository resolved by the latest background probe.
+    pub repo_root: Option<PathBuf>,
     generation: u64,
-    sender: Sender<(u64, Result<GitStatus, String>)>,
-    receiver: Receiver<(u64, Result<GitStatus, String>)>,
+    sender: Sender<(u64, Option<PathBuf>, Result<GitStatus, String>)>,
+    receiver: Receiver<(u64, Option<PathBuf>, Result<GitStatus, String>)>,
     action_sender: Sender<Result<String, String>>,
     action_receiver: Receiver<Result<String, String>>,
 }
@@ -287,6 +289,7 @@ impl Default for GitState {
             action_loading: false,
             error: None,
             workspace: PathBuf::new(),
+            repo_root: None,
             generation: 0,
             sender,
             receiver,
@@ -299,6 +302,8 @@ impl Default for GitState {
 impl GitState {
     pub fn set_workspace(&mut self, workspace: PathBuf) {
         self.workspace = workspace;
+        self.status = GitStatus::default();
+        self.repo_root = None;
         self.refresh();
     }
 
@@ -317,17 +322,21 @@ impl GitState {
         if !in_repository {
             self.loading = false;
             self.status = GitStatus::default();
+            self.repo_root = None;
             return;
         }
         let workspace = self.workspace.clone();
         let sender = self.sender.clone();
         self.loading = true;
         std::thread::spawn(move || {
-            let result = match discover_repo(&workspace) {
-                Some(repo) => status(&repo).map_err(|error| error.to_string()),
-                None => Ok(GitStatus::default()),
+            let (repo_root, result) = match discover_repo(&workspace) {
+                Some(repo) => (
+                    Some(repo.clone()),
+                    status(&repo).map_err(|error| error.to_string()),
+                ),
+                None => (None, Ok(GitStatus::default())),
             };
-            let _ = sender.send((generation, result));
+            let _ = sender.send((generation, repo_root, result));
         });
     }
 
@@ -381,11 +390,12 @@ impl GitState {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((generation, result)) = self.receiver.try_recv() {
+        while let Ok((generation, repo_root, result)) = self.receiver.try_recv() {
             if generation != self.generation {
                 continue;
             }
             self.loading = false;
+            self.repo_root = repo_root;
             changed = true;
             match result {
                 Ok(status) => {
@@ -1802,6 +1812,10 @@ mod tests {
             "ancestor repository was not discovered"
         );
         assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(
+            state.repo_root.as_deref(),
+            Some(std::fs::canonicalize(&root).unwrap().as_path())
+        );
         assert!(state.status.branch.is_some());
         assert!(state
             .status

@@ -291,10 +291,12 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     if app.git.poll() {
         app.status = format!("Git：{} 个变更", app.git.status.changes.len());
     }
+    app.git_workspace.poll();
     app.poll_git_actions();
     let immediate_poll = app.any_lsp_busy()
         || app.workspace_search.searching
         || app.git.loading
+        || app.git_workspace.loading
         || app.git.action_loading
         || app.bottom_panel == Some(BottomPanelTab::Terminal)
         || !app.running_tasks.is_empty()
@@ -3515,6 +3517,30 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
     let mut git_remote_action: Option<rc_git::GitRemoteAction> = None;
     let mut stash_prompt_requested = false;
     let mut stash_palette_requested = false;
+    let mut selected_repository: Option<PathBuf> = None;
+    let repository_options: Vec<(PathBuf, String, String)> = app
+        .git_workspace
+        .repositories
+        .iter()
+        .map(|repository| {
+            let label = app.git_repository_display_label(&repository.root);
+            let summary = match &repository.error {
+                Some(_) => "读取失败".to_string(),
+                None => format!(
+                    "{} · {} {}",
+                    repository.status.branch.as_deref().unwrap_or("HEAD"),
+                    repository.status.changes.len(),
+                    "个更改"
+                ),
+            };
+            (
+                repository.root.clone(),
+                label.clone(),
+                format!("{label} · {summary}"),
+            )
+        })
+        .collect();
+    let selected_repository_root = app.current_git_repository_root();
     let dirty_paths = app.dirty_paths_all_groups();
     egui::Panel::left("vscode-sidebar")
         .resizable(true)
@@ -3527,6 +3553,53 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
             ui.painter()
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
             refresh = sidebar_header(ui, "源代码管理");
+            if app.workspace_roots.len() > 1
+                && (app.git_workspace.loading || !repository_options.is_empty())
+            {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("存储库").size(11.0).color(fg_muted()));
+                    if app.git_workspace.loading {
+                        ui.spinner();
+                    }
+                    let current_index = selected_repository_root.as_ref().and_then(|root| {
+                        repository_options
+                            .iter()
+                            .position(|(candidate, _, _)| same_file_path(candidate, root))
+                    });
+                    let selected_index = current_index.unwrap_or(0);
+                    let selected_text = repository_options
+                        .get(selected_index)
+                        .map(|(_, _, text)| text.clone())
+                        .unwrap_or_else(|| "正在发现存储库…".to_string());
+                    let mut chosen: Option<usize> = None;
+                    egui::ComboBox::from_id_salt("vscode-scm-repository")
+                        .selected_text(RichText::new(selected_text).size(11.0).color(fg_primary()))
+                        .width((ui.available_width() - 14.0).max(120.0))
+                        .show_ui(ui, |ui| {
+                            for (index, (root, _, text)) in repository_options.iter().enumerate() {
+                                let response = ui
+                                    .selectable_label(Some(index) == current_index, text)
+                                    .on_hover_text(root.display().to_string());
+                                if response.clicked() {
+                                    chosen = Some(index);
+                                }
+                            }
+                        });
+                    if let Some(index) = chosen {
+                        selected_repository = repository_options
+                            .get(index)
+                            .map(|(root, _, _)| root.clone());
+                    }
+                });
+                if let Some(error) = &app.git_workspace.error {
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.label(RichText::new(error).size(11.0).color(error_red()));
+                    });
+                }
+            }
             if app.git.loading {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
@@ -3800,8 +3873,11 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                     }
                 });
         });
+    if let Some(repository_root) = selected_repository {
+        app.select_git_repository(repository_root);
+    }
     if refresh {
-        app.git.refresh();
+        app.refresh_git_state();
     }
     if stash_prompt_requested {
         app.open_git_stash_prompt();

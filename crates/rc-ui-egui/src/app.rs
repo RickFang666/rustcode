@@ -1308,6 +1308,11 @@ pub struct EditorApp {
     pub(super) sidebar_view: SidebarView,
     pub(super) workspace_search: WorkspaceSearchState,
     pub(super) git: GitState,
+    /// Background overview of every Git repository represented by workspace folders.
+    pub(super) git_workspace: rc_git::GitWorkspaceState,
+    /// Workspace folder for which the user explicitly picked an SCM repository.
+    /// Any move to a different active folder resumes automatic repository following.
+    git_manual_repo_folder: Option<PathBuf>,
     pub(super) git_blame: GitBlameState,
     pub(super) quick_diff: QuickDiffState,
     inline_diff_layout: Option<InlineDiffLayout>,
@@ -1630,7 +1635,13 @@ impl EditorApp {
         }
         // SCM/Git 操作跟随活动文档所属文件夹；网络/储藏动作执行期间保持当前
         // 仓库，待动作结束后下一次同步再切换。
-        if !self.git.action_loading && self.git.workspace != target {
+        // An explicit SCM repository choice is retained while the active folder
+        // stays the same; moving to another folder restores automatic following.
+        let explicit_for_target = self.git_manual_repo_folder.as_deref() == Some(target.as_path());
+        if self.git_manual_repo_folder.is_some() && !explicit_for_target {
+            self.git_manual_repo_folder = None;
+        }
+        if !explicit_for_target && !self.git.action_loading && self.git.workspace != target {
             self.bind_git_workspace(target.clone());
         }
         let document_root = self.active_folder_root();
@@ -1660,6 +1671,112 @@ impl EditorApp {
         self.git_stash_prompt = None;
         self.pending_git_action = None;
         self.palette_stashes.clear();
+    }
+
+    /// Resolve the active top-level repository using already-loaded background
+    /// snapshots before falling back to a synchronous discovery probe.
+    pub(super) fn current_git_repository_root(&self) -> Option<PathBuf> {
+        self.git.repo_root.clone().or_else(|| {
+            self.git_workspace
+                .repositories
+                .iter()
+                .find(|repository| {
+                    same_file_path(&repository.root, &self.git.workspace)
+                        || self.git.workspace.starts_with(&repository.root)
+                })
+                .map(|repository| repository.root.clone())
+        })
+    }
+
+    /// Resolve the top-level repository backing the active SCM view.
+    pub(super) fn active_git_repo_root(&self) -> Option<PathBuf> {
+        self.current_git_repository_root()
+            .or_else(|| rc_git::discover_repo(&self.git.workspace))
+    }
+
+    /// Refresh both the active SCM view and the workspace repository overview.
+    pub(super) fn refresh_git_state(&mut self) {
+        self.git.refresh();
+        self.git_workspace.refresh();
+    }
+
+    /// Select one discovered repository for SCM actions without leaving the
+    /// current editor folder. Blame and quick diff remain tied to the document.
+    pub(super) fn select_git_repository(&mut self, repository_root: PathBuf) -> bool {
+        let Some(repository) = self
+            .git_workspace
+            .repositories
+            .iter()
+            .find(|repository| same_file_path(&repository.root, &repository_root))
+            .cloned()
+        else {
+            self.status = "所选 Git 存储库不在当前工作区中".into();
+            return false;
+        };
+        if self.git.action_loading {
+            self.status = "Git 操作正在执行，请稍候".into();
+            return false;
+        }
+        self.git_manual_repo_folder = Some(self.active_folder_root());
+        self.bind_git_workspace(repository.root.clone());
+        self.status = format!(
+            "当前 Git 存储库：{}",
+            self.git_repository_display_label(&repository.root)
+        );
+        true
+    }
+
+    fn short_git_repository_label(&self, repository_root: &Path) -> String {
+        let mut names = Vec::new();
+        for (index, root) in self.workspace_roots.iter().enumerate() {
+            if same_file_path(root, repository_root) || root.starts_with(repository_root) {
+                let name = self
+                    .workspace_folder_names
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        root.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| root.display().to_string())
+                    });
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        if names.is_empty() {
+            repository_root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| repository_root.display().to_string())
+        } else {
+            names.join(" + ")
+        }
+    }
+
+    /// Human-readable repository name used by the SCM picker. Duplicate folder
+    /// names are qualified with their parent directory.
+    pub(super) fn git_repository_display_label(&self, repository_root: &Path) -> String {
+        let short = self.short_git_repository_label(repository_root);
+        let duplicate_count = self
+            .git_workspace
+            .repositories
+            .iter()
+            .filter(|repository| {
+                self.short_git_repository_label(&repository.root)
+                    .eq_ignore_ascii_case(&short)
+            })
+            .count();
+        if duplicate_count > 1 {
+            if let Some(parent) = repository_root
+                .parent()
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+            {
+                return format!("{parent}/{short}");
+            }
+        }
+        short
     }
 
     fn rebind_active_folder_context(&mut self, root: PathBuf) {
@@ -1770,6 +1887,8 @@ impl EditorApp {
         let explorer = WorkspaceFileTree::new(&workspace_folders);
         let mut git = GitState::default();
         git.set_workspace(workspace_root.clone());
+        let mut git_workspace = rc_git::GitWorkspaceState::default();
+        git_workspace.set_roots(workspace_roots.clone());
         let document_root = workspace_root_for(&workspace_roots, &workspace_root, &document.path);
         let lsp_selection = resolve_lsp_selection(document_root, &document.path, &lsp_registry);
         let lsp = lsp_selection
@@ -1869,6 +1988,8 @@ impl EditorApp {
             sidebar_view: SidebarView::Explorer,
             workspace_search: WorkspaceSearchState::default(),
             git,
+            git_workspace,
+            git_manual_repo_folder: None,
             git_blame,
             quick_diff,
             inline_diff_layout: None,
@@ -4480,7 +4601,7 @@ impl EditorApp {
         self.explorer_selection.prune_missing();
         self.explorer.refresh();
         self.workspace_files = list_workspace_files(&self.workspace_roots);
-        self.git.refresh();
+        self.refresh_git_state();
         self.sync_file_monitor_with_open_tabs();
     }
 
@@ -4656,6 +4777,8 @@ impl EditorApp {
     }
 
     fn refresh_workspace_views_after_root_change(&mut self, workspace_file: &Path) {
+        self.git_manual_repo_folder = None;
+        self.git_workspace.set_roots(self.workspace_roots.clone());
         self.explorer_selection.clear();
         self.explorer_keyboard_active = false;
         self.pending_explorer_reveal = None;
@@ -7269,7 +7392,7 @@ impl EditorApp {
             }
             return;
         }
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = rc_git::discover_repo(self.quick_diff.workspace()) else {
             if let Some(state) = self.git_inline_peek.as_mut() {
                 state.error = Some("当前工作区不是 Git 仓库".into());
             }
@@ -7284,7 +7407,7 @@ impl EditorApp {
         match rc_git::apply_quick_diff_hunk(&repo, relative, peek.hunk_index, &peek.hunk, action) {
             Ok(()) => {
                 self.git_inline_peek = None;
-                self.git.refresh();
+                self.refresh_git_state();
                 self.git_blame.refresh();
                 if action == rc_git::QuickDiffHunkAction::Revert && self.document.path == peek.path
                 {
@@ -7312,7 +7435,7 @@ impl EditorApp {
     }
 
     fn open_git_diff(&mut self, path: PathBuf, staged: bool) {
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         };
@@ -7336,7 +7459,7 @@ impl EditorApp {
     }
 
     fn toggle_git_stage(&mut self, path: PathBuf, currently_staged: bool) {
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             return;
         };
         let was_conflict = self.git.status.changes.iter().any(|change| {
@@ -7370,7 +7493,7 @@ impl EditorApp {
                 } else {
                     "已暂存文件".into()
                 };
-                self.git.refresh();
+                self.refresh_git_state();
                 self.quick_diff.refresh();
             }
             Err(error) => self.status = format!("Git 暂存失败: {error}"),
@@ -7763,14 +7886,14 @@ impl EditorApp {
             self.status = "请输入提交消息".into();
             return;
         }
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             return;
         };
         match rc_git::commit(&repo, &message) {
             Ok(()) => {
                 self.commit_message.clear();
                 self.status = "提交成功".into();
-                self.git.refresh();
+                self.refresh_git_state();
                 self.git_blame.refresh();
                 self.quick_diff.refresh();
             }
@@ -7859,7 +7982,7 @@ impl EditorApp {
             }
             Err(error) => self.status = format!("Git 操作失败: {error}"),
         }
-        self.git.refresh();
+        self.refresh_git_state();
     }
 
     pub(super) fn open_git_stash_prompt(&mut self) {
@@ -7891,7 +8014,7 @@ impl EditorApp {
     }
 
     pub(super) fn open_stash_palette(&mut self) {
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         };
@@ -7983,7 +8106,7 @@ impl EditorApp {
     }
 
     fn pop_latest_stash(&mut self) {
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         };
@@ -8001,7 +8124,7 @@ impl EditorApp {
     fn open_source_control(&mut self) {
         self.explorer_open = true;
         self.sidebar_view = SidebarView::SourceControl;
-        self.git.refresh();
+        self.refresh_git_state();
     }
 
     fn show_explorer(&mut self) {
@@ -8452,7 +8575,7 @@ impl EditorApp {
     }
 
     fn open_branch_palette(&mut self) {
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         };
@@ -8501,7 +8624,7 @@ impl EditorApp {
             self.status = "切换分支已取消：存在未保存的标签页".into();
             return;
         }
-        let Some(repo) = rc_git::discover_repo(&self.workspace_root) else {
+        let Some(repo) = self.active_git_repo_root() else {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
         };
@@ -8515,7 +8638,7 @@ impl EditorApp {
                 self.sync_lsp_document();
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
-                self.git.refresh();
+                self.refresh_git_state();
                 self.status = format!("已切换到分支 {}", branch.name);
             }
             Err(error) => {
@@ -11053,8 +11176,8 @@ impl EditorApp {
             self.status = "当前行尚未提交".into();
             return;
         }
-        let Some(repo_root) = rc_git::discover_repo(&self.document.path)
-            .or_else(|| rc_git::discover_repo(&self.workspace_root))
+        let Some(repo_root) = rc_git::discover_repo(self.git_blame.workspace())
+            .or_else(|| self.active_git_repo_root())
         else {
             self.status = "当前工作区不是 Git 仓库".into();
             return;
@@ -11162,7 +11285,7 @@ impl EditorApp {
             "workbench.action.showSourceControl" => {
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::SourceControl;
-                self.git.refresh();
+                self.refresh_git_state();
             }
             "git.checkoutBranch" => self.open_branch_palette(),
             "git.stash" => self.open_git_stash_prompt(),
@@ -11172,7 +11295,7 @@ impl EditorApp {
             "git.pull" => self.run_git_remote_action(rc_git::GitRemoteAction::Pull),
             "git.push" => self.run_git_remote_action(rc_git::GitRemoteAction::Push),
             "git.sync" => self.run_git_remote_action(rc_git::GitRemoteAction::Sync),
-            "git.refresh" => self.git.refresh(),
+            "git.refresh" => self.refresh_git_state(),
             "git.viewCommit" | "git.openCommit" => self.open_blame_commit(),
             "git.closeCommit" => self.close_git_commit_view(),
             "editor.action.dirtydiff.next" => self.show_quick_diff_change(true),
@@ -27302,7 +27425,7 @@ fn main() {
         }
     }
 
-    fn git_ok_in(dir: &Path, args: &[&str]) {
+    fn git_stdout_in(dir: &Path, args: &[&str]) -> String {
         let output = std::process::Command::new("git")
             .args(args)
             .current_dir(dir)
@@ -27313,6 +27436,26 @@ fn main() {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn git_ok_in(dir: &Path, args: &[&str]) {
+        let _ = git_stdout_in(dir, args);
+    }
+
+    fn wait_for_git_workspace(app: &mut EditorApp) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            app.git_workspace.poll();
+            if !app.git_workspace.loading {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "workspace git status timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
@@ -27408,6 +27551,151 @@ fn main() {
             .changes
             .iter()
             .any(|change| change.path.ends_with("front.txt")));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_root_git_picker_switches_repository_actions_and_follows_folder_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-git-picker-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("workspace")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let frontend = root.join("frontend");
+        let backend = root.join("backend");
+        for (repo, file, initial, modified) in [
+            (&frontend, "src/front.txt", "front one\n", "front two\n"),
+            (&backend, "src/back.txt", "back one\n", "back two\n"),
+        ] {
+            std::fs::create_dir_all(repo.join("src")).unwrap();
+            git_ok_in(repo, &["init"]);
+            git_ok_in(repo, &["checkout", "-b", "main"]);
+            git_ok_in(repo, &["config", "user.name", "Git Picker Test"]);
+            git_ok_in(repo, &["config", "user.email", "picker@example.com"]);
+            git_ok_in(repo, &["config", "core.autocrlf", "false"]);
+            std::fs::write(repo.join(file), initial).unwrap();
+            git_ok_in(repo, &["add", "."]);
+            git_ok_in(repo, &["commit", "-m", "initial"]);
+            std::fs::write(repo.join(file), modified).unwrap();
+        }
+        let front_file = frontend.join("src/front.txt");
+        let back_file = backend.join("src/back.txt");
+        let workspace_file = root.join("workspace/demo.code-workspace");
+        std::fs::write(
+            &workspace_file,
+            r#"{"folders":[{"path":"../frontend","name":"Frontend App"},{"path":"../backend","name":"Backend App"}]}"#,
+        )
+        .unwrap();
+        let mut app = EditorApp::new(std::fs::canonicalize(&workspace_file).unwrap());
+        app.sync_active_folder_context();
+        wait_for_git_status(&mut app);
+        wait_for_git_workspace(&mut app);
+        assert_eq!(app.git_workspace.repositories.len(), 2);
+        assert!(app
+            .git_workspace
+            .repositories
+            .iter()
+            .all(|repository| repository.error.is_none()));
+        assert_eq!(app.git_repository_display_label(&frontend), "Frontend App");
+        assert_eq!(app.git_repository_display_label(&backend), "Backend App");
+        assert_eq!(
+            app.current_git_repository_root().as_deref(),
+            Some(frontend.as_path())
+        );
+        assert!(!app.select_git_repository(root.join("not-a-repo")));
+
+        // Pick the backend repository while the manifest keeps the primary
+        // frontend folder as its editor context.
+        assert!(app.select_git_repository(backend.clone()));
+        app.sync_active_folder_context();
+        assert_eq!(app.git.workspace, backend);
+        assert_eq!(
+            app.git_manual_repo_folder.as_deref(),
+            Some(frontend.as_path())
+        );
+        wait_for_git_status(&mut app);
+        assert_eq!(
+            app.current_git_repository_root().as_deref(),
+            Some(backend.as_path())
+        );
+
+        // Diff and stage operations must use the selected repository rather
+        // than silently falling back to the primary workspace root.
+        app.open_git_diff(back_file.clone(), false);
+        let diff = app.git_diff.as_ref().expect("backend diff view");
+        assert!(diff.path.ends_with("back.txt"));
+        assert!(diff
+            .files
+            .iter()
+            .any(|file| file.path.ends_with("back.txt")));
+        app.toggle_git_stage(back_file.clone(), false);
+        wait_for_git_status(&mut app);
+        assert_eq!(
+            git_stdout_in(&backend, &["diff", "--cached", "--name-only"]).trim(),
+            "src/back.txt"
+        );
+        assert!(
+            git_stdout_in(&frontend, &["diff", "--cached", "--name-only"])
+                .trim()
+                .is_empty()
+        );
+        app.commit_message = "backend picker commit".into();
+        app.commit_git();
+        assert_eq!(
+            git_stdout_in(&backend, &["log", "-1", "--format=%s"]).trim(),
+            "backend picker commit"
+        );
+        assert_eq!(
+            git_stdout_in(&frontend, &["log", "-1", "--format=%s"]).trim(),
+            "initial"
+        );
+        wait_for_git_status(&mut app);
+        wait_for_git_workspace(&mut app);
+        assert_eq!(app.git.status.changes.len(), 0);
+
+        // The multi-root SCM picker renders the selected repository summary.
+        app.explorer_open = true;
+        app.sidebar_view = SidebarView::SourceControl;
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let frame = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
+        rendered.textures_delta.clear();
+        let shapes = format!("{:?}", rendered.shapes);
+        assert!(shapes.contains("存储库"), "repository picker label missing");
+        assert!(
+            shapes.contains("Backend App"),
+            "selected repository label missing"
+        );
+        assert!(
+            shapes.contains("0 个更改"),
+            "repository change count missing"
+        );
+
+        // Moving to a different active folder clears the explicit choice and
+        // resumes automatic SCM following; returning restores the frontend repo.
+        app.open_path(back_file);
+        app.sync_active_folder_context();
+        assert!(app.git_manual_repo_folder.is_none());
+        assert_eq!(app.git.workspace, backend);
+        app.open_path(front_file);
+        app.sync_active_folder_context();
+        assert_eq!(app.git.workspace, frontend);
+        assert_eq!(app.git_manual_repo_folder, None);
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
