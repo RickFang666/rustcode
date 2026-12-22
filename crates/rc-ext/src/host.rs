@@ -745,6 +745,199 @@ mod wasm_tests {
     }
 
     #[test]
+    fn reuses_persistent_instance_and_preserves_guest_state_across_business_errors() {
+        let root = temp_workspace("persistent-instance");
+        let first = r#"{"ok":true,"result":{"count":1}}"#;
+        let second = r#"{"ok":false,"error":"transient guest error"}"#;
+        let third = r#"{"ok":true,"result":{"count":3}}"#;
+        let source = format!(
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $n i32)
+                (local.set $n (i32.load (i32.const 9000)))
+                (i32.store (i32.const 9000) (i32.add (local.get $n) (i32.const 1)))
+                (if (result i64) (i32.eq (local.get $n) (i32.const 0))
+                  (then
+                    (i64.or (i64.shl (i64.const 256) (i64.const 32)) (i64.const {})))
+                  (else
+                    (if (result i64) (i32.eq (local.get $n) (i32.const 1))
+                      (then
+                        (i64.or (i64.shl (i64.const 512) (i64.const 32)) (i64.const {})))
+                      (else
+                        (i64.or (i64.shl (i64.const 768) (i64.const 32)) (i64.const {})))))))
+              (data (i32.const 256) "{}")
+              (data (i32.const 512) "{}")
+              (data (i32.const 768) "{}"))"#,
+            first.len(),
+            second.len(),
+            third.len(),
+            wat_data(first.as_bytes()),
+            wat_data(second.as_bytes()),
+            wat_data(third.as_bytes()),
+        );
+        write_extension(
+            &root,
+            "persistent",
+            &manifest_json(
+                "persistent",
+                Some("./demo.wasm"),
+                &[],
+                "persistent.run",
+                "Persistent",
+            ),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        let extensions = root.join(".rustcode").join("extensions");
+        assert_eq!(
+            host.load_extensions_dir(&extensions, &root, "0.1.0").loaded,
+            1
+        );
+
+        assert_eq!(
+            host.execute("persistent.run", json!({"call": 1})).unwrap(),
+            json!({"count": 1})
+        );
+        let error = host
+            .execute("persistent.run", json!({"call": 2}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("transient guest error"), "{error}");
+        assert_eq!(
+            host.execute("persistent.run", json!({"call": 3})).unwrap(),
+            json!({"count": 3})
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recreates_instance_after_guest_trap() {
+        let root = temp_workspace("persistent-trap");
+        let fresh = r#"{"ok":true,"result":{"state":"fresh"}}"#;
+        let stale = r#"{"ok":true,"result":{"state":"stale"}}"#;
+        let source = format!(
+            r#"(module
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $n i32)
+                (local.set $n (i32.load (i32.const 9000)))
+                (i32.store (i32.const 9000) (i32.add (local.get $n) (i32.const 1)))
+                (if (result i64) (i32.eq (local.get $n) (i32.const 0))
+                  (then
+                    (i64.or (i64.shl (i64.const 256) (i64.const 32)) (i64.const {})))
+                  (else
+                    (if (result i64) (i32.eq (local.get $n) (i32.const 1))
+                      (then unreachable)
+                      (else
+                        (i64.or (i64.shl (i64.const 512) (i64.const 32)) (i64.const {})))))))
+              (data (i32.const 256) "{}")
+              (data (i32.const 512) "{}"))"#,
+            fresh.len(),
+            stale.len(),
+            wat_data(fresh.as_bytes()),
+            wat_data(stale.as_bytes()),
+        );
+        write_extension(
+            &root,
+            "trap",
+            &manifest_json("trap", Some("./demo.wasm"), &[], "trap.run", "Trap"),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        let extensions = root.join(".rustcode").join("extensions");
+        assert_eq!(
+            host.load_extensions_dir(&extensions, &root, "0.1.0").loaded,
+            1
+        );
+
+        assert_eq!(
+            host.execute("trap.run", Value::Null).unwrap(),
+            json!({"state": "fresh"})
+        );
+        let error = host
+            .execute("trap.run", Value::Null)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("trap"), "{error}");
+        // A trap discards the poisoned instance, so the next command starts from
+        // fresh linear memory instead of observing the stale counter.
+        assert_eq!(
+            host.execute("trap.run", Value::Null).unwrap(),
+            json!({"state": "fresh"})
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resets_per_command_host_call_budget_on_reused_instance() {
+        let root = temp_workspace("persistent-budget");
+        let allowed = r#"{"ok":true,"result":"reset"}"#;
+        let limited = r#"{"ok":true,"result":"limited"}"#;
+        let source = format!(
+            r#"(module
+              (import "rustcode" "fs_read" (func $read (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (func (export "rustcode_alloc") (param i32) (result i32) i32.const 0)
+              (func (export "rustcode_dispatch") (param i32 i32) (result i64)
+                (local $i i32)
+                (local $status i32)
+                (if (i32.eq (i32.load (i32.const 9000)) (i32.const 0))
+                  (then
+                    (loop $burn
+                      (drop (call $read (i32.const 1024) (i32.const 1) (i32.const 2048) (i32.const 1)))
+                      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                      (br_if $burn (i32.lt_u (local.get $i) (i32.const 4097)))
+                    )
+                    (i32.store (i32.const 9000) (i32.const 1))))
+                (local.set $status
+                  (call $read (i32.const 1024) (i32.const 1) (i32.const 2048) (i32.const 1)))
+                (if (result i64) (i32.eq (local.get $status) (i32.const -1))
+                  (then
+                    (i64.or (i64.shl (i64.const 256) (i64.const 32)) (i64.const {})))
+                  (else
+                    (i64.or (i64.shl (i64.const 512) (i64.const 32)) (i64.const {})))))
+              (data (i32.const 256) "{}")
+              (data (i32.const 512) "{}")
+              (data (i32.const 1024) "x"))"#,
+            allowed.len(),
+            limited.len(),
+            wat_data(allowed.as_bytes()),
+            wat_data(limited.as_bytes()),
+        );
+        write_extension(
+            &root,
+            "budget",
+            &manifest_json("budget", Some("./demo.wasm"), &[], "budget.run", "Budget"),
+            &source,
+        );
+        let mut host = ExtensionHost::new();
+        let extensions = root.join(".rustcode").join("extensions");
+        assert_eq!(
+            host.load_extensions_dir(&extensions, &root, "0.1.0").loaded,
+            1
+        );
+
+        // Without fs.read permission each call returns -1 after consuming one
+        // host-call slot. The first command exceeds the 4,096-call budget (-6);
+        // the second command reuses the instance and gets a fresh budget (-1).
+        assert_eq!(
+            host.execute("budget.run", Value::Null).unwrap(),
+            json!("limited")
+        );
+        assert_eq!(
+            host.execute("budget.run", Value::Null).unwrap(),
+            json!("reset")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn passes_command_and_arguments_into_guest_memory() {
         let root = temp_workspace("args");
         let args = json!({"ok": true, "result": {"echo": "RustCode", "n": 42}});

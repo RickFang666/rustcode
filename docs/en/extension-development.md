@@ -112,16 +112,15 @@ Reference it from a task as `"problemMatcher": "$demo-lint"`. Semantics and curr
 
 ## 3. Execution model
 
-Every extension command invocation:
+Each extension lazily compiles and instantiates one wasmi `Store`/WASM instance on its first command. Successful commands and explicit `{"ok":false}` business errors keep reusing that instance, so **guest linear memory, globals and in-memory caches persist between commands**. Every command invocation still:
 
-1. creates a fresh wasmi `Store` and WASM instance, so **guest memory and globals do not persist between commands**;
-2. installs instruction fuel and resource limits;
-3. serializes the request, writes it into guest linear memory and calls `rustcode_dispatch`;
-4. reads the packed return value and parses the JSON response envelope;
-5. collects `rustcode.log` output and shows logs plus the result in the Output panel;
-6. drops the instance. The compiled module is cached for later calls.
+1. resets the per-call host-call, log and file-I/O counters and installs a fresh 20M instruction-fuel budget;
+2. serializes the request, writes it into guest linear memory and calls `rustcode_dispatch`;
+3. reads the packed return value and parses the JSON response envelope;
+4. collects `rustcode.log` output and shows logs plus the result in the Output panel;
+5. keeps the instance after success; traps, fuel exhaustion, invalid responses, out-of-bounds returns or host panics discard it so the next command starts from a fresh instance. The compiled module stays cached and is never recompiled.
 
-Execution currently runs synchronously on the editor's command-handling path, with fuel and I/O budgets bounding worst-case work; it is not yet a separate extension-host process. Long-running background work, asynchronous events, persistent state and cross-command caches belong to later phases.
+Execution still runs synchronously on the editor's command-handling path, with per-command fuel, host-call and I/O budgets bounding worst-case work; it is not yet a separate extension-host process. Global and workspace-scoped state that survives restarts is provided by `state_*`/`workspace_state_*`; long-running background work, asynchronous events, cancellation/timeouts and process-level crash isolation remain future phases.
 
 ## 4. Using extension commands as task `command` inputs
 
@@ -254,8 +253,8 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 |---|---:|
 | Module entry file | 4 MiB |
 | Request / response JSON | 1 MiB each |
-| Linear memory | 16 MiB |
-| Table elements | 10,000 |
+| Linear memory | 16 MiB per instance lifetime |
+| Table elements | 10,000 per instance lifetime |
 | Instruction fuel per command | 20,000,000 |
 | Recursion depth | 128 |
 | wasmi value stack | 256 KiB |
@@ -265,7 +264,7 @@ A guest can retry with a larger destination buffer after receiving `-5`. On succ
 | State key / value | 256 B / 64 KiB |
 | State entries / total per extension | 1,024 / 512 KiB |
 
-These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
+These limits guard against infinite loops, memory growth and unbounded I/O. Compilation failures, traps, fuel exhaustion and out-of-bounds host calls become errors. Memory and table limits cover the lifetime of the reused instance and are not reclaimed when a command returns; extensions should avoid unbounded caches or continuous allocation. The current ABI has no explicit free callback, and hitting a limit or trapping discards and recreates the instance. `permissions` is an explicit capability declaration, not a substitute for a security audit: `process.spawn` and `net` have no host implementation yet. `fs.write` performs atomic replacement but still requires per-call permission checks, canonical parent validation and directory/symlink target rejection; every future API must enforce the same boundary.
 
 ## 7. Complete minimal example
 
@@ -327,7 +326,7 @@ Troubleshooting:
 ## 9. Next steps
 
 1. Move extension dispatch off the UI thread into a dedicated worker/extension-host process with cancellation.
-2. Add persistent extension instances, remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues and timeout management (basic activation-event gating and global/workspace-scoped persistent key/value state are implemented).
+2. Add remaining activation events (`onView`, `onUri`, `onDebug`, …), command queues, cancellation and timeout management (basic activation-event gating, persistent instances and global/workspace-scoped persistent key/value state are implemented).
 3. Expose least-privilege `process.spawn` and `net` APIs with per-call authorization, and build workspace-edit operations on top of atomic `fs.write`.
 4. Ship `rustcode-extension-api`, Rust guest SDK, `.wasm` build templates and samples.
 5. Add a VS Code API-compatible subset for `window`, `workspace`, `commands` and events.

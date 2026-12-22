@@ -1,10 +1,11 @@
 //! 沙箱化 WebAssembly 扩展执行器。
 //!
-//! 每次命令调用都会创建新的 Store 和实例，并施加燃料、内存、表、调用次数与
-//! 文件 I/O 预算。宿主导入暴露日志、受 `fs.read` / `fs.write` 权限约束的工作区
-//! 读写（同目录临时文件 + 原子重命名并拒绝符号链接目标），以及持久键值状态
-//! `state_get` / `state_set`（全局）与 `workspace_state_get` / `workspace_state_set`
-//! （按工作区根隔离）。
+//! 每个扩展首次执行命令时惰性编译并实例化，后续命令复用同一 Store/实例以保留
+//! 扩展的内存状态；每次调用仍重新施加燃料、调用次数、日志与文件 I/O 预算，线性
+//! 内存、表与实例上限贯穿整个实例生命周期。宿主导入暴露日志、受 `fs.read` /
+//! `fs.write` 权限约束的工作区读写（同目录临时文件 + 原子重命名并拒绝符号链接
+//! 目标），以及持久键值状态 `state_get` / `state_set`（全局）与
+//! `workspace_state_get` / `workspace_state_set`（按工作区根隔离）。
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -17,6 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use serde_json::{json, Value};
 use wasmi::{
     Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    TypedFunc,
 };
 
 use crate::host::WasmLog;
@@ -84,6 +86,19 @@ struct HostState {
     log_bytes: usize,
 }
 
+/// 跨命令复用的 WASM 实例及其已解析导出。
+struct WasmInstance {
+    store: Store<HostState>,
+    memory: Memory,
+    alloc: TypedFunc<i32, i32>,
+    dispatch: TypedFunc<(i32, i32), i64>,
+}
+
+enum WasmOutcome {
+    Success(Value),
+    CommandError(String),
+}
+
 /// 可复用的已编译扩展程序。模块在首次执行时惰性编译并缓存。
 #[derive(Clone)]
 pub(crate) struct WasmProgram {
@@ -100,6 +115,8 @@ pub(crate) struct WasmProgram {
     /// 按工作区根隔离的持久状态（保存在 `<workspace>/.rustcode/extension-state`）。
     workspace_state: Arc<Mutex<BTreeMap<String, String>>>,
     workspace_state_dir: PathBuf,
+    /// 持久 WASM 实例；发生 trap/传输层失败时丢弃并在下条命令重新实例化。
+    instance: Arc<Mutex<Option<WasmInstance>>>,
 }
 
 impl WasmProgram {
@@ -141,10 +158,14 @@ impl WasmProgram {
             state_dir,
             workspace_state: Arc::new(Mutex::new(initial_workspace_state)),
             workspace_state_dir,
+            instance: Arc::new(Mutex::new(None)),
         }))
     }
 
     /// 执行一条扩展命令，返回响应信封中的 `result`。
+    ///
+    /// 成功命令及扩展主动返回的 `{"ok":false}` 业务错误保留同一实例；trap、
+    /// 非法响应或宿主 panic 会丢弃实例，下条命令从干净实例重新开始。
     pub(crate) fn dispatch(&self, command: &str, args: &Value) -> Result<Value, String> {
         let request = json!({ "command": command, "args": args });
         let input = serde_json::to_vec(&request)
@@ -158,9 +179,27 @@ impl WasmProgram {
         }
 
         let module = self.module()?.clone();
-        match catch_unwind(AssertUnwindSafe(|| self.execute_module(&module, &input))) {
-            Ok(result) => result,
-            Err(_) => Err("WASM host panicked while executing the extension command".into()),
+        let mut instance = self.instance.lock().unwrap_or_else(PoisonError::into_inner);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            if instance.is_none() {
+                *instance = Some(self.instantiate(&module)?);
+            }
+            let current = instance
+                .as_mut()
+                .ok_or_else(|| "WASM instance was not initialized".to_string())?;
+            self.execute_instance(current, &input)
+        }));
+        match outcome {
+            Ok(Ok(WasmOutcome::Success(value))) => Ok(value),
+            Ok(Ok(WasmOutcome::CommandError(message))) => Err(message),
+            Ok(Err(error)) => {
+                *instance = None;
+                Err(error)
+            }
+            Err(_) => {
+                *instance = None;
+                Err("WASM host panicked while executing the extension command".into())
+            }
         }
     }
 
@@ -177,7 +216,7 @@ impl WasmProgram {
         slot.as_ref().map_err(Clone::clone)
     }
 
-    fn execute_module(&self, module: &Module, input: &[u8]) -> Result<Value, String> {
+    fn instantiate(&self, module: &Module) -> Result<WasmInstance, String> {
         let limits = StoreLimitsBuilder::new()
             .memory_size(WASM_MAX_MEMORY_BYTES)
             .table_elements(MAX_TABLE_ELEMENTS)
@@ -353,24 +392,54 @@ impl WasmProgram {
                 )
             })?;
 
+        Ok(WasmInstance {
+            store,
+            memory,
+            alloc,
+            dispatch,
+        })
+    }
+
+    fn execute_instance(
+        &self,
+        instance: &mut WasmInstance,
+        input: &[u8],
+    ) -> Result<WasmOutcome, String> {
+        {
+            let state = instance.store.data_mut();
+            state.host_calls = 0;
+            state.io_bytes_read = 0;
+            state.io_bytes_written = 0;
+            state.log_bytes = 0;
+        }
+        instance
+            .store
+            .set_fuel(WASM_FUEL_LIMIT)
+            .map_err(|error| format!("failed to enable WASM fuel metering: {error}"))?;
+
+        let memory = instance.memory;
+        let alloc = instance.alloc;
+        let dispatch = instance.dispatch;
+        let store = &mut instance.store;
+
         let input_ptr = alloc
-            .call(&mut store, input.len() as i32)
+            .call(&mut *store, input.len() as i32)
             .map_err(|error| format!("WASM `rustcode_alloc` trapped: {error}"))?;
         let input_ptr_usize = usize::try_from(input_ptr)
             .map_err(|_| "WASM `rustcode_alloc` returned a negative pointer".to_string())?;
         ensure_guest_range(
             &memory,
-            &store,
+            &*store,
             input_ptr_usize,
             input.len(),
             "request buffer",
         )?;
         memory
-            .write(&mut store, input_ptr_usize, input)
+            .write(&mut *store, input_ptr_usize, input)
             .map_err(|error| format!("failed to write request into WASM memory: {error}"))?;
 
         let packed = dispatch
-            .call(&mut store, (input_ptr, input.len() as i32))
+            .call(&mut *store, (input_ptr, input.len() as i32))
             .map_err(|error| format!("WASM command trapped: {error}"))?;
         let bits = packed as u64;
         let response_ptr = (bits >> 32) as u32 as usize;
@@ -385,19 +454,18 @@ impl WasmProgram {
         }
         ensure_guest_range(
             &memory,
-            &store,
+            &*store,
             response_ptr,
             response_len,
             "response buffer",
         )?;
         let mut response = vec![0_u8; response_len];
         memory
-            .read(&store, response_ptr, &mut response)
+            .read(&*store, response_ptr, &mut response)
             .map_err(|error| format!("failed to read response from WASM memory: {error}"))?;
         decode_response(&response)
     }
 }
-
 fn canonical_workspace_root(workspace_root: &Path) -> Result<PathBuf, ExtensionError> {
     let root = fs::canonicalize(workspace_root).map_err(|error| {
         ExtensionError::Invalid(format!(
@@ -519,21 +587,23 @@ fn ensure_guest_range(
     Ok(())
 }
 
-fn decode_response(bytes: &[u8]) -> Result<Value, String> {
+fn decode_response(bytes: &[u8]) -> Result<WasmOutcome, String> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("WASM command returned invalid JSON: {error}"))?;
     let Some(object) = value.as_object() else {
         return Err("WASM response must be a JSON object with boolean `ok`".into());
     };
     match object.get("ok").and_then(Value::as_bool) {
-        Some(true) => Ok(object.get("result").cloned().unwrap_or(Value::Null)),
+        Some(true) => Ok(WasmOutcome::Success(
+            object.get("result").cloned().unwrap_or(Value::Null),
+        )),
         Some(false) => {
             let message = object
                 .get("error")
                 .and_then(Value::as_str)
                 .filter(|message| !message.trim().is_empty())
                 .unwrap_or("extension reported an unspecified error");
-            Err(message.to_string())
+            Ok(WasmOutcome::CommandError(message.to_string()))
         }
         None => Err("WASM response must contain boolean `ok`".into()),
     }
