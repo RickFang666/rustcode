@@ -31,6 +31,9 @@ pub struct SearchOptions {
     pub case_insensitive: bool,
     /// 全词匹配。
     pub whole_word: bool,
+    /// 自定义 VS Code 风格词分隔符；仅在 `whole_word` 为 true 时生效。
+    /// `Some("")` 表示除空白外所有字符都视为词字符，`None` 保留旧版 `\b` 边界。
+    pub word_separators: Option<String>,
     /// 把查询当作字面量（默认 true）；false 时按正则表达式解释。
     pub literal: bool,
     /// 最多返回多少条结果（`None` 表示不限制）。
@@ -54,6 +57,7 @@ impl Default for SearchOptions {
         Self {
             case_insensitive: false,
             whole_word: false,
+            word_separators: None,
             literal: true,
             max_results: None,
             hidden: false,
@@ -122,7 +126,8 @@ pub fn search(
     } else {
         pattern.to_string()
     };
-    let pattern = if opts.whole_word {
+    let custom_whole_word = opts.whole_word && opts.word_separators.is_some();
+    let pattern = if opts.whole_word && !custom_whole_word {
         format!(r"\b(?:{raw})\b")
     } else {
         raw
@@ -133,7 +138,7 @@ pub fn search(
 
     let started = std::time::Instant::now();
     let files = walker::collect_files(root, opts)?;
-    let hits = match_parallel(&files, &re, opts);
+    let hits = match_parallel(&files, &re, opts, custom_whole_word);
 
     let mut all: Vec<SearchHit> = hits;
     all.sort_by(|a, b| {
@@ -152,7 +157,12 @@ pub fn search(
 }
 
 /// 并行匹配所有文件。
-fn match_parallel(files: &[PathBuf], re: &Regex, opts: &SearchOptions) -> Vec<SearchHit> {
+fn match_parallel(
+    files: &[PathBuf],
+    re: &Regex,
+    opts: &SearchOptions,
+    custom_whole_word: bool,
+) -> Vec<SearchHit> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -181,7 +191,15 @@ fn match_parallel(files: &[PathBuf], re: &Regex, opts: &SearchOptions) -> Vec<Se
                     if match_count.load(Ordering::Relaxed) >= limit {
                         break;
                     }
-                    match_file(path, re, opts, &mut local, match_count, limit);
+                    match_file(
+                        path,
+                        re,
+                        opts,
+                        custom_whole_word,
+                        &mut local,
+                        match_count,
+                        limit,
+                    );
                 }
                 if !local.is_empty() {
                     hits.lock().unwrap().extend(local);
@@ -198,6 +216,7 @@ fn match_file(
     path: &Path,
     re: &Regex,
     opts: &SearchOptions,
+    custom_whole_word: bool,
     out: &mut Vec<SearchHit>,
     match_count: &AtomicUsize,
     limit: usize,
@@ -226,6 +245,16 @@ fn match_file(
             let Some(m) = captures.get(0) else {
                 continue;
             };
+            if custom_whole_word
+                && !is_whole_word_match(
+                    line,
+                    m.start(),
+                    m.end(),
+                    opts.word_separators.as_deref().unwrap_or_default(),
+                )
+            {
+                continue;
+            }
             if match_count.load(Ordering::Relaxed) >= limit {
                 return;
             }
@@ -266,6 +295,38 @@ fn match_file(
         }
         line_start_char += segment.chars().count();
     }
+}
+
+fn is_regular_word_char(ch: char, separators: &str) -> bool {
+    !ch.is_whitespace() && !separators.contains(ch)
+}
+
+/// Match VS Code's Searcher whole-word boundaries: the outside neighbor must
+/// be whitespace/separator OR the first/last matched character itself must be a
+/// separator. The latter lets punctuation-only queries such as `-` match as
+/// whole words inside identifiers when `-` is configured as a separator.
+fn is_whole_word_match(text: &str, start: usize, end: usize, separators: &str) -> bool {
+    let left_boundary = if start == 0 {
+        true
+    } else {
+        let before = text[..start].chars().next_back();
+        let first = (end > start)
+            .then(|| text[start..end].chars().next())
+            .flatten();
+        before.is_none_or(|ch| !is_regular_word_char(ch, separators))
+            || first.is_some_and(|ch| !is_regular_word_char(ch, separators))
+    };
+    let right_boundary = if end >= text.len() {
+        true
+    } else {
+        let after = text[end..].chars().next();
+        let last = (end > start)
+            .then(|| text[start..end].chars().next_back())
+            .flatten();
+        after.is_none_or(|ch| !is_regular_word_char(ch, separators))
+            || last.is_some_and(|ch| !is_regular_word_char(ch, separators))
+    };
+    left_boundary && right_boundary
 }
 
 /// 工作区替换选项。
@@ -543,6 +604,109 @@ mod tests {
         )
         .unwrap();
         assert!(ww.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_word_separators_use_vscode_whole_word_boundaries() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-search-word-separators-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("words.txt");
+        fs::write(&path, "foo-bar foo foobar -\n中文foo中文 foo\n").unwrap();
+
+        let hits = search(
+            &dir,
+            "foo",
+            &SearchOptions {
+                whole_word: true,
+                word_separators: Some("- ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|hit| (hit.line, hit.column, hit.matched.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, 1, "foo"), (1, 9, "foo"), (2, 9, "foo")]
+        );
+
+        let empty_separators = search(
+            &dir,
+            "foo",
+            &SearchOptions {
+                whole_word: true,
+                word_separators: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            empty_separators
+                .iter()
+                .map(|hit| (hit.line, hit.column))
+                .collect::<Vec<_>>(),
+            vec![(1, 9), (2, 9)]
+        );
+
+        let punctuation = search(
+            &dir,
+            "-",
+            &SearchOptions {
+                whole_word: true,
+                word_separators: Some("- ".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            punctuation
+                .iter()
+                .map(|hit| (hit.line, hit.column))
+                .collect::<Vec<_>>(),
+            vec![(1, 4), (1, 20)]
+        );
+
+        let regex = search(
+            &dir,
+            "fo+",
+            &SearchOptions {
+                whole_word: true,
+                literal: false,
+                word_separators: Some("- ".into()),
+                max_results: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(regex.len(), 2);
+        assert!(regex.iter().all(|hit| hit.matched == "foo"));
+        assert!(regex.iter().all(|hit| !hit.captures.is_empty()));
+
+        // Invalid whole-word candidates are filtered before max_results counts
+        // them: `foobar` must not consume the one-result budget.
+        let one = search(
+            &dir,
+            "foo",
+            &SearchOptions {
+                whole_word: true,
+                word_separators: Some("- ".into()),
+                max_results: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].line, one[0].column), (1, 1));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

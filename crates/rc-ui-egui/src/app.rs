@@ -5094,6 +5094,15 @@ impl EditorApp {
         self.find.close();
     }
 
+    /// Start/restart workspace search with the current
+    /// `editor.wordSeparators` setting. All workbench search entry points use
+    /// this helper so whole-word semantics match in-file Find/Replace.
+    fn start_workspace_search(&mut self) {
+        let separators = self.editor_word_separators();
+        self.workspace_search
+            .start_roots_with_word_separators(&self.workspace_roots, Some(&separators));
+    }
+
     fn load_theme_file(&mut self, path: &Path) -> Result<(), String> {
         let xml = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
         let theme = Theme::from_tmtheme(&xml).map_err(|error| error.to_string())?;
@@ -5539,7 +5548,7 @@ impl EditorApp {
             self.workspace_search.results.clear();
             self.workspace_search.error = None;
         } else {
-            self.workspace_search.start_roots(&self.workspace_roots);
+            self.start_workspace_search();
         }
         let canonical_manifest =
             std::fs::canonicalize(workspace_file).unwrap_or_else(|_| workspace_file.to_path_buf());
@@ -8986,7 +8995,7 @@ impl EditorApp {
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
                 self.workspace_search.error = None;
                 self.status = format!("已在 {} 个文件中替换 {} 处", changed.len(), replaced);
-                self.workspace_search.start_roots(&self.workspace_roots);
+                self.start_workspace_search();
             }
             Err(error) => self.workspace_search.error = Some(error),
         }
@@ -16929,6 +16938,80 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn workspace_search_uses_editor_word_separators_from_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-search-separators-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let path = root.join("words.txt");
+        std::fs::write(&path, "foo-bar foo foobar -\n中文foo中文 foo\n").unwrap();
+
+        let mut app = EditorApp::new(path);
+        app.settings.editor.word_separators = Some("- ".into());
+        app.workspace_search.query = "foo".into();
+        app.workspace_search.whole_word = true;
+        app.start_workspace_search();
+        assert!(app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(5)));
+        assert!(
+            app.workspace_search.error.is_none(),
+            "{:?}",
+            app.workspace_search.error
+        );
+        assert_eq!(
+            app.workspace_search
+                .results
+                .iter()
+                .map(|hit| (hit.line, hit.column))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (1, 9), (2, 9)]
+        );
+
+        // An empty separators setting makes `-` a regular word character, so
+        // only whitespace-delimited occurrences remain whole-word matches.
+        app.settings.editor.word_separators = Some(String::new());
+        app.start_workspace_search();
+        assert!(app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            app.workspace_search
+                .results
+                .iter()
+                .map(|hit| (hit.line, hit.column))
+                .collect::<Vec<_>>(),
+            vec![(1, 9), (2, 9)]
+        );
+
+        // Punctuation configured as a separator can itself be a whole-word
+        // match under VS Code's boundary rules.
+        app.settings.editor.word_separators = Some("- ".into());
+        app.workspace_search.query = "-".into();
+        app.start_workspace_search();
+        assert!(app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(5)));
+        assert_eq!(
+            app.workspace_search
+                .results
+                .iter()
+                .map(|hit| (hit.line, hit.column, hit.matched.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, 4, "-"), (1, 20, "-")]
+        );
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -3635,7 +3635,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
         _ctx.memory_mut(|m| m.request_focus(editor_id()));
     }
     if start_search {
-        app.workspace_search.start_roots(&app.workspace_roots);
+        app.start_workspace_search();
         _ctx.request_repaint_after(std::time::Duration::from_millis(30));
     }
     if let Some(index) = hit_clicked {

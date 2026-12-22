@@ -87,9 +87,21 @@ impl WorkspaceSearchState {
         self.start_roots(&[root.to_path_buf()]);
     }
 
+    /// Search one or more workspace roots with the legacy regex `\b`
+    /// whole-word boundary; callers that need VS Code semantics should use
+    /// [`Self::start_roots_with_word_separators`].
+    pub fn start_roots(&mut self, roots: &[PathBuf]) {
+        self.start_roots_with_word_separators(roots, None);
+    }
+
     /// Search one or more workspace roots in background, merging hits in root
     /// order and applying the same generation/cancellation semantics.
-    pub fn start_roots(&mut self, roots: &[PathBuf]) {
+    /// `word_separators` is forwarded only when `whole_word` is enabled.
+    pub fn start_roots_with_word_separators(
+        &mut self,
+        roots: &[PathBuf],
+        word_separators: Option<&str>,
+    ) {
         self.generation += 1;
         self.error = None;
         self.truncated = false;
@@ -106,6 +118,11 @@ impl WorkspaceSearchState {
         let options = SearchOptions {
             case_insensitive: self.case_insensitive,
             whole_word: self.whole_word,
+            word_separators: if self.whole_word {
+                word_separators.map(str::to_string)
+            } else {
+                None
+            },
             literal: !self.use_regex,
             include: split_glob_list(&self.include),
             exclude: split_glob_list(&self.exclude),
@@ -374,6 +391,75 @@ mod tests {
             "X one\nX two\n"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_search_applies_editor_word_separators() {
+        let dir = std::env::temp_dir().join(format!(
+            "rc-ws-search-separators-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("words.txt"),
+            "foo-bar foo foobar -\n中文foo中文 foo\n",
+        )
+        .unwrap();
+
+        let mut state = WorkspaceSearchState {
+            query: "foo".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        state.start_roots_with_word_separators(std::slice::from_ref(&dir), Some("- "));
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert_eq!(
+            state
+                .results
+                .iter()
+                .map(|hit| (hit.line, hit.column, hit.matched.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, 1, "foo"), (1, 9, "foo"), (2, 9, "foo")]
+        );
+
+        // Empty configured separators make `-` a regular word character, so
+        // `foo-bar` is excluded while whitespace-delimited `foo` still hits.
+        state.start_roots_with_word_separators(std::slice::from_ref(&dir), Some(""));
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert_eq!(
+            state
+                .results
+                .iter()
+                .map(|hit| (hit.line, hit.column))
+                .collect::<Vec<_>>(),
+            vec![(1, 9), (2, 9)]
+        );
+
+        // The same custom boundary filter composes with regex mode and keeps
+        // captures available for replacement.
+        state.query = "fo+".into();
+        state.use_regex = true;
+        state.start_roots_with_word_separators(std::slice::from_ref(&dir), Some("- "));
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert_eq!(state.results.len(), 3);
+        assert!(state.results.iter().all(|hit| hit.matched == "foo"));
+        assert!(state.results.iter().all(|hit| !hit.captures.is_empty()));
+
+        // Omitting separators preserves the legacy `\b` API for standalone
+        // callers while the workbench always supplies editor.wordSeparators.
+        state.query = "foo".into();
+        state.use_regex = false;
+        state.start_roots(std::slice::from_ref(&dir));
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert_eq!(state.results.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
