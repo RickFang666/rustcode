@@ -13,8 +13,10 @@ use egui::{Color32, FontId, RichText, Stroke, TextFormat};
 
 use rc_core::{
     apply_conflict_choice, apply_conflict_choices, conflict_index_at_cursor, delete_backward,
-    delete_forward, delete_word_left_range, delete_word_right_range, find_conflicts,
-    next_word_boundary, normalize_selections, prev_word_boundary, replace_selections, word_range,
+    delete_forward, delete_word_left_range, delete_word_left_range_with_pattern,
+    delete_word_right_range, delete_word_right_range_with_pattern, find_conflicts,
+    next_word_boundary, next_word_boundary_with_pattern, normalize_selections, prev_word_boundary,
+    prev_word_boundary_with_pattern, replace_selections, word_range, word_range_with_pattern,
     BufferSearchOptions, ConflictBlock, ConflictChoice, Edit, Merge, Point, Selection,
     SelectionRange, SelectionState, TextBuffer, Transaction,
 };
@@ -3757,6 +3759,42 @@ impl EditorApp {
         self.refresh_view_with_transaction(&transaction);
     }
 
+    fn word_range_in_document(&self, offset: usize) -> std::ops::Range<usize> {
+        if let Some(config) = self.document_language_configuration() {
+            if let Some(pattern) = &config.word_pattern {
+                return word_range_with_pattern(
+                    self.document.buffer.rope(),
+                    offset,
+                    pattern.regex(),
+                );
+            }
+        }
+        word_range(self.document.buffer.rope(), offset)
+    }
+
+    fn select_word_at(&mut self, point: Point) {
+        let offset = self.document.buffer.point_to_char(point);
+        let range = self.word_range_in_document(offset);
+        self.cancel_snippet_session();
+        self.column_selection = None;
+        self.column_drag_origin = None;
+        self.selection_drag_origin = None;
+        self.pending_cursor = None;
+        self.terminal_keyboard_active = false;
+        self.document.extra_selections.clear();
+        self.document.anchor = self.document.buffer.char_to_point(range.start);
+        self.document.cursor = self.document.buffer.char_to_point(range.end);
+        self.document.view.set_cursor(self.document.cursor);
+        self.ensure_cursor_visible = true;
+        self.lsp.hover = None;
+        let selected = self.document.buffer.text_range(range);
+        self.status = if selected.is_empty() {
+            "光标定位".into()
+        } else {
+            format!("已选中词 {selected}")
+        };
+    }
+
     /// Ctrl+D：无选区时选中当前词，再次触发时添加下一个相同文本选区。
     fn add_selection_to_next_match(&mut self) {
         self.snippet_session = None;
@@ -3765,7 +3803,7 @@ impl EditorApp {
         let offset = self.document.buffer.point_to_char(self.document.cursor);
         let has_primary = self.document.anchor != self.document.cursor;
         if !has_primary && !self.has_extra_cursors() {
-            let range = word_range(self.document.buffer.rope(), offset);
+            let range = self.word_range_in_document(offset);
             if range.is_empty() {
                 return;
             }
@@ -4529,6 +4567,11 @@ impl EditorApp {
         self.snippet_session = None;
         self.column_selection = None;
         self.column_drag_origin = None;
+        let language_config = self.document_language_configuration();
+        let word_pattern = language_config
+            .as_deref()
+            .and_then(|config| config.word_pattern.as_ref())
+            .map(|pattern| pattern.regex());
         let buffer = &self.document.buffer;
         let primary_start = buffer
             .point_to_char(self.document.anchor)
@@ -4547,10 +4590,15 @@ impl EditorApp {
         let mut primary_reverse = false;
         let mut extras = Vec::new();
         for (start, _end, active, is_primary) in requests {
-            let boundary = if left {
-                prev_word_boundary(buffer.rope(), active)
-            } else {
-                next_word_boundary(buffer.rope(), active)
+            let boundary = match (left, word_pattern) {
+                (true, Some(pattern)) => {
+                    prev_word_boundary_with_pattern(buffer.rope(), active, pattern)
+                }
+                (false, Some(pattern)) => {
+                    next_word_boundary_with_pattern(buffer.rope(), active, pattern)
+                }
+                (true, None) => prev_word_boundary(buffer.rope(), active),
+                (false, None) => next_word_boundary(buffer.rope(), active),
             };
             let (from, to, reverse) = if extend {
                 if boundary < start {
@@ -4586,6 +4634,11 @@ impl EditorApp {
     /// use the line-aware ranges from `rc-core::motion`.
     fn delete_word(&mut self, left: bool) {
         self.snippet_session = None;
+        let language_config = self.document_language_configuration();
+        let word_pattern = language_config
+            .as_deref()
+            .and_then(|config| config.word_pattern.as_ref())
+            .map(|pattern| pattern.regex());
         let buffer = &self.document.buffer;
         let primary_start = buffer
             .point_to_char(self.document.anchor)
@@ -4605,10 +4658,17 @@ impl EditorApp {
         for (start, end, active, is_primary) in requests {
             let range = if start < end {
                 start..end
-            } else if left {
-                delete_word_left_range(buffer.rope(), active)
             } else {
-                delete_word_right_range(buffer.rope(), active)
+                match (left, word_pattern) {
+                    (true, Some(pattern)) => {
+                        delete_word_left_range_with_pattern(buffer.rope(), active, pattern)
+                    }
+                    (false, Some(pattern)) => {
+                        delete_word_right_range_with_pattern(buffer.rope(), active, pattern)
+                    }
+                    (true, None) => delete_word_left_range(buffer.rope(), active),
+                    (false, None) => delete_word_right_range(buffer.rope(), active),
+                }
             };
             let target = if range.is_empty() {
                 active
@@ -10421,7 +10481,7 @@ impl EditorApp {
 
     fn begin_local_rename(&mut self) {
         let offset = self.document.buffer.point_to_char(self.document.cursor);
-        let range = word_range(self.document.buffer.rope(), offset);
+        let range = self.word_range_in_document(offset);
         if range.is_empty() {
             self.status = "请把光标放在要重命名的符号上".into();
             return;
@@ -13866,7 +13926,19 @@ impl EditorApp {
             egui::Id::new(("editor-line", index)),
             egui::Sense::click(),
         );
-        if response.clicked() {
+        let text_left = rect.left() + self.text_x_offset();
+        let text_double_click = response.double_clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x >= text_left);
+        if text_double_click {
+            if let Some(pos) = response.interact_pointer_pos() {
+                let text_x = (pos.x - rect.left() - self.text_x_offset()).max(0.0);
+                let col = column_at_x(ui, &line.text(), text_x, font_size);
+                self.select_word_at(Point::new(index as u32, col));
+                ui.ctx().memory_mut(|m| m.request_focus(editor_id()));
+            }
+        } else if response.clicked() {
             let pointer = response.interact_pointer_pos();
             let quick_diff_gutter = !quick_kinds.is_empty()
                 && self.quick_diff.open_diff_on_click()
@@ -31394,5 +31466,92 @@ fn main() {
         drop(app);
         drop(other);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn language_word_pattern_drives_selection_navigation_deletion_and_rename() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-word-pattern-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let ext = root.join(".rustcode/extensions/word-pattern");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(
+            ext.join("package.json"),
+            r#"{
+              "name": "word-pattern",
+              "version": "0.1.0",
+              "engines": {"rustcode": "^0.1"},
+              "contributes": {
+                "languages": [{
+                  "id": "rust",
+                  "configuration": "./language-configuration.json"
+                }]
+              }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext.join("language-configuration.json"),
+            r#"{"wordPattern":"[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+)*"}"#,
+        )
+        .unwrap();
+        let sample = root.join("sample.rs");
+        let original = "foo-bar baz_2\n";
+        std::fs::write(&sample, original).unwrap();
+        let mut app = EditorApp::new(sample);
+
+        assert_eq!(app.word_range_in_document(2), 0..7);
+        app.select_word_at(Point::new(0, 2));
+        assert_eq!(app.selection_offsets(), Some((0, 7)));
+        assert!(app.status.contains("foo-bar"), "{}", app.status);
+
+        let restore_cursor = |app: &mut EditorApp, offset: usize| {
+            let point = app.document.buffer.char_to_point(offset);
+            app.document.anchor = point;
+            app.document.cursor = point;
+            app.document.extra_selections.clear();
+            app.document.view.set_cursor(point);
+        };
+
+        restore_cursor(&mut app, 0);
+        app.move_by_word(false, false);
+        assert_eq!(app.document.cursor, Point::new(0, 7));
+        app.move_by_word(true, false);
+        assert_eq!(app.document.cursor, Point::new(0, 0));
+
+        restore_cursor(&mut app, 2);
+        app.add_selection_to_next_match();
+        assert_eq!(app.selection_offsets(), Some((0, 7)));
+        restore_cursor(&mut app, 2);
+        app.begin_local_rename();
+        assert_eq!(
+            app.rename_prompt
+                .as_ref()
+                .map(|prompt| prompt.old_name.as_str()),
+            Some("foo-bar")
+        );
+        app.rename_prompt = None;
+
+        restore_cursor(&mut app, 0);
+        app.delete_word(false);
+        assert_eq!(app.document.buffer.to_string(), " baz_2\n");
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        restore_cursor(&mut app, 7);
+        app.delete_word(true);
+        assert_eq!(app.document.buffer.to_string(), " baz_2\n");
+        app.undo_once();
+        assert_eq!(app.document.buffer.to_string(), original);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

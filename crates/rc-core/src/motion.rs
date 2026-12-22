@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use regex::Regex;
 use ropey::Rope;
 
 /// 字符类别（用于词边界判断）。
@@ -84,12 +85,162 @@ pub fn next_word_boundary(rope: &Rope, offset: usize) -> usize {
     i
 }
 
+fn line_content_bounds(rope: &Rope, line: usize) -> (usize, usize) {
+    let start = rope.line_to_char(line);
+    let next_line = line.saturating_add(1);
+    let mut end = if next_line < rope.len_lines() {
+        rope.line_to_char(next_line)
+    } else {
+        rope.len_chars()
+    };
+    while end > start && matches!(rope.get_char(end - 1), Some('\r' | '\n')) {
+        end -= 1;
+    }
+    (start, end)
+}
+
+fn patterned_line_kinds(
+    rope: &Rope,
+    line_start: usize,
+    line_end: usize,
+    pattern: &Regex,
+) -> Vec<CharKind> {
+    let text = rope.slice(line_start..line_end).to_string();
+    let chars: Vec<char> = text.chars().collect();
+    let mut is_word = vec![false; chars.len()];
+    for matched in pattern.find_iter(&text) {
+        if matched.start() == matched.end() {
+            continue;
+        }
+        let start = text[..matched.start()].chars().count();
+        let end = text[..matched.end()].chars().count();
+        for flag in &mut is_word[start.min(chars.len())..end.min(chars.len())] {
+            *flag = true;
+        }
+    }
+    chars
+        .iter()
+        .zip(is_word)
+        .map(|(ch, word)| {
+            if word {
+                CharKind::Word
+            } else if ch.is_whitespace() {
+                CharKind::Whitespace
+            } else {
+                CharKind::Punctuation
+            }
+        })
+        .collect()
+}
+
+/// Pattern-aware variant of [`word_range`] for language-configuration `wordPattern`.
+///
+/// The regex is evaluated on the caret's current line (newlines are never part
+/// of a word range); characters covered by regex matches are `Word`, remaining
+/// whitespace/punctuation groups behave like the built-in classifier.
+pub fn word_range_with_pattern(rope: &Rope, offset: usize, pattern: &Regex) -> Range<usize> {
+    let len = rope.len_chars();
+    let offset = offset.min(len);
+    if offset >= len {
+        return len..len;
+    }
+    let line = rope.char_to_line(offset);
+    let (line_start, line_end) = line_content_bounds(rope, line);
+    let line_len = line_end.saturating_sub(line_start);
+    if line_len == 0 {
+        return offset..offset;
+    }
+    let kinds = patterned_line_kinds(rope, line_start, line_end, pattern);
+    let column = (offset.saturating_sub(line_start)).min(line_len - 1);
+    let kind = kinds[column];
+    let mut start = column;
+    while start > 0 && kinds[start - 1] == kind {
+        start -= 1;
+    }
+    let mut end = column + 1;
+    while end < line_len && kinds[end] == kind {
+        end += 1;
+    }
+    (line_start + start)..(line_start + end)
+}
+
+/// Pattern-aware variant of [`prev_word_boundary`].
+pub fn prev_word_boundary_with_pattern(rope: &Rope, offset: usize, pattern: &Regex) -> usize {
+    let len = rope.len_chars();
+    let offset = offset.min(len);
+    if offset == 0 {
+        return 0;
+    }
+    let line = rope.char_to_line(offset.min(len - 1));
+    let (line_start, line_end) = line_content_bounds(rope, line);
+    if offset <= line_start || offset > line_end {
+        return prev_word_boundary(rope, offset);
+    }
+    let kinds = patterned_line_kinds(rope, line_start, line_end, pattern);
+    let mut column = offset - line_start;
+    while column > 0 && kinds[column - 1] == CharKind::Whitespace {
+        column -= 1;
+    }
+    if column == 0 {
+        return prev_word_boundary(rope, offset);
+    }
+    let kind = kinds[column - 1];
+    while column > 0 && kinds[column - 1] == kind {
+        column -= 1;
+    }
+    line_start + column
+}
+
+/// Pattern-aware variant of [`next_word_boundary`].
+pub fn next_word_boundary_with_pattern(rope: &Rope, offset: usize, pattern: &Regex) -> usize {
+    let len = rope.len_chars();
+    let offset = offset.min(len);
+    if offset >= len {
+        return len;
+    }
+    let line = rope.char_to_line(offset);
+    let (line_start, line_end) = line_content_bounds(rope, line);
+    if offset >= line_end {
+        return next_word_boundary(rope, offset);
+    }
+    let kinds = patterned_line_kinds(rope, line_start, line_end, pattern);
+    let mut column = offset - line_start;
+    while column < kinds.len() && kinds[column] == CharKind::Whitespace {
+        column += 1;
+    }
+    if column >= kinds.len() {
+        return next_word_boundary(rope, offset);
+    }
+    let kind = kinds[column];
+    while column < kinds.len() && kinds[column] == kind {
+        column += 1;
+    }
+    line_start + column
+}
+
 /// `Ctrl+Backspace` / `deleteWordLeft` 的删除区间（字符坐标）。
 ///
 /// 规则对齐 VS Code 的常见行为：有选区时删除选区（由调用方处理）；折叠光标
 /// 位于行首时只删除前一个换行符（CRLF 成对）；位于纯缩进之后时只删除当前行
 /// 缩进；否则删除当前行内光标前的词及其相邻空白，不跨行吞并上一行内容。
 pub fn delete_word_left_range(rope: &Rope, offset: usize) -> Range<usize> {
+    delete_word_left_range_inner(rope, offset, None)
+}
+
+/// Pattern-aware variant of [`delete_word_left_range`].
+pub fn delete_word_left_range_with_pattern(
+    rope: &Rope,
+    offset: usize,
+    pattern: &Regex,
+) -> Range<usize> {
+    delete_word_left_range_inner(rope, offset, Some(pattern))
+}
+
+fn delete_word_left_range_inner(
+    rope: &Rope,
+    offset: usize,
+    pattern: Option<&Regex>,
+) -> Range<usize> {
     let len = rope.len_chars();
     let cursor = offset.min(len);
     if cursor == 0 {
@@ -112,7 +263,11 @@ pub fn delete_word_left_range(rope: &Rope, offset: usize) -> Range<usize> {
     {
         return line_start..cursor;
     }
-    let start = prev_word_boundary(rope, cursor).max(line_start);
+    let boundary = match pattern {
+        Some(pattern) => prev_word_boundary_with_pattern(rope, cursor, pattern),
+        None => prev_word_boundary(rope, cursor),
+    };
+    let start = boundary.max(line_start);
     start..cursor
 }
 
@@ -121,6 +276,23 @@ pub fn delete_word_left_range(rope: &Rope, offset: usize) -> Range<usize> {
 /// 行内空白只删除到下一个非空白；词/标点只删除同类字符组；行尾则删除一个
 /// 换行符及下一行前导空白，但不会吞掉下一行的词本身。
 pub fn delete_word_right_range(rope: &Rope, offset: usize) -> Range<usize> {
+    delete_word_right_range_inner(rope, offset, None)
+}
+
+/// Pattern-aware variant of [`delete_word_right_range`].
+pub fn delete_word_right_range_with_pattern(
+    rope: &Rope,
+    offset: usize,
+    pattern: &Regex,
+) -> Range<usize> {
+    delete_word_right_range_inner(rope, offset, Some(pattern))
+}
+
+fn delete_word_right_range_inner(
+    rope: &Rope,
+    offset: usize,
+    pattern: Option<&Regex>,
+) -> Range<usize> {
     let len = rope.len_chars();
     let cursor = offset.min(len);
     if cursor >= len {
@@ -147,9 +319,11 @@ pub fn delete_word_right_range(rope: &Rope, offset: usize) -> Range<usize> {
             }
             return cursor..end;
         }
-        let end = next_word_boundary(rope, cursor)
-            .min(content_end)
-            .max(cursor + 1);
+        let boundary = match pattern {
+            Some(pattern) => next_word_boundary_with_pattern(rope, cursor, pattern),
+            None => next_word_boundary(rope, cursor),
+        };
+        let end = boundary.min(content_end).max(cursor + 1);
         return cursor..end;
     }
 
@@ -306,6 +480,61 @@ mod tests {
         assert_eq!(
             delete_word_right_range(&crlf, crlf.len_chars()),
             crlf.len_chars()..crlf.len_chars()
+        );
+    }
+
+    #[test]
+    fn word_pattern_ranges_and_boundaries_follow_language_regex() {
+        let identifier = Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap();
+        let r = rope("foo-bar baz_2");
+        assert_eq!(word_range_with_pattern(&r, 1, &identifier), 0..3);
+        assert_eq!(word_range_with_pattern(&r, 3, &identifier), 3..4);
+        assert_eq!(word_range_with_pattern(&r, 4, &identifier), 4..7);
+        assert_eq!(word_range_with_pattern(&r, 10, &identifier), 8..13);
+        assert_eq!(prev_word_boundary_with_pattern(&r, 7, &identifier), 4);
+        assert_eq!(next_word_boundary_with_pattern(&r, 0, &identifier), 3);
+        assert_eq!(next_word_boundary_with_pattern(&r, 3, &identifier), 4);
+        assert_eq!(next_word_boundary_with_pattern(&r, 4, &identifier), 7);
+
+        let hyphenated = Regex::new(r"[A-Za-z_][A-Za-z0-9_-]*").unwrap();
+        assert_eq!(word_range_with_pattern(&r, 2, &hyphenated), 0..7);
+        assert_eq!(prev_word_boundary_with_pattern(&r, 7, &hyphenated), 0);
+
+        let multiline = rope("foo\n  bar");
+        assert_eq!(
+            prev_word_boundary_with_pattern(&multiline, 4, &identifier),
+            0
+        );
+        assert_eq!(
+            next_word_boundary_with_pattern(&multiline, 3, &identifier),
+            9
+        );
+    }
+
+    #[test]
+    fn patterned_word_deletion_uses_language_matches() {
+        let identifier = Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap();
+        let r = rope("foo-bar");
+        assert_eq!(
+            delete_word_left_range_with_pattern(&r, 7, &identifier),
+            4..7
+        );
+        assert_eq!(
+            delete_word_right_range_with_pattern(&r, 0, &identifier),
+            0..3
+        );
+        assert_eq!(
+            delete_word_right_range_with_pattern(&r, 3, &identifier),
+            3..4
+        );
+        let hyphenated = Regex::new(r"[A-Za-z_][A-Za-z0-9_-]*").unwrap();
+        assert_eq!(
+            delete_word_left_range_with_pattern(&r, 7, &hyphenated),
+            0..7
+        );
+        assert_eq!(
+            delete_word_right_range_with_pattern(&r, 0, &hyphenated),
+            0..7
         );
     }
 }

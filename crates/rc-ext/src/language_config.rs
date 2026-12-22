@@ -114,6 +114,12 @@ impl RegexPattern {
     pub fn is_match(&self, text: &str) -> bool {
         self.regex.is_match(text)
     }
+
+    /// Compiled regex for consumers that need match ranges (for example
+    /// language-defined word boundaries).
+    pub fn regex(&self) -> &Regex {
+        &self.regex
+    }
 }
 
 /// One `autoClosingPairs` entry (single- or multi-character) and its typing conditions.
@@ -188,6 +194,8 @@ pub struct LanguageConfigurationContribution {
     pub auto_closing_pairs: Vec<AutoClosingPair>,
     /// Single-character `surroundingPairs` used when typing over a selection.
     pub surrounding_pairs: Vec<(char, char)>,
+    /// Optional language-defined word regex (`wordPattern`).
+    pub word_pattern: Option<RegexPattern>,
     /// Optional pattern-driven indentation rules.
     pub indentation_rules: Option<IndentationRules>,
     /// Ordered `onEnterRules` (up to `MAX_ON_ENTER_RULES`).
@@ -221,6 +229,7 @@ pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationC
     let brackets = parse_brackets(root.get("brackets"));
     let auto_closing_pairs = parse_auto_closing_pairs(root.get("autoClosingPairs"), MAX_AUTO_PAIRS);
     let surrounding_pairs = parse_character_pairs(root.get("surroundingPairs"), MAX_AUTO_PAIRS);
+    let word_pattern = root.get("wordPattern").and_then(parse_regex_pattern);
     let indentation_rules = parse_indentation_rules(root.get("indentationRules"));
     let on_enter_rules = parse_on_enter_rules(root.get("onEnterRules"));
     Some(LanguageConfigurationContribution {
@@ -229,6 +238,7 @@ pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationC
         brackets,
         auto_closing_pairs,
         surrounding_pairs,
+        word_pattern,
         indentation_rules,
         on_enter_rules,
     })
@@ -554,7 +564,8 @@ mod tests {
                 ["/*", "*/"],
                 {"open": 1, "close": ")"}
               ],
-              "surroundingPairs": [["(", ")"], {"open": "[", "close": "]"}]
+              "surroundingPairs": [["(", ")"], {"open": "[", "close": "]"}],
+              "wordPattern": {"pattern": "^[a-z_][a-z0-9_]*$", "flags": "i"}
             }"##,
         )
         .expect("valid config");
@@ -596,6 +607,11 @@ mod tests {
         let flagged = config.auto_closing_pairs[1].before_text.as_ref().unwrap();
         assert!(flagged.is_match("  IF {"));
         assert_eq!(config.surrounding_pairs, vec![('(', ')'), ('[', ']')]);
+        let word_pattern = config.word_pattern.as_ref().expect("wordPattern");
+        assert_eq!(word_pattern.pattern(), "^[a-z_][a-z0-9_]*$");
+        assert_eq!(word_pattern.flags(), "i");
+        assert!(word_pattern.is_match("Foo_1"));
+        assert!(!word_pattern.is_match("foo-bar"));
 
         let spaced = parse_language_configuration(r#"{"comments":{"lineComment":"// "}}"#).unwrap();
         assert_eq!(spaced.line_comment.as_deref(), Some("// "));

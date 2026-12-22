@@ -1567,7 +1567,7 @@ mod tests {
         .unwrap();
         fs::write(
             first.join("shell-config.json"),
-            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}","notIn":["comment"]}],"surroundingPairs":[["[","]"]],"indentationRules":{"increaseIndentPattern":"^ *[{]$","decreaseIndentPattern":"^ *[}]"},"onEnterRules":[{"beforeText":"^ *//","action":{"indent":"none","appendText":"// "}}]}"##,
+            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}","notIn":["comment"]}],"surroundingPairs":[["[","]"]],"wordPattern":"[A-Za-z_][A-Za-z0-9_]*","indentationRules":{"increaseIndentPattern":"^ *[{]$","decreaseIndentPattern":"^ *[}]"},"onEnterRules":[{"beforeText":"^ *//","action":{"indent":"none","appendText":"// "}}]}"##,
         )
         .unwrap();
         fs::write(
@@ -1645,6 +1645,11 @@ mod tests {
             }]
         );
         assert_eq!(config.surrounding_pairs, vec![('[', ']')]);
+        assert!(config
+            .word_pattern
+            .as_ref()
+            .expect("word pattern")
+            .is_match("snake_case"));
         let indentation = config
             .indentation_rules
             .as_ref()
