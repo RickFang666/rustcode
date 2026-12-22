@@ -1,0 +1,245 @@
+﻿{
+    "schemaVersion":  1,
+    "generatedAt":  "2026-12-22T12:49:25.6649422+08:00",
+    "host":  {
+                 "name":  "DESKTOP-D1KIGFE",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "arch":  "x64",
+                 "cpu":  "Intel(R) Core(TM) i5-14600K"
+             },
+    "methodology":  {
+                        "workspaceFile":  "D:\\ep-work\\rustcode-benchmark-workspace\\main.txt",
+                        "workspaceDirectory":  "D:\\ep-work\\rustcode-benchmark-workspace",
+                        "samplesPerRound":  5,
+                        "warmupSamplesPerRound":  1,
+                        "observationSeconds":  5,
+                        "rounds":  3,
+                        "rotation":  "editor order rotates each round",
+                        "editor_flags":  [
+                                             "--disable-extensions",
+                                             "--skip-welcome",
+                                             "--skip-release-notes",
+                                             "--disable-workspace-trust"
+                                         ],
+                        "metrics":  [
+                                        "time to first non-zero MainWindowHandle",
+                                        "process-tree working set at window creation",
+                                        "process-tree working set/private bytes and process count after observation window"
+                                    ],
+                        "caveat":  "These are warm-cache startup and idle-memory measurements, not typing latency, editing throughput, LSP latency or long-session memory."
+                    },
+    "summaries":  [
+                      {
+                          "name":  "rustcode",
+                          "version":  "0.1.0+071e50c",
+                          "executable":  "D:\\ep-work\\rustcode\\target\\release\\rustcode.exe",
+                          "successfulSamples":  15,
+                          "totalSamples":  15,
+                          "medianInteractiveMs":  376.43,
+                          "p95InteractiveMs":  412.12,
+                          "medianWindowTreeWorkingSetMb":  86.43,
+                          "medianIdleTreeWorkingSetMb":  84.17,
+                          "medianIdleTreePrivateMb":  166.97,
+                          "medianIdleProcessCount":  1
+                      },
+                      {
+                          "name":  "rscode",
+                          "version":  "1.151.0.5",
+                          "executable":  "D:\\rust\\benchmark-tools\\rscode-1.151.0.5\\rscode.exe",
+                          "successfulSamples":  15,
+                          "totalSamples":  15,
+                          "medianInteractiveMs":  342.6,
+                          "p95InteractiveMs":  426.5,
+                          "medianWindowTreeWorkingSetMb":  343.48,
+                          "medianIdleTreeWorkingSetMb":  309.45,
+                          "medianIdleTreePrivateMb":  465.68,
+                          "medianIdleProcessCount":  3
+                      },
+                      {
+                          "name":  "vscode",
+                          "version":  "1.151.1",
+                          "executable":  "D:\\rust\\benchmark-tools\\vscode-1.151.1\\Code.exe",
+                          "successfulSamples":  15,
+                          "totalSamples":  15,
+                          "medianInteractiveMs":  301.46,
+                          "p95InteractiveMs":  407.76,
+                          "medianWindowTreeWorkingSetMb":  578.95,
+                          "medianIdleTreeWorkingSetMb":  1742.57,
+                          "medianIdleTreePrivateMb":  1469.53,
+                          "medianIdleProcessCount":  11
+                      }
+                  ],
+    "runs":  [
+                 {
+                     "round":  1,
+                     "name":  "rustcode",
+                     "version":  "0.1.0+071e50c",
+                     "executable":  "D:\\ep-work\\rustcode\\target\\release\\rustcode.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-rustcode-20261222-124416-816.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  376.43,
+                                     "p95InteractiveMs":  412.12,
+                                     "medianWorkingSetMb":  84.18,
+                                     "medianPrivateMemoryMb":  167.25,
+                                     "medianWindowTreeWorkingSetMb":  86.48,
+                                     "medianIdleTreeWorkingSetMb":  84.18,
+                                     "medianIdleTreePrivateMb":  167.25,
+                                     "medianIdleProcessCount":  1
+                                 }
+                 },
+                 {
+                     "round":  1,
+                     "name":  "rscode",
+                     "version":  "1.151.0.5",
+                     "executable":  "D:\\rust\\benchmark-tools\\rscode-1.151.0.5\\rscode.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-rscode-20261222-124455-022.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  334.15,
+                                     "p95InteractiveMs":  362.11,
+                                     "medianWorkingSetMb":  194.09,
+                                     "medianPrivateMemoryMb":  192.13,
+                                     "medianWindowTreeWorkingSetMb":  343.54,
+                                     "medianIdleTreeWorkingSetMb":  308.64,
+                                     "medianIdleTreePrivateMb":  470.44,
+                                     "medianIdleProcessCount":  3
+                                 }
+                 },
+                 {
+                     "round":  1,
+                     "name":  "vscode",
+                     "version":  "1.151.1",
+                     "executable":  "D:\\rust\\benchmark-tools\\vscode-1.151.1\\Code.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-vscode-20261222-124534-476.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  296.78,
+                                     "p95InteractiveMs":  407.76,
+                                     "medianWorkingSetMb":  200.25,
+                                     "medianPrivateMemoryMb":  156.49,
+                                     "medianWindowTreeWorkingSetMb":  577.67,
+                                     "medianIdleTreeWorkingSetMb":  1742.57,
+                                     "medianIdleTreePrivateMb":  1459.29,
+                                     "medianIdleProcessCount":  11
+                                 }
+                 },
+                 {
+                     "round":  2,
+                     "name":  "rscode",
+                     "version":  "1.151.0.5",
+                     "executable":  "D:\\rust\\benchmark-tools\\rscode-1.151.0.5\\rscode.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-rscode-20261222-124612-328.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  348.52,
+                                     "p95InteractiveMs":  372.66,
+                                     "medianWorkingSetMb":  193.82,
+                                     "medianPrivateMemoryMb":  191.88,
+                                     "medianWindowTreeWorkingSetMb":  343.48,
+                                     "medianIdleTreeWorkingSetMb":  309.45,
+                                     "medianIdleTreePrivateMb":  459.84,
+                                     "medianIdleProcessCount":  3
+                                 }
+                 },
+                 {
+                     "round":  2,
+                     "name":  "vscode",
+                     "version":  "1.151.1",
+                     "executable":  "D:\\rust\\benchmark-tools\\vscode-1.151.1\\Code.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-vscode-20261222-124651-581.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  300.4,
+                                     "p95InteractiveMs":  420.56,
+                                     "medianWorkingSetMb":  203.4,
+                                     "medianPrivateMemoryMb":  157.21,
+                                     "medianWindowTreeWorkingSetMb":  580.31,
+                                     "medianIdleTreeWorkingSetMb":  1751.73,
+                                     "medianIdleTreePrivateMb":  1473.18,
+                                     "medianIdleProcessCount":  11
+                                 }
+                 },
+                 {
+                     "round":  2,
+                     "name":  "rustcode",
+                     "version":  "0.1.0+071e50c",
+                     "executable":  "D:\\ep-work\\rustcode\\target\\release\\rustcode.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-rustcode-20261222-124729-081.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  377.87,
+                                     "p95InteractiveMs":  391.66,
+                                     "medianWorkingSetMb":  83.78,
+                                     "medianPrivateMemoryMb":  166.44,
+                                     "medianWindowTreeWorkingSetMb":  86.41,
+                                     "medianIdleTreeWorkingSetMb":  83.78,
+                                     "medianIdleTreePrivateMb":  166.44,
+                                     "medianIdleProcessCount":  1
+                                 }
+                 },
+                 {
+                     "round":  3,
+                     "name":  "vscode",
+                     "version":  "1.151.1",
+                     "executable":  "D:\\rust\\benchmark-tools\\vscode-1.151.1\\Code.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-vscode-20261222-124808-534.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  311.23,
+                                     "p95InteractiveMs":  375.44,
+                                     "medianWorkingSetMb":  205.02,
+                                     "medianPrivateMemoryMb":  161.31,
+                                     "medianWindowTreeWorkingSetMb":  578.22,
+                                     "medianIdleTreeWorkingSetMb":  1737.85,
+                                     "medianIdleTreePrivateMb":  1469.53,
+                                     "medianIdleProcessCount":  11
+                                 }
+                 },
+                 {
+                     "round":  3,
+                     "name":  "rustcode",
+                     "version":  "0.1.0+071e50c",
+                     "executable":  "D:\\ep-work\\rustcode\\target\\release\\rustcode.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-rustcode-20261222-124845-932.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  344.49,
+                                     "p95InteractiveMs":  437.89,
+                                     "medianWorkingSetMb":  84.54,
+                                     "medianPrivateMemoryMb":  167.5,
+                                     "medianWindowTreeWorkingSetMb":  86.51,
+                                     "medianIdleTreeWorkingSetMb":  84.54,
+                                     "medianIdleTreePrivateMb":  167.5,
+                                     "medianIdleProcessCount":  1
+                                 }
+                 },
+                 {
+                     "round":  3,
+                     "name":  "rscode",
+                     "version":  "1.151.0.5",
+                     "executable":  "D:\\rust\\benchmark-tools\\rscode-1.151.0.5\\rscode.exe",
+                     "report":  "D:\\ep-work\\rustcode\\benchmarks\\results\\desktop-compare-20261222-124338\\gui-startup-rscode-20261222-124924-268.json",
+                     "summary":  {
+                                     "successfulSamples":  5,
+                                     "totalSamples":  5,
+                                     "medianInteractiveMs":  342.72,
+                                     "p95InteractiveMs":  530.99,
+                                     "medianWorkingSetMb":  193.78,
+                                     "medianPrivateMemoryMb":  191.95,
+                                     "medianWindowTreeWorkingSetMb":  342.58,
+                                     "medianIdleTreeWorkingSetMb":  309.45,
+                                     "medianIdleTreePrivateMb":  468.62,
+                                     "medianIdleProcessCount":  3
+                                 }
+                 }
+             ]
+}

@@ -1,14 +1,14 @@
 # RustCode Benchmark Report
 
 > Date: 2026-12-22.
-> Conclusion: a pinned same-machine Windows comparison of **startup and idle process-tree memory** is complete. With the `glow` OpenGL backend, RustCode's median 5-second process-tree Working Set is **75.93 MB**, 75.7% lower than RSCode (311.98 MB, about 4.11x lower) and 95.6% lower than VS Code (1737.62 MB, about 22.88x lower); Private Bytes are 158.62 MB versus RSCode 466.05 MB and VS Code 1472.43 MB. Time to first window is **362.57 ms**, however, which remains 9.6% slower than RSCode (330.68 ms) and 22.3% slower than VS Code (296.37 ms). The evidence confirms a historical memory advantage, not a startup or overall performance lead. A 3-round real `rust-analyzer` UI-side round-trip benchmark (90 measured samples per operation) measured P50/P99 of 15.55/16.40 ms for hover, 15.14/18.09 ms for completion, 15.69/16.51 ms for definition, 15.54/16.54 ms for references, 15.58/16.73 ms for signature help and 47.59/64.78 ms for formatting; it includes IPC and response parsing, excludes OS input/GPU presentation and is not a cross-editor comparison. A separate same-binary, current-release, GUI + tree-sitter headless CPU-side A/B reduced 2,000-function Rust typing mean/P50/P99 from 26.322/24.297/44.039 ms with a full reparse per key to 4.814/4.734/5.639 ms with single-edit incremental updates plus line-indexed highlights (P50 -80.5%, P99 -87.2%, 5.47× throughput); plain-text typing is 1.948/2.233 ms P50/P99 and 10k-line scrolling is 0.305/0.381 ms. The interactive A/B remains CPU-side only and excludes OS wakeup and GPU presentation.
+> Conclusion: a pinned same-machine Windows comparison of **startup and idle process-tree memory** is complete for the current GUI + tree-sitter build `071e50c` (version `0.1.0+071e50c`) against RSCode `1.151.0.5` and VS Code `1.151.1`. RustCode’s median 5-second process-tree Working Set is **84.17 MB**, 72.8% lower than RSCode (309.45 MB, about 3.68× lower) and 95.2% lower than VS Code (1742.57 MB, about 20.70× lower); Private Bytes are **166.97 MB** versus RSCode 465.68 MB and VS Code 1469.53 MB. Time to first window is **376.43 ms**, still 9.9% slower than RSCode (342.60 ms) and 24.9% slower than VS Code (301.46 ms); P95 is 412.12 ms, 3.4% lower than RSCode’s 426.50 ms and 1.1% higher than VS Code’s 407.76 ms. The current build confirms a large memory advantage, not a startup or overall performance lead; the historical plain-text glow baseline `8000cc1` (75.93 MB / 362.57 ms) is retained for traceability. A 3-round real `rust-analyzer` UI-side round-trip benchmark (90 measured samples per operation) measured P50/P99 of 15.55/16.40 ms for hover, 15.14/18.09 ms for completion, 15.69/16.51 ms for definition, 15.54/16.54 ms for references, 15.58/16.73 ms for signature help and 47.59/64.78 ms for formatting; it includes IPC and response parsing, excludes OS input/GPU presentation and is not a cross-editor comparison. A separate same-binary, current-release, GUI + tree-sitter headless CPU-side A/B reduced 2,000-function Rust typing mean/P50/P99 from 26.322/24.297/44.039 ms with a full reparse per key to 4.814/4.734/5.639 ms with single-edit incremental updates plus line-indexed highlights (P50 -80.5%, P99 -87.2%, 5.47× throughput); plain-text typing is 1.948/2.233 ms P50/P99 and 10k-line scrolling is 0.305/0.381 ms. The interactive A/B remains CPU-side only and excludes OS wakeup and GPU presentation.
 
 ## 1. Pinned versions and environment
 
 - CPU: Intel Core i5-14600K; host: DESKTOP-D1KIGFE
 - OS: Windows 11, NT 10.0.26200, x64
 - Rust: `rustc 1.100.1 (20ddd0171 2026-11-25)`, release profile
-- RustCode: commit `8000cc1` (eframe + glow OpenGL backend), release executable about 9.77 MB
+- RustCode: commit `071e50c` (version `0.1.0+071e50c`, eframe + glow OpenGL backend, GUI + tree-sitter), release executable about 13.95 MB
 - RSCode: `1.151.0.5` official Windows x64 ZIP, SHA-256 `bda955378a8b51e3e4481ce4b23425f1699152d5098457753d9d64132aff39f8`
 - VS Code: `1.151.1` official Windows x64 archive, SHA-256 `4e6ab3d7468ea9c0aeb743c81a38af44031605be9e410f62d6f830ed5e46d75a`
 - Portable editors are installed under `D:\rust\benchmark-tools` and are not vendored into the RustCode repository.
@@ -30,26 +30,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File benchmarks\run-editor-startu
 - RSCode and VS Code use isolated `--user-data-dir` / `--extensions-dir`, `--disable-extensions`, `--skip-welcome`, `--skip-release-notes` and `--disable-workspace-trust`; RustCode uses an isolated `RUSTCODE_CONFIG_DIR`.
 - Sampling: 3 rounds with rotating editor order; per editor per round, 1 warmup + 5 measured launches, for **15 measured samples per editor**, all successful. Warm file cache; process-tree memory captured after 5 seconds.
 
-| Median metric | RustCode `8000cc1` | RSCode `1.151.0.5` | VS Code `1.151.1` |
+| Median metric | RustCode `071e50c` | RSCode `1.151.0.5` | VS Code `1.151.1` |
 |---|---:|---:|---:|
-| Time to first window | 362.57 ms | 330.68 ms | 296.37 ms |
-| Time to first window P95 | 420.72 ms | 362.73 ms | 362.53 ms |
-| Process-tree Working Set at window | 75.82 MB | 344.22 MB | 572.26 MB |
-| Process-tree Working Set after 5 s | **75.93 MB** | 311.98 MB | 1737.62 MB |
-| Process-tree Private Bytes after 5 s | **158.62 MB** | 466.05 MB | 1472.43 MB |
+| Time to first window | 376.43 ms | 342.60 ms | 301.46 ms |
+| Time to first window P95 | 412.12 ms | 426.50 ms | 407.76 ms |
+| Process-tree Working Set at window | 86.43 MB | 343.48 MB | 578.95 MB |
+| Process-tree Working Set after 5 s | **84.17 MB** | 309.45 MB | 1742.57 MB |
+| Process-tree Private Bytes after 5 s | **166.97 MB** | 465.68 MB | 1469.53 MB |
 | Process count after 5 s | **1** | 3 | 11 |
 | Successful samples | 15 / 15 | 15 / 15 | 15 / 15 |
 
 Interpretation and backend tradeoff:
 
-- RustCode's 5-second process-tree Working Set is about **24.3%** of RSCode (75.7% lower) and **4.4%** of VS Code (95.6% lower); Private Bytes are 66.0% and 89.2% lower respectively.
-- Compared with the previous `a60e6fd` build using eframe's default wgpu/accesskit stack (1 process), switching to `glow` in `8000cc1` reduced Working Set from ~145.25 to 75.93 MB (-47.7%), Private Bytes from ~373.77 to 158.62 MB (-57.6%), and executable size from ~15.0 to 9.77 MB. Median first-window time moved from 346.86 to 362.57 ms (+15.7 ms across separate runs, with run-to-run noise). Glow is retained for the large memory/private/size gain; first-window and ready-time work remains an optimization target.
-- Time to first window measures native window creation, not workspace-ready time, typing latency, frame time or LSP/Git latency.
+- RustCode's 5-second process-tree Working Set is about **27.2%** of RSCode (72.8% lower) and **4.8%** of VS Code (95.2% lower); Private Bytes are 64.1% and 88.6% lower respectively. Process-tree Working Set at window creation is 74.8% and 85.1% lower.
+- `071e50c` is the current GUI + tree-sitter build with the recent editor/terminal/Git/extension features; its release executable is about 13.95 MB. Against the historical plain-text glow baseline `8000cc1` (75.93 MB / 362.57 ms / 158.62 MB), Working Set is about 10.8% higher, first-window time is about 13.9 ms slower and Private Bytes are about 8.35 MB higher. These are observations across different builds and time windows, not a causal attribution to any single feature. Glow remains selected for its large memory/private-bytes/size advantage; first-window and ready-time work remains an optimization target.
+- Time to first window measures native window creation, not workspace-ready time, typing latency, frame time or LSP/Git latency. P95 and run-to-run variance come from 15 samples and still need longer time-series and isolated-environment repetition.
 
-Raw data (both rounds retained):
+Raw data (current, historical glow and wgpu rounds retained):
 
-- Current glow: `benchmarks/results/desktop-compare-20261222-020312/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
-- Previous wgpu: `benchmarks/results/desktop-compare-20261222-014806/`
+- Current tree-sitter GUI `071e50c`: `benchmarks/results/desktop-compare-20261222-124338/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
+- Historical plain-text glow `8000cc1`: `benchmarks/results/desktop-compare-20261222-020312/comparison.json`, `comparison-summary.csv` and `gui-startup-*.json` / `.csv`
+- Earlier wgpu: `benchmarks/results/desktop-compare-20261222-014806/`
 
 ## 3. RustCode microbenchmarks (median of 3 runs)
 

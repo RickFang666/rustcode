@@ -1,0 +1,107 @@
+﻿{
+    "schemaVersion":  2,
+    "generatedAt":  "2026-12-22T12:44:16.6898827+08:00",
+    "target":  {
+                   "name":  "rustcode",
+                   "executable":  "D:\\ep-work\\rustcode\\target\\release\\rustcode.exe",
+                   "fileVersion":  null,
+                   "arguments":  [
+                                     "gui",
+                                     "D:\\ep-work\\rustcode-benchmark-workspace\\main.txt"
+                                 ],
+                   "workingDirectory":  "D:\\ep-work\\rustcode-benchmark-workspace",
+                   "timeoutSeconds":  30,
+                   "warmupSamples":  1,
+                   "observationSeconds":  5
+               },
+    "host":  {
+                 "name":  "DESKTOP-D1KIGFE",
+                 "os":  "Microsoft Windows NT 10.0.26200.0",
+                 "arch":  "x64"
+             },
+    "measurement":  "elapsed from Start-Process to first non-zero MainWindowHandle; process-tree working set/private bytes at window creation and after ObservationSeconds",
+    "summary":  {
+                    "successfulSamples":  5,
+                    "totalSamples":  5,
+                    "medianInteractiveMs":  376.43,
+                    "p95InteractiveMs":  412.12,
+                    "medianWorkingSetMb":  84.18,
+                    "medianPrivateMemoryMb":  167.25,
+                    "medianWindowTreeWorkingSetMb":  86.48,
+                    "medianIdleTreeWorkingSetMb":  84.18,
+                    "medianIdleTreePrivateMb":  167.25,
+                    "medianIdleProcessCount":  1
+                },
+    "samples":  [
+                    {
+                        "sample":  1,
+                        "ok":  true,
+                        "interactiveMs":  376.43,
+                        "workingSetMb":  84.18,
+                        "privateMemoryMb":  165.71,
+                        "windowTreeWorkingSetMb":  86.5,
+                        "windowTreePrivateMb":  194.32,
+                        "windowProcessCount":  1,
+                        "idleTreeWorkingSetMb":  84.18,
+                        "idleTreePrivateMb":  165.71,
+                        "idleProcessCount":  1,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  2,
+                        "ok":  true,
+                        "interactiveMs":  312.41,
+                        "workingSetMb":  84.16,
+                        "privateMemoryMb":  165.62,
+                        "windowTreeWorkingSetMb":  84.08,
+                        "windowTreePrivateMb":  190.99,
+                        "windowProcessCount":  1,
+                        "idleTreeWorkingSetMb":  84.16,
+                        "idleTreePrivateMb":  165.62,
+                        "idleProcessCount":  1,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  3,
+                        "ok":  true,
+                        "interactiveMs":  412.12,
+                        "workingSetMb":  83.8,
+                        "privateMemoryMb":  167.32,
+                        "windowTreeWorkingSetMb":  86.76,
+                        "windowTreePrivateMb":  195.61,
+                        "windowProcessCount":  1,
+                        "idleTreeWorkingSetMb":  83.8,
+                        "idleTreePrivateMb":  167.32,
+                        "idleProcessCount":  1,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  4,
+                        "ok":  true,
+                        "interactiveMs":  314.43,
+                        "workingSetMb":  84.38,
+                        "privateMemoryMb":  167.25,
+                        "windowTreeWorkingSetMb":  86.41,
+                        "windowTreePrivateMb":  195.34,
+                        "windowProcessCount":  1,
+                        "idleTreeWorkingSetMb":  84.38,
+                        "idleTreePrivateMb":  167.25,
+                        "idleProcessCount":  1,
+                        "exitCode":  null
+                    },
+                    {
+                        "sample":  5,
+                        "ok":  true,
+                        "interactiveMs":  388.53,
+                        "workingSetMb":  84.62,
+                        "privateMemoryMb":  167.36,
+                        "windowTreeWorkingSetMb":  86.48,
+                        "windowTreePrivateMb":  196.04,
+                        "windowProcessCount":  1,
+                        "idleTreeWorkingSetMb":  84.62,
+                        "idleTreePrivateMb":  167.36,
+                        "idleProcessCount":  1,
+                        "exitCode":  null
+                    }
+                ]
+}
