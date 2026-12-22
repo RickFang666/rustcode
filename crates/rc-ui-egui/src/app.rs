@@ -771,6 +771,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("workbench.action.globalSearch", "在工作区中搜索"),
     ("workbench.action.globalReplace", "在工作区中替换"),
     ("workbench.action.showExplorer", "显示资源管理器"),
+    (
+        "workbench.files.action.showActiveFileInExplorer",
+        "在资源管理器中显示活动文件",
+    ),
     ("workbench.action.showSourceControl", "显示源代码管理"),
     ("workbench.action.gotoSymbol", "转到文件中的符号"),
     ("workbench.action.showAllSymbols", "转到工作区中的符号"),
@@ -6842,6 +6846,30 @@ impl EditorApp {
         self.explorer_keyboard_active = true;
     }
 
+    /// Reveal the active document in the Explorer tree by expanding all of
+    /// its workspace ancestors, selecting the row and requesting scroll-to-row.
+    pub(super) fn reveal_active_file_in_explorer(&mut self) -> bool {
+        let path = self.document.path.clone();
+        if self.explorer.reveal(&path) {
+            self.explorer_open = true;
+            self.sidebar_view = SidebarView::Explorer;
+            self.explorer_selection.select_single(&path);
+            self.pending_explorer_reveal = Some(path.clone());
+            self.explorer_keyboard_active = true;
+            self.status = format!(
+                "已在资源管理器中显示 {}",
+                relative_display(&path, &self.workspace_root)
+            );
+            true
+        } else if !path.starts_with(&self.workspace_root) {
+            self.status = "活动文件不在当前工作区内，无法在资源管理器中显示".into();
+            false
+        } else {
+            self.status = "活动文件被忽略或不在当前文件树中".into();
+            false
+        }
+    }
+
     fn open_search_hit(&mut self, hit: &rc_search::SearchHit) {
         self.open_path(hit.path.clone());
         let last_line = self.document.buffer.len_lines().saturating_sub(1) as u32;
@@ -9771,6 +9799,9 @@ impl EditorApp {
             }
             "workbench.action.globalReplace" => self.open_workspace_search(true),
             "workbench.action.showExplorer" => self.show_explorer(),
+            "workbench.files.action.showActiveFileInExplorer" => {
+                self.reveal_active_file_in_explorer();
+            }
             "workbench.action.importTheme" => {
                 self.status = "将 .tmTheme 文件拖入窗口即可应用主题".into();
             }
@@ -23708,5 +23739,87 @@ fn main() {
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn reveal_active_file_command_and_shortcut_expand_select_and_scroll_tree() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-reveal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let src = root.join("src");
+        let a = src.join("nested/a.txt");
+        std::fs::write(&a, "alpha\n").unwrap();
+        let outside =
+            std::env::temp_dir().join(format!("rc-gui-reveal-outside-{}.txt", std::process::id()));
+        std::fs::write(&outside, "outside\n").unwrap();
+
+        let mut app = EditorApp::new(a.clone());
+        assert!(!app.explorer.entries().iter().any(|entry| entry.path == a));
+        assert!(COMMANDS
+            .iter()
+            .any(|(id, _)| *id == "workbench.files.action.showActiveFileInExplorer"));
+
+        let ctx = egui::Context::default();
+        shell::configure_style(&ctx);
+        let modifiers = egui::Modifiers {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            events: vec![egui::Event::Key {
+                key: egui::Key::R,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+
+        assert!(app.explorer_open);
+        assert_eq!(app.sidebar_view, SidebarView::Explorer);
+        assert_eq!(app.explorer_selection.active(), Some(a.as_path()));
+        assert!(app.explorer_selection.contains(&a));
+        assert!(app.explorer_keyboard_active);
+        assert!(app.status.contains("已在资源管理器中显示"));
+        assert!(app
+            .last_explorer_entry_rects
+            .iter()
+            .any(|(path, _)| path == &a));
+        assert!(app.pending_explorer_reveal.is_none());
+
+        // Collapsing the ancestor hides the row; the command expands it again.
+        app.explorer.toggle(&src);
+        assert!(!app.explorer.entries().iter().any(|entry| entry.path == a));
+        app.execute_command("workbench.files.action.showActiveFileInExplorer", &ctx);
+        assert!(app.explorer.entries().iter().any(|entry| entry.path == a));
+        assert_eq!(app.explorer_selection.active(), Some(a.as_path()));
+        assert!(app.pending_explorer_reveal.is_some());
+
+        // Files outside the workspace are rejected with an explicit status.
+        app.open_path(outside.clone());
+        app.explorer_open = false;
+        app.execute_command("workbench.files.action.showActiveFileInExplorer", &ctx);
+        assert!(!app.explorer_open);
+        assert!(app.status.contains("不在当前工作区内"));
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_file(outside);
     }
 }

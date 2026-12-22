@@ -135,6 +135,11 @@ impl Keymap {
             ("ctrl+shift+f", "workbench.action.search", None),
             ("ctrl+shift+h", "workbench.action.globalReplace", None),
             ("ctrl+shift+e", "workbench.action.showExplorer", None),
+            (
+                "shift+alt+r",
+                "workbench.files.action.showActiveFileInExplorer",
+                None,
+            ),
             ("ctrl+shift+o", "workbench.action.gotoSymbol", None),
             (
                 "shift+alt+f",
@@ -837,6 +842,10 @@ mod tests {
     fn default_keymap_includes_vscode_language_and_task_shortcuts() {
         let map = Keymap::default_keymap();
         let editor = ConditionContext::new().with("editorTextFocus", true);
+        assert_eq!(
+            map.resolve_best("shift+alt+r", &editor).unwrap().command,
+            "workbench.files.action.showActiveFileInExplorer"
+        );
         assert_eq!(
             map.resolve_best("shift+alt+f", &editor).unwrap().command,
             "editor.action.formatDocument"

@@ -60,6 +60,26 @@ impl FileTree {
         }
     }
 
+    /// Expand every ancestor of `path` so it becomes a visible row. Returns
+    /// false for paths outside the workspace, ignored paths, or missing files.
+    pub fn reveal(&mut self, path: &Path) -> bool {
+        if !path.starts_with(&self.root) || path == self.root || !path.exists() {
+            return false;
+        }
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir.starts_with(&self.root) {
+                self.expanded.insert(dir.to_path_buf());
+            }
+            if dir == self.root {
+                break;
+            }
+            current = dir.parent();
+        }
+        self.refresh();
+        self.entries.iter().any(|entry| entry.path == path)
+    }
+
     /// 重新读取目录并按展开状态生成可见行。
     pub fn refresh(&mut self) {
         self.entries.clear();
@@ -323,6 +343,40 @@ pub fn can_drop_explorer_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reveal_expands_nested_ancestors_and_rejects_ignored_or_outside_paths() {
+        let root = std::env::temp_dir().join(format!("rc-reveal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
+        fs::write(root.join("src/nested/file.rs"), "fn x() {}").unwrap();
+        fs::write(root.join("ignored.rs"), "no").unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let file = root.join("src/nested/file.rs");
+        let mut tree = FileTree::new(root.clone());
+        assert!(!tree.entries().iter().any(|entry| entry.path == file));
+        assert!(tree.reveal(&file));
+        let paths: Vec<_> = tree
+            .entries()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        assert!(paths.contains(&root.join("src")));
+        assert!(paths.contains(&root.join("src/nested")));
+        assert!(paths.contains(&file));
+
+        // A collapsed ancestor can be revealed again.
+        tree.toggle(&root.join("src"));
+        assert!(!tree.entries().iter().any(|entry| entry.path == file));
+        assert!(tree.reveal(&file));
+        assert!(tree.entries().iter().any(|entry| entry.path == file));
+
+        assert!(!tree.reveal(&root.join("ignored.rs")));
+        let outside = root.parent().unwrap().join("outside-reveal.txt");
+        assert!(!tree.reveal(&outside));
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn move_normalization_dedupes_descendants_and_validates_drop_targets() {
