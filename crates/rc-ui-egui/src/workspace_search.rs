@@ -17,7 +17,15 @@ pub struct WorkspaceSearchState {
     pub replacement: String,
     pub case_insensitive: bool,
     pub whole_word: bool,
+    /// 把查询当作正则表达式（默认字面量搜索）。
+    pub use_regex: bool,
+    /// 以逗号分隔的包含 glob（如 `*.rs, src/**`）。
+    pub include: String,
+    /// 以逗号分隔的排除 glob（如 `**/node_modules/**, !keep.log`）。
+    pub exclude: String,
     pub replace_visible: bool,
+    /// 是否展开 VS Code 风格的“搜索详细信息”（包含/排除输入框）。
+    pub details_visible: bool,
     pub results: Vec<SearchHit>,
     pub error: Option<String>,
     pub searching: bool,
@@ -37,7 +45,11 @@ impl Default for WorkspaceSearchState {
             replacement: String::new(),
             case_insensitive: false,
             whole_word: false,
+            use_regex: false,
+            include: String::new(),
+            exclude: String::new(),
             replace_visible: false,
+            details_visible: false,
             results: Vec::new(),
             error: None,
             searching: false,
@@ -91,6 +103,9 @@ impl WorkspaceSearchState {
         let options = SearchOptions {
             case_insensitive: self.case_insensitive,
             whole_word: self.whole_word,
+            literal: !self.use_regex,
+            include: split_glob_list(&self.include),
+            exclude: split_glob_list(&self.exclude),
             max_results: Some(max_results + 1),
             ..Default::default()
         };
@@ -167,9 +182,142 @@ impl WorkspaceSearchState {
     }
 }
 
+/// 拆分以逗号分隔的 glob 列表；花括号/方括号内的逗号不拆分（如 `*.{rs,toml}`）。
+pub fn split_glob_list(input: &str) -> Vec<String> {
+    let mut patterns = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    for ch in input.chars() {
+        match ch {
+            '{' => {
+                brace_depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            '[' => {
+                bracket_depth += 1;
+                current.push(ch);
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if brace_depth == 0 && bracket_depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    patterns.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        patterns.push(trimmed.to_string());
+    }
+    patterns
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_glob_list_respects_braces_and_trims_entries() {
+        assert_eq!(
+            split_glob_list(" *.rs, src/{a,b}/** , , !**/vendor/** , "),
+            vec!["*.rs", "src/{a,b}/**", "!**/vendor/**"]
+        );
+        assert_eq!(
+            split_glob_list("*.{rs,toml}, Cargo.lock"),
+            vec!["*.{rs,toml}", "Cargo.lock"]
+        );
+        assert!(split_glob_list("  ,  ").is_empty());
+    }
+
+    #[test]
+    fn background_search_applies_regex_and_include_exclude_globs() {
+        let base =
+            std::env::temp_dir().join(format!("rc-ws-search-filters-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("vendor")).unwrap();
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::fs::write(
+            base.join("src/main.rs"),
+            "let answer = 41;\nlet answer = 42;\n",
+        )
+        .unwrap();
+        std::fs::write(base.join("src/lib.rs"), "let answer = 41;\n").unwrap();
+        std::fs::write(base.join("vendor/skip.rs"), "let answer = 41;\n").unwrap();
+        std::fs::write(base.join("docs/readme.md"), "answer = 41\n").unwrap();
+
+        let mut state = WorkspaceSearchState {
+            query: r"answer = 4[12]".into(),
+            use_regex: true,
+            include: "src/**, vendor/**".into(),
+            exclude: "vendor/**, *.md".into(),
+            ..Default::default()
+        };
+        state.start(&base);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(state.error.is_none(), "unexpected error: {:?}", state.error);
+        let mut paths: Vec<_> = state.results.iter().map(|hit| hit.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths.len(), 3);
+        assert!(paths.iter().all(|path| path.starts_with(base.join("src"))));
+        assert!(paths.iter().any(|path| path.ends_with("src/main.rs")));
+        assert!(paths.iter().any(|path| path.ends_with("src/lib.rs")));
+
+        // A literal query with regex disabled must not interpret metacharacters.
+        state.query = "(".into();
+        state.use_regex = false;
+        state.include.clear();
+        state.exclude.clear();
+        state.start(&base);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(
+            state.error.is_none(),
+            "literal query failed: {:?}",
+            state.error
+        );
+        assert!(state.results.is_empty());
+
+        // An invalid glob or regex is surfaced without leaving a stale result set.
+        state.query = "answer".into();
+        state.exclude = "{broken".into();
+        state.start(&base);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("glob")),
+            "{:?}",
+            state.error
+        );
+        assert!(state.results.is_empty());
+
+        state.exclude.clear();
+        state.use_regex = true;
+        state.query = "(".into();
+        state.start(&base);
+        assert!(state.wait_for_results(Duration::from_secs(5)));
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("regex")),
+            "{:?}",
+            state.error
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn background_search_combines_multiple_roots() {

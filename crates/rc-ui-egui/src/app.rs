@@ -14349,6 +14349,83 @@ mod tests {
     }
 
     #[test]
+    fn workspace_search_details_filters_and_replaces_only_matching_files() {
+        let root = std::env::temp_dir().join(format!(
+            "rc-gui-search-filters-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("vendor")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "let value = 1;\n").unwrap();
+        std::fs::write(root.join("src/notes.md"), "value = 1\n").unwrap();
+        std::fs::write(root.join("vendor/dep.rs"), "let value = 1;\n").unwrap();
+
+        let mut app = EditorApp::new(root.join("src/main.rs"));
+        app.sidebar_view = SidebarView::Search;
+        app.workspace_search.query = r"value = [0-9]+".into();
+        app.workspace_search.use_regex = true;
+        app.workspace_search.details_visible = true;
+        app.workspace_search.include = "src/**".into();
+        app.workspace_search.exclude = "*.md".into();
+        app.workspace_search.start_roots(&app.workspace_roots);
+        assert!(app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(5)));
+        assert!(
+            app.workspace_search.error.is_none(),
+            "{:?}",
+            app.workspace_search.error
+        );
+        assert_eq!(app.workspace_search.results.len(), 1);
+        assert!(app.workspace_search.results[0]
+            .path
+            .ends_with("src/main.rs"));
+
+        // The details toggle reveals populated include/exclude inputs.
+        let ctx = egui::Context::default();
+        super::shell::configure_style(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| super::shell::render_workbench(&mut app, ui));
+        output.textures_delta.clear();
+        let shapes = format!("{:?}", output.shapes);
+        assert!(shapes.contains("src/**"), "include filter not rendered");
+        assert!(shapes.contains("*.md"), "exclude filter not rendered");
+
+        // Replace All only touches files that survived the filters.
+        app.workspace_search.replacement = "value = 9".into();
+        app.replace_all_workspace();
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/main.rs")).unwrap(),
+            "let value = 9;\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/notes.md")).unwrap(),
+            "value = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("vendor/dep.rs")).unwrap(),
+            "let value = 1;\n"
+        );
+        let _ = app
+            .workspace_search
+            .wait_for_results(std::time::Duration::from_secs(5));
+        drop(app);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn build_task_runs_and_bottom_panels_render_headlessly() {
         let root = std::env::temp_dir().join(format!("rc-gui-tasks-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);

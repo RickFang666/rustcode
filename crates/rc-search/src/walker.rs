@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{gitignore::Gitignore, SearchError, SearchOptions};
+use super::{gitignore::Gitignore, glob::GlobFilter, SearchError, SearchOptions};
 
 /// 递归收集待搜索文件。
 pub fn collect_files(root: &Path, opts: &SearchOptions) -> Result<Vec<PathBuf>, SearchError> {
@@ -22,6 +22,7 @@ pub fn collect_files(root: &Path, opts: &SearchOptions) -> Result<Vec<PathBuf>, 
         .into());
     }
 
+    let filter = GlobFilter::new(&opts.include, &opts.exclude).map_err(SearchError::Glob)?;
     let mut out = Vec::new();
     let mut visited = HashSet::new();
     let mut stack: Vec<(PathBuf, Vec<Gitignore>)> = vec![(root.to_path_buf(), Vec::new())];
@@ -65,6 +66,10 @@ pub fn collect_files(root: &Path, opts: &SearchOptions) -> Result<Vec<PathBuf>, 
             let Ok(rel) = path.strip_prefix(root) else {
                 continue;
             };
+            let rel_glob = rel.to_string_lossy().replace('\\', "/");
+            if is_dir && filter.excludes_directory(&rel_glob) {
+                continue;
+            }
             let mut ignored = false;
             // 规则按目录层级依次生效；子目录的反选可以覆盖父目录的忽略规则。
             for gi in &ignores {
@@ -82,6 +87,9 @@ pub fn collect_files(root: &Path, opts: &SearchOptions) -> Result<Vec<PathBuf>, 
                     stack.push((path, ignores.clone()));
                 }
             } else if is_file {
+                if !filter.allows(&rel_glob) {
+                    continue;
+                }
                 out.push(path);
             }
         }

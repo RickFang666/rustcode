@@ -3126,6 +3126,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                         0u8,
                     ),
                     ("ab", "全词匹配", app.workspace_search.whole_word, 1u8),
+                    (".*", "使用正则表达式", app.workspace_search.use_regex, 2u8),
                 ] {
                     let button = egui::Button::new(
                         RichText::new(label)
@@ -3149,10 +3150,36 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                                 app.workspace_search.case_insensitive =
                                     !app.workspace_search.case_insensitive
                             }
-                            _ => app.workspace_search.whole_word = !app.workspace_search.whole_word,
+                            1 => app.workspace_search.whole_word = !app.workspace_search.whole_word,
+                            _ => app.workspace_search.use_regex = !app.workspace_search.use_regex,
                         }
                         start_search = true;
                     }
+                }
+                let details_button =
+                    egui::Button::new(RichText::new("...").size(11.0).monospace().color(
+                        if app.workspace_search.details_visible {
+                            fg_bright()
+                        } else {
+                            fg_muted()
+                        },
+                    ))
+                    .fill(if app.workspace_search.details_visible {
+                        rgb(0x04395e)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(if app.workspace_search.details_visible {
+                        Stroke::new(1.0, accent())
+                    } else {
+                        Stroke::NONE
+                    });
+                if ui
+                    .add(details_button)
+                    .on_hover_text("切换搜索详细信息（包含/排除文件）")
+                    .clicked()
+                {
+                    app.workspace_search.details_visible = !app.workspace_search.details_visible;
                 }
                 ui.add_space(6.0);
                 if app.workspace_search.searching {
@@ -3173,6 +3200,59 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                 };
                 ui.label(RichText::new(summary).size(11.0).color(fg_muted()));
             });
+
+            if app.workspace_search.details_visible {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0);
+                    let response = ui
+                        .add(
+                            TextEdit::singleline(&mut app.workspace_search.include)
+                                .id(egui::Id::new("vscode-search-include"))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 3))
+                                .background_color(bg_input())
+                                .text_color(fg_primary())
+                                .hint_text("包含的文件（例如 *.rs, src/**）"),
+                        )
+                        .on_hover_text(
+                            "只搜索匹配这些 glob 的文件，逗号分隔；** 跨目录，{a,b} 为选项",
+                        );
+                    if response.changed() {
+                        start_search = true;
+                    }
+                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        start_search = true;
+                    }
+                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_search = true;
+                    }
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(48.0);
+                    let response = ui
+                        .add(
+                            TextEdit::singleline(&mut app.workspace_search.exclude)
+                                .id(egui::Id::new("vscode-search-exclude"))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 3))
+                                .background_color(bg_input())
+                                .text_color(fg_primary())
+                                .hint_text("排除的文件（例如 **/node_modules/**）"),
+                        )
+                        .on_hover_text("排除匹配这些 glob 的文件/目录；以 ! 开头的模式可重新包含");
+                    if response.changed() {
+                        start_search = true;
+                    }
+                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        start_search = true;
+                    }
+                    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        close_search = true;
+                    }
+                });
+            }
 
             if app.workspace_search.replace_visible {
                 ui.add_space(4.0);

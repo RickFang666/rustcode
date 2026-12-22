@@ -18,9 +18,11 @@ use std::time::Duration;
 use regex::{Regex, RegexBuilder};
 
 pub mod gitignore;
+pub mod glob;
 mod walker;
 
 pub use gitignore::Gitignore;
+pub use glob::GlobFilter;
 
 /// 搜索选项。
 #[derive(Debug, Clone)]
@@ -41,6 +43,10 @@ pub struct SearchOptions {
     pub max_file_size: u64,
     /// 并行线程数，`None` 表示 CPU 核心数。
     pub threads: Option<usize>,
+    /// 只搜索匹配这些 glob 的文件（空表示不限制）；支持 `!` 反选、`{a,b}`、`**`。
+    pub include: Vec<String>,
+    /// 排除匹配这些 glob 的文件/目录；`!` 可重新包含，存在反选时不整目录剪枝。
+    pub exclude: Vec<String>,
 }
 
 impl Default for SearchOptions {
@@ -54,6 +60,8 @@ impl Default for SearchOptions {
             follow_links: false,
             max_file_size: 32 * 1024 * 1024,
             threads: None,
+            include: Vec::new(),
+            exclude: Vec::new(),
         }
     }
 }
@@ -90,6 +98,8 @@ pub fn list_files(
 pub enum SearchError {
     #[error("invalid regex: {0}")]
     Regex(#[from] regex::Error),
+    #[error("invalid glob: {0}")]
+    Glob(String),
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -457,6 +467,61 @@ mod tests {
         let changed = replace_hits(&hits, "X").unwrap();
         assert_eq!(changed, vec![path.clone()]);
         assert_eq!(fs::read_to_string(&path).unwrap(), "中文 X\nX again\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn include_and_exclude_globs_filter_search_and_listing() {
+        let dir = temp_tree("globs");
+        fs::create_dir_all(dir.join("vendor/pkg")).unwrap();
+        fs::create_dir_all(dir.join("src/generated")).unwrap();
+        fs::write(dir.join("vendor/pkg/lib.rs"), "fn needle() {}\n").unwrap();
+        fs::write(dir.join("src/generated/schema.rs"), "fn needle() {}\n").unwrap();
+        fs::write(dir.join("src/main.rs"), "fn needle() {}\n").unwrap();
+        fs::write(dir.join("src/notes.md"), "needle\n").unwrap();
+
+        let excluded = SearchOptions {
+            exclude: vec!["vendor".into(), "target".into(), "*.md".into()],
+            ..Default::default()
+        };
+        let hits = search(&dir, "needle", &excluded).unwrap();
+        let paths: Vec<String> = hits
+            .iter()
+            .map(|hit| {
+                hit.path
+                    .strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(paths, vec!["src/generated/schema.rs", "src/main.rs"]);
+
+        let included = SearchOptions {
+            include: vec!["src/**/*.rs".into(), "!src/generated/**".into()],
+            ..Default::default()
+        };
+        let hits = search(&dir, "needle", &included).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("src/main.rs"));
+
+        // list_files ignores file contents, so it keeps every matching source
+        // file (main.rs and nested/lib.rs) while still applying both globs.
+        let listed = list_files(&dir, &included).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().any(|path| path.ends_with("src/main.rs")));
+        assert!(listed
+            .iter()
+            .any(|path| path.ends_with("src/nested/lib.rs")));
+        assert!(!listed.iter().any(|path| path.ends_with("schema.rs")));
+        assert!(!listed.iter().any(|path| path.ends_with("README.md")));
+
+        let bad = SearchOptions {
+            exclude: vec!["{broken".into()],
+            ..Default::default()
+        };
+        let error = search(&dir, "needle", &bad).unwrap_err();
+        assert!(matches!(error, SearchError::Glob(_)), "{error}");
         let _ = fs::remove_dir_all(&dir);
     }
 
