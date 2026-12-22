@@ -1491,7 +1491,7 @@ mod tests {
         .unwrap();
         fs::write(
             first.join("shell-config.json"),
-            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]]}"##,
+            r##"{"comments":{"lineComment":";;","blockComment":["/*","*/"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"{","close":"}"}],"surroundingPairs":[["[","]"]]}"##,
         )
         .unwrap();
         fs::write(
@@ -1555,6 +1555,8 @@ mod tests {
             Some(("/*".to_string(), "*/".to_string()))
         );
         assert_eq!(config.brackets, vec![('(', ')'), ('<', '>')]);
+        assert_eq!(config.auto_closing_pairs, vec![('{', '}')]);
+        assert_eq!(config.surrounding_pairs, vec![('[', ']')]);
         assert!(host.language_configuration("archive").is_none());
         assert!(host.language_configuration("bad-config").is_none());
         assert!(host.language_configuration("  ").is_none());

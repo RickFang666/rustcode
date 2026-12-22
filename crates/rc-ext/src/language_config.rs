@@ -1,8 +1,8 @@
 //! Parsing for the safe subset of `contributes.languages.configuration` files.
 //!
-//! The editor currently consumes `comments.lineComment`, `comments.blockComment`
-//! and single-character `brackets`. Other fields accepted by VS Code are ignored
-//! without rejecting the file.
+//! The editor currently consumes `comments.lineComment`, `comments.blockComment`,
+//! single-character `brackets`, `autoClosingPairs` and `surroundingPairs`. Other
+//! fields accepted by VS Code are ignored without rejecting the file.
 
 use std::path::Path;
 
@@ -14,6 +14,8 @@ pub const MAX_LANGUAGE_CONFIGURATION_FILE_BYTES: u64 = 256 * 1024;
 pub const MAX_COMMENT_TOKEN_CHARS: usize = 16;
 /// Maximum single-character bracket pairs retained from one configuration.
 pub const MAX_BRACKET_PAIRS: usize = 32;
+/// Maximum auto-closing/surrounding pairs retained from one configuration.
+pub const MAX_AUTO_PAIRS: usize = 64;
 
 /// The subset of a language configuration consumed by the workbench.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +26,10 @@ pub struct LanguageConfigurationContribution {
     pub block_comment: Option<(String, String)>,
     /// Single-character `brackets` pairs used for matching and navigation.
     pub brackets: Vec<(char, char)>,
+    /// Single-character `autoClosingPairs` used for typing open/close pairs.
+    pub auto_closing_pairs: Vec<(char, char)>,
+    /// Single-character `surroundingPairs` used when typing over a selection.
+    pub surrounding_pairs: Vec<(char, char)>,
 }
 
 /// Parse one language-configuration JSON document. Returns `None` only when the
@@ -51,10 +57,14 @@ pub fn parse_language_configuration(json: &str) -> Option<LanguageConfigurationC
                 .then(|| (open.to_string(), close.to_string()))
         });
     let brackets = parse_brackets(root.get("brackets"));
+    let auto_closing_pairs = parse_character_pairs(root.get("autoClosingPairs"), MAX_AUTO_PAIRS);
+    let surrounding_pairs = parse_character_pairs(root.get("surroundingPairs"), MAX_AUTO_PAIRS);
     Some(LanguageConfigurationContribution {
         line_comment,
         block_comment,
         brackets,
+        auto_closing_pairs,
+        surrounding_pairs,
     })
 }
 
@@ -91,6 +101,51 @@ fn parse_brackets(value: Option<&Value>) -> Vec<(char, char)> {
         }
         out.push((open, close));
         if out.len() >= MAX_BRACKET_PAIRS {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_character_pairs(value: Option<&Value>, limit: usize) -> Vec<(char, char)> {
+    let mut out = Vec::new();
+    let Some(items) = value.and_then(Value::as_array) else {
+        return out;
+    };
+    for item in items {
+        let pair = if let Some(array) = item.as_array() {
+            if array.len() != 2 {
+                continue;
+            }
+            (
+                array[0].as_str().and_then(single_char),
+                array[1].as_str().and_then(single_char),
+            )
+        } else if let Some(object) = item.as_object() {
+            (
+                object
+                    .get("open")
+                    .and_then(Value::as_str)
+                    .and_then(single_char),
+                object
+                    .get("close")
+                    .and_then(Value::as_str)
+                    .and_then(single_char),
+            )
+        } else {
+            continue;
+        };
+        let (Some(open), Some(close)) = pair else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|(candidate_open, _)| *candidate_open == open)
+        {
+            continue;
+        }
+        out.push((open, close));
+        if out.len() >= limit {
             break;
         }
     }
@@ -136,7 +191,15 @@ mod tests {
             r##"{
               "comments": { "lineComment": ";;", "blockComment": ["#|", "|#"] },
               "brackets": [["(", ")"], ["[", "]"], ["<", ">"], ["<", ">"], ["<<", ">>"]],
-              "autoClosingPairs": [{"open": "(", "close": ")"}]
+              "autoClosingPairs": [
+                {"open": "(", "close": ")", "notIn": ["string"]},
+                {"open": "{", "close": "}"},
+                {"open": "(", "close": ")"},
+                ["<", ">"],
+                ["<<", ">>"],
+                {"open": 1, "close": ")"}
+              ],
+              "surroundingPairs": [["(", ")"], {"open": "[", "close": "]"}]
             }"##,
         )
         .expect("valid config");
@@ -146,6 +209,11 @@ mod tests {
             Some(("#|".to_string(), "|#".to_string()))
         );
         assert_eq!(config.brackets, vec![('(', ')'), ('[', ']'), ('<', '>')]);
+        assert_eq!(
+            config.auto_closing_pairs,
+            vec![('(', ')'), ('{', '}'), ('<', '>')]
+        );
+        assert_eq!(config.surrounding_pairs, vec![('(', ')'), ('[', ']')]);
 
         let spaced = parse_language_configuration(r#"{"comments":{"lineComment":"// "}}"#).unwrap();
         assert_eq!(spaced.line_comment.as_deref(), Some("// "));
@@ -156,6 +224,8 @@ mod tests {
         assert_eq!(empty.line_comment, None);
         assert_eq!(empty.block_comment, None);
         assert_eq!(empty.brackets, vec![('(', ')')]);
+        assert!(empty.auto_closing_pairs.is_empty());
+        assert!(empty.surrounding_pairs.is_empty());
     }
 
     #[test]
@@ -224,6 +294,24 @@ mod tests {
             bad_brackets.brackets,
             vec![('(', ')'), ('[', ']'), ('a', 'b')]
         );
+
+        let bad_pairs = parse_language_configuration(
+            r#"{
+              "autoClosingPairs": [
+                {"open": "(", "close": ")"},
+                {"open": "(", "close": "]"},
+                {"open": "<<", "close": ">>"},
+                ["[", "]"],
+                {"open": "{", "close": ""},
+                "x",
+                [1, 2]
+              ],
+              "surroundingPairs": [["<", ">"], {"open": "<", "close": ">"}, {"open": "x"}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(bad_pairs.auto_closing_pairs, vec![('(', ')'), ('[', ']')]);
+        assert_eq!(bad_pairs.surrounding_pairs, vec![('<', '>')]);
     }
 
     #[test]

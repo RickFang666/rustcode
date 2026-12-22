@@ -821,6 +821,9 @@ mod shell;
 const DEFAULT_FONT_SIZE: f32 = 15.0;
 /// 一次补全弹窗最多展示的扩展代码片段数。
 const MAX_EXTENSION_SNIPPET_COMPLETIONS: usize = 128;
+/// 无语言配置覆盖时的内置自动配对表（与既有编辑器行为一致）。
+const DEFAULT_AUTO_CLOSING_PAIRS: &[(char, char)] =
+    &[('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\'')];
 
 /// 内置命令表（id 与 VSCode 命名保持一致，便于后续接入扩展命令）。
 const COMMANDS: &[(&str, &str)] = &[
@@ -2377,6 +2380,31 @@ impl EditorApp {
         }
     }
 
+    fn document_auto_closing_pairs(&self) -> Vec<(char, char)> {
+        if let Some(language) = self.document_language_id() {
+            if let Some(config) = self.extensions.language_configuration(&language) {
+                if !config.auto_closing_pairs.is_empty() {
+                    return config.auto_closing_pairs;
+                }
+                if !config.brackets.is_empty() {
+                    return config.brackets;
+                }
+            }
+        }
+        DEFAULT_AUTO_CLOSING_PAIRS.to_vec()
+    }
+
+    fn document_surrounding_pairs(&self) -> Vec<(char, char)> {
+        if let Some(language) = self.document_language_id() {
+            if let Some(config) = self.extensions.language_configuration(&language) {
+                if !config.surrounding_pairs.is_empty() {
+                    return config.surrounding_pairs;
+                }
+            }
+        }
+        self.document_auto_closing_pairs()
+    }
+
     fn document_bracket_pairs(&self) -> Vec<(char, char)> {
         if let Some(language) = self.document_language_id() {
             if let Some(pairs) = self
@@ -3348,7 +3376,9 @@ impl EditorApp {
     fn type_char(&mut self, ch: char) {
         self.column_selection = None;
         self.column_drag_origin = None;
-        if matches!(ch, ')' | ']' | '}' | '"' | '\'') && !self.has_selection() {
+        let auto_pairs = self.document_auto_closing_pairs();
+        let is_closing = auto_pairs.iter().any(|(_, close)| *close == ch);
+        if is_closing && !self.has_selection() {
             let offsets = self.all_selection_offsets();
             if !offsets.is_empty()
                 && offsets
@@ -3362,42 +3392,25 @@ impl EditorApp {
             }
         }
 
-        match ch {
-            '(' => {
-                self.insert_pair('(', ')');
-                self.maybe_schedule_signature_help('(');
-                self.maybe_schedule_auto_completion('(');
-            }
-            '[' => {
-                self.insert_pair('[', ']');
-                self.maybe_schedule_signature_help('[');
-                self.maybe_schedule_auto_completion('[');
-            }
-            '{' => {
-                self.insert_pair('{', '}');
-                self.maybe_schedule_signature_help('{');
-                self.maybe_schedule_auto_completion('{');
-            }
-            '"' => {
-                self.insert_pair('"', '"');
-                self.maybe_schedule_signature_help('"');
-                self.maybe_schedule_auto_completion('"');
-            }
-            '\'' => {
-                self.insert_pair('\'', '\'');
-                self.maybe_schedule_signature_help('\'');
-                self.maybe_schedule_auto_completion('\'');
-            }
-            other => {
-                let mut text = String::new();
-                text.push(other);
-                self.insert_text(&text);
-                if !other.is_whitespace() {
-                    self.maybe_show_snippet_completion();
-                }
-                self.maybe_schedule_auto_completion(other);
-            }
+        let pairs = if self.has_selection() {
+            self.document_surrounding_pairs()
+        } else {
+            auto_pairs
+        };
+        if let Some((_, close)) = pairs.iter().find(|(open, _)| *open == ch).copied() {
+            self.insert_pair(ch, close);
+            self.maybe_schedule_signature_help(ch);
+            self.maybe_schedule_auto_completion(ch);
+            return;
         }
+
+        let mut text = String::new();
+        text.push(ch);
+        self.insert_text(&text);
+        if !ch.is_whitespace() {
+            self.maybe_show_snippet_completion();
+        }
+        self.maybe_schedule_auto_completion(ch);
     }
 
     /// 插入成对括号/引号；单光标时包裹选区，多光标时成对插入并回退一格。
@@ -29141,13 +29154,13 @@ fn main() {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
+        assert!(app.status.contains("光标"));
         for _ in 0..2 {
             render(&ctx, &mut app, Vec::new());
         }
         assert_eq!(app.document.cursor.line, 1);
         assert_eq!(app.document.cursor, app.document.anchor);
         assert!(app.document.cursor.column > 4);
-        assert!(app.status.contains("光标"));
         let shapes = format!("{:?}", render(&ctx, &mut app, Vec::new()).shapes);
         for expected in [
             "剪切 (Ctrl+X)",
@@ -29497,7 +29510,7 @@ fn main() {
         .unwrap();
         std::fs::write(
             ext.join("language-configuration.json"),
-            r##"{"comments":{"lineComment":";;","blockComment":["#|","|#"]},"brackets":[["(",")"],["<",">"]]}"##,
+            r##"{"comments":{"lineComment":";;","blockComment":["#|","|#"]},"brackets":[["(",")"],["<",">"]],"autoClosingPairs":[{"open":"<","close":">","notIn":["string"]},{"open":"\"","close":"\""}],"surroundingPairs":[["[","]"],["<",">"]]}"##,
         )
         .unwrap();
         let script = root.join("script");
@@ -29552,6 +29565,34 @@ fn main() {
         assert_eq!(app.document.buffer.to_string(), original_script);
         assert_eq!(app.selection_offsets(), Some((line_one, line_one + 9)));
 
+        assert_eq!(
+            app.document_auto_closing_pairs(),
+            vec![('<', '>'), ('"', '"')]
+        );
+        assert_eq!(
+            app.document_surrounding_pairs(),
+            vec![('[', ']'), ('<', '>')]
+        );
+        let end = app.document.buffer.len_chars();
+        app.document.cursor = app.document.buffer.char_to_point(end);
+        app.document.anchor = app.document.cursor;
+        app.document.view.set_cursor(app.document.cursor);
+        app.type_char('<');
+        assert!(app.document.buffer.to_string().ends_with("<>"));
+        let before_overtype = app.document.buffer.to_string();
+        app.type_char('>');
+        assert_eq!(app.document.buffer.to_string(), before_overtype);
+
+        app.document.anchor = app.document.buffer.char_to_point(line_one + 7);
+        app.document.cursor = app.document.buffer.char_to_point(line_one + 8);
+        app.document.view.set_cursor(app.document.cursor);
+        app.type_char('[');
+        assert!(app
+            .document
+            .buffer
+            .to_string()
+            .starts_with("#!/usr/bin/env lispy\n(print [1])\n(print <1>)\n<>"));
+
         app.open_path(archive);
         assert_eq!(app.document_language_id().as_deref(), Some("archive"));
         assert_eq!(app.document_language_display_name(), "Archive");
@@ -29565,6 +29606,11 @@ fn main() {
             app.document_bracket_pairs(),
             vec![('(', ')'), ('[', ']'), ('{', '}')]
         );
+        assert_eq!(
+            app.document_auto_closing_pairs(),
+            DEFAULT_AUTO_CLOSING_PAIRS
+        );
+        assert_eq!(app.document_surrounding_pairs(), DEFAULT_AUTO_CLOSING_PAIRS);
 
         app.open_path(node);
         assert_eq!(app.document_language_id().as_deref(), Some("javascript"));
