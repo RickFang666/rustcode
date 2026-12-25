@@ -8,6 +8,7 @@ RustCode 以英文文档作为主入口，并为成对页面维护简体中文�
 
 - [项目主页](../../README.zh-CN.md)
 - [从 VS Code 迁移设置、快捷键和代码片段](migrate-from-vs-code.md)
+- [v0.1.0-preview.1 发布说明](releases/v0.1.0-preview.1.md)
 - [执行计划](../执行计划.md)
 - [功能对标矩阵](../VSCode功能对标矩阵.md)
 - [开发环境与测试门禁](../开发环境.md)

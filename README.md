@@ -7,6 +7,7 @@
 [![CI](https://github.com/RickFang666/rustcode/actions/workflows/ci.yml/badge.svg)](https://github.com/RickFang666/rustcode/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
+[![Release](https://img.shields.io/github/v/release/RickFang666/rustcode?include_prereleases&label=preview)](https://github.com/RickFang666/rustcode/releases/latest)
 [![Status](https://img.shields.io/badge/status-preview-f59e0b.svg)](#project-status)
 
 RustCode is a native code editor written in Rust, built around a VS Code-style workflow without Electron. It combines incremental editing, language intelligence, debugging, terminal, Git, tasks and isolated WASM extensions in a compact desktop application.
@@ -37,6 +38,16 @@ RustCode is a native code editor written in Rust, built around a VS Code-style w
 See the [feature matrix](docs/en/feature-matrix.md) for verified details and known limits.
 
 ## Try RustCode
+
+### Download the Windows preview
+
+[Download the latest release](https://github.com/RickFang666/rustcode/releases/latest). The first preview package is `RustCode-v0.1.0-preview.1-windows-x64.zip` (about 7 MB):
+
+1. Download the ZIP and its `.sha256` file from GitHub Releases.
+2. Extract the archive and run `rustcode.exe`.
+3. Verify with `Get-FileHash .\RustCode-v0.1.0-preview.1-windows-x64.zip -Algorithm SHA256`.
+
+The portable archive includes the executable, bilingual READMEs, licenses, documentation and `examples/demo-workspace`.
 
 ### Build from source
 

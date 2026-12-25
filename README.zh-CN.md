@@ -7,6 +7,7 @@
 [![CI](https://github.com/RickFang666/rustcode/actions/workflows/ci.yml/badge.svg)](https://github.com/RickFang666/rustcode/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](rust-toolchain.toml)
+[![Release](https://img.shields.io/github/v/release/RickFang666/rustcode?include_prereleases&label=preview)](https://github.com/RickFang666/rustcode/releases/latest)
 [![Status](https://img.shields.io/badge/status-preview-f59e0b.svg)](#项目状态)
 
 RustCode 是用 Rust 从零构建的原生代码编辑器，采用熟悉的 VS Code 交互方式，但不依赖 Electron。它将增量编辑、语言智能、调试、终端、Git、任务系统和隔离运行的 WASM 扩展集成到一个紧凑的桌面应用中。
@@ -37,6 +38,16 @@ RustCode 是用 Rust 从零构建的原生代码编辑器，采用熟悉的 VS C
 详细能力与边界见 [功能对标矩阵](docs/VSCode功能对标矩阵.md)。
 
 ## 试用 RustCode
+
+### 下载 Windows 预览版
+
+[下载最新版本](https://github.com/RickFang666/rustcode/releases/latest)。首个预览包为 `RustCode-v0.1.0-preview.1-windows-x64.zip`，约 7 MB：
+
+1. 从 GitHub Releases 下载 ZIP 及对应的 `.sha256` 文件。
+2. 解压后直接运行 `rustcode.exe`。
+3. 可用 `Get-FileHash .\RustCode-v0.1.0-preview.1-windows-x64.zip -Algorithm SHA256` 校验。
+
+便携包包含可执行文件、中英文 README、许可证、文档以及 `examples/demo-workspace`。
 
 ### 从源码构建
 
