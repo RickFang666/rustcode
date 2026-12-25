@@ -1,4 +1,4 @@
-//! VSCode `tasks.json` task resolution and background process execution.
+﻿//! VSCode `tasks.json` task resolution and background process execution.
 //!
 //! The parser lives in `rc-workspace`; this crate resolves VSCode variables,
 //! starts process/shell tasks with captured stdout/stderr, and exposes a
@@ -1640,7 +1640,7 @@ mod tests {
                 "/bin/sh",
                 &[
                     "-c",
-                    "echo 'watching src/watched.rs'; sleep 0.06; echo 'src/watched.rs:2:3: first'; sleep 0.06; echo ready; sleep 30",
+                    "echo 'watching src/watched.rs'; sleep 0.06; echo 'src/watched.rs:2:3: first'; sleep 0.06; echo ready; exec sleep 30",
                 ],
             )
         };
