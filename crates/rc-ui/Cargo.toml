@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "rc-ui"
 description = "Editor view model, styling and a headless ANSI renderer."
 version.workspace = true
@@ -8,4 +8,4 @@ license.workspace = true
 [dependencies]
 rc-core = { workspace = true }
 rc-syntax = { workspace = true }
-quick-xml = "0.41"
+quick-xml = "0.42"
