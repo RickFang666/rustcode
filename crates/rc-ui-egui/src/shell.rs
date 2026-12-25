@@ -289,12 +289,12 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
     app.flush_folding_refresh_if_due();
     if app.workspace_search.poll() {
         app.status = format!(
-            "工作区搜索完成：{} 个结果",
+            "Workspace search finished: {} results",
             app.workspace_search.results.len()
         );
     }
     if app.git.poll() {
-        app.status = format!("Git：{} 个变更", app.git.status.changes.len());
+        app.status = format!("Git: {} changes", app.git.status.changes.len());
     }
     app.git_workspace.poll();
     app.poll_git_actions();
@@ -394,7 +394,7 @@ pub(super) fn render_workbench(app: &mut EditorApp, ui: &mut egui::Ui) {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("tmTheme"))
             {
                 if let Err(error) = app.load_theme_file(&path) {
-                    app.status = format!("主题导入失败: {error}");
+                    app.status = format!("Theme import failed: {error}");
                 }
             } else {
                 app.open_path(path);
@@ -477,180 +477,195 @@ fn render_title_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context)
             }
             ui.horizontal_centered(|ui| {
                 ui.add_space(4.0);
+                ui.menu_button(RichText::new("File").size(13.0).color(fg_primary()), |ui| {
+                    menu_item(ui, "Save", "workbench.action.files.save", &mut action);
+                    menu_item(ui, "Close Editor", "workbench.action.closeTab", &mut action);
+                    ui.separator();
+                    menu_item(
+                        ui,
+                        "Open Recent Workspace…",
+                        "workbench.action.openRecent",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Add Folder to Workspace…",
+                        "workbench.action.addRootFolder",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Remove Folder from Workspace",
+                        "workbench.action.removeRootFolder",
+                        &mut action,
+                    );
+                    ui.separator();
+                    menu_item(ui, "Exit", "workbench.action.quit", &mut action);
+                });
+                ui.menu_button(RichText::new("Edit").size(13.0).color(fg_primary()), |ui| {
+                    menu_item(ui, "Undo", "edit.undo", &mut action);
+                    menu_item(ui, "Redo", "edit.redo", &mut action);
+                    ui.separator();
+                    menu_item(ui, "Find", "workbench.action.find", &mut action);
+                    menu_item(ui, "Replace", "workbench.action.replace", &mut action);
+                    menu_item(ui, "Find in Files", "workbench.action.search", &mut action);
+                    menu_item(
+                        ui,
+                        "Replace in Files",
+                        "workbench.action.globalReplace",
+                        &mut action,
+                    );
+                });
                 ui.menu_button(
-                    RichText::new("文件").size(13.0).color(fg_primary()),
+                    RichText::new("Selection").size(13.0).color(fg_primary()),
                     |ui| {
-                        menu_item(ui, "保存", "workbench.action.files.save", &mut action);
-                        menu_item(ui, "关闭编辑器", "workbench.action.closeTab", &mut action);
-                        ui.separator();
+                        menu_item(ui, "Select All", "edit.selectAll", &mut action);
                         menu_item(
                             ui,
-                            "打开最近的工作区…",
-                            "workbench.action.openRecent",
-                            &mut action,
-                        );
-                        menu_item(
-                            ui,
-                            "将文件夹添加到工作区…",
-                            "workbench.action.addRootFolder",
-                            &mut action,
-                        );
-                        menu_item(
-                            ui,
-                            "从工作区移除文件夹",
-                            "workbench.action.removeRootFolder",
-                            &mut action,
-                        );
-                        ui.separator();
-                        menu_item(ui, "退出", "workbench.action.quit", &mut action);
-                    },
-                );
-                ui.menu_button(
-                    RichText::new("编辑").size(13.0).color(fg_primary()),
-                    |ui| {
-                        menu_item(ui, "撤销", "edit.undo", &mut action);
-                        menu_item(ui, "重做", "edit.redo", &mut action);
-                        ui.separator();
-                        menu_item(ui, "查找", "workbench.action.find", &mut action);
-                        menu_item(ui, "替换", "workbench.action.replace", &mut action);
-                        menu_item(ui, "在文件中查找", "workbench.action.search", &mut action);
-                        menu_item(
-                            ui,
-                            "在文件中替换",
-                            "workbench.action.globalReplace",
-                            &mut action,
-                        );
-                    },
-                );
-                ui.menu_button(
-                    RichText::new("选择").size(13.0).color(fg_primary()),
-                    |ui| {
-                        menu_item(ui, "全选", "edit.selectAll", &mut action);
-                        menu_item(
-                            ui,
-                            "添加下一个匹配项",
+                            "Add Next Occurrence",
                             "edit.addSelectionToNextFindMatch",
                             &mut action,
                         );
                     },
                 );
+                ui.menu_button(RichText::new("View").size(13.0).color(fg_primary()), |ui| {
+                    menu_item(
+                        ui,
+                        "Command Palette…",
+                        "workbench.action.showCommands",
+                        &mut action,
+                    );
+                    menu_item(ui, "Quick Open…", "workbench.action.quickOpen", &mut action);
+                    ui.separator();
+                    menu_item(ui, "Explorer", "workbench.action.showExplorer", &mut action);
+                    menu_item(
+                        ui,
+                        "Toggle Primary Side Bar",
+                        "workbench.action.toggleSidebar",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Show/Hide Line Numbers",
+                        "view.toggleLineNumbers",
+                        &mut action,
+                    );
+                    ui.separator();
+                    menu_item(
+                        ui,
+                        "Problems",
+                        "workbench.action.problems.focus",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Output",
+                        "workbench.action.output.toggleOutput",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Terminal",
+                        "workbench.action.terminal.toggle",
+                        &mut action,
+                    );
+                });
+                ui.menu_button(RichText::new("Go").size(13.0).color(fg_primary()), |ui| {
+                    menu_item(
+                        ui,
+                        "Go to Symbol in File…",
+                        "workbench.action.gotoSymbol",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Go to Symbol in Workspace…",
+                        "workbench.action.showAllSymbols",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Go to Line/Column…",
+                        "workbench.action.gotoLine",
+                        &mut action,
+                    );
+                    ui.separator();
+                    menu_item(
+                        ui,
+                        "Go to Definition",
+                        "rustcode.lsp.definition",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Find All References",
+                        "editor.action.goToReferences",
+                        &mut action,
+                    );
+                    menu_item(ui, "Rename Symbol", "editor.action.rename", &mut action);
+                    menu_item(ui, "Quick Fix…", "editor.action.quickFix", &mut action);
+                    ui.separator();
+                    menu_item(
+                        ui,
+                        "Format Document",
+                        "editor.action.formatDocument",
+                        &mut action,
+                    );
+                    menu_item(ui, "Show Hover", "rustcode.lsp.hover", &mut action);
+                    menu_item(
+                        ui,
+                        "Trigger Suggest",
+                        "rustcode.lsp.completion",
+                        &mut action,
+                    );
+                });
+                ui.menu_button(RichText::new("Run").size(13.0).color(fg_primary()), |ui| {
+                    menu_item(
+                        ui,
+                        "Run Build Task",
+                        "workbench.action.tasks.build",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Run Task…",
+                        "workbench.action.tasks.runTask",
+                        &mut action,
+                    );
+                    menu_item(
+                        ui,
+                        "Terminate Task",
+                        "workbench.action.tasks.terminate",
+                        &mut action,
+                    );
+                    ui.separator();
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new("Start Debugging (coming in Phase C)"),
+                    );
+                });
                 ui.menu_button(
-                    RichText::new("查看").size(13.0).color(fg_primary()),
+                    RichText::new("Terminal").size(13.0).color(fg_primary()),
                     |ui| {
                         menu_item(
                             ui,
-                            "命令面板…",
-                            "workbench.action.showCommands",
-                            &mut action,
-                        );
-                        menu_item(ui, "快速打开…", "workbench.action.quickOpen", &mut action);
-                        ui.separator();
-                        menu_item(
-                            ui,
-                            "资源管理器",
-                            "workbench.action.showExplorer",
-                            &mut action,
-                        );
-                        menu_item(
-                            ui,
-                            "切换主侧边栏",
-                            "workbench.action.toggleSidebar",
-                            &mut action,
-                        );
-                        menu_item(ui, "显示/隐藏行号", "view.toggleLineNumbers", &mut action);
-                        ui.separator();
-                        menu_item(ui, "问题", "workbench.action.problems.focus", &mut action);
-                        menu_item(
-                            ui,
-                            "输出",
-                            "workbench.action.output.toggleOutput",
-                            &mut action,
-                        );
-                        menu_item(ui, "终端", "workbench.action.terminal.toggle", &mut action);
-                    },
-                );
-                ui.menu_button(
-                    RichText::new("转到").size(13.0).color(fg_primary()),
-                    |ui| {
-                        menu_item(
-                            ui,
-                            "转到文件中的符号…",
-                            "workbench.action.gotoSymbol",
-                            &mut action,
-                        );
-                        menu_item(
-                            ui,
-                            "转到工作区中的符号…",
-                            "workbench.action.showAllSymbols",
-                            &mut action,
-                        );
-                        menu_item(ui, "转到行/列…", "workbench.action.gotoLine", &mut action);
-                        ui.separator();
-                        menu_item(ui, "转到定义", "rustcode.lsp.definition", &mut action);
-                        menu_item(
-                            ui,
-                            "查找所有引用",
-                            "editor.action.goToReferences",
-                            &mut action,
-                        );
-                        menu_item(ui, "重命名符号", "editor.action.rename", &mut action);
-                        menu_item(ui, "快速修复…", "editor.action.quickFix", &mut action);
-                        ui.separator();
-                        menu_item(
-                            ui,
-                            "格式化文档",
-                            "editor.action.formatDocument",
-                            &mut action,
-                        );
-                        menu_item(ui, "显示悬停信息", "rustcode.lsp.hover", &mut action);
-                        menu_item(ui, "触发建议", "rustcode.lsp.completion", &mut action);
-                    },
-                );
-                ui.menu_button(
-                    RichText::new("运行").size(13.0).color(fg_primary()),
-                    |ui| {
-                        menu_item(
-                            ui,
-                            "运行生成任务",
-                            "workbench.action.tasks.build",
-                            &mut action,
-                        );
-                        menu_item(
-                            ui,
-                            "运行任务…",
-                            "workbench.action.tasks.runTask",
-                            &mut action,
-                        );
-                        menu_item(
-                            ui,
-                            "终止任务",
-                            "workbench.action.tasks.terminate",
-                            &mut action,
-                        );
-                        ui.separator();
-                        ui.add_enabled(false, egui::Button::new("启动调试（阶段 C 接入）"));
-                    },
-                );
-                ui.menu_button(
-                    RichText::new("终端").size(13.0).color(fg_primary()),
-                    |ui| {
-                        menu_item(
-                            ui,
-                            "切换集成终端",
+                            "Toggle Integrated Terminal",
                             "workbench.action.terminal.toggle",
                             &mut action,
                         );
-                        menu_item(ui, "新建终端", "workbench.action.terminal.new", &mut action);
-                    },
-                );
-                ui.menu_button(
-                    RichText::new("帮助").size(13.0).color(fg_primary()),
-                    |ui| {
-                        ui.label(
-                            RichText::new("RustCode 0.1.0 · Rust 编写的代码编辑器").size(12.0),
+                        menu_item(
+                            ui,
+                            "New Terminal",
+                            "workbench.action.terminal.new",
+                            &mut action,
                         );
                     },
                 );
+                ui.menu_button(RichText::new("Help").size(13.0).color(fg_primary()), |ui| {
+                    ui.label(
+                        RichText::new("RustCode 0.1.0 · A code editor written in Rust").size(12.0),
+                    );
+                });
             });
 
             let title = format!("{} — RustCode", app.document.title());
@@ -785,13 +800,13 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("列选择模式")
+                                RichText::new("Column Selection Mode")
                                     .font(FontId::proportional(11.0))
                                     .color(accent_light()),
                             )
                             .frame(false),
                         )
-                        .on_hover_text("切换列选择模式")
+                        .on_hover_text("Toggle Column Selection Mode")
                         .clicked()
                     {
                         column_mode_clicked = true;
@@ -819,7 +834,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                             )
                             .frame(false),
                         )
-                        .on_hover_text("显示运行和调试视图")
+                        .on_hover_text("Show Run and Debug View")
                         .clicked()
                     {
                         debug_clicked = true;
@@ -841,7 +856,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                             )
                             .frame(false),
                         )
-                        .on_hover_text("切换 Git 分支")
+                        .on_hover_text("Switch Git Branch")
                         .clicked();
                     if clicked {
                         branch_clicked = true;
@@ -851,7 +866,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                 if app.git.status.sync.upstream.is_some() {
                     let sync = &app.git.status.sync;
                     let label = if sync.ahead == 0 && sync.behind == 0 {
-                        format!("{} 已同步", icon_glyph("sync"))
+                        format!("{} is up to date", icon_glyph("sync"))
                     } else {
                         format!("{} ↑{} ↓{}", icon_glyph("sync"), sync.ahead, sync.behind)
                     };
@@ -865,7 +880,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                             .frame(false),
                         )
                         .on_hover_text(format!(
-                            "同步 {}（拉取后推送）",
+                            "Sync {} (pull, then push)",
                             sync.upstream.as_deref().unwrap_or("upstream")
                         ))
                         .clicked();
@@ -888,7 +903,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                         )
                         .frame(false),
                     )
-                    .on_hover_text("切换问题面板（Ctrl+Shift+M）")
+                    .on_hover_text("Toggle Problems Panel (Ctrl+Shift+M)")
                     .clicked();
                 if error_clicked {
                     app.toggle_problems_panel();
@@ -903,7 +918,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                         )
                         .frame(false),
                     )
-                    .on_hover_text("切换问题面板（Ctrl+Shift+M）")
+                    .on_hover_text("Toggle Problems Panel (Ctrl+Shift+M)")
                     .clicked();
                 if warning_clicked {
                     app.toggle_problems_panel();
@@ -927,7 +942,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                 ui.add_space(10.0);
                 ui.label(
                     RichText::new(if app.status.is_empty() {
-                        "准备就绪"
+                        "Ready"
                     } else {
                         &app.status
                     })
@@ -988,7 +1003,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                         let tooltip = app
                             .git_blame
                             .tooltip(blame_line)
-                            .unwrap_or_else(|| "Git Blame 信息".into());
+                            .unwrap_or_else(|| "Git Blame Information".into());
                         let clicked = ui
                             .add(
                                 egui::Button::new(
@@ -1014,7 +1029,7 @@ fn render_status_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context
                     status_item(
                         ui,
                         &format!(
-                            "行 {}, 列 {}{}",
+                            "Ln {}, Col {}{}",
                             app.document.cursor.line + 1,
                             app.document.cursor.column + 1,
                             dirty
@@ -1110,21 +1125,25 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
             let explorer_active = app.explorer_open && app.sidebar_view == SidebarView::Explorer;
-            if activity_button(ui, "files", explorer_active, "资源管理器 (Ctrl+Shift+E)").clicked()
-            {
+            if activity_button(ui, "files", explorer_active, "Explorer (Ctrl+Shift+E)").clicked() {
                 activate = Some(SidebarView::Explorer);
             }
             let search_active = app.explorer_open && app.sidebar_view == SidebarView::Search;
-            if activity_button(ui, "search", search_active, "搜索 (Ctrl+Shift+F)").clicked() {
+            if activity_button(ui, "search", search_active, "Search (Ctrl+Shift+F)").clicked() {
                 app.open_workspace_search(false);
             }
             let scm_active = app.explorer_open && app.sidebar_view == SidebarView::SourceControl;
-            if activity_button(ui, "source-control", scm_active, "源代码管理").clicked() {
+            if activity_button(ui, "source-control", scm_active, "Source Control").clicked() {
                 app.open_source_control();
             }
             let debug_active = app.explorer_open && app.sidebar_view == SidebarView::Debug;
-            if activity_button(ui, "run-all", debug_active, "运行和调试 (Ctrl+Shift+D, F5)")
-                .clicked()
+            if activity_button(
+                ui,
+                "run-all",
+                debug_active,
+                "Run and Debug (Ctrl+Shift+D, F5)",
+            )
+            .clicked()
             {
                 if debug_active {
                     app.explorer_open = false;
@@ -1132,16 +1151,16 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     activate = Some(SidebarView::Debug);
                 }
             }
-            activity_button(ui, "extensions", false, "扩展（阶段 C 接入）");
+            activity_button(ui, "extensions", false, "Extensions (coming in Phase C)");
 
             let remaining = ui.available_height();
             if remaining > 96.0 {
                 ui.add_space(remaining - 96.0);
             }
-            if activity_button(ui, "account", false, "账户").clicked() {
-                app.status = "RustCode 本地模式".into();
+            if activity_button(ui, "account", false, "Accounts").clicked() {
+                app.status = "RustCode Local".into();
             }
-            if activity_button(ui, "settings-gear", false, "管理设置").clicked() {
+            if activity_button(ui, "settings-gear", false, "Manage Settings").clicked() {
                 toggle_settings = true;
             }
         });
@@ -1156,7 +1175,7 @@ fn render_activity_bar(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
     }
     if toggle_settings {
         app.open_palette(PaletteMode::Commands);
-        app.palette_query = "设置".into();
+        app.palette_query = "Settings".into();
     }
     let _ = ctx;
 }
@@ -1316,9 +1335,9 @@ fn render_run_and_debug(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Con
             DebugUiAction::ToggleExceptionFilter(filter) => {
                 if let Some(enabled) = app.debug.toggle_exception_filter(&filter) {
                     app.debug.status = if enabled {
-                        format!("已启用异常断点过滤器：{filter}")
+                        format!("Enabled exception breakpoint filter: {filter}")
                     } else {
-                        format!("已停用异常断点过滤器：{filter}")
+                        format!("Disabled exception breakpoint filter: {filter}")
                     };
                     app.status = app.debug.status.clone();
                 }
@@ -1343,10 +1362,10 @@ fn render_debug_controls(
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(16.0);
-        ui.label(RichText::new("运行和调试").size(11.0).color(fg_muted()));
+        ui.label(RichText::new("Run and Debug").size(11.0).color(fg_muted()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(8.0);
-            if small_icon_button(ui, "refresh", "重新加载 launch.json").clicked() {
+            if small_icon_button(ui, "refresh", "Reload launch.json").clicked() {
                 actions.push(DebugUiAction::Reload);
             }
         });
@@ -1366,7 +1385,7 @@ fn render_debug_controls(
         .iter()
         .map(|config| {
             if config.is_compound() {
-                format!("{} (复合)", config.name)
+                format!("{} (compound)", config.name)
             } else {
                 config.name.clone()
             }
@@ -1400,9 +1419,9 @@ fn render_debug_controls(
         let response = ui
             .add_enabled(play_enabled, play)
             .on_hover_text(if debug.is_stopped() {
-                "继续 (F5)"
+                "Continue (F5)"
             } else {
-                "开始调试 (F5)"
+                "Start Debugging (F5)"
             });
         if response.clicked() {
             actions.push(DebugUiAction::StartContinue);
@@ -1411,7 +1430,7 @@ fn render_debug_controls(
         let selected_label = config_names
             .get(debug.selected_config)
             .map(String::as_str)
-            .unwrap_or("未找到调试配置");
+            .unwrap_or("No debug configuration found");
         let combo_width = (ui.available_width() - 34.0).max(96.0);
         let mut selected = debug.selected_config;
         egui::ComboBox::from_id_salt("vscode-debug-config")
@@ -1425,7 +1444,7 @@ fn render_debug_controls(
         if selected != debug.selected_config && selected < config_names.len() {
             actions.push(DebugUiAction::SelectConfig(selected));
         }
-        if small_icon_button(ui, "gear", "打开 launch.json").clicked() {
+        if small_icon_button(ui, "gear", "Open launch.json").clicked() {
             actions.push(DebugUiAction::OpenConfig);
         }
     });
@@ -1435,9 +1454,12 @@ fn render_debug_controls(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            ui.label(RichText::new("会话").size(11.0).color(fg_muted()));
+            ui.label(RichText::new("Session").size(11.0).color(fg_muted()));
             let mut selected = 0usize;
-            let selected_label = session_names.first().map(String::as_str).unwrap_or("会话");
+            let selected_label = session_names
+                .first()
+                .map(String::as_str)
+                .unwrap_or("Session");
             egui::ComboBox::from_id_salt("vscode-debug-session")
                 .selected_text(RichText::new(selected_label).size(11.5).color(fg_primary()))
                 .width((ui.available_width() - 18.0).max(96.0))
@@ -1446,7 +1468,7 @@ fn render_debug_controls(
                         ui.selectable_value(
                             &mut selected,
                             index,
-                            format!("{name}{}", if index == 0 { " (当前)" } else { "" }),
+                            format!("{name}{}", if index == 0 { " (current)" } else { "" }),
                         );
                     }
                 });
@@ -1458,7 +1480,7 @@ fn render_debug_controls(
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(16.0);
                 ui.label(
-                    RichText::new(format!("复合配置：{compound}"))
+                    RichText::new(format!("Compound configuration: {compound}"))
                         .size(10.5)
                         .color(fg_muted()),
                 );
@@ -1472,22 +1494,22 @@ fn render_debug_controls(
             ui.add_space(12.0);
             let (dot_color, label) = match debug.state() {
                 Some(DebugState::Starting | DebugState::Configuring) => {
-                    (warning_orange(), "正在启动")
+                    (warning_orange(), "Starting")
                 }
-                Some(DebugState::Running) => (accent_light(), "正在运行"),
+                Some(DebugState::Running) => (accent_light(), "Running"),
                 Some(DebugState::Stopped { reason, .. }) if reason == "exception" => {
-                    (error_red(), "异常暂停")
+                    (error_red(), "Paused on Exception")
                 }
-                Some(DebugState::Stopped { .. }) => (warning_orange(), "已暂停"),
-                Some(DebugState::Terminated { .. }) => (fg_muted(), "已终止"),
-                Some(DebugState::Failed(_)) => (error_red(), "失败"),
-                None => (fg_muted(), "未调试"),
+                Some(DebugState::Stopped { .. }) => (warning_orange(), "Paused"),
+                Some(DebugState::Terminated { .. }) => (fg_muted(), "Terminated"),
+                Some(DebugState::Failed(_)) => (error_red(), "Failed"),
+                None => (fg_muted(), "Not Debugging"),
             };
             ui.label(RichText::new("●").size(10.0).color(dot_color));
             let status_label = if debug.session_count() > 1 {
                 format!(
                     "{label} · {}",
-                    debug.active_session_name().unwrap_or("调试会话")
+                    debug.active_session_name().unwrap_or("Debug Session")
                 )
             } else {
                 label.to_string()
@@ -1495,21 +1517,22 @@ fn render_debug_controls(
             ui.label(RichText::new(status_label).size(11.5).color(fg_primary()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                if small_icon_button(ui, "debug-pause", "暂停 (F6)").clicked() && debug.is_running()
+                if small_icon_button(ui, "debug-pause", "Pause (F6)").clicked()
+                    && debug.is_running()
                 {
                     actions.push(DebugUiAction::Pause);
                 }
-                if small_icon_button(ui, "debug-restart", "重启 (Ctrl+Shift+F5)").clicked()
+                if small_icon_button(ui, "debug-restart", "Restart (Ctrl+Shift+F5)").clicked()
                     && debug.is_active()
                 {
                     actions.push(DebugUiAction::Restart);
                 }
                 let stop_tooltip = if debug.stops_all_on_stop() {
-                    "停止全部调试会话 (Shift+F5)"
+                    "Stop All Debug Sessions (Shift+F5)"
                 } else if debug.session_count() > 1 {
-                    "停止当前调试会话 (Shift+F5)"
+                    "Stop Current Debug Session (Shift+F5)"
                 } else {
-                    "停止 (Shift+F5)"
+                    "Stop (Shift+F5)"
                 };
                 if small_icon_button(ui, "debug-stop", stop_tooltip).clicked() && debug.is_active()
                 {
@@ -1522,11 +1545,19 @@ fn render_debug_controls(
             ui.add_space(12.0);
             let stopped = debug.is_stopped();
             for (icon, tooltip, action) in [
-                ("debug-step-over", "单步跳过 (F10)", DebugUiAction::StepOver),
-                ("debug-step-into", "单步进入 (F11)", DebugUiAction::StepInto),
+                (
+                    "debug-step-over",
+                    "Step Over (F10)",
+                    DebugUiAction::StepOver,
+                ),
+                (
+                    "debug-step-into",
+                    "Step Into (F11)",
+                    DebugUiAction::StepInto,
+                ),
                 (
                     "debug-step-out",
-                    "单步跳出 (Shift+F11)",
+                    "Step Out (Shift+F11)",
                     DebugUiAction::StepOut,
                 ),
             ] {
@@ -1543,7 +1574,7 @@ fn render_debug_controls(
         ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
             ui.label(
-                RichText::new("未找到 .vscode/launch.json 或 .rustcode/launch.json。")
+                RichText::new("No .vscode/launch.json or .rustcode/launch.json was found.")
                     .size(11.5)
                     .color(fg_muted()),
             );
@@ -1552,7 +1583,7 @@ fn render_debug_controls(
             ui.add_space(12.0);
             if ui
                 .add(egui::Button::new(
-                    RichText::new("创建 launch.json")
+                    RichText::new("Create launch.json")
                         .size(11.5)
                         .color(fg_bright()),
                 ))
@@ -1582,7 +1613,7 @@ fn render_debug_exception_banner(ui: &mut egui::Ui, debug: &crate::debug::DebugM
                         .color(error_red()),
                 );
                 ui.label(
-                    RichText::new("异常已暂停")
+                    RichText::new("Paused on Exception")
                         .size(12.0)
                         .strong()
                         .color(fg_bright()),
@@ -1608,7 +1639,7 @@ fn render_debug_exception_filters_section(
         .count();
     if debug_section_header(
         ui,
-        "异常断点",
+        "Exception Breakpoints",
         debug.exception_filters_open,
         Some(enabled_count),
     )
@@ -1644,12 +1675,12 @@ fn render_debug_exception_filters_section(
                             .size(10.5)
                             .color(accent_light()),
                     )
-                    .on_hover_text(format!("异常断点条件：{condition}"));
+                    .on_hover_text(format!("Exception Breakpoint Condition: {condition}"));
                 }
                 let tooltip = if options_supported {
-                    "编辑异常断点条件"
+                    "Edit Exception Breakpoint Condition"
                 } else {
-                    "编辑异常断点条件（适配器未声明 supportsExceptionFilterOptions，当前会话不会发送条件）"
+                    "Edit Exception Breakpoint Condition (the adapter does not advertise supportsExceptionFilterOptions; the condition will not be sent in this session)"
                 };
                 if small_icon_button(ui, "edit", tooltip).clicked() {
                     actions.push(DebugUiAction::EditExceptionFilter(filter.filter.clone()));
@@ -1723,21 +1754,21 @@ fn render_debug_variables_section(
         .session()
         .map(|session| session.scopes().len())
         .unwrap_or(0);
-    if debug_section_header(ui, "变量", debug.variables_open, Some(scope_count)).clicked() {
+    if debug_section_header(ui, "Variables", debug.variables_open, Some(scope_count)).clicked() {
         debug.variables_open = !debug.variables_open;
     }
     if !debug.variables_open {
         return;
     }
     let Some(session) = debug.session.as_ref() else {
-        debug_hint(ui, "启动调试后在此显示局部变量与作用域");
+        debug_hint(ui, "Start debugging to inspect local variables and scopes");
         return;
     };
     if session.scopes().is_empty() {
         let hint = if session.is_stopped() {
-            "正在加载作用域…"
+            "Loading scopes…"
         } else {
-            "程序暂停时显示变量"
+            "Variables appear here while the program is paused"
         };
         debug_hint(ui, hint);
         return;
@@ -1806,7 +1837,7 @@ fn render_debug_variable_children(
         ui.painter().with_clip_rect(rect).text(
             egui::pos2(rect.left() + 12.0 + depth as f32 * 13.0, rect.center().y),
             Align2::LEFT_CENTER,
-            "正在加载…",
+            "Loading…",
             FontId::proportional(11.0),
             fg_muted(),
         );
@@ -1888,7 +1919,7 @@ fn render_debug_watch_section(
     debug: &mut crate::debug::DebugManager,
     actions: &mut Vec<DebugUiAction>,
 ) {
-    if debug_section_header(ui, "监视", debug.watch_open, Some(debug.watches.len())).clicked() {
+    if debug_section_header(ui, "Watch", debug.watch_open, Some(debug.watches.len())).clicked() {
         debug.watch_open = !debug.watch_open;
     }
     if !debug.watch_open {
@@ -1911,16 +1942,16 @@ fn render_debug_watch_section(
             fg_primary(),
         );
         let (value, color) = match result {
-            Some(entry) if entry.pending => ("计算中…".to_string(), fg_muted()),
+            Some(entry) if entry.pending => ("Evaluating…".to_string(), fg_muted()),
             Some(entry) if entry.error.is_some() => (
-                format!("错误: {}", entry.error.unwrap_or_default()),
+                format!("Error: {}", entry.error.unwrap_or_default()),
                 error_red(),
             ),
             Some(entry) => (
-                entry.value.unwrap_or_else(|| "未定义".into()),
+                entry.value.unwrap_or_else(|| "Undefined".into()),
                 rgb(0xce9178),
             ),
-            None => ("(尚未求值)".to_string(), fg_muted()),
+            None => ("(not evaluated)".to_string(), fg_muted()),
         };
         let value_x = (rect.left() + (rect.width() * 0.42).max(105.0)).min(rect.right() - 82.0);
         ui.painter().with_clip_rect(rect).text(
@@ -1961,12 +1992,12 @@ fn render_debug_watch_section(
                 .margin(Margin::symmetric(6, 4))
                 .background_color(bg_input())
                 .text_color(fg_primary())
-                .hint_text("添加监视表达式"),
+                .hint_text("Add Watch Expression"),
         );
         if enter && (response.has_focus() || response.lost_focus()) {
             actions.push(DebugUiAction::AddWatch);
         }
-        if small_icon_button(ui, "add", "添加监视表达式").clicked()
+        if small_icon_button(ui, "add", "Add Watch Expression").clicked()
             && !debug.watch_input.trim().is_empty()
         {
             actions.push(DebugUiAction::AddWatch);
@@ -2017,14 +2048,14 @@ fn render_debug_call_stack_section(
         )
     });
     let count = snapshot.as_ref().map(|state| state.4.len()).unwrap_or(0);
-    if debug_section_header(ui, "调用堆栈", debug.call_stack_open, Some(count)).clicked() {
+    if debug_section_header(ui, "Call Stack", debug.call_stack_open, Some(count)).clicked() {
         debug.call_stack_open = !debug.call_stack_open;
     }
     if !debug.call_stack_open {
         return;
     }
     let Some((stopped, selected_thread, selected_frame, threads, frames)) = snapshot else {
-        debug_hint(ui, "启动调试后在此显示线程与调用堆栈");
+        debug_hint(ui, "Start debugging to inspect threads and call stacks");
         return;
     };
     if threads.len() > 1 {
@@ -2067,9 +2098,9 @@ fn render_debug_call_stack_section(
         debug_hint(
             ui,
             if stopped {
-                "正在加载调用堆栈…"
+                "Loading call stack…"
             } else {
-                "程序暂停时显示调用堆栈"
+                "Call stack appears here while the program is paused"
             },
         );
         return;
@@ -2117,7 +2148,7 @@ fn render_debug_call_stack_section(
                         .unwrap_or_else(|| path.display().to_string())
                 )
             })
-            .unwrap_or_else(|| "无源文件".into());
+            .unwrap_or_else(|| "No source file".into());
         ui.painter().with_clip_rect(rect).text(
             egui::pos2(rect.left() + 32.0, rect.top() + 24.0),
             Align2::LEFT_CENTER,
@@ -2137,14 +2168,21 @@ fn render_debug_breakpoints_section(
     actions: &mut Vec<DebugUiAction>,
 ) {
     let entries = debug.active_breakpoints();
-    if debug_section_header(ui, "断点", debug.breakpoints_open, Some(entries.len())).clicked() {
+    if debug_section_header(
+        ui,
+        "Breakpoints",
+        debug.breakpoints_open,
+        Some(entries.len()),
+    )
+    .clicked()
+    {
         debug.breakpoints_open = !debug.breakpoints_open;
     }
     if !debug.breakpoints_open {
         return;
     }
     if entries.is_empty() {
-        debug_hint(ui, "单击编辑器行号左侧或按 F9 添加断点");
+        debug_hint(ui, "Click the gutter or press F9 to add a breakpoint");
         return;
     }
     let workspace_root = debug.workspace_root().to_path_buf();
@@ -2209,19 +2247,19 @@ fn render_debug_breakpoints_section(
         ui.painter().with_clip_rect(rect).text(
             egui::pos2(rect.left() + 43.0, rect.center().y),
             Align2::LEFT_CENTER,
-            format!("第 {} 行", breakpoint.line),
+            format!("Line {}", breakpoint.line),
             FontId::proportional(12.0),
             fg_primary(),
         );
         let detail = if let Some(log_message) = &breakpoint.log_message {
-            Some(format!("日志: {log_message}"))
+            Some(format!("Log: {log_message}"))
         } else if let Some(condition) = &breakpoint.condition {
-            Some(format!("条件: {condition}"))
+            Some(format!("Condition: {condition}"))
         } else {
             breakpoint
                 .hit_condition
                 .as_ref()
-                .map(|hit| format!("命中: {hit}"))
+                .map(|hit| format!("Hits: {hit}"))
         };
         if let Some(detail) = detail {
             ui.painter().with_clip_rect(rect).text(
@@ -2323,9 +2361,9 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
                                 .color(warning_orange()),
                         );
                         let progress = if count > 1 {
-                            format!("Git 冲突 · {}/{}", selected_index + 1, count)
+                            format!("Git Conflict · {}/{}", selected_index + 1, count)
                         } else {
-                            format!("Git 冲突 · {count} 处")
+                            format!("Git Conflict · {count}")
                         };
                         ui.label(RichText::new(progress).size(12.0).color(fg_bright()));
                         ui.add_space(4.0);
@@ -2339,32 +2377,38 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
                                 .corner_radius(CornerRadius::same(3)),
                             )
                         };
-                        if button(ui, "采用当前")
-                            .on_hover_text(format!("保留当前分支内容（{current_label}）"))
+                        if button(ui, "Accept Current")
+                            .on_hover_text(format!(
+                                "Keep the current branch content ({current_label})"
+                            ))
                             .clicked()
                         {
                             choice = Some((selected_index, rc_core::ConflictChoice::Current));
                         }
-                        if button(ui, "采用传入")
-                            .on_hover_text(format!("保留传入分支内容（{incoming_label}）"))
+                        if button(ui, "Accept Incoming")
+                            .on_hover_text(format!(
+                                "Keep the incoming branch content ({incoming_label})"
+                            ))
                             .clicked()
                         {
                             choice = Some((selected_index, rc_core::ConflictChoice::Incoming));
                         }
-                        if button(ui, "保留双方")
-                            .on_hover_text("当前内容在前，传入内容在后")
+                        if button(ui, "Accept Both")
+                            .on_hover_text("Current content first, incoming content second")
                             .clicked()
                         {
                             choice = Some((selected_index, rc_core::ConflictChoice::Both));
                         }
-                        if button(ui, "比较")
-                            .on_hover_text("并排比较当前与传入内容")
+                        if button(ui, "Compare")
+                            .on_hover_text("Compare current and incoming content side by side")
                             .clicked()
                         {
                             compare = Some(selected_index);
                         }
-                        if button(ui, "合并编辑器")
-                            .on_hover_text("打开三路并排、可编辑结果的合并编辑器")
+                        if button(ui, "Merge Editor")
+                            .on_hover_text(
+                                "Open an editable three-way merge editor with a result pane",
+                            )
                             .clicked()
                         {
                             open_merge_editor = true;
@@ -2383,10 +2427,10 @@ pub(super) fn render_conflict_bar(app: &mut EditorApp, screen: egui::Rect, ctx: 
                             )
                             .on_hover_text(tooltip)
                         };
-                        if icon_button(ui, "chevron-up", "上一处冲突").clicked() {
+                        if icon_button(ui, "chevron-up", "Previous Conflict").clicked() {
                             navigate = Some(false);
                         }
-                        if icon_button(ui, "chevron-down", "下一处冲突").clicked() {
+                        if icon_button(ui, "chevron-down", "Next Conflict").clicked() {
                             navigate = Some(true);
                         }
                     });
@@ -2427,7 +2471,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let (continue_icon, continue_tip) = ("debug-continue", "继续 (F5)");
+                        let (continue_icon, continue_tip) = ("debug-continue", "Continue (F5)");
                         if debug_toolbar_button(
                             ui,
                             continue_icon,
@@ -2442,7 +2486,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
                         if debug_toolbar_button(
                             ui,
                             "debug-pause",
-                            "暂停 (F6)",
+                            "Pause (F6)",
                             running,
                             accent_light(),
                         )
@@ -2453,7 +2497,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
                         if debug_toolbar_button(
                             ui,
                             "debug-step-over",
-                            "单步跳过 (F10)",
+                            "Step Over (F10)",
                             stopped,
                             fg_primary(),
                         )
@@ -2464,7 +2508,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
                         if debug_toolbar_button(
                             ui,
                             "debug-step-into",
-                            "单步进入 (F11)",
+                            "Step Into (F11)",
                             stopped,
                             fg_primary(),
                         )
@@ -2475,7 +2519,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
                         if debug_toolbar_button(
                             ui,
                             "debug-step-out",
-                            "单步跳出 (Shift+F11)",
+                            "Step Out (Shift+F11)",
                             stopped,
                             fg_primary(),
                         )
@@ -2487,7 +2531,7 @@ fn render_debug_toolbar(app: &mut EditorApp, screen: egui::Rect, ctx: &egui::Con
                         if debug_toolbar_button(
                             ui,
                             "debug-stop",
-                            "停止 (Shift+F5)",
+                            "Stop (Shift+F5)",
                             true,
                             error_red(),
                         )
@@ -2527,7 +2571,7 @@ fn sidebar_header(ui: &mut egui::Ui, title: &str) -> bool {
                     )
                     .frame(false),
                 )
-                .on_hover_text("刷新")
+                .on_hover_text("Refresh")
                 .clicked()
             {
                 refresh = true;
@@ -2609,14 +2653,14 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
-            refresh = sidebar_header(ui, "资源管理器");
+            refresh = sidebar_header(ui, "Explorer");
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing.x = 2.0;
-                if small_icon_button(ui, "new-file", "新建文件").clicked() {
+                if small_icon_button(ui, "new-file", "New File").clicked() {
                     prompt_action = Some(FilePromptKind::NewFile);
                 }
-                if small_icon_button(ui, "new-folder", "新建文件夹").clicked() {
+                if small_icon_button(ui, "new-folder", "New Folder").clicked() {
                     prompt_action = Some(FilePromptKind::NewFolder);
                 }
                 let can_rename = selected_count == 1;
@@ -2630,7 +2674,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                         )
                         .frame(false),
                     )
-                    .on_hover_text("重命名 (F2)")
+                    .on_hover_text("Rename (F2)")
                     .clicked()
                 {
                     if let Some(path) = selected_paths_before.first() {
@@ -2639,9 +2683,9 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                 }
                 let can_delete = selected_count > 0;
                 let delete_hover = if selected_count > 1 {
-                    format!("删除所选 {selected_count} 项 (Delete)")
+                    format!("Delete Selected {selected_count} Items (Delete)")
                 } else {
-                    "删除 (Delete)".into()
+                    "Delete (Delete)".into()
                 };
                 if ui
                     .add_enabled(
@@ -2755,12 +2799,12 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                             let paste_available = app.explorer_clipboard.is_some();
                             response.context_menu(|ui| {
                                 ui.set_min_width(218.0);
-                                if ui.button("新建文件").clicked() {
+                                if ui.button("New File").clicked() {
                                     context_actions
                                         .push(ExplorerContextAction::NewFile(root_path.clone()));
                                     ui.close();
                                 }
-                                if ui.button("新建文件夹").clicked() {
+                                if ui.button("New Folder").clicked() {
                                     context_actions
                                         .push(ExplorerContextAction::NewFolder(root_path.clone()));
                                     ui.close();
@@ -2768,7 +2812,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                 if ui
                                     .add_enabled(
                                         paste_available,
-                                        egui::Button::new("粘贴 (Ctrl+V)"),
+                                        egui::Button::new("Paste (Ctrl+V)"),
                                     )
                                     .clicked()
                                 {
@@ -2776,18 +2820,18 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                     ui.close();
                                 }
                                 ui.separator();
-                                if ui.button("在资源管理器中显示活动文件").clicked() {
+                                if ui.button("Reveal Active File in Explorer").clicked() {
                                     context_actions.push(ExplorerContextAction::RevealActiveFile);
                                     ui.close();
                                 }
-                                if ui.button("复制工作区路径").clicked() {
+                                if ui.button("Copy Workspace Path").clicked() {
                                     context_actions
                                         .push(ExplorerContextAction::CopyPath(root_path.clone()));
                                     ui.close();
                                 }
                                 if app.workspace_file.is_some() && app.explorer.root_count() > 1 {
                                     ui.separator();
-                                    if ui.button("从工作区移除文件夹").clicked() {
+                                    if ui.button("Remove Folder from Workspace").clicked() {
                                         context_actions.push(
                                             ExplorerContextAction::RemoveRootFolder(
                                                 root_path.clone(),
@@ -2878,15 +2922,15 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                             let can_delete = !action_paths.is_empty();
                             let paste_available = app.explorer_clipboard.is_some();
                             let delete_label = if action_paths.len() > 1 {
-                                format!("删除所选 {} 项 (Delete)", action_paths.len())
+                                format!("Delete Selected {} Items (Delete)", action_paths.len())
                             } else {
-                                "删除 (Delete)".to_string()
+                                "Delete (Delete)".to_string()
                             };
                             let path = row.path.clone();
                             response.context_menu(|ui| {
                                 ui.set_min_width(218.0);
                                 if ui
-                                    .add_enabled(can_delete, egui::Button::new("复制 (Ctrl+C)"))
+                                    .add_enabled(can_delete, egui::Button::new("Copy (Ctrl+C)"))
                                     .clicked()
                                 {
                                     context_actions
@@ -2894,7 +2938,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                     ui.close();
                                 }
                                 if ui
-                                    .add_enabled(can_delete, egui::Button::new("剪切 (Ctrl+X)"))
+                                    .add_enabled(can_delete, egui::Button::new("Cut (Ctrl+X)"))
                                     .clicked()
                                 {
                                     context_actions
@@ -2904,7 +2948,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                 if ui
                                     .add_enabled(
                                         paste_available,
-                                        egui::Button::new("粘贴 (Ctrl+V)"),
+                                        egui::Button::new("Paste (Ctrl+V)"),
                                     )
                                     .clicked()
                                 {
@@ -2912,7 +2956,10 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                     ui.close();
                                 }
                                 if ui
-                                    .add_enabled(can_delete, egui::Button::new("复制一份 (Ctrl+D)"))
+                                    .add_enabled(
+                                        can_delete,
+                                        egui::Button::new("Duplicate (Ctrl+D)"),
+                                    )
                                     .clicked()
                                 {
                                     context_actions.push(ExplorerContextAction::Duplicate(
@@ -2921,12 +2968,12 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                     ui.close();
                                 }
                                 ui.separator();
-                                if ui.button("复制路径").clicked() {
+                                if ui.button("Copy Path").clicked() {
                                     context_actions
                                         .push(ExplorerContextAction::CopyPath(path.clone()));
                                     ui.close();
                                 }
-                                if ui.button("复制相对路径").clicked() {
+                                if ui.button("Copy Relative Path").clicked() {
                                     context_actions.push(ExplorerContextAction::CopyRelativePath(
                                         path.clone(),
                                     ));
@@ -2934,7 +2981,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                                 }
                                 ui.separator();
                                 if ui
-                                    .add_enabled(can_rename, egui::Button::new("重命名 (F2)"))
+                                    .add_enabled(can_rename, egui::Button::new("Rename (F2)"))
                                     .clicked()
                                 {
                                     context_actions
@@ -2987,12 +3034,12 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                         )
                         .frame(false),
                     )
-                    .on_hover_text("折叠/展开大纲")
+                    .on_hover_text("Collapse/Expand Outline")
                     .clicked()
                 {
                     outline_open_toggle = true;
                 }
-                ui.label(RichText::new("大纲").size(11.0).color(fg_muted()));
+                ui.label(RichText::new("Outline").size(11.0).color(fg_muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
                     ui.label(
@@ -3008,7 +3055,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new("当前文件没有可显示的符号")
+                            RichText::new("No symbols to display in the current file")
                                 .size(11.5)
                                 .color(fg_muted()),
                         );
@@ -3138,11 +3185,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     }
     if let Some(dragged) = app.explorer_drag_paths.as_ref() {
         if let Some(pointer) = pointer_pos {
-            let verb = if drag_copy_modifier {
-                "复制"
-            } else {
-                "移动"
-            };
+            let verb = if drag_copy_modifier { "Copy" } else { "Move" };
             let label = if dragged.len() == 1 {
                 format!(
                     "{verb} {}",
@@ -3152,7 +3195,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
                         .unwrap_or_else(|| app.workspace_relative_path(&dragged[0]))
                 )
             } else {
-                format!("{verb} {} 项", dragged.len())
+                format!("{verb} {} items", dragged.len())
             };
             egui::Area::new(egui::Id::new("vscode-explorer-drag-ghost"))
                 .order(Order::Foreground)
@@ -3213,7 +3256,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     }
     if refresh {
         app.refresh_explorer_after_fs_change();
-        app.status = "资源管理器已刷新".into();
+        app.status = "Explorer refreshed".into();
     }
     if let Some(path) = toggle_dir {
         app.explorer.toggle(&path);
@@ -3236,7 +3279,7 @@ fn render_explorer(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Context) 
     if let Some(offset) = outline_goto {
         let offset = offset.min(app.document.buffer.len_chars());
         app.select_match(offset..offset);
-        app.status = "已从大纲转到符号".into();
+        app.status = "Navigated to symbol from Outline".into();
     }
 }
 
@@ -3322,7 +3365,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(16.0);
-                ui.label(RichText::new("搜索").size(11.0).color(fg_muted()));
+                ui.label(RichText::new("Search").size(11.0).color(fg_muted()));
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -3340,7 +3383,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                         )
                         .frame(false),
                     )
-                    .on_hover_text("切换替换")
+                    .on_hover_text("Toggle Replace")
                     .clicked()
                 {
                     app.workspace_search.replace_visible = !app.workspace_search.replace_visible;
@@ -3352,7 +3395,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                         .margin(Margin::symmetric(8, 5))
                         .background_color(bg_input())
                         .text_color(fg_primary())
-                        .hint_text("在文件中搜索"),
+                        .hint_text("Search in Files"),
                 );
                 if app.workspace_search.request_focus {
                     response.request_focus();
@@ -3374,17 +3417,17 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                 let mut toggles: Vec<(&str, &str, bool, u8)> = vec![
                     (
                         "Aa",
-                        "区分大小写（忽略大小写切换）",
+                        "Match Case (toggle case sensitivity)",
                         app.workspace_search.case_insensitive,
                         0u8,
                     ),
-                    ("ab", "全词匹配", app.workspace_search.whole_word, 1u8),
-                    (".*", "使用正则表达式", app.workspace_search.use_regex, 2u8),
+                    ("ab", "Match Whole Word", app.workspace_search.whole_word, 1u8),
+                    (".*", "Use Regular Expression", app.workspace_search.use_regex, 2u8),
                 ];
                 if app.workspace_search.replace_visible {
                     toggles.push((
                         "AB",
-                        "保留大小写（全大写/首字母大写/小写匹配风格）",
+                        "Preserve Case (UPPER, Title, lower matching styles)",
                         app.workspace_search.preserve_case,
                         3u8,
                     ));
@@ -3442,7 +3485,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                     });
                 if ui
                     .add(details_button)
-                    .on_hover_text("切换搜索详细信息（包含/排除文件）")
+                    .on_hover_text("Toggle Search Details (include/exclude files)")
                     .clicked()
                 {
                     app.workspace_search.details_visible = !app.workspace_search.details_visible;
@@ -3455,14 +3498,14 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                         .on_hover_text(error);
                 }
                 let summary = if app.workspace_search.truncated {
-                    format!("{} 个结果（已截断）", app.workspace_search.results.len())
+                    format!("{} results (truncated)", app.workspace_search.results.len())
                 } else if app.workspace_search.results.is_empty()
                     && !app.workspace_search.query.is_empty()
                     && !app.workspace_search.searching
                 {
-                    "无结果".into()
+                    "No results".into()
                 } else {
-                    format!("{} 个结果", app.workspace_search.results.len())
+                    format!("{} results", app.workspace_search.results.len())
                 };
                 ui.label(RichText::new(summary).size(11.0).color(fg_muted()));
             });
@@ -3479,10 +3522,10 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                                 .margin(Margin::symmetric(8, 3))
                                 .background_color(bg_input())
                                 .text_color(fg_primary())
-                                .hint_text("包含的文件（例如 *.rs, src/**）"),
+                                .hint_text("Files to Include (for example: *.rs, src/**)"),
                         )
                         .on_hover_text(
-                            "只搜索匹配这些 glob 的文件，逗号分隔；** 跨目录，{a,b} 为选项",
+                            "Search only files matching these comma-separated globs; ** crosses directories and {a,b} selects alternatives",
                         );
                     if response.changed() {
                         start_search = true;
@@ -3505,9 +3548,9 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                                 .margin(Margin::symmetric(8, 3))
                                 .background_color(bg_input())
                                 .text_color(fg_primary())
-                                .hint_text("排除的文件（例如 **/node_modules/**）"),
+                                .hint_text("Files to Exclude (for example: **/node_modules/**)"),
                         )
-                        .on_hover_text("排除匹配这些 glob 的文件/目录；以 ! 开头的模式可重新包含");
+                        .on_hover_text("Exclude files and directories matching these globs; patterns beginning with ! re-include matches");
                     if response.changed() {
                         start_search = true;
                     }
@@ -3531,14 +3574,14 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                             .margin(Margin::symmetric(8, 5))
                             .background_color(bg_input())
                             .text_color(fg_primary())
-                            .hint_text("替换"),
+                            .hint_text("Replace"),
                     );
                     if ui
                         .add(egui::Button::new(
-                            RichText::new("全部替换").size(11.0).color(fg_primary()),
+                            RichText::new("Replace All").size(11.0).color(fg_primary()),
                         ))
                         .on_hover_text(
-                            "全部替换当前结果；正则模式支持 $0/$1/${name}/$$，AB 保留匹配大小写",
+                            "Replace all current results; regex mode supports $0/$1/${name}/$$, and AB preserves match case",
                         )
                         .clicked()
                     {
@@ -3616,7 +3659,7 @@ fn render_workspace_search(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::
                         ui.painter().text(
                             egui::pos2(row_rect.left() + 22.0, row_rect.top() + 24.0),
                             Align2::LEFT_CENTER,
-                            format!("第 {} 行，第 {} 列", hit.line, hit.column),
+                            format!("Line {}, Column {}", hit.line, hit.column),
                             FontId::proportional(10.0),
                             fg_muted(),
                         );
@@ -3665,12 +3708,12 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
         .map(|repository| {
             let label = app.git_repository_display_label(&repository.root);
             let summary = match &repository.error {
-                Some(_) => "读取失败".to_string(),
+                Some(_) => "Read failed".to_string(),
                 None => format!(
                     "{} · {} {}",
                     repository.status.branch.as_deref().unwrap_or("HEAD"),
                     repository.status.changes.len(),
-                    "个更改"
+                    "changes"
                 ),
             };
             (
@@ -3692,14 +3735,14 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, bg_border()));
-            refresh = sidebar_header(ui, "源代码管理");
+            refresh = sidebar_header(ui, "Source Control");
             if app.workspace_roots.len() > 1
                 && (app.git_workspace.loading || !repository_options.is_empty())
             {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    ui.label(RichText::new("存储库").size(11.0).color(fg_muted()));
+                    ui.label(RichText::new("Repositories").size(11.0).color(fg_muted()));
                     if app.git_workspace.loading {
                         ui.spinner();
                     }
@@ -3712,7 +3755,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                     let selected_text = repository_options
                         .get(selected_index)
                         .map(|(_, _, text)| text.clone())
-                        .unwrap_or_else(|| "正在发现存储库…".to_string());
+                        .unwrap_or_else(|| "Discovering repositories…".to_string());
                     let mut chosen: Option<usize> = None;
                     egui::ComboBox::from_id_salt("vscode-scm-repository")
                         .selected_text(RichText::new(selected_text).size(11.0).color(fg_primary()))
@@ -3745,7 +3788,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                     ui.add_space(16.0);
                     ui.spinner();
                     ui.label(
-                        RichText::new("正在读取 Git 状态…")
+                        RichText::new("Loading Git status…")
                             .size(12.0)
                             .color(fg_muted()),
                     );
@@ -3762,7 +3805,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
                     ui.label(
-                        RichText::new("当前文件夹不是 Git 仓库")
+                        RichText::new("The current folder is not a Git repository")
                             .size(12.0)
                             .color(fg_muted()),
                     );
@@ -3773,23 +3816,22 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                if small_icon_button(ui, "cloud-download", "获取远程更新（Fetch）").clicked()
-                {
+                if small_icon_button(ui, "cloud-download", "Fetch Remote Updates").clicked() {
                     git_remote_action = Some(rc_git::GitRemoteAction::Fetch);
                 }
-                if small_icon_button(ui, "repo-pull", "拉取（Fast-forward）").clicked() {
+                if small_icon_button(ui, "repo-pull", "Pull (Fast-forward)").clicked() {
                     git_remote_action = Some(rc_git::GitRemoteAction::Pull);
                 }
-                if small_icon_button(ui, "repo-push", "推送当前分支").clicked() {
+                if small_icon_button(ui, "repo-push", "Push Current Branch").clicked() {
                     git_remote_action = Some(rc_git::GitRemoteAction::Push);
                 }
-                if small_icon_button(ui, "sync", "同步（拉取后推送）").clicked() {
+                if small_icon_button(ui, "sync", "Sync (Pull, then Push)").clicked() {
                     git_remote_action = Some(rc_git::GitRemoteAction::Sync);
                 }
-                if small_icon_button(ui, "archive", "储藏更改（Stash）…").clicked() {
+                if small_icon_button(ui, "archive", "Stash Changes…").clicked() {
                     stash_prompt_requested = true;
                 }
-                let stash_tooltip = format!("管理储藏（{}）", app.git.status.stash_count);
+                let stash_tooltip = format!("Manage Stashes ({})", app.git.status.stash_count);
                 if small_icon_button(ui, "history", &stash_tooltip).clicked() {
                     stash_palette_requested = true;
                 }
@@ -3820,7 +3862,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                         .margin(Margin::symmetric(8, 5))
                         .background_color(bg_input())
                         .text_color(fg_primary())
-                        .hint_text("消息（Ctrl+Enter 提交）"),
+                        .hint_text("Message (Ctrl+Enter to commit)"),
                 );
                 if response.has_focus()
                     && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
@@ -3835,7 +3877,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 .fill(rgb(0x0e639c));
                 if ui
                     .add(commit_button)
-                    .on_hover_text("提交已暂存的更改")
+                    .on_hover_text("Commit Staged Changes")
                     .clicked()
                 {
                     commit_now = true;
@@ -3854,7 +3896,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(format!("{} 个更改", app.git.status.changes.len()))
+                        RichText::new(format!("{} changes", app.git.status.changes.len()))
                             .size(11.0)
                             .color(fg_muted()),
                     );
@@ -3866,8 +3908,11 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for (title, group) in [("合并更改", 0u8), ("暂存的更改", 1u8), ("更改", 2u8)]
-                    {
+                    for (title, group) in [
+                        ("Merge Changes", 0u8),
+                        ("Staged Changes", 1u8),
+                        ("Changes", 2u8),
+                    ] {
                         let staged = group == 1;
                         let items: Vec<_> = app
                             .git
@@ -3986,16 +4031,16 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
                                 .any(|dirty| same_file_path(dirty, &change.path));
                             let stage_tooltip = if change.kind == rc_git::GitChangeKind::Conflict {
                                 if path_is_dirty {
-                                    "请先保存文件，再标记为已解决（暂存）"
+                                    "Save the file before marking it resolved (staged)"
                                 } else {
-                                    "标记为已解决（暂存）"
+                                    "Mark as Resolved (Stage)"
                                 }
                             } else if staged {
-                                "取消暂存"
+                                "Unstage"
                             } else if path_is_dirty {
-                                "请先保存文件，再暂存更改"
+                                "Save the file before staging changes"
                             } else {
-                                "暂存更改"
+                                "Stage Changes"
                             };
                             if stage_response.on_hover_text(stage_tooltip).clicked() {
                                 stage_action = Some((change.path.clone(), staged));
@@ -4032,7 +4077,7 @@ fn render_source_control(app: &mut EditorApp, ui: &mut egui::Ui, _ctx: &egui::Co
         app.toggle_git_stage(path, staged);
     } else if let Some(path) = open_conflict {
         app.open_path(path);
-        app.status = "已打开冲突文件；使用顶部冲突操作条或命令面板解决".into();
+        app.status = "Opened the conflicted file; use the conflict action bar or Command Palette to resolve it".into();
     } else if let Some((path, staged)) = open_diff {
         app.open_git_diff(path, staged);
     }
@@ -4325,7 +4370,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if bottom_tab_button(
                     ui,
-                    "问题",
+                    "Problems",
                     (!problems.is_empty()).then_some(problems.len()),
                     active_tab == BottomPanelTab::Problems,
                 )
@@ -4335,7 +4380,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 }
                 if bottom_tab_button(
                     ui,
-                    "输出",
+                    "Output",
                     (running_count > 0).then_some(running_count),
                     active_tab == BottomPanelTab::Output,
                 )
@@ -4347,7 +4392,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                     || active_tab == BottomPanelTab::DebugConsole)
                     && bottom_tab_button(
                         ui,
-                        "调试控制台",
+                        "Debug Console",
                         None,
                         active_tab == BottomPanelTab::DebugConsole,
                     )
@@ -4355,33 +4400,33 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 {
                     select_tab = Some(BottomPanelTab::DebugConsole);
                 }
-                if bottom_tab_button(ui, "终端", None, active_tab == BottomPanelTab::Terminal)
+                if bottom_tab_button(ui, "Terminal", None, active_tab == BottomPanelTab::Terminal)
                     .clicked()
                 {
                     select_tab = Some(BottomPanelTab::Terminal);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
-                    if small_icon_button(ui, "close", "关闭面板").clicked() {
+                    if small_icon_button(ui, "close", "Close Panel").clicked() {
                         close = true;
                     }
                     match active_tab {
                         BottomPanelTab::Problems => {}
                         BottomPanelTab::Output => {
-                            if small_icon_button(ui, "trash", "清空输出").clicked() {
+                            if small_icon_button(ui, "trash", "Clear Output").clicked() {
                                 clear_output = true;
                             }
-                            if small_icon_button(ui, "debug-stop", "终止任务").clicked() {
+                            if small_icon_button(ui, "debug-stop", "Terminate Task").clicked() {
                                 terminate_task = true;
                             }
                         }
                         BottomPanelTab::Terminal => {
-                            if small_icon_button(ui, "trash", "清空当前终端输出").clicked() {
+                            if small_icon_button(ui, "trash", "Clear Current Terminal Output").clicked() {
                                 clear_terminal = true;
                             }
                         }
                         BottomPanelTab::DebugConsole => {
-                            if small_icon_button(ui, "trash", "清空调试控制台").clicked() {
+                            if small_icon_button(ui, "trash", "Clear Debug Console").clicked() {
                                 clear_debug_console = true;
                             }
                         }
@@ -4396,7 +4441,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         ui.add_space(26.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
-                                RichText::new("未检测到问题")
+                                RichText::new("No problems detected")
                                     .size(12.0)
                                     .color(fg_muted()),
                             );
@@ -4486,7 +4531,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                 BottomPanelTab::Output => {
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
-                        ui.label(RichText::new("输出通道").size(11.0).color(fg_muted()));
+                        ui.label(RichText::new("Output Channels").size(11.0).color(fg_muted()));
                         ui.add_space(4.0);
                         egui::ScrollArea::horizontal()
                             .id_salt("vscode-output-channels")
@@ -4518,7 +4563,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                             let color = if output.running {
                                 fg_primary()
-                            } else if output.status.contains("退出代码 0") {
+                            } else if output.status.contains("Exit Code 0") {
                                 Color32::from_rgb(137, 209, 133)
                             } else if output.exit_code.is_some_and(|code| code != 0) {
                                 error_red()
@@ -4546,9 +4591,9 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let text = if output.text.is_empty() && output.running {
-                                    "正在等待任务输出…"
+                                    "Waiting for task output…"
                                 } else if output.text.is_empty() {
-                                    "该通道暂无输出"
+                                    "No output in this channel yet"
                                 } else {
                                     output.text.as_str()
                                 };
@@ -4568,7 +4613,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(
-                                    "运行任务后在此显示输出。Ctrl+Shift+B 运行生成任务，Ctrl+Shift+P 运行任意任务。",
+                                    "Run a task to see its output here. Press Ctrl+Shift+B for a build task or Ctrl+Shift+P for any task.",
                                 )
                                 .size(12.0)
                                 .color(fg_muted()),
@@ -4618,7 +4663,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                     ui.spacing_mut().item_spacing.x = 2.0;
                                     for (index, label, exited, has_error) in &terminal_tabs {
                                         let display = if *exited {
-                                            format!("{label} · 退出")
+                                            format!("{label} · Exit")
                                         } else {
                                             label.clone()
                                         };
@@ -4690,16 +4735,16 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(6.0);
-                            if small_icon_button(ui, "add", "新建终端").clicked() {
+                            if small_icon_button(ui, "add", "New Terminal").clicked() {
                                 new_terminal = true;
                             }
                             if small_icon_button(
                                 ui,
                                 "search",
                                 if terminal_search_visible {
-                                    "关闭终端查找 (Esc)"
+                                    "Close Terminal Find (Esc)"
                                 } else {
-                                    "在终端中查找 (Ctrl+F)"
+                                    "Find in Terminal (Ctrl+F)"
                                 },
                             )
                             .clicked()
@@ -4740,7 +4785,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                         .background_color(bg_input())
                                         .text_color(fg_primary())
                                         .font(FontId::monospace(12.0))
-                                        .hint_text("在终端中查找"),
+                                        .hint_text("Find in Terminal"),
                                 );
                                 if search.focus {
                                     response.request_focus();
@@ -4752,20 +4797,20 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                 let count = if search.query.trim().is_empty() {
                                     String::new()
                                 } else if search.matches.is_empty() {
-                                    "无结果".into()
+                                    "No results".into()
                                 } else {
                                     format!("{} / {}", search.selected + 1, search.matches.len())
                                 };
                                 ui.label(RichText::new(count).size(11.0).color(fg_muted()));
-                                if small_icon_button(ui, "arrow-up", "上一个匹配 (Shift+Enter)").clicked()
+                                if small_icon_button(ui, "arrow-up", "Previous Match (Shift+Enter)").clicked()
                                 {
                                     previous_match = true;
                                 }
-                                if small_icon_button(ui, "arrow-down", "下一个匹配 (Enter)").clicked()
+                                if small_icon_button(ui, "arrow-down", "Next Match (Enter)").clicked()
                                 {
                                     next_match = true;
                                 }
-                                if small_icon_button(ui, "close", "关闭查找 (Esc)").clicked() {
+                                if small_icon_button(ui, "close", "Close Find (Esc)").clicked() {
                                     close_search = true;
                                 }
                                 if enter && (response.has_focus() || response.lost_focus()) {
@@ -4838,7 +4883,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             }
                             if let Some(code) = terminal_exit {
                                 ui.label(
-                                    RichText::new(format!("进程已退出（退出代码 {code}）"))
+                                    RichText::new(format!("Process exited with code {code}"))
                                         .size(11.5)
                                         .color(fg_muted()),
                                 );
@@ -5104,9 +5149,9 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                             app.terminal_focus = false;
                             ctx.memory_mut(|m| m.request_focus(surface_id));
                             app.status = if mouse_captures {
-                                "终端已聚焦：鼠标事件已发送给前台程序；Shift+拖动可选择，Ctrl+Click 打开链接，Ctrl+F 查找".into()
+                                "Terminal focused: mouse events are sent to the foreground program; Shift+drag selects text, Ctrl+Click opens links, Ctrl+F finds".into()
                             } else {
-                                "终端已聚焦：拖动选择后 Ctrl+Shift+C 复制，Ctrl+F 查找，Ctrl+Click 打开链接，Ctrl+C 中断".into()
+                                "Terminal focused: drag to select and press Ctrl+Shift+C to copy, Ctrl+F to find, Ctrl+Click to open links, Ctrl+C to interrupt".into()
                             };
                         }
                     }
@@ -5131,7 +5176,7 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                         ui.add_space(12.0);
                                         ui.label(
                                             RichText::new(
-                                                "启动调试后，程序输出、适配器消息和表达式求值结果显示在这里。",
+                                                "Program output, adapter messages and evaluation results appear here after debugging starts.",
                                             )
                                             .size(12.0)
                                             .color(fg_muted()),
@@ -5185,9 +5230,9 @@ fn render_bottom_panel(app: &mut EditorApp, ui: &mut egui::Ui, ctx: &egui::Conte
                                 .text_color(fg_primary())
                                 .font(FontId::monospace(12.0))
                                 .hint_text(if active {
-                                    "输入表达式，按 Enter 求值"
+                                    "Enter an expression and press Enter to evaluate"
                                 } else {
-                                    "启动调试后可在此输入表达式"
+                                    "Start debugging to enter expressions here"
                                 }),
                         );
                         if app.debug.console_focus_requested && active {
@@ -5462,7 +5507,7 @@ fn render_tab_strip_ui(
                 actions.activate = Some(index);
             }
             if item.preview {
-                response.on_hover_text("预览标签页：编辑或双击固定");
+                response.on_hover_text("Preview tab: edit or double-click to pin");
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5811,7 +5856,7 @@ fn render_active_editor_pane(
         app.document.extra_selections.clear();
         app.document.view.set_cursor(cursor);
         app.ensure_cursor_visible = true;
-        app.status = format!("光标 {cursor}");
+        app.status = format!("Cursor {cursor}");
         ctx.memory_mut(|m| m.request_focus(editor_id()));
     }
 
@@ -6034,7 +6079,7 @@ fn render_editor_minimap(
             egui::Id::new("vscode-editor-minimap"),
             Sense::click_and_drag(),
         )
-        .on_hover_text("单击或拖动以导航文档");
+        .on_hover_text("Click or drag to navigate the document");
     let painter = ui.painter().with_clip_rect(rect);
     let line_count = app.document.view.line_count().max(1);
     let text_right = (rect.right() - OVERVIEW_RULER_WIDTH).max(rect.left() + 1.0);
@@ -6168,7 +6213,7 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                                 .margin(Margin::symmetric(6, 4))
                                 .background_color(rgb(0x3c3c3c))
                                 .text_color(fg_primary())
-                                .hint_text("查找"),
+                                .hint_text("Find"),
                         );
                         if app.focus_find_query {
                             response.request_focus();
@@ -6183,30 +6228,36 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                             app.find.matches().len()
                         );
                         ui.label(RichText::new(count).size(11.0).color(fg_muted()));
-                        if small_icon_button(ui, "arrow-up", "上一个匹配 (Shift+Enter)").clicked()
+                        if small_icon_button(ui, "arrow-up", "Previous Match (Shift+Enter)")
+                            .clicked()
                         {
                             action = Some(2);
                         }
-                        if small_icon_button(ui, "arrow-down", "下一个匹配 (Enter)").clicked()
-                        {
+                        if small_icon_button(ui, "arrow-down", "Next Match (Enter)").clicked() {
                             action = Some(1);
                         }
-                        if small_icon_button(ui, "close", "关闭 (Esc)").clicked() {
+                        if small_icon_button(ui, "close", "Close (Esc)").clicked() {
                             action = Some(5);
                         }
                     });
                     ui.horizontal(|ui| {
-                        if toggle_chip(ui, "Aa", "忽略大小写", app.find.case_insensitive).clicked()
+                        if toggle_chip(ui, "Aa", "Match Case", app.find.case_insensitive).clicked()
                         {
                             app.find.case_insensitive = !app.find.case_insensitive;
                             action = Some(0);
                         }
-                        if toggle_chip(ui, "ab", "全词匹配", app.find.whole_word).clicked() {
+                        if toggle_chip(ui, "ab", "Match Whole Word", app.find.whole_word).clicked()
+                        {
                             app.find.whole_word = !app.find.whole_word;
                             action = Some(0);
                         }
-                        if toggle_chip(ui, ".*", "正则表达式（替换支持 $1 捕获）", app.find.regex)
-                            .clicked()
+                        if toggle_chip(
+                            ui,
+                            ".*",
+                            "Regular Expression (replacements support $1 captures)",
+                            app.find.regex,
+                        )
+                        .clicked()
                         {
                             app.find.regex = !app.find.regex;
                             action = Some(0);
@@ -6214,15 +6265,20 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                         if toggle_chip(
                             ui,
                             "AB",
-                            "保留大小写（大写/首字母大写/小写）",
+                            "Preserve Case (UPPER/Title/lower)",
                             app.find.preserve_case,
                         )
                         .clicked()
                         {
                             app.find.preserve_case = !app.find.preserve_case;
                         }
-                        if toggle_chip(ui, "选区", "仅在当前选区中查找", app.find.in_selection)
-                            .clicked()
+                        if toggle_chip(
+                            ui,
+                            "Selection",
+                            "Find in Selection Only",
+                            app.find.in_selection,
+                        )
+                        .clicked()
                         {
                             let mut refresh_scope = true;
                             if app.find.in_selection {
@@ -6231,7 +6287,10 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                                 app.find.enable_selection_scope(start..end);
                             } else {
                                 app.find.in_selection = false;
-                                app.find.error = Some("需要非空选区才能启用选区查找".into());
+                                app.find.error = Some(
+                                    "A non-empty selection is required for selection-only search"
+                                        .into(),
+                                );
                                 refresh_scope = false;
                             }
                             if refresh_scope {
@@ -6241,7 +6300,7 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                     });
                     if let Some(error) = &app.find.error {
                         ui.label(
-                            RichText::new(format!("正则错误: {error}"))
+                            RichText::new(format!("Regex error: {error}"))
                                 .size(10.5)
                                 .color(error_red()),
                         );
@@ -6256,19 +6315,19 @@ fn render_find_widget(app: &mut EditorApp, ctx: &egui::Context) {
                                     .background_color(rgb(0x3c3c3c))
                                     .text_color(fg_primary())
                                     .hint_text(if app.find.regex {
-                                        "替换（支持 $1 捕获与 ${name}）"
+                                        "Replace (supports $1 captures and ${name})"
                                     } else {
-                                        "替换"
+                                        "Replace"
                                     }),
                             );
                             if ui
-                                .add(egui::Button::new(RichText::new("替换").size(11.0)))
+                                .add(egui::Button::new(RichText::new("Replace").size(11.0)))
                                 .clicked()
                             {
                                 action = Some(3);
                             }
                             if ui
-                                .add(egui::Button::new(RichText::new("全部替换").size(11.0)))
+                                .add(egui::Button::new(RichText::new("Replace All").size(11.0)))
                                 .clicked()
                             {
                                 action = Some(4);
@@ -6366,20 +6425,20 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                             .background_color(rgb(0x3c3c3c))
                             .text_color(fg_bright())
                             .hint_text(match mode {
-                                PaletteMode::Commands => "输入命令名称",
-                                PaletteMode::Files => "按名称搜索文件",
-                                PaletteMode::Symbols => "按名称搜索符号（@）",
-                                PaletteMode::Tasks => "选择要运行的任务",
-                                PaletteMode::References => "搜索引用位置",
-                                PaletteMode::CodeActions => "选择代码动作",
-                                PaletteMode::WorkspaceSymbols => "按名称搜索工作区符号（Ctrl+T）",
-                                PaletteMode::GoToLine => "输入行号，例如 42 或 42:8",
-                                PaletteMode::Branches => "选择要切换到的 Git 分支",
-                                PaletteMode::Stashes => "搜索储藏（Enter 弹出 · Ctrl+Enter 应用 · Delete 删除）",
-                                PaletteMode::RecentWorkspaces => "搜索最近打开的工作区",
-                                PaletteMode::Snippets => "按名称搜索代码片段",
+                                PaletteMode::Commands => "Type a command name",
+                                PaletteMode::Files => "Search files by name",
+                                PaletteMode::Symbols => "Search symbols by name (@)",
+                                PaletteMode::Tasks => "Select a task to run",
+                                PaletteMode::References => "Search reference locations",
+                                PaletteMode::CodeActions => "Select a code action",
+                                PaletteMode::WorkspaceSymbols => "Search workspace symbols by name (Ctrl+T)",
+                                PaletteMode::GoToLine => "Type a line number, for example 42 or 42:8",
+                                PaletteMode::Branches => "Select a Git branch to switch to",
+                                PaletteMode::Stashes => "Search stashes (Enter pops · Ctrl+Enter applies · Delete removes)",
+                                PaletteMode::RecentWorkspaces => "Search recently opened workspaces",
+                                PaletteMode::Snippets => "Search snippets by name",
                                 PaletteMode::CallHierarchy => {
-                                    "搜索调用层次结构项（←/→ 切换传入/传出）"
+                                    "Search call hierarchy items (Left/Right switches incoming/outgoing)"
                                 }
                             }),
                     );
@@ -6563,9 +6622,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     ui.label(
                                         RichText::new(
                                             if app.palette_task_scope == Some(TaskGroup::Build) {
-                                                "没有匹配的生成任务"
+                                                "No matching build tasks"
                                             } else {
-                                                "没有匹配的任务"
+                                                "No matching tasks"
                                             },
                                         )
                                         .size(12.0)
@@ -6607,7 +6666,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                             let default_badge =
                                                 task.is_default && task.group == TaskGroup::Build;
                                             let title = if default_badge {
-                                                format!("{}  · 默认生成任务", task.label)
+                                                format!("{} · Default Build Task", task.label)
                                             } else {
                                                 task.label.clone()
                                             };
@@ -6644,7 +6703,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("没有匹配的引用")
+                                        RichText::new("No matching references")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -6724,7 +6783,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("没有匹配的代码动作")
+                                        RichText::new("No matching code actions")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -6763,7 +6822,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                 accent_light(),
                                             );
                                             let title = if action.is_preferred {
-                                                format!("{}  · 首选", action.title)
+                                                format!("{} · Preferred", action.title)
                                             } else {
                                                 action.title.clone()
                                             };
@@ -6803,7 +6862,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("正在索引工作区符号…")
+                                        RichText::new("Indexing workspace symbols…")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -6816,7 +6875,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                         .error
                                         .as_deref()
                                         .or(app.workspace_symbols.lsp_error.as_deref())
-                                        .unwrap_or("没有匹配的工作区符号");
+                                        .unwrap_or("No matching workspace symbols");
                                     ui.label(RichText::new(text).size(12.0).color(fg_muted()));
                                 });
                             } else {
@@ -6862,7 +6921,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                             );
                                             let location_label = if symbol.needs_resolve {
                                                 format!(
-                                                    "{} · 待解析",
+                                                    "{} · Pending",
                                                     relative_display(
                                                         &symbol.path,
                                                         &app.workspace_root
@@ -6900,7 +6959,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("没有匹配的最近工作区")
+                                        RichText::new("No matching recent workspaces")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -6967,7 +7026,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("没有匹配的代码片段")
+                                        RichText::new("No matching snippets")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -7055,7 +7114,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     ui.add_space(10.0);
                                     ui.label(
                                         RichText::new(
-                                            "Enter 插入代码片段 · Tab/Shift+Tab 导航占位符 · Esc 取消",
+                                            "Enter inserts the snippet · Tab/Shift+Tab moves through placeholders · Esc cancels",
                                         )
                                         .size(10.5)
                                         .color(fg_muted()),
@@ -7089,7 +7148,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                             if ui
                                                 .selectable_label(
                                                     !app.call_hierarchy_incoming,
-                                                    "传出调用",
+                                                    "Outgoing Calls",
                                                 )
                                                 .clicked()
                                             {
@@ -7098,7 +7157,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                             if ui
                                                 .selectable_label(
                                                     app.call_hierarchy_incoming,
-                                                    "传入调用",
+                                                    "Incoming Calls",
                                                 )
                                                 .clicked()
                                             {
@@ -7116,7 +7175,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("正在查询调用层次结构…")
+                                        RichText::new("Querying call hierarchy…")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -7127,7 +7186,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     let message = app
                                         .call_hierarchy_error
                                         .as_deref()
-                                        .unwrap_or("没有匹配的调用层次结构项");
+                                        .unwrap_or("No matching call hierarchy items");
                                     ui.label(
                                         RichText::new(message).size(12.0).color(fg_muted()),
                                     );
@@ -7210,7 +7269,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                     .map(|range| format!("{}:{}", range.start_line + 1, range.start_character + 1))
                                                     .collect::<Vec<_>>()
                                                     .join(", ");
-                                                format!("\n调用位置: {positions}")
+                                                format!("\nCall sites: {positions}")
                                             };
                                             let tooltip = format!(
                                                 "{}{}\n{}{}",
@@ -7236,9 +7295,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                             ui.horizontal(|ui| {
                                 ui.add_space(10.0);
                                 let hint = if app.call_hierarchy_root.is_some() {
-                                    "Enter 跳转 · ←/→ 或按钮切换传入/传出 · Esc 关闭"
+                                    "Enter jumps · Left/Right or the buttons switch incoming/outgoing · Esc closes"
                                 } else {
-                                    "Enter 选择调用层次结构根项 · Esc 关闭"
+                                    "Enter selects a call hierarchy root · Esc closes"
                                 };
                                 ui.label(RichText::new(hint).size(10.5).color(fg_muted()));
                             });
@@ -7254,14 +7313,14 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 match valid {
                                     Some((line, column)) => ui.label(
                                         RichText::new(format!(
-                                            "转到第 {line} 行，第 {column} 列 — 按 Enter 确认"
+                                            "Go to line {line}, column {column} — press Enter to confirm"
                                         ))
                                         .size(12.0)
                                         .color(fg_bright()),
                                     ),
                                     None => ui.label(
                                         RichText::new(
-                                            "输入 1 开始的行号；可选 `:列号`，按 Enter 跳转",
+                                            "Enter a 1-based line number, optionally followed by :column, then press Enter",
                                         )
                                         .size(12.0)
                                         .color(fg_muted()),
@@ -7277,7 +7336,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("没有匹配的本地分支")
+                                        RichText::new("No matching local branches")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -7329,7 +7388,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                         rect.center().y,
                                                     ),
                                                     Align2::RIGHT_CENTER,
-                                                    format!("{} 当前", icon_glyph("check")),
+                                                    format!("{} · Current", icon_glyph("check")),
                                                     FontId::proportional(10.5),
                                                     Color32::from_rgb(137, 209, 133),
                                                 );
@@ -7349,7 +7408,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                 ui.add_space(18.0);
                                 ui.vertical_centered(|ui| {
                                     ui.label(
-                                        RichText::new("没有匹配的储藏")
+                                        RichText::new("No matching stashes")
                                             .size(12.0)
                                             .color(fg_muted()),
                                     );
@@ -7394,7 +7453,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                 accent_light(),
                                             );
                                             let message = if stash.message.is_empty() {
-                                                "(未命名储藏)"
+                                                "(Unnamed stash)"
                                             } else {
                                                 stash.message.as_str()
                                             };
@@ -7430,9 +7489,9 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                                 egui::pos2(rect.right() - 4.0, rect.bottom() - 4.0),
                                             );
                                             for (id_suffix, button_rect, icon, tooltip) in [
-                                                ("pop", pop_rect, "check", "弹出储藏（应用并删除）"),
-                                                ("apply", apply_rect, "cloud-download", "应用储藏（保留记录）"),
-                                                ("drop", drop_rect, "trash", "删除储藏"),
+                                                ("pop", pop_rect, "check", "Pop Stash (Apply and Delete)"),
+                                                ("apply", apply_rect, "cloud-download", "Apply Stash (Keep Entry)"),
+                                                ("drop", drop_rect, "trash", "Delete Stash"),
                                             ] {
                                                 let button_response = ui.interact(
                                                     button_rect,
@@ -7483,7 +7542,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
                                     ui.add_space(10.0);
                                     ui.label(
                                         RichText::new(
-                                            "Enter 弹出 · Ctrl+Enter 应用 · Delete 删除 · 右侧按钮也可操作",
+                                            "Enter pops · Ctrl+Enter applies · Delete removes · buttons on the right are also available",
                                         )
                                         .size(10.5)
                                         .color(fg_muted()),
@@ -7515,7 +7574,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
         let name = app.palette_symbols[index].name.clone();
         app.palette_open = false;
         app.select_match(offset..offset);
-        app.status = format!("已转到 {name}");
+        app.status = format!("Navigated to {name}");
     } else if let Some(index) = task_action {
         let task = app.workspace_tasks[index].clone();
         app.palette_open = false;
@@ -7527,7 +7586,7 @@ fn render_palette(app: &mut EditorApp, ctx: &egui::Context) {
             location.path,
             location.line,
             location.utf16_column,
-            "已转到引用",
+            "Navigated to reference",
         );
     } else if let Some(index) = code_action {
         let action = app.palette_code_actions[index].clone();
@@ -7678,7 +7737,7 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                                         )
                                         .frame(false)
                                         .min_size(vec2(16.0, 13.0));
-                                        if ui.add(up).on_hover_text("上一个重载").clicked() {
+                                        if ui.add(up).on_hover_text("Previous Reload").clicked() {
                                             signature_cycle = Some(-1);
                                         }
                                         let down = egui::Button::new(
@@ -7688,7 +7747,7 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                                         )
                                         .frame(false)
                                         .min_size(vec2(16.0, 13.0));
-                                        if ui.add(down).on_hover_text("下一个重载").clicked() {
+                                        if ui.add(down).on_hover_text("Next Reload").clicked() {
                                             signature_cycle = Some(1);
                                         }
                                     });
@@ -7815,7 +7874,10 @@ fn render_lsp_popups(app: &mut EditorApp, ctx: &egui::Context) {
                             ui.vertical(|ui| {
                                 ui.set_width(220.0);
                                 ui.label(
-                                    RichText::new("文档").size(11.0).strong().color(fg_muted()),
+                                    RichText::new("Document")
+                                        .size(11.0)
+                                        .strong()
+                                        .color(fg_muted()),
                                 );
                                 ui.add_space(2.0);
                                 egui::ScrollArea::vertical()
@@ -7849,7 +7911,7 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
         return;
     };
     let mut close = false;
-    egui::Window::new(format!("Git 提交 — {}", view.short_hash))
+    egui::Window::new(format!("Git Commit — {}", view.short_hash))
         .id(egui::Id::new("vscode-git-commit-view"))
         .collapsible(false)
         .resizable(true)
@@ -7862,14 +7924,14 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
-                        RichText::new(format!("正在加载提交 {}…", view.short_hash))
+                        RichText::new(format!("Loading commit {}…", view.short_hash))
                             .size(12.5)
                             .color(fg_primary()),
                     );
                 });
             } else if let Some(error) = &view.error {
                 ui.label(
-                    RichText::new(format!("加载提交失败：{error}"))
+                    RichText::new(format!("Failed to load commit: {error}"))
                         .size(12.5)
                         .color(error_red()),
                 );
@@ -7884,7 +7946,7 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("关闭").color(fg_bright()))
+                                egui::Button::new(RichText::new("Close").color(fg_bright()))
                                     .fill(accent()),
                             )
                             .clicked()
@@ -7912,7 +7974,7 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.label(
-                        RichText::new(format!("父提交：{parents}"))
+                        RichText::new(format!("Parents: {parents}"))
                             .size(11.0)
                             .color(fg_muted()),
                     );
@@ -7925,14 +7987,14 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("变更统计与补丁")
+                        RichText::new("Change Statistics and Patch")
                             .size(12.0)
                             .strong()
                             .color(fg_primary()),
                     );
                     if details.diff_truncated {
                         ui.label(
-                            RichText::new("补丁过大，已截断")
+                            RichText::new("Patch is too large and was truncated")
                                 .size(11.0)
                                 .color(warning_orange()),
                         );
@@ -7946,7 +8008,7 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
                     .show(ui, |ui| {
                         if details.diff.trim().is_empty() {
                             ui.label(
-                                RichText::new("该提交没有可显示的文本差异（空提交或合并提交）")
+                                RichText::new("This commit has no textual diff to display (it is empty or a merge commit)")
                                     .size(12.0)
                                     .color(fg_muted()),
                             );
@@ -7964,11 +8026,11 @@ fn render_git_commit_view(app: &mut EditorApp, ctx: &egui::Context) {
                     });
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("关闭（Esc）").clicked() {
+                    if ui.button("Close (Esc)").clicked() {
                         close = true;
                     }
                     ui.label(
-                        RichText::new("提交详情由后台线程加载，不阻塞编辑器输入")
+                        RichText::new("Commit details load on a background thread and do not block editor input")
                             .size(10.5)
                             .color(fg_muted()),
                     );
@@ -8012,7 +8074,7 @@ fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "行内差异 · 第 {} 行 · 块 #{}",
+                                "Inline Diff · Line {} · Hunk #{}",
                                 peek.hunk.new_start.max(1),
                                 peek.hunk_index + 1
                             ))
@@ -8021,7 +8083,7 @@ fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
                             .color(fg_bright()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("关闭").clicked() {
+                            if ui.button("Close").clicked() {
                                 close = true;
                             }
                         });
@@ -8041,7 +8103,7 @@ fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
                         .show(ui, |ui| {
                             if peek.hunk.lines.is_empty() {
                                 ui.label(
-                                    RichText::new("该差异块没有可显示的文本行")
+                                    RichText::new("This diff hunk has no textual lines to display")
                                         .size(12.0)
                                         .color(fg_muted()),
                                 );
@@ -8074,18 +8136,18 @@ fn render_git_inline_peek(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.separator();
                     ui.horizontal(|ui| {
                         if can_apply {
-                            if ui.button("暂存此块").clicked() {
+                            if ui.button("Stage This Hunk").clicked() {
                                 action = Some(rc_git::QuickDiffHunkAction::Stage);
                             }
-                            if ui.button("还原此块").clicked() {
+                            if ui.button("Revert This Hunk").clicked() {
                                 action = Some(rc_git::QuickDiffHunkAction::Revert);
                             }
                         }
-                        if ui.button("打开完整差异").clicked() {
+                        if ui.button("Open Full Diff").clicked() {
                             open_full = true;
                         }
                         ui.label(
-                            RichText::new("逐块操作仅支持普通已跟踪文本文件的未暂存修改")
+                            RichText::new("Per-hunk actions are only supported for unstaged changes in regular tracked text files")
                                 .size(10.5)
                                 .color(fg_muted()),
                         );
@@ -8278,7 +8340,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
             categories.push(spec.category.clone());
         }
     }
-    egui::Window::new("设置")
+    egui::Window::new("Settings")
         .id(egui::Id::new("vscode-settings-ui"))
         .collapsible(false)
         .resizable(true)
@@ -8292,7 +8354,9 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                     .margin(Margin::symmetric(8, 5))
                     .background_color(bg_input())
                     .text_color(fg_primary())
-                    .hint_text("搜索设置（例如：字号、行号、git、fontSize）"),
+                    .hint_text(
+                        "Search settings (for example: font size, line numbers, git, fontSize)",
+                    ),
             );
             if focus_search {
                 response.request_focus();
@@ -8475,7 +8539,11 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                     if shown == 0 {
                         ui.add_space(20.0);
-                        ui.label(RichText::new("没有匹配的设置").size(12.0).color(fg_muted()));
+                        ui.label(
+                            RichText::new("No matching settings")
+                                .size(12.0)
+                                .color(fg_muted()),
+                        );
                     }
                 });
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -8485,7 +8553,7 @@ fn render_settings_window(app: &mut EditorApp, ctx: &egui::Context) {
     for (key, value) in edits {
         match app.write_user_setting(&key, value) {
             Ok(()) => error = None,
-            Err(message) => error = Some(format!("写入设置失败: {message}")),
+            Err(message) => error = Some(format!("Failed to write settings: {message}")),
         }
     }
     if open {
@@ -8509,9 +8577,9 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         "{} — {}",
         relative_display(&view.path, &app.workspace_root),
         if view.staged {
-            "已暂存的更改"
+            "Staged Changes"
         } else {
-            "更改"
+            "Changes"
         }
     );
     egui::Window::new(title)
@@ -8523,33 +8591,32 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(if view.staged {
-                        "已暂存"
-                    } else {
-                        "工作区"
-                    })
-                    .size(12.0)
-                    .color(fg_muted()),
+                    RichText::new(if view.staged { "Staged" } else { "Workspace" })
+                        .size(12.0)
+                        .color(fg_muted()),
                 );
                 if ui
                     .button(if view.staged {
-                        "取消暂存"
+                        "Unstage"
                     } else {
-                        "暂存更改"
+                        "Stage Changes"
                     })
                     .clicked()
                 {
                     toggle_stage = true;
                 }
                 ui.separator();
-                if ui.selectable_label(view.side_by_side, "并排").clicked() {
+                if ui
+                    .selectable_label(view.side_by_side, "Side by Side")
+                    .clicked()
+                {
                     view.side_by_side = true;
                 }
-                if ui.selectable_label(!view.side_by_side, "统一").clicked() {
+                if ui.selectable_label(!view.side_by_side, "Unified").clicked() {
                     view.side_by_side = false;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ui.button("Close").clicked() {
                         close = true;
                     }
                 });
@@ -8560,7 +8627,7 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     if view.files.is_empty() {
                         ui.label(
-                            RichText::new("该文件没有可显示的文本差异")
+                            RichText::new("This file has no textual diff to display")
                                 .size(12.0)
                                 .color(fg_muted()),
                         );
@@ -8575,7 +8642,7 @@ fn render_git_diff_window(app: &mut EditorApp, ctx: &egui::Context) {
                         );
                         if file.binary {
                             ui.label(
-                                RichText::new("二进制文件无法以文本方式显示")
+                                RichText::new("Binary files cannot be displayed as text")
                                     .size(12.0)
                                     .color(fg_muted()),
                             );
@@ -8954,7 +9021,7 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
     let focus_result = state.focus_result;
     state.focus_result = false;
 
-    egui::Window::new(format!("{display}: 合并编辑器"))
+    egui::Window::new(format!("{display}: Merge Editor"))
         .id(egui::Id::new("vscode-merge-editor"))
         .collapsible(false)
         .resizable(true)
@@ -8965,44 +9032,44 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
                 close = true;
             }
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("三路合并").size(14.0).color(fg_bright()));
+                ui.label(RichText::new("Three-Way Merge").size(14.0).color(fg_bright()));
                 ui.label(
-                    RichText::new(format!("冲突 {} / {}", selected_index + 1, count))
+                    RichText::new(format!("Conflicts {} / {}", selected_index + 1, count))
                         .size(12.0)
                         .color(accent_light()),
                 );
                 if edited {
                     ui.label(
-                        RichText::new("结果已手动编辑")
+                        RichText::new("Result manually edited")
                             .size(11.5)
                             .color(warning_orange()),
                     );
                 }
                 ui.separator();
-                if ui.button("← 上一处").clicked() {
+                if ui.button("← Previous").clicked() {
                     action = Some(MergeUiAction::Previous);
                 }
-                if ui.button("下一处 →").clicked() {
+                if ui.button("Next →").clicked() {
                     action = Some(MergeUiAction::Next);
                 }
                 if ui
-                    .add_enabled(!edited, egui::Button::new("重置结果"))
-                    .on_hover_text("丢弃快捷选择与手动编辑，恢复原始冲突标记")
+                    .add_enabled(!edited, egui::Button::new("Reset Result"))
+                    .on_hover_text("Discard quick picks and manual edits, restoring the original conflict markers")
                     .clicked()
                 {
                     action = Some(MergeUiAction::Reset);
                 }
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("应用合并结果").color(fg_bright()))
+                        egui::Button::new(RichText::new("Apply Merge Result").color(fg_bright()))
                             .fill(accent()),
                     )
-                    .on_hover_text("把可编辑结果作为单个可撤销事务写回文档")
+                    .on_hover_text("Write the editable result back to the document as one undoable transaction")
                     .clicked()
                 {
                     action = Some(MergeUiAction::Apply);
                 }
-                if ui.button("关闭").clicked() {
+                if ui.button("Close").clicked() {
                     close = true;
                 }
             });
@@ -9010,17 +9077,17 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
             if let Some(conflict) = &conflict {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("当前冲突：")
+                        RichText::new("Current conflict:")
                             .size(12.0)
                             .color(fg_primary()),
                     );
                     let choices = [
-                        (MergeEditorChoice::Current, "采用当前", true),
-                        (MergeEditorChoice::Incoming, "采用传入", true),
-                        (MergeEditorChoice::Both, "保留双方", true),
+                        (MergeEditorChoice::Current, "Accept Current", true),
+                        (MergeEditorChoice::Incoming, "Accept Incoming", true),
+                        (MergeEditorChoice::Both, "Accept Both", true),
                         (
                             MergeEditorChoice::Base,
-                            "采用基线",
+                            "Accept Base",
                             conflict.base.is_some(),
                         ),
                     ];
@@ -9038,11 +9105,11 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
                         let response = ui
                             .add_enabled(enabled, button)
                             .on_hover_text(if edited {
-                                "结果已手动编辑；请先重置结果再使用快捷选择"
+                                "Result has manual edits; reset the result before using quick picks"
                             } else if !available {
-                                "该冲突未包含 diff3 共同基线"
+                                "This conflict does not include a common diff3 base"
                             } else {
-                                "用此版本重建合并结果"
+                                "Rebuild the merge result with this version"
                             });
                         if response.clicked() {
                             action = Some(MergeUiAction::Choice(Some(choice)));
@@ -9050,7 +9117,7 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                     if selected_choice.is_some()
                         && ui
-                            .add_enabled(!edited, egui::Button::new("重置此块"))
+                            .add_enabled(!edited, egui::Button::new("Reset This Hunk"))
                             .clicked()
                     {
                         action = Some(MergeUiAction::Choice(None));
@@ -9060,20 +9127,20 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
                 ui.columns(3, |columns| {
                     render_merge_readonly_pane(
                         &mut columns[0],
-                        &format!("当前 · {}", conflict.current_label),
+                        &format!("Current · {}", conflict.current_label),
                         accent_light(),
                         &conflict.current,
                     );
                     if let Some(base) = &conflict.base {
                         render_merge_readonly_pane(
                             &mut columns[1],
-                            "共同基线",
+                            "Common Base",
                             fg_muted(),
                             base,
                         );
                     } else {
                         columns[1].vertical(|ui| {
-                            ui.label(RichText::new("共同基线").size(12.5).color(fg_muted()));
+                            ui.label(RichText::new("Common Base").size(12.5).color(fg_muted()));
                             egui::Frame::NONE
                                 .fill(bg_editor())
                                 .stroke(Stroke::new(1.0, bg_border()))
@@ -9081,7 +9148,7 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
                                 .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("此冲突未包含 diff3 共同基线。\n可使用 git config merge.conflictStyle diff3 生成基线，当前仍可直接编辑结果。")
+                                        RichText::new("This conflict does not include a common diff3 base.\nUse git config merge.conflictStyle diff3 to generate a base, or continue editing the result directly.")
                                             .size(11.5)
                                             .color(fg_muted()),
                                     );
@@ -9090,7 +9157,7 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                     render_merge_readonly_pane(
                         &mut columns[2],
-                        &format!("传入 · {}", conflict.incoming_label),
+                        &format!("Incoming · {}", conflict.incoming_label),
                         warning_orange(),
                         &conflict.incoming,
                     );
@@ -9100,12 +9167,12 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("合并结果（可编辑）")
+                    RichText::new("Merge Result (editable)")
                         .size(13.0)
                         .color(fg_bright()),
                 );
                 ui.label(
-                    RichText::new("快捷选择会基于原始冲突重建；手动编辑后需先重置结果再使用快捷选择")
+                    RichText::new("Quick picks rebuild from the original conflict; after manual edits, reset the result before using quick picks")
                         .size(11.0)
                         .color(fg_muted()),
                 );
@@ -9144,7 +9211,7 @@ fn render_merge_editor_window(app: &mut EditorApp, ctx: &egui::Context) {
     }
     if close {
         app.merge_editor = None;
-        app.status = "已关闭合并编辑器（未应用结果）".into();
+        app.status = "Closed the merge editor without applying the result".into();
     }
 }
 
@@ -9165,7 +9232,7 @@ fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
     };
     let mut close = false;
     let display = relative_display(&view.path, &app.workspace_root);
-    let title = format!("{display}: 当前更改 ↔ 传入更改");
+    let title = format!("{display}: Current Change ↔ Incoming Change");
     let pane_width = diff_rows_pane_width(&view.rows);
     egui::Window::new(title)
         .id(egui::Id::new("vscode-conflict-compare"))
@@ -9179,23 +9246,23 @@ fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
             }
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("冲突 {} / {}", view.index + 1, view.total))
+                    RichText::new(format!("Conflicts {} / {}", view.index + 1, view.total))
                         .size(12.0)
                         .color(fg_muted()),
                 );
                 ui.label(
-                    RichText::new(format!("当前：{}", view.current_label))
+                    RichText::new(format!("Current: {}", view.current_label))
                         .size(12.0)
                         .color(accent_light()),
                 );
                 ui.label(RichText::new("↔").size(13.0).color(fg_muted()));
                 ui.label(
-                    RichText::new(format!("传入：{}", view.incoming_label))
+                    RichText::new(format!("Incoming: {}", view.incoming_label))
                         .size(12.0)
                         .color(warning_orange()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ui.button("Close").clicked() {
                         close = true;
                     }
                 });
@@ -9209,7 +9276,7 @@ fn render_conflict_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
                         ("conflict-compare-grid", view.index, view.total),
                         &view.rows,
                         pane_width,
-                        "该冲突块两侧均为空",
+                        "Both sides of this conflict hunk are empty",
                     );
                 });
         });
@@ -9223,7 +9290,7 @@ fn render_external_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
         return;
     };
     let display = relative_display(&view.prompt.path, &app.workspace_root);
-    let title = format!("{display}: 编辑器 ↔ 磁盘");
+    let title = format!("{display}: Editor ↔ Disk");
     let pane_width = diff_rows_pane_width(&view.rows);
     let mut close = false;
     let mut decision: Option<ExternalChangeDecision> = None;
@@ -9239,18 +9306,18 @@ fn render_external_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
             }
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("编辑器（未保存）")
+                    RichText::new("Editor (unsaved)")
                         .size(12.0)
                         .color(accent_light()),
                 );
                 ui.label(RichText::new("↔").size(13.0).color(fg_muted()));
                 ui.label(
-                    RichText::new("磁盘（已更改）")
+                    RichText::new("Disk (changed)")
                         .size(12.0)
                         .color(warning_orange()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ui.button("Close").clicked() {
                         close = true;
                     }
                 });
@@ -9265,24 +9332,24 @@ fn render_external_compare_window(app: &mut EditorApp, ctx: &egui::Context) {
                         "external-compare-grid",
                         &view.rows,
                         pane_width,
-                        "编辑器与磁盘内容一致",
+                        "Editor and disk contents match",
                     );
                 });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("从磁盘重新加载").color(fg_bright()))
+                        egui::Button::new(RichText::new("Reload from Disk").color(fg_bright()))
                             .fill(accent()),
                     )
                     .clicked()
                 {
                     decision = Some(ExternalChangeDecision::ReloadFromDisk);
                 }
-                if ui.button("用编辑器内容覆盖磁盘").clicked() {
+                if ui.button("Overwrite Disk with Editor Contents").clicked() {
                     decision = Some(ExternalChangeDecision::OverwriteDisk);
                 }
-                if ui.button("保留编辑器内容").clicked() {
+                if ui.button("Keep Editor Contents").clicked() {
                     decision = Some(ExternalChangeDecision::Dismiss);
                 }
             });
@@ -9300,7 +9367,7 @@ fn render_terminal_scheme_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     };
     let mut allow = false;
     let mut cancel = false;
-    egui::Window::new("允许终端打开外部协议？")
+    egui::Window::new("Allow the terminal to open an external protocol?")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9309,7 +9376,7 @@ fn render_terminal_scheme_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.set_width(520.0);
             ui.label(
                 RichText::new(format!(
-                    "终端输出请求打开 {}: 链接，但该协议不在允许列表中。",
+                    "Terminal output requested to open a {}: link, but this scheme is not on the allow list.",
                     prompt.scheme
                 ))
                 .size(13.0)
@@ -9324,7 +9391,7 @@ fn render_terminal_scheme_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("打开外部 URI 可能启动系统协议处理程序并带来安全风险。仅在信任来源时允许；允许后会写入 terminal.integrated.allowedLinkSchemes。")
+                RichText::new("Opening an external URI can start a system protocol handler and introduce security risk. Allow it only for trusted sources; the scheme will be added to terminal.integrated.allowedLinkSchemes.")
                     .size(11.5)
                     .color(warning_orange()),
             );
@@ -9333,7 +9400,7 @@ fn render_terminal_scheme_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new(format!("允许 {} 并打开", prompt.scheme))
+                            RichText::new(format!("Allow {} and Open", prompt.scheme))
                                 .color(fg_bright()),
                         )
                         .fill(accent()),
@@ -9342,7 +9409,7 @@ fn render_terminal_scheme_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 {
                     allow = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
             });
@@ -9363,7 +9430,7 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
     };
     let mut submit = false;
     let mut cancel = false;
-    egui::Window::new("编辑断点")
+    egui::Window::new("Edit Breakpoint")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9381,13 +9448,13 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
                     .color(fg_bright()),
             );
             ui.label(
-                RichText::new("条件断点仅在表达式为真时暂停；命中次数可填数字或表达式（取决于适配器）；日志消息非空时作为 Logpoint，不暂停并输出消息。")
+                RichText::new("Conditional breakpoints pause only when the expression is true; hit counts accept a number or expression depending on the adapter; a non-empty log message creates a Logpoint that logs without pausing.")
                     .size(11.0)
                     .color(fg_muted()),
             );
             ui.add_space(10.0);
 
-            ui.label(RichText::new("条件表达式（condition）").size(11.5).color(fg_primary()));
+            ui.label(RichText::new("Condition Expression (condition)").size(11.5).color(fg_primary()));
             let condition = ui.add(
                 TextEdit::singleline(&mut editor.condition)
                     .id(egui::Id::new("vscode-breakpoint-condition"))
@@ -9396,7 +9463,7 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
                     .background_color(bg_input())
                     .text_color(fg_primary())
                     .font(FontId::monospace(12.0))
-                    .hint_text("例如：a > 1 或 x == 42"),
+                    .hint_text("For example: a > 1 or x == 42"),
             );
             if editor.focus {
                 condition.request_focus();
@@ -9404,7 +9471,7 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
             }
             ui.add_space(6.0);
 
-            ui.label(RichText::new("命中次数（hitCondition）").size(11.5).color(fg_primary()));
+            ui.label(RichText::new("Hit Count (hitCondition)").size(11.5).color(fg_primary()));
             ui.add(
                 TextEdit::singleline(&mut editor.hit_condition)
                     .id(egui::Id::new("vscode-breakpoint-hit-condition"))
@@ -9413,11 +9480,11 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
                     .background_color(bg_input())
                     .text_color(fg_primary())
                     .font(FontId::monospace(12.0))
-                    .hint_text("例如：5 或 >= 3"),
+                    .hint_text("For example: 5 or >= 3"),
             );
             ui.add_space(6.0);
 
-            ui.label(RichText::new("日志消息（logMessage）").size(11.5).color(fg_primary()));
+            ui.label(RichText::new("Log Message (logMessage)").size(11.5).color(fg_primary()));
             ui.add(
                 TextEdit::singleline(&mut editor.log_message)
                     .id(egui::Id::new("vscode-breakpoint-log-message"))
@@ -9426,25 +9493,25 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
                     .background_color(bg_input())
                     .text_color(fg_primary())
                     .font(FontId::monospace(12.0))
-                    .hint_text("例如：a = {a}, b = {b}"),
+                    .hint_text("For example: a = {a}, b = {b}"),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("保存并应用").color(fg_bright()))
+                        egui::Button::new(RichText::new("Save and Apply").color(fg_bright()))
                             .fill(accent()),
                     )
                     .clicked()
                 {
                     submit = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Enter 保存 · Esc 取消")
+                    RichText::new("Enter saves · Esc cancels")
                         .size(10.5)
                         .color(fg_muted()),
                 );
@@ -9458,7 +9525,7 @@ fn render_breakpoint_editor(app: &mut EditorApp, ctx: &egui::Context) {
         });
     if cancel {
         app.debug.cancel_breakpoint_editor();
-        app.status = "已取消编辑断点".into();
+        app.status = "Breakpoint editing cancelled".into();
     } else if submit && app.debug.save_breakpoint_editor() {
         app.status = app.debug.status.clone();
     }
@@ -9471,7 +9538,7 @@ fn render_exception_condition_editor(app: &mut EditorApp, ctx: &egui::Context) {
     };
     let mut submit = false;
     let mut cancel = false;
-    egui::Window::new("异常断点条件")
+    egui::Window::new("Exception Breakpoint Condition")
         .id(egui::Id::new("vscode-exception-condition-editor"))
         .collapsible(false)
         .resizable(false)
@@ -9484,21 +9551,21 @@ fn render_exception_condition_editor(app: &mut EditorApp, ctx: &egui::Context) {
                 ui.label(RichText::new(description).size(11.5).color(fg_primary()));
             }
             ui.label(
-                RichText::new("仅当表达式为真时匹配此异常过滤器；留空表示无条件。")
+                RichText::new("Match this exception filter only when the expression is true; leave empty for unconditional matching.")
                     .size(11.0)
                     .color(fg_muted()),
             );
             if has_session && !options_supported {
                 ui.label(
                     RichText::new(
-                        "当前适配器未声明 supportsExceptionFilterOptions：条件会保留，但当前会话不会发送。",
+                        "The adapter does not advertise supportsExceptionFilterOptions: the condition is preserved but will not be sent in this session.",
                     )
                     .size(11.0)
                     .color(warning_orange()),
                 );
             }
             ui.add_space(10.0);
-            ui.label(RichText::new("条件表达式（condition）").size(11.5).color(fg_primary()));
+            ui.label(RichText::new("Condition Expression (condition)").size(11.5).color(fg_primary()));
             let response = ui.add(
                 TextEdit::singleline(&mut editor.condition)
                     .id(egui::Id::new("vscode-exception-condition-input"))
@@ -9511,7 +9578,7 @@ fn render_exception_condition_editor(app: &mut EditorApp, ctx: &egui::Context) {
                         editor
                             .condition_description
                             .as_deref()
-                            .unwrap_or("例如：exc is not None"),
+                            .unwrap_or("For example: exc is not None"),
                     ),
             );
             if editor.focus {
@@ -9522,19 +9589,19 @@ fn render_exception_condition_editor(app: &mut EditorApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("保存并应用").color(fg_bright()))
+                        egui::Button::new(RichText::new("Save and Apply").color(fg_bright()))
                             .fill(accent()),
                     )
                     .clicked()
                 {
                     submit = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Enter 保存 · Esc 取消")
+                    RichText::new("Enter saves · Esc cancels")
                         .size(10.5)
                         .color(fg_muted()),
                 );
@@ -9548,7 +9615,7 @@ fn render_exception_condition_editor(app: &mut EditorApp, ctx: &egui::Context) {
         });
     if cancel {
         app.debug.cancel_exception_condition_editor();
-        app.status = "已取消编辑异常断点条件".into();
+        app.status = "Exception breakpoint condition editing cancelled".into();
     } else if submit && app.debug.save_exception_condition_editor() {
         app.status = app.debug.status.clone();
     }
@@ -9563,7 +9630,7 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let mut cancel = false;
     let step = prompt.answers.len() + 1;
     let description = current.description.as_deref().unwrap_or(&current.id);
-    egui::Window::new("任务输入")
+    egui::Window::new("Task Input")
         .id(egui::Id::new("vscode-task-input"))
         .collapsible(false)
         .resizable(false)
@@ -9572,7 +9639,7 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(
-                RichText::new(format!("输入 {step} / {}", prompt.total))
+                RichText::new(format!("Input {step} / {}", prompt.total))
                     .size(11.0)
                     .color(fg_muted()),
             );
@@ -9588,7 +9655,7 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                             .margin(Margin::symmetric(8, 6))
                             .background_color(bg_input())
                             .text_color(fg_primary())
-                            .hint_text("请输入值"),
+                            .hint_text("Enter a value"),
                     );
                     if prompt.focus {
                         response.request_focus();
@@ -9600,7 +9667,7 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 }
                 TaskInputKind::Command { command, .. } => {
                     ui.label(
-                        RichText::new(format!("正在解析任务输入命令：{command}"))
+                        RichText::new(format!("Resolving task input command: {command}"))
                             .size(12.0)
                             .color(fg_muted()),
                     );
@@ -9633,9 +9700,9 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 let confirm_label = if prompt.remaining.is_empty() {
-                    "运行任务"
+                    "Run Task"
                 } else {
-                    "下一步"
+                    "Next"
                 };
                 if ui
                     .add(
@@ -9646,12 +9713,12 @@ fn render_task_input_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 {
                     submit = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("Enter 确认 · Esc 取消")
+                    RichText::new("Enter confirms · Esc cancels")
                         .size(10.5)
                         .color(fg_muted()),
                 );
@@ -9671,7 +9738,7 @@ fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     };
     let mut submit = false;
     let mut cancel = false;
-    egui::Window::new("储藏更改（Stash）")
+    egui::Window::new("Stash Changes")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9679,12 +9746,12 @@ fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(430.0);
             ui.label(
-                RichText::new("将当前工作区更改保存到 Git 储藏栈。")
+                RichText::new("Save current workspace changes to the Git stash.")
                     .size(13.0)
                     .color(fg_bright()),
             );
             ui.label(
-                RichText::new("消息可选；未跟踪文件默认一并储藏，可通过选项关闭。")
+                RichText::new("Message is optional; untracked files are included by default and can be disabled below.")
                     .size(11.0)
                     .color(fg_muted()),
             );
@@ -9696,13 +9763,13 @@ fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                     .margin(Margin::symmetric(8, 5))
                     .background_color(bg_input())
                     .text_color(fg_primary())
-                    .hint_text("储藏消息（可选）"),
+                    .hint_text("Stash message (optional)"),
             );
             if prompt.focus {
                 response.request_focus();
             }
             ui.add_space(6.0);
-            ui.checkbox(&mut prompt.include_untracked, "包含未跟踪文件（-u）");
+            ui.checkbox(&mut prompt.include_untracked, "Include untracked files (-u)");
             if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 submit = true;
             }
@@ -9712,12 +9779,12 @@ fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("储藏").color(fg_bright())).fill(accent()))
+                    .add(egui::Button::new(RichText::new("Stash").color(fg_bright())).fill(accent()))
                     .clicked()
                 {
                     submit = true;
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     cancel = true;
                 }
             });
@@ -9725,7 +9792,7 @@ fn render_git_stash_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     prompt.focus = false;
     if cancel {
         app.git_stash_prompt = None;
-        app.status = "已取消储藏".into();
+        app.status = "Stash cancelled".into();
     } else if submit {
         app.submit_git_stash_prompt();
     }
@@ -9740,7 +9807,7 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let display = relative_display(&path, &app.workspace_root);
     let mut decision: Option<ExternalChangeDecision> = None;
     let mut compare = false;
-    egui::Window::new("文件已在磁盘上更改")
+    egui::Window::new("File Changed on Disk")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9749,15 +9816,15 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.set_width(470.0);
             ui.label(
                 RichText::new(if removed {
-                    "该文件已从磁盘删除，而编辑器中仍保留内容。"
+                    "This file was deleted from disk but still has content open in the editor."
                 } else {
-                    "该文件已在磁盘上被其他程序修改，而编辑器中有未保存的更改。"
+                    "This file was modified on disk by another program while the editor has unsaved changes."
                 })
                 .size(13.0)
                 .color(fg_bright()),
             );
             ui.label(
-                RichText::new("选择如何处理，避免覆盖尚未保存的工作。")
+                RichText::new("Choose how to proceed so unsaved work is not overwritten.")
                     .size(11.0)
                     .color(fg_muted()),
             );
@@ -9765,13 +9832,13 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.label(RichText::new(display).size(10.5).color(fg_muted()));
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                if !removed && ui.button("比较差异").clicked() {
+                if !removed && ui.button("Compare").clicked() {
                     compare = true;
                 }
                 if !removed
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("从磁盘重新加载").color(fg_bright()))
+                            egui::Button::new(RichText::new("Reload from Disk").color(fg_bright()))
                                 .fill(accent()),
                         )
                         .clicked()
@@ -9779,14 +9846,14 @@ fn render_external_change_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                     decision = Some(ExternalChangeDecision::ReloadFromDisk);
                 }
                 let overwrite_label = if removed {
-                    "重新创建文件"
+                    "Recreate File"
                 } else {
-                    "用编辑器内容覆盖磁盘"
+                    "Overwrite Disk with Editor Contents"
                 };
                 if ui.button(overwrite_label).clicked() {
                     decision = Some(ExternalChangeDecision::OverwriteDisk);
                 }
-                if ui.button("保留编辑器内容").clicked() {
+                if ui.button("Keep Editor Contents").clicked() {
                     decision = Some(ExternalChangeDecision::Dismiss);
                 }
             });
@@ -9807,7 +9874,7 @@ fn render_task_close_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     };
     let labels = prompt.labels.clone();
     let mut decision: Option<bool> = None;
-    egui::Window::new("任务正在运行")
+    egui::Window::new("Tasks Are Running")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9816,16 +9883,18 @@ fn render_task_close_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.set_width(460.0);
             ui.label(
                 RichText::new(format!(
-                    "有 {} 个任务正在运行。是否终止这些任务并退出 RustCode？",
+                    "{} tasks are still running. Terminate them and exit RustCode?",
                     labels.len()
                 ))
                 .size(13.0)
                 .color(fg_bright()),
             );
             ui.label(
-                RichText::new("未确认前不会关闭窗口，也不会终止任务。")
-                    .size(11.0)
-                    .color(fg_muted()),
+                RichText::new(
+                    "The window will not close and tasks will not be terminated until you confirm.",
+                )
+                .size(11.0)
+                .color(fg_muted()),
             );
             ui.add_space(8.0);
             for label in labels.iter().take(8) {
@@ -9837,7 +9906,7 @@ fn render_task_close_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             }
             if labels.len() > 8 {
                 ui.label(
-                    RichText::new(format!("…以及另外 {} 个任务", labels.len() - 8))
+                    RichText::new(format!("…and {} more tasks", labels.len() - 8))
                         .size(11.0)
                         .color(fg_muted()),
                 );
@@ -9846,14 +9915,16 @@ fn render_task_close_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.horizontal(|ui| {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("终止任务并退出").color(fg_bright()))
-                            .fill(accent()),
+                        egui::Button::new(
+                            RichText::new("Terminate Tasks and Exit").color(fg_bright()),
+                        )
+                        .fill(accent()),
                     )
                     .clicked()
                 {
                     decision = Some(true);
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     decision = Some(false);
                 }
             });
@@ -9872,14 +9943,14 @@ fn render_close_tab_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     let Some(index) = app.close_tab_prompt else {
         return;
     };
-    let title = app.tabs.title(index).unwrap_or_else(|| "文档".into());
+    let title = app.tabs.title(index).unwrap_or_else(|| "Document".into());
     let path = app
         .tabs
         .path(index)
         .map(|path| relative_display(path, &app.workspace_root))
         .unwrap_or_default();
     let mut decision: Option<CloseTabDecision> = None;
-    egui::Window::new("保存更改")
+    egui::Window::new("Save Changes")
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
@@ -9887,12 +9958,12 @@ fn render_close_tab_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_width(420.0);
             ui.label(
-                RichText::new(format!("是否保存对“{title}”的更改？"))
+                RichText::new(format!("Save changes to “{title}”?"))
                     .size(13.0)
                     .color(fg_bright()),
             );
             ui.label(
-                RichText::new("如果不保存，你的更改将会丢失。")
+                RichText::new("If you do not save, your changes will be lost.")
                     .size(11.0)
                     .color(fg_muted()),
             );
@@ -9901,15 +9972,15 @@ fn render_close_tab_prompt(app: &mut EditorApp, ctx: &egui::Context) {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add(egui::Button::new(RichText::new("保存").color(fg_bright())).fill(accent()))
+                    .add(egui::Button::new(RichText::new("Save").color(fg_bright())).fill(accent()))
                     .clicked()
                 {
                     decision = Some(CloseTabDecision::Save);
                 }
-                if ui.button("不保存").clicked() {
+                if ui.button("Don't Save").clicked() {
                     decision = Some(CloseTabDecision::Discard);
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     decision = Some(CloseTabDecision::Cancel);
                 }
             });
@@ -9944,7 +10015,7 @@ fn render_rename_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_width(420.0);
                     ui.label(
-                        RichText::new(format!("重命名符号：{}", prompt.old_name))
+                        RichText::new(format!("Rename Symbol: {}", prompt.old_name))
                             .size(12.0)
                             .color(fg_bright()),
                     );
@@ -9956,7 +10027,7 @@ fn render_rename_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                             .margin(Margin::symmetric(8, 5))
                             .background_color(bg_input())
                             .text_color(fg_bright())
-                            .hint_text("输入新名称并按 Enter"),
+                            .hint_text("Enter a new name and press Enter"),
                     );
                     if prompt.focus {
                         response.request_focus();
@@ -9969,7 +10040,7 @@ fn render_rename_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Esc 取消  ·  Enter 应用  ·  支持跨文件 WorkspaceEdit")
+                        RichText::new("Esc cancels  ·  Enter applies  ·  Cross-file WorkspaceEdit is supported")
                             .size(10.5)
                             .color(fg_muted()),
                     );
@@ -9979,7 +10050,7 @@ fn render_rename_prompt(app: &mut EditorApp, ctx: &egui::Context) {
     if cancel {
         app.rename_prompt = None;
         app.overlay_was_open = true;
-        app.status = "已取消重命名".into();
+        app.status = "Rename cancelled".into();
         ctx.memory_mut(|m| m.request_focus(editor_id()));
     } else if submit {
         app.submit_rename();
@@ -9995,11 +10066,11 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
         return;
     };
     let (title, confirm_label, is_delete) = match &prompt.kind {
-        FilePromptKind::NewFile => ("新建文件", "创建", false),
-        FilePromptKind::NewFolder => ("新建文件夹", "创建", false),
-        FilePromptKind::Rename(_) => ("重命名", "重命名", false),
-        FilePromptKind::Delete(_) => ("确认删除", "删除", true),
-        FilePromptKind::AddWorkspaceFolder => ("将文件夹添加到工作区", "添加", false),
+        FilePromptKind::NewFile => ("New File", "Create", false),
+        FilePromptKind::NewFolder => ("New Folder", "Create", false),
+        FilePromptKind::Rename(_) => ("Rename", "Rename", false),
+        FilePromptKind::Delete(_) => ("Confirm Delete", "Delete", true),
+        FilePromptKind::AddWorkspaceFolder => ("Add Folder to Workspace", "Add", false),
     };
     let mut input = prompt.input.clone();
     let mut decision: Option<bool> = None;
@@ -10014,11 +10085,11 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 if let FilePromptKind::Delete(paths) = &prompt.kind {
                     let summary = if paths.len() == 1 {
                         format!(
-                            "确定删除 {} 吗？",
+                            "Delete {}?",
                             relative_display(&paths[0], &app.workspace_root)
                         )
                     } else {
-                        format!("确定删除所选的 {} 项吗？", paths.len())
+                        format!("Delete the {} selected items?", paths.len())
                     };
                     ui.label(RichText::new(summary).size(13.0).color(fg_bright()));
                     for path in paths.iter().take(6) {
@@ -10033,14 +10104,14 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                     }
                     if paths.len() > 6 {
                         ui.label(
-                            RichText::new(format!("  …以及另外 {} 项", paths.len() - 6))
+                            RichText::new(format!("  …and {} more items", paths.len() - 6))
                                 .size(11.0)
                                 .color(fg_muted()),
                         );
                     }
                 }
                 ui.label(
-                    RichText::new("将递归删除所选文件与文件夹（不跟随符号链接），此操作不可撤销。")
+                    RichText::new("The selected files and folders will be deleted recursively (symbolic links are not followed). This cannot be undone.")
                         .size(11.0)
                         .color(fg_muted()),
                 );
@@ -10049,7 +10120,7 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 if adding_root {
                     ui.label(
                         RichText::new(
-                            "输入要添加的文件夹路径（绝对路径，或相对 .code-workspace 文件所在目录）。",
+                            "Enter a folder path to add (absolute, or relative to the .code-workspace file).",
                         )
                         .size(11.0)
                         .color(fg_muted()),
@@ -10057,9 +10128,9 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                     ui.add_space(4.0);
                 }
                 let hint = if adding_root {
-                    "例如 ../shared 或 D:/projects/shared"
+                    "For example: ../shared or D:/projects/shared"
                 } else {
-                    "输入名称或相对路径"
+                    "Enter a name or relative path"
                 };
                 let response = ui.add(
                     TextEdit::singleline(&mut input)
@@ -10091,7 +10162,7 @@ fn render_file_prompt(app: &mut EditorApp, ctx: &egui::Context) {
                 {
                     decision = Some(true);
                 }
-                if ui.button("取消").clicked() {
+                if ui.button("Cancel").clicked() {
                     decision = Some(false);
                 }
             });

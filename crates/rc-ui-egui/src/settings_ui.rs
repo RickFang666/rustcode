@@ -1,4 +1,4 @@
-//! Model for the interactive Settings window: declared specs, effective
+﻿//! Model for the interactive Settings window: declared specs, effective
 //! values and safe read/modify/write helpers for the user `settings.json`.
 
 use rc_workspace::Settings;
@@ -29,9 +29,9 @@ pub const MATCH_BRACKETS_CHOICES: &[&str] = &["always", "near", "never"];
 pub const SETTINGS_SPECS: &[SettingSpec] = &[
     SettingSpec {
         key: "editor.fontSize",
-        label: "字号",
-        description: "编辑器字体大小（8–48 像素）",
-        category: "编辑器",
+        label: "Font Size",
+        description: "Editor font size (8–48 px)",
+        category: "Editor",
         kind: SettingKind::Float {
             min: 8.0,
             max: 48.0,
@@ -40,9 +40,9 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
     },
     SettingSpec {
         key: "editor.lineHeight",
-        label: "行高",
-        description: "行高倍数（1.0–3.0）",
-        category: "编辑器",
+        label: "Line Height",
+        description: "Line-height multiplier (1.0–3.0)",
+        category: "Editor",
         kind: SettingKind::Float {
             min: 1.0,
             max: 3.0,
@@ -51,94 +51,94 @@ pub const SETTINGS_SPECS: &[SettingSpec] = &[
     },
     SettingSpec {
         key: "editor.tabSize",
-        label: "Tab 宽度",
-        description: "制表符等价的空格数（1–16）",
-        category: "编辑器",
+        label: "Tab Size",
+        description: "Number of spaces represented by a tab (1–16)",
+        category: "Editor",
         kind: SettingKind::Integer { min: 1, max: 16 },
     },
     SettingSpec {
         key: "editor.insertSpaces",
-        label: "插入空格",
-        description: "按 Tab 时插入空格而不是制表符",
-        category: "编辑器",
+        label: "Insert Spaces",
+        description: "Insert spaces instead of a tab character when pressing Tab",
+        category: "Editor",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "editor.wordSeparators",
-        label: "词分隔符",
-        description: "按词导航、按词删除和全词查找时作为分隔符的字符",
-        category: "编辑器",
+        label: "Word Separators",
+        description: "Characters treated as word separators for word navigation, deletion and whole-word search",
+        category: "Editor",
         kind: SettingKind::Text,
     },
     SettingSpec {
         key: "editor.lineNumbers",
-        label: "显示行号",
-        description: "在编辑器左侧显示行号",
-        category: "编辑器",
+        label: "Show Line Numbers",
+        description: "Show line numbers in the editor gutter",
+        category: "Editor",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "editor.minimap.enabled",
-        label: "显示缩略图",
-        description: "显示编辑器 Minimap 概览",
-        category: "编辑器",
+        label: "Show Minimap",
+        description: "Show the editor minimap overview",
+        category: "Editor",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "editor.matchBrackets",
-        label: "括号匹配高亮",
-        description: "始终高亮光标所在括号对、仅靠近括号时高亮，或关闭高亮",
-        category: "编辑器",
+        label: "Bracket Pair Highlighting",
+        description: "Always highlight the pair at the cursor, highlight only when near a bracket, or disable highlighting",
+        category: "Editor",
         kind: SettingKind::Choices(MATCH_BRACKETS_CHOICES),
     },
     SettingSpec {
         key: "editor.folding",
-        label: "代码折叠",
-        description: "显示折叠槽并按缩进计算可折叠区域",
-        category: "编辑器",
+        label: "Code Folding",
+        description: "Show folding controls and compute fold ranges from indentation",
+        category: "Editor",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "editor.columnSelection",
-        label: "列选择模式",
-        description: "启用后普通鼠标拖动和 Shift+方向键执行列（框）选择",
-        category: "编辑器",
+        label: "Column Selection Mode",
+        description: "Enable column (box) selection for normal mouse drags and Shift+Arrow keys",
+        category: "Editor",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "editor.formatOnSave",
-        label: "保存时格式化",
-        description: "保存前向语言服务器请求格式化",
-        category: "编辑器",
+        label: "Format on Save",
+        description: "Request formatting from the language server before saving",
+        category: "Editor",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "explorer.autoReveal",
-        label: "自动在资源管理器中显示",
+        label: "Auto Reveal in Explorer",
         description:
-            "打开文件时自动展开所在目录并滚动定位；关闭后仍可手动执行“在资源管理器中显示活动文件”",
-        category: "资源管理器",
+            "Automatically expand and reveal opened files in Explorer; when off, use Reveal Active File in Explorer manually",
+        category: "Explorer",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "scm.diffDecorations",
-        label: "源代码管理差异装饰",
-        description: "Git Quick Diff 在 gutter / 行内 / 概览标尺中的显示范围",
-        category: "Git 与差异",
+        label: "Source Control Diff Decorations",
+        description: "Where Git Quick Diff appears: gutter, inline preview and overview ruler",
+        category: "Git & Diff",
         kind: SettingKind::Choices(DIFF_DECORATION_CHOICES),
     },
     SettingSpec {
         key: "diffEditor.renderSideBySide",
-        label: "差异编辑器并排显示",
-        description: "完整差异窗口默认使用并排布局",
-        category: "Git 与差异",
+        label: "Side-by-Side Diff Editor",
+        description: "Use the side-by-side layout by default in the full diff editor",
+        category: "Git & Diff",
         kind: SettingKind::Bool,
     },
     SettingSpec {
         key: "merge-conflict.autoNavigateNextConflict.enabled",
-        label: "自动跳到下一处冲突",
-        description: "解决当前冲突后自动定位下一个冲突块",
-        category: "Git 与差异",
+        label: "Automatically Go to Next Conflict",
+        description: "Move to the next conflict hunk after resolving the current one",
+        category: "Git & Diff",
         kind: SettingKind::Bool,
     },
 ];
@@ -371,7 +371,7 @@ pub fn parse_editable_settings(text: &str) -> Result<Value, String> {
     if value.is_object() {
         Ok(value)
     } else {
-        Err("设置文件根必须是 JSON 对象".into())
+        Err("The settings file root must be a JSON object".into())
     }
 }
 
@@ -514,21 +514,21 @@ mod tests {
     fn query_matches_keys_labels_descriptions_and_categories() {
         let font = spec("editor.fontSize");
         assert!(setting_matches_query(font, ""));
-        assert!(setting_matches_query(font, "字号"));
+        assert!(setting_matches_query(font, "Font Size"));
         assert!(setting_matches_query(font, "FONTSIZE"));
-        assert!(setting_matches_query(font, "编辑器 字体"));
+        assert!(setting_matches_query(font, "Editor Font Size"));
         assert!(!setting_matches_query(font, "git"));
 
         let decorations = spec("scm.diffDecorations");
         assert!(setting_matches_query(decorations, "git"));
-        assert!(setting_matches_query(decorations, "差异"));
+        assert!(setting_matches_query(decorations, "diff"));
         assert!(setting_matches_query(decorations, "gutter"));
         let explorer = spec("explorer.autoReveal");
-        assert!(setting_matches_query(explorer, "资源管理器"));
-        assert!(setting_matches_query(explorer, "自动"));
+        assert!(setting_matches_query(explorer, "Explorer"));
+        assert!(setting_matches_query(explorer, "auto"));
         assert_eq!(
             setting_categories(),
-            vec!["编辑器", "资源管理器", "Git 与差异"]
+            vec!["Editor", "Explorer", "Git & Diff"]
         );
     }
 

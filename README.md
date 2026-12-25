@@ -18,7 +18,7 @@ RustCode is a native code editor written in Rust, built around a VS Code-style w
 ## Why RustCode
 
 - **Native performance, measured honestly.** The desktop release has no Electron runtime. In the latest complete same-machine baseline, RustCode used **103.19 MB Working Set** versus **318.00 MB for RSCode** and **1,758.59 MB for VS Code** at a five-second idle snapshot. Startup is competitive with RSCode but slower than VS Code, so we report both wins and losses.
-- **A familiar workbench.** Command Palette, Quick Open, split editors, tabs, minimap, Explorer, search, status bar, keybindings and VS Code-style JSONC configuration are built in.
+- **A familiar workbench.** Command Palette, Quick Open, split editors, tabs, minimap, Explorer, search, status bar, keybindings and VS Code-style JSONC configuration are built in. Primary menus, views, commands, settings and dialogs default to English; a few secondary status messages are still being migrated.
 - **Engineering tools included.** LSP client, DAP debugging, integrated terminal, tasks, Git operations, diagnostics, output panels and Tree-sitter highlighting for Rust, JavaScript/JSX and TypeScript/TSX.
 - **Designed for isolation and contribution.** WASM extension commands run in a separate extension-host process; architecture, feature status, benchmarks and development gates are documented in English and Chinese.
 

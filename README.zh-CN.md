@@ -18,7 +18,7 @@ RustCode 是用 Rust 从零构建的原生代码编辑器，采用熟悉的 VS C
 ## 为什么选择 RustCode
 
 - **原生性能，诚实测量。** 桌面版本不包含 Electron 运行时。在最近一次完整的同机基线中，RustCode 启动 5 秒后的 Working Set 为 **103.19 MB**，RSCode 为 **318.00 MB**，VS Code 为 **1,758.59 MB**。启动速度与 RSCode 接近，但仍慢于 VS Code，因此项目同时公开优势与差距。
-- **熟悉的 VS Code 式工作台。** 内置命令面板、Quick Open、并排编辑组、标签页、缩略图、资源管理器、搜索、状态栏、快捷键和 VS Code 风格 JSONC 配置。
+- **熟悉的 VS Code 式工作台。** 内置命令面板、Quick Open、并排编辑组、标签页、缩略图、资源管理器、搜索、状态栏、快捷键和 VS Code 风格 JSONC 配置。主要菜单、视图、命令、设置和对话框默认使用英文；少量次要状态消息仍在迁移中。
 - **开箱即用的工程工具。** 包含 LSP 客户端、DAP 调试、集成终端、任务系统、Git、诊断、输出面板，以及 Rust、JavaScript/JSX、TypeScript/TSX 的 Tree-sitter 语法高亮。
 - **重视隔离与协作。** WASM 扩展命令运行在独立扩展宿主进程中；架构、功能状态、基准和开发门禁均提供中英文文档。
 

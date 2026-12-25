@@ -1,4 +1,4 @@
-//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -812,10 +812,10 @@ pub(super) enum MergeEditorChoice {
 impl MergeEditorChoice {
     fn label(self) -> &'static str {
         match self {
-            Self::Current => "采用当前",
-            Self::Incoming => "采用传入",
-            Self::Both => "保留双方",
-            Self::Base => "采用基线",
+            Self::Current => "Accept Current",
+            Self::Incoming => "Accept Incoming",
+            Self::Both => "Accept Both",
+            Self::Base => "Accept Base",
         }
     }
 }
@@ -918,240 +918,297 @@ const DEFAULT_AUTO_CLOSING_PAIRS: &[(char, char)] =
 
 /// 内置命令表（id 与 VSCode 命名保持一致，便于后续接入扩展命令）。
 const COMMANDS: &[(&str, &str)] = &[
-    ("workbench.action.save", "保存文件"),
-    ("workbench.action.quickOpen", "快速打开文件"),
-    ("workbench.action.globalSearch", "在工作区中搜索"),
-    ("workbench.action.globalReplace", "在工作区中替换"),
-    ("workbench.action.showExplorer", "显示资源管理器"),
+    ("workbench.action.save", "Save File"),
+    ("workbench.action.quickOpen", "Quick Open File"),
+    ("workbench.action.globalSearch", "Search in Workspace"),
+    ("workbench.action.globalReplace", "Replace in Workspace"),
+    ("workbench.action.showExplorer", "Show Explorer"),
     (
         "workbench.files.action.showActiveFileInExplorer",
-        "在资源管理器中显示活动文件",
+        "Reveal Active File in Explorer",
     ),
-    ("workbench.action.showSourceControl", "显示源代码管理"),
-    ("workbench.action.gotoSymbol", "转到文件中的符号"),
-    ("workbench.action.showAllSymbols", "转到工作区中的符号"),
-    ("workbench.action.gotoLine", "转到行/列…"),
+    ("workbench.action.showSourceControl", "Show Source Control"),
+    ("workbench.action.gotoSymbol", "Go to Symbol in File"),
+    (
+        "workbench.action.showAllSymbols",
+        "Go to Symbol in Workspace",
+    ),
+    ("workbench.action.gotoLine", "Go to Line/Column…"),
     (
         "workbench.action.cancelExtensionCommand",
-        "取消正在执行的扩展命令",
+        "Cancel Running Extension Command",
     ),
-    ("editor.action.formatDocument", "格式化文档"),
-    ("editor.action.formatSelection", "格式化选区"),
-    ("editor.action.format", "格式化选区或文档"),
-    ("editor.action.goToReferences", "查找所有引用"),
-    ("editor.showCallHierarchy", "查看调用层次结构 (Shift+Alt+H)"),
-    ("editor.showIncomingCalls", "显示传入调用"),
-    ("editor.showOutgoingCalls", "显示传出调用"),
-    ("editor.action.rename", "重命名符号"),
-    ("editor.action.quickFix", "快速修复 / 代码动作"),
+    ("editor.action.formatDocument", "Format Document"),
+    ("editor.action.formatSelection", "Format Selection"),
+    ("editor.action.format", "Format Selection or Document"),
+    ("editor.action.goToReferences", "Find All References"),
+    (
+        "editor.showCallHierarchy",
+        "Show Call Hierarchy (Shift+Alt+H)",
+    ),
+    ("editor.showIncomingCalls", "Show Incoming Calls"),
+    ("editor.showOutgoingCalls", "Show Outgoing Calls"),
+    ("editor.action.rename", "Rename Symbol"),
+    ("editor.action.quickFix", "Quick Fix / Code Actions"),
     (
         "editor.action.triggerParameterHints",
-        "触发参数提示 (Ctrl+Shift+Space)",
+        "Trigger Parameter Hints (Ctrl+Shift+Space)",
     ),
     (
         "workbench.action.importTheme",
-        "导入 TextMate 主题（拖入 .tmTheme）",
+        "Import TextMate Theme (drag in .tmTheme)",
     ),
-    ("git.checkoutBranch", "Git: 切换分支…"),
-    ("git.stash", "Git: 储藏更改…"),
-    ("git.stashList", "Git: 管理储藏…"),
-    ("git.stashPop", "Git: 弹出最新储藏"),
-    ("git.fetch", "Git: 获取远程更新（Fetch）"),
-    ("git.pull", "Git: 拉取（Fast-forward）"),
-    ("git.push", "Git: 推送"),
-    ("git.sync", "Git: 同步（拉取后推送）"),
-    ("git.refresh", "刷新 Git 状态"),
+    ("git.checkoutBranch", "Git: Checkout Branch…"),
+    ("git.stash", "Git: Stash Changes…"),
+    ("git.stashList", "Git: Manage Stashes…"),
+    ("git.stashPop", "Git: Pop Latest Stash"),
+    ("git.fetch", "Git: Fetch Remote Updates"),
+    ("git.pull", "Git: Pull (Fast-forward)"),
+    ("git.push", "Git: Push"),
+    ("git.sync", "Git: Sync (Pull, then Push)"),
+    ("git.refresh", "Refresh Git Status"),
     (
         "git.blame.toggleEditorDecoration",
-        "Git: 切换 Git Blame 编辑器装饰",
+        "Git: Toggle Git Blame Editor Decorations",
     ),
     (
         "git.blame.toggleStatusBarItem",
-        "Git: 切换 Git Blame 状态栏项",
+        "Git: Toggle Git Blame Status Bar Item",
     ),
-    ("git.viewCommit", "Git: 查看当前行提交"),
-    ("editor.action.dirtydiff.next", "显示下一个更改 (Alt+F3)"),
+    ("git.viewCommit", "Git: View Current Line Commit"),
+    ("editor.action.dirtydiff.next", "Show Next Change (Alt+F3)"),
     (
         "editor.action.dirtydiff.previous",
-        "显示上一个更改 (Shift+Alt+F3)",
+        "Show Previous Change (Shift+Alt+F3)",
     ),
     (
         "workbench.action.editor.nextChange",
-        "转到下一个更改 (Alt+F5)",
+        "Go to Next Change (Alt+F5)",
     ),
     (
         "workbench.action.editor.previousChange",
-        "转到上一个更改 (Shift+Alt+F5)",
+        "Go to Previous Change (Shift+Alt+F5)",
     ),
-    ("merge-conflict.accept.current", "合并冲突: 采用当前更改"),
-    ("merge-conflict.accept.incoming", "合并冲突: 采用传入更改"),
+    (
+        "merge-conflict.accept.current",
+        "Merge Conflict: Accept Current Change",
+    ),
+    (
+        "merge-conflict.accept.incoming",
+        "Merge Conflict: Accept Incoming Change",
+    ),
     (
         "merge-conflict.accept.selection",
-        "合并冲突: 采用光标所在侧",
+        "Merge Conflict: Accept Selection",
     ),
-    ("merge-conflict.accept.both", "合并冲突: 保留双方更改"),
+    (
+        "merge-conflict.accept.both",
+        "Merge Conflict: Accept Both Changes",
+    ),
     (
         "merge-conflict.accept.all-current",
-        "合并冲突: 全部采用当前更改",
+        "Merge Conflict: Accept All Current Changes",
     ),
     (
         "merge-conflict.accept.all-incoming",
-        "合并冲突: 全部采用传入更改",
+        "Merge Conflict: Accept All Incoming Changes",
     ),
     (
         "merge-conflict.accept.all-both",
-        "合并冲突: 全部保留双方更改",
+        "Merge Conflict: Accept All Both Changes",
     ),
-    ("merge-conflict.next", "合并冲突: 下一处冲突"),
-    ("merge-conflict.previous", "合并冲突: 上一处冲突"),
-    ("merge-conflict.compare", "合并冲突: 比较当前与传入更改"),
-    ("merge-conflict.openMergeEditor", "合并冲突: 打开合并编辑器"),
-    ("workbench.action.debug.start", "运行/继续调试 (F5)"),
-    ("workbench.action.debug.pause", "暂停调试 (F6)"),
-    ("workbench.action.debug.stop", "停止调试 (Shift+F5)"),
-    ("workbench.action.debug.restart", "重启调试 (Ctrl+Shift+F5)"),
-    ("workbench.action.debug.editBreakpoint", "编辑断点条件…"),
-    ("workbench.action.debug.stepOver", "单步跳过 (F10)"),
-    ("workbench.action.debug.stepInto", "单步进入 (F11)"),
-    ("workbench.action.debug.stepOut", "单步跳出 (Shift+F11)"),
-    ("workbench.action.debug.toggleBreakpoint", "切换断点 (F9)"),
+    ("merge-conflict.next", "Merge Conflict: Next Conflict"),
+    (
+        "merge-conflict.previous",
+        "Merge Conflict: Previous Conflict",
+    ),
+    (
+        "merge-conflict.compare",
+        "Merge Conflict: Compare Current and Incoming Changes",
+    ),
+    (
+        "merge-conflict.openMergeEditor",
+        "Merge Conflict: Open Merge Editor",
+    ),
+    (
+        "workbench.action.debug.start",
+        "Run/Continue Debugging (F5)",
+    ),
+    ("workbench.action.debug.pause", "Pause Debugging (F6)"),
+    ("workbench.action.debug.stop", "Stop Debugging (Shift+F5)"),
+    (
+        "workbench.action.debug.restart",
+        "Restart Debugging (Ctrl+Shift+F5)",
+    ),
+    (
+        "workbench.action.debug.editBreakpoint",
+        "Edit Breakpoint Condition…",
+    ),
+    ("workbench.action.debug.stepOver", "Step Over (F10)"),
+    ("workbench.action.debug.stepInto", "Step Into (F11)"),
+    ("workbench.action.debug.stepOut", "Step Out (Shift+F11)"),
+    (
+        "workbench.action.debug.toggleBreakpoint",
+        "Toggle Breakpoint (F9)",
+    ),
     (
         "workbench.action.debug.configure",
-        "打开调试配置 (launch.json)",
+        "Open Debug Configuration (launch.json)",
     ),
-    ("workbench.action.debug.showConsole", "显示调试控制台"),
+    ("workbench.action.debug.showConsole", "Show Debug Console"),
     (
         "workbench.action.debug.showRunAndDebug",
-        "显示运行和调试视图 (Ctrl+Shift+D)",
+        "Show Run and Debug View (Ctrl+Shift+D)",
     ),
-    ("workbench.action.toggleExplorer", "显示/隐藏资源管理器"),
-    ("workbench.action.splitEditor", "拆分编辑器 (Ctrl+\\)"),
-    ("workbench.action.joinAllGroups", "合并所有编辑器组"),
+    ("workbench.action.toggleExplorer", "Show/Hide Explorer"),
+    ("workbench.action.splitEditor", "Split Editor (Ctrl+\\\\)"),
+    ("workbench.action.joinAllGroups", "Join All Editor Groups"),
     (
         "workbench.action.moveEditorToNextGroup",
-        "移动当前标签到另一编辑器组",
+        "Move Current Tab to Next Editor Group",
     ),
     (
         "workbench.action.focusFirstEditorGroup",
-        "聚焦第一个编辑器组 (Ctrl+1)",
+        "Focus First Editor Group (Ctrl+1)",
     ),
     (
         "workbench.action.focusSecondEditorGroup",
-        "聚焦第二个编辑器组 (Ctrl+2)",
+        "Focus Second Editor Group (Ctrl+2)",
     ),
-    ("workbench.action.closeTab", "关闭标签页"),
-    ("workbench.action.nextTab", "下一个标签页"),
-    ("workbench.action.previousTab", "上一个标签页"),
-    ("edit.undo", "撤销"),
-    ("edit.redo", "重做"),
-    ("edit.selectAll", "全选"),
+    ("workbench.action.closeTab", "Close Tab"),
+    ("workbench.action.nextTab", "Next Tab"),
+    ("workbench.action.previousTab", "Previous Tab"),
+    ("edit.undo", "Undo"),
+    ("edit.redo", "Redo"),
+    ("edit.selectAll", "Select All"),
     (
         "editor.action.smartSelect.expand",
-        "展开选择 (Shift+Alt+Right)",
+        "Expand Selection (Shift+Alt+Right)",
     ),
     (
         "editor.action.smartSelect.shrink",
-        "缩小选择 (Shift+Alt+Left)",
+        "Shrink Selection (Shift+Alt+Left)",
     ),
-    ("workbench.action.find", "查找"),
-    ("workbench.action.replace", "替换"),
-    ("cursorWordLeft", "向左按词移动 (Ctrl+Left)"),
-    ("cursorWordLeftSelect", "向左按词扩展选区 (Ctrl+Shift+Left)"),
-    ("cursorWordRight", "向右按词移动 (Ctrl+Right)"),
+    ("workbench.action.find", "Find"),
+    ("workbench.action.replace", "Replace"),
+    ("cursorWordLeft", "Cursor Word Left (Ctrl+Left)"),
+    (
+        "cursorWordLeftSelect",
+        "Extend Selection Word Left (Ctrl+Shift+Left)",
+    ),
+    ("cursorWordRight", "Cursor Word Right (Ctrl+Right)"),
     (
         "cursorWordRightSelect",
-        "向右按词扩展选区 (Ctrl+Shift+Right)",
+        "Extend Selection Word Right (Ctrl+Shift+Right)",
     ),
-    ("deleteWordLeft", "删除左侧词 (Ctrl+Backspace)"),
-    ("deleteWordRight", "删除右侧词 (Ctrl+Delete)"),
+    ("deleteWordLeft", "Delete Word Left (Ctrl+Backspace)"),
+    ("deleteWordRight", "Delete Word Right (Ctrl+Delete)"),
     (
         "editor.action.insertCursorAbove",
-        "在上方添加光标 (Ctrl+Alt+Up)",
+        "Add Cursor Above (Ctrl+Alt+Up)",
     ),
     (
         "editor.action.insertCursorBelow",
-        "在下方添加光标 (Ctrl+Alt+Down)",
+        "Add Cursor Below (Ctrl+Alt+Down)",
     ),
-    ("cursorColumnSelectUp", "向上扩展列选择 (Ctrl+Shift+Alt+Up)"),
+    (
+        "cursorColumnSelectUp",
+        "Column Select Up (Ctrl+Shift+Alt+Up)",
+    ),
     (
         "cursorColumnSelectDown",
-        "向下扩展列选择 (Ctrl+Shift+Alt+Down)",
+        "Column Select Down (Ctrl+Shift+Alt+Down)",
     ),
     (
         "cursorColumnSelectLeft",
-        "向左扩展列选择 (Ctrl+Shift+Alt+Left)",
+        "Column Select Left (Ctrl+Shift+Alt+Left)",
     ),
     (
         "cursorColumnSelectRight",
-        "向右扩展列选择 (Ctrl+Shift+Alt+Right)",
+        "Column Select Right (Ctrl+Shift+Alt+Right)",
     ),
     (
         "cursorColumnSelectPageUp",
-        "向上翻页扩展列选择 (Ctrl+Shift+Alt+PageUp)",
+        "Column Select Page Up (Ctrl+Shift+Alt+PageUp)",
     ),
     (
         "cursorColumnSelectPageDown",
-        "向下翻页扩展列选择 (Ctrl+Shift+Alt+PageDown)",
+        "Column Select Page Down (Ctrl+Shift+Alt+PageDown)",
     ),
-    ("editor.action.toggleColumnSelection", "切换列选择模式"),
-    ("editor.fold", "折叠当前区域 (Ctrl+Shift+[)"),
-    ("editor.unfold", "展开当前区域 (Ctrl+Shift+])"),
-    ("editor.toggleFold", "切换折叠 (Ctrl+K Ctrl+L)"),
-    ("editor.foldRecursively", "递归折叠"),
-    ("editor.unfoldRecursively", "递归展开"),
-    ("editor.foldAll", "全部折叠 (Ctrl+K Ctrl+0)"),
-    ("editor.unfoldAll", "全部展开 (Ctrl+K Ctrl+J)"),
-    ("edit.toggleComment", "切换行注释"),
-    ("editor.action.blockComment", "切换块注释"),
+    (
+        "editor.action.toggleColumnSelection",
+        "Toggle Column Selection Mode",
+    ),
+    ("editor.fold", "Fold Region (Ctrl+Shift+[)"),
+    ("editor.unfold", "Unfold Region (Ctrl+Shift+])"),
+    ("editor.toggleFold", "Toggle Fold (Ctrl+K Ctrl+L)"),
+    ("editor.foldRecursively", "Fold Recursively"),
+    ("editor.unfoldRecursively", "Unfold Recursively"),
+    ("editor.foldAll", "Fold All (Ctrl+K Ctrl+0)"),
+    ("editor.unfoldAll", "Unfold All (Ctrl+K Ctrl+J)"),
+    ("edit.toggleComment", "Toggle Line Comment"),
+    ("editor.action.blockComment", "Toggle Block Comment"),
     (
         "editor.action.jumpToBracket",
-        "转到匹配括号 (Ctrl+Shift+\\)",
+        "Jump to Matching Bracket (Ctrl+Shift+\\\\)",
     ),
-    ("editor.action.selectToBracket", "选择到括号"),
+    ("editor.action.selectToBracket", "Select to Bracket"),
     (
         "editor.action.removeBrackets",
-        "移除匹配括号 (Ctrl+Alt+Backspace)",
+        "Remove Matching Brackets (Ctrl+Alt+Backspace)",
     ),
-    ("editor.action.indentLines", "增加行缩进"),
-    ("editor.action.outdentLines", "减少行缩进"),
-    ("editor.action.moveLinesUpAction", "向上移动行 (Alt+Up)"),
-    ("editor.action.moveLinesDownAction", "向下移动行 (Alt+Down)"),
+    ("editor.action.indentLines", "Indent Lines"),
+    ("editor.action.outdentLines", "Outdent Lines"),
+    ("editor.action.moveLinesUpAction", "Move Line Up (Alt+Up)"),
+    (
+        "editor.action.moveLinesDownAction",
+        "Move Line Down (Alt+Down)",
+    ),
     (
         "editor.action.copyLinesUpAction",
-        "向上复制行 (Shift+Alt+Up)",
+        "Copy Line Up (Shift+Alt+Up)",
     ),
     (
         "editor.action.copyLinesDownAction",
-        "向下复制行 (Shift+Alt+Down)",
+        "Copy Line Down (Shift+Alt+Down)",
     ),
-    ("view.toggleLineNumbers", "显示/隐藏行号"),
-    ("editor.action.toggleMinimap", "切换缩略图 (Minimap)"),
-    ("workbench.action.openSettings", "首选项: 打开设置"),
+    ("view.toggleLineNumbers", "Show/Hide Line Numbers"),
+    ("editor.action.toggleMinimap", "Toggle Minimap"),
+    (
+        "workbench.action.openSettings",
+        "Preferences: Open Settings",
+    ),
     (
         "workbench.action.openSettingsJson",
-        "首选项: 打开用户设置 (JSON)",
+        "Preferences: Open User Settings (JSON)",
     ),
     (
         "workbench.action.openGlobalKeybindings",
-        "首选项: 打开键盘快捷方式 (JSON)",
+        "Preferences: Open Keyboard Shortcuts (JSON)",
     ),
-    ("workbench.action.openRecent", "文件: 打开最近的工作区…"),
+    (
+        "workbench.action.openRecent",
+        "File: Open Recent Workspace…",
+    ),
     (
         "workbench.action.addRootFolder",
-        "工作区: 将文件夹添加到工作区…",
+        "Workspace: Add Folder to Workspace…",
     ),
     (
         "workbench.action.removeRootFolder",
-        "工作区: 从工作区移除文件夹",
+        "Workspace: Remove Folder from Workspace",
     ),
-    ("rustcode.reloadConfig", "重新加载设置与快捷键"),
-    ("rustcode.lsp.hover", "LSP: 显示悬停信息"),
-    ("rustcode.lsp.definition", "LSP: 转到定义"),
-    ("rustcode.lsp.completion", "LSP: 触发补全"),
-    ("editor.action.insertSnippet", "代码片段: 插入代码片段"),
-    ("workbench.action.terminal.focusFind", "终端: 查找"),
-    ("workbench.action.terminal.copySelection", "终端: 复制选区"),
-    ("workbench.action.quit", "退出"),
+    ("rustcode.reloadConfig", "Reload Settings and Keybindings"),
+    ("rustcode.lsp.hover", "LSP: Show Hover"),
+    ("rustcode.lsp.definition", "LSP: Go to Definition"),
+    ("rustcode.lsp.completion", "LSP: Trigger Completion"),
+    ("editor.action.insertSnippet", "Snippets: Insert Snippet"),
+    ("workbench.action.terminal.focusFind", "Terminal: Find"),
+    (
+        "workbench.action.terminal.copySelection",
+        "Terminal: Copy Selection",
+    ),
+    ("workbench.action.quit", "Exit"),
 ];
 
 /// 命令面板的两种模式。
@@ -7879,7 +7936,10 @@ impl EditorApp {
         self.task_close_prompt = Some(TaskClosePrompt {
             labels: labels.clone(),
         });
-        self.status = format!("有 {} 个任务正在运行，等待确认退出", labels.len());
+        self.status = format!(
+            "{} tasks are still running; waiting for confirmation",
+            labels.len()
+        );
     }
 
     pub(super) fn confirm_close_with_tasks(&mut self, ctx: &egui::Context) {
@@ -7934,7 +7994,7 @@ impl EditorApp {
         if self.running_tasks[index].terminate() {
             self.status = format!("正在终止任务: {label}");
         } else {
-            self.status = format!("任务已结束: {label}");
+            self.status = format!("Task finished: {label}");
         }
     }
 
@@ -8037,7 +8097,7 @@ impl EditorApp {
                         output.exit_code = code;
                         output.duration_ms = Some(elapsed_ms);
                         output.status = if cancelled {
-                            "已终止".into()
+                            "Terminated".into()
                         } else if success {
                             "任务完成（退出代码 0）".into()
                         } else if let Some(code) = code {
@@ -8056,7 +8116,7 @@ impl EditorApp {
                     output.status.as_str(),
                     "正在运行" | "后台运行中" | "后台任务就绪"
                 ) {
-                    output.status = "已结束".into();
+                    output.status = "Finished".into();
                 }
             }
         }
@@ -8773,7 +8833,8 @@ impl EditorApp {
             FontId::monospace(font_size),
             fg,
         );
-        let response = response.on_hover_text("单击打开此删除块的差异预览");
+        let response =
+            response.on_hover_text("Click to open the diff preview for this deleted hunk");
         if response.clicked() {
             let anchor_x = rect.left() + self.text_x_offset();
             self.terminal_keyboard_active = false;
@@ -9408,7 +9469,7 @@ impl EditorApp {
             rc_git::GitRemoteAction::Pull | rc_git::GitRemoteAction::Sync
         ) && self.any_dirty_all_groups()
         {
-            self.status = "Git 拉取/同步已取消：存在未保存的标签页".into();
+            self.status = "Cancelled Git pull/sync: unsaved tabs exist".into();
             return;
         }
         if self.git.action_loading {
@@ -11989,7 +12050,7 @@ impl EditorApp {
             .any(|path| path != active_path);
         let touches_other = normalized.keys().any(|path| path != &active_path);
         if touches_other && dirty_other {
-            self.status = "已取消工作区编辑：其他标签页存在未保存修改".into();
+            self.status = "Cancelled workspace edit: another tab has unsaved changes".into();
             return false;
         }
 
@@ -13609,34 +13670,34 @@ impl EditorApp {
             let extension_entries = self.extension_editor_menu_entries();
             ui.set_min_width(232.0);
             if ui
-                .add_enabled(has_selection, egui::Button::new("剪切 (Ctrl+X)"))
+                .add_enabled(has_selection, egui::Button::new("Cut (Ctrl+X)"))
                 .clicked()
             {
                 action = Some(EditorContextAction::Cut);
                 ui.close();
             }
             if ui
-                .add_enabled(has_selection, egui::Button::new("复制 (Ctrl+C)"))
+                .add_enabled(has_selection, egui::Button::new("Copy (Ctrl+C)"))
                 .clicked()
             {
                 action = Some(EditorContextAction::Copy);
                 ui.close();
             }
-            if ui.button("粘贴 (Ctrl+V)").clicked() {
+            if ui.button("Paste (Ctrl+V)").clicked() {
                 action = Some(EditorContextAction::Paste);
                 ui.close();
             }
             ui.separator();
-            if ui.button("全选 (Ctrl+A)").clicked() {
+            if ui.button("Select All (Ctrl+A)").clicked() {
                 action = Some(EditorContextAction::SelectAll);
                 ui.close();
             }
-            if ui.button("格式化文档 (Shift+Alt+F)").clicked() {
+            if ui.button("Format Document (Shift+Alt+F)").clicked() {
                 action = Some(EditorContextAction::FormatDocument);
                 ui.close();
             }
             ui.separator();
-            if ui.button("命令面板… (Ctrl+Shift+P)").clicked() {
+            if ui.button("Command Palette… (Ctrl+Shift+P)").clicked() {
                 action = Some(EditorContextAction::CommandPalette);
                 ui.close();
             }
@@ -15396,7 +15457,7 @@ impl EditorApp {
                                 .size((font_size - 2.0).max(10.0))
                                 .color(placeholder_fg),
                         ))
-                        .on_hover_text(format!("已折叠 {hidden_lines} 行"));
+                        .on_hover_text(format!("Folded {hidden_lines} lines"));
                     });
             }
             if self.debug.is_stopped() {
@@ -15438,7 +15499,10 @@ impl EditorApp {
                             .size(10.5)
                             .color(Color32::from_rgb(0x9c, 0xdc, 0xfe)),
                     )
-                    .on_hover_text(format!("该行还有 {} 个内联值未显示", total - 3));
+                    .on_hover_text(format!(
+                        "{} more inline values are hidden on this line",
+                        total - 3
+                    ));
                 }
             }
             if line.is_cursor_line && self.git_blame.editor_enabled() {
@@ -18690,7 +18754,7 @@ mod tests {
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
         assert!(
-            shapes.contains("复合配置"),
+            shapes.contains("Compound configuration"),
             "compound label missing: {shapes}"
         );
         assert!(shapes.contains("Pair"), "compound name missing: {shapes}");
@@ -19509,7 +19573,7 @@ mod tests {
             "completion docs missing: {shapes}"
         );
         assert!(
-            shapes.contains("文档"),
+            shapes.contains("Document"),
             "completion docs heading missing: {shapes}"
         );
         drop(app);
@@ -20319,7 +20383,7 @@ fn main() {
                 new_text: "new".into(),
             }],
         );
-        app.apply_workspace_edit(changes, "重命名符号");
+        app.apply_workspace_edit(changes, "Rename Symbol");
         assert_eq!(app.document.buffer.to_string(), "let new = 1;\n");
         assert!(app.document.dirty);
         assert_eq!(
@@ -20362,8 +20426,8 @@ fn main() {
                 new_text: "// server edit\n".into(),
             }],
         );
-        app.apply_workspace_edit(changes, "重命名符号");
-        assert!(app.status.contains("取消"), "status={}", app.status);
+        app.apply_workspace_edit(changes, "Rename Symbol");
+        assert!(app.status.contains("Cancel"), "status={}", app.status);
         assert_eq!(std::fs::read_to_string(&second).unwrap(), "fn dirty() {}\n");
         assert_eq!(app.document.buffer.to_string(), "let old = 1;\n");
         let _ = std::fs::remove_dir_all(root);
@@ -21334,7 +21398,7 @@ fn main() {
 
         app.insert_text("// dirty\n");
         app.run_git_remote_action(rc_git::GitRemoteAction::Pull);
-        assert!(app.status.contains("取消"), "status={}", app.status);
+        assert!(app.status.contains("Cancel"), "status={}", app.status);
         assert!(!app.git.action_loading);
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -21584,7 +21648,7 @@ fn main() {
         let by_id = filtered_commands("togglecomment");
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0].0, "edit.toggleComment");
-        let by_title = filtered_commands("保存");
+        let by_title = filtered_commands("Save");
         assert_eq!(by_title[0].0, "workbench.action.save");
         assert!(filtered_commands("不存在的命令").is_empty());
     }
@@ -21658,7 +21722,7 @@ fn main() {
         let filtered = app.command_palette_entries();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].0, "demo.greet");
-        app.palette_query = "保存".into();
+        app.palette_query = "Save".into();
         let filtered = app.command_palette_entries();
         assert!(filtered.iter().any(|(id, _)| id == "workbench.action.save"));
         assert!(!filtered.iter().any(|(id, _)| id == "demo.greet"));
@@ -21990,7 +22054,7 @@ fn main() {
         output.textures_delta.clear();
         let bar_debug = format!("{:?}", output.shapes);
         assert!(
-            bar_debug.contains("Git 冲突"),
+            bar_debug.contains("Git Conflict"),
             "conflict bar was not rendered: {bar_debug}"
         );
 
@@ -22126,7 +22190,7 @@ fn main() {
             super::shell::render_conflict_bar(&mut app, ui.max_rect(), &ctx)
         });
         output.textures_delta.clear();
-        assert!(!format!("{:?}", output.shapes).contains("Git 冲突"));
+        assert!(!format!("{:?}", output.shapes).contains("Git Conflict"));
 
         assert!(COMMANDS
             .iter()
@@ -22265,7 +22329,7 @@ fn main() {
             "commit metadata missing: {debug}"
         );
         assert!(
-            debug.contains("变更统计与补丁") || debug.contains("+alpha"),
+            debug.contains("Change Statistics and Patch") || debug.contains("+alpha"),
             "commit patch missing: {debug}"
         );
         assert!(
@@ -22526,10 +22590,10 @@ fn main() {
         rendered.textures_delta.clear();
         let side_by_side = format!("{:?}", rendered.shapes);
         assert!(
-            side_by_side.contains("并排"),
+            side_by_side.contains("Side by Side"),
             "side-by-side control missing"
         );
-        assert!(side_by_side.contains("统一"), "unified control missing");
+        assert!(side_by_side.contains("Unified"), "unified control missing");
         assert!(side_by_side.contains("old-one"));
         assert!(side_by_side.contains("new-one"));
         assert!(side_by_side.contains("keep"));
@@ -22683,15 +22747,15 @@ fn main() {
         peek_output.textures_delta.clear();
         let peek_shapes = format!("{:?}", peek_output.shapes);
         assert!(
-            peek_shapes.contains("行内差异"),
+            peek_shapes.contains("Inline Diff"),
             "inline peek title missing"
         );
         assert!(
-            peek_shapes.contains("暂存此块"),
+            peek_shapes.contains("Stage This Hunk"),
             "stage-hunk action missing"
         );
         assert!(
-            peek_shapes.contains("还原此块"),
+            peek_shapes.contains("Revert This Hunk"),
             "revert-hunk action missing"
         );
         assert!(peek_shapes.contains("-two"), "removed hunk line missing");
@@ -22863,8 +22927,8 @@ fn main() {
         let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         let debug = format!("{:?}", output.shapes);
-        assert!(debug.contains("当前更改"), "compare title missing");
-        assert!(debug.contains("传入更改"), "compare title missing");
+        assert!(debug.contains("Current Change"), "compare title missing");
+        assert!(debug.contains("Incoming Change"), "compare title missing");
         assert!(debug.contains("current-one"), "current side missing");
         assert!(debug.contains("incoming-one"), "incoming side missing");
 
@@ -22975,7 +23039,7 @@ fn main() {
         let mut output = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         output.textures_delta.clear();
         let debug = format!("{:?}", output.shapes);
-        assert!(debug.contains("任务输入"), "task input window missing");
+        assert!(debug.contains("Task Input"), "task input window missing");
         assert!(debug.contains("Task target"), "input description missing");
 
         app.task_input_prompt.as_mut().unwrap().value = "debug-value".into();
@@ -23317,7 +23381,10 @@ fn main() {
         });
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
-        assert!(shapes.contains("异常断点条件"), "{shapes}");
+        assert!(
+            shapes.contains("Exception Breakpoint Condition"),
+            "{shapes}"
+        );
         assert!(shapes.contains("Uncaught Exceptions"), "{shapes}");
         assert!(shapes.contains("Break on uncaught exceptions"), "{shapes}");
         assert!(shapes.contains("Python exception expression"), "{shapes}");
@@ -23716,7 +23783,7 @@ fn main() {
         output.textures_delta.clear();
         let shapes = format!("{:?}", output.shapes);
         assert!(
-            shapes.contains("任务正在运行"),
+            shapes.contains("tasks are still running"),
             "close modal missing: {shapes}"
         );
         assert!(
@@ -23764,7 +23831,7 @@ fn main() {
         for label in ["prompt-on-close", "silent-background"] {
             let status = app.task_outputs[label].status.as_str();
             assert!(
-                matches!(status, "已终止" | "已结束"),
+                matches!(status, "Terminated" | "Finished"),
                 "unexpected terminal status for {label}: {status}"
             );
         }
@@ -24984,7 +25051,7 @@ fn main() {
         let key = app.lsp_active_key.as_deref().expect("new LSP selection");
         assert!(key.starts_with("config:new-python@"), "key={key}");
         assert!(key.contains(&project.display().to_string()), "key={key}");
-        assert!(app.lsp.status.contains("启动") || app.lsp.status.contains("失败"));
+        assert!(app.lsp.status.contains("启动") || app.lsp.status.contains("Failed"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -25773,9 +25840,9 @@ fn main() {
         });
         output.textures_delta.clear();
         let shapes = format!("{:?}", output.shapes);
-        assert!(shapes.contains("设置"), "Settings window title missing");
-        assert!(shapes.contains("字号"), "font-size row missing");
-        assert!(shapes.contains("显示缩略图"), "minimap row missing");
+        assert!(shapes.contains("Settings"), "Settings window title missing");
+        assert!(shapes.contains("Font Size"), "font-size row missing");
+        assert!(shapes.contains("Show Minimap"), "minimap row missing");
         assert!(app.settings_ui.is_some());
 
         // Typing a query filters the list: "gutter" surfaces the diff-decoration
@@ -25791,11 +25858,11 @@ fn main() {
         output.textures_delta.clear();
         let filtered = format!("{:?}", output.shapes);
         assert!(
-            filtered.contains("源代码管理差异装饰"),
+            filtered.contains("Source Control Diff Decorations"),
             "filtered diff decoration row missing"
         );
         assert!(
-            !filtered.contains("字号"),
+            !filtered.contains("Font Size"),
             "unrelated rows should be filtered out"
         );
         app.settings_ui.as_mut().unwrap().query.clear();
@@ -28930,7 +28997,7 @@ fn main() {
         });
         let shapes = format!("{:?}", output.shapes);
         assert!(
-            shapes.contains("列选择模式"),
+            shapes.contains("Column Selection Mode"),
             "status indicator missing: {shapes}"
         );
         output.textures_delta.clear();
@@ -29680,7 +29747,7 @@ fn main() {
         let mut prompt_output = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
         prompt_output.textures_delta.clear();
         let prompt_shapes = format!("{:?}", prompt_output.shapes);
-        assert!(prompt_shapes.contains("比较差异"), "compare button missing");
+        assert!(prompt_shapes.contains("Compare"), "compare button missing");
 
         assert!(app.open_external_compare());
         assert!(app.external_change_prompt.is_none());
@@ -29714,12 +29781,12 @@ fn main() {
         compare_output.textures_delta.clear();
         let compare_shapes = format!("{:?}", compare_output.shapes);
         for expected in [
-            "编辑器（未保存）",
-            "磁盘（已更改）",
+            "Editor (unsaved)",
+            "Disk (changed)",
             "editor-one",
             "disk-one",
-            "从磁盘重新加载",
-            "用编辑器内容覆盖磁盘",
+            "Reload from Disk",
+            "Overwrite Disk with Editor Contents",
         ] {
             assert!(
                 compare_shapes.contains(expected),
@@ -29841,10 +29908,10 @@ fn main() {
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
         for expected in [
-            "允许终端打开外部协议",
+            "Allow the terminal to open an external protocol?",
             "ftp://example.com/archive.zip",
-            "允许 ftp 并打开",
-            "安全风险",
+            "Allow ftp and Open",
+            "security risk",
         ] {
             assert!(
                 shapes.contains(expected),
@@ -30020,8 +30087,12 @@ fn main() {
         let shapes = capture_menu_shapes(&ctx, &mut app);
         assert_eq!(app.explorer_selection.paths(), vec![b.clone()]);
         assert_eq!(app.document.path, a, "right-click must not open the file");
-        for expected in ["复制路径", "复制相对路径", "重命名 (F2)", "删除 (Delete)"]
-        {
+        for expected in [
+            "Copy Path",
+            "Copy Relative Path",
+            "Rename (F2)",
+            "Delete (Delete)",
+        ] {
             assert!(
                 shapes.contains(expected),
                 "missing row menu item {expected:?}"
@@ -30034,10 +30105,10 @@ fn main() {
         secondary_click(&ctx, &mut app, root_pos);
         let root_shapes = capture_menu_shapes(&ctx, &mut app);
         for expected in [
-            "新建文件",
-            "新建文件夹",
-            "在资源管理器中显示活动文件",
-            "复制工作区路径",
+            "New File",
+            "New Folder",
+            "Reveal Active File in Explorer",
+            "Copy Workspace Path",
         ] {
             assert!(
                 root_shapes.contains(expected),
@@ -30187,16 +30258,16 @@ fn main() {
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
         for expected in [
-            "三路合并",
-            "当前 · HEAD",
-            "共同基线",
-            "传入 · feature",
+            "Three-Way Merge",
+            "Current · HEAD",
+            "Common Base",
+            "Incoming · feature",
             "current-one",
             "base-one",
             "incoming-one",
-            "合并结果（可编辑）",
-            "应用合并结果",
-            "采用基线",
+            "Merge Result (editable)",
+            "Apply Merge Result",
+            "Accept Base",
         ] {
             assert!(
                 shapes.contains(expected),
@@ -30457,10 +30528,10 @@ fn main() {
         let menu = render(&ctx, &mut app, Vec::new());
         let menu_shapes = format!("{:?}", menu.shapes);
         for expected in [
-            "复制 (Ctrl+C)",
-            "剪切 (Ctrl+X)",
-            "粘贴 (Ctrl+V)",
-            "复制一份 (Ctrl+D)",
+            "Copy (Ctrl+C)",
+            "Cut (Ctrl+X)",
+            "Paste (Ctrl+V)",
+            "Duplicate (Ctrl+D)",
         ] {
             assert!(
                 menu_shapes.contains(expected),
@@ -30650,7 +30721,7 @@ fn main() {
         let mut rendered = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
-        for expected in [".*", "AB", "选区", "全部替换"] {
+        for expected in [".*", "AB", "Selection", "Replace All"] {
             assert!(
                 shapes.contains(expected),
                 "missing find control {expected:?}"
@@ -30669,7 +30740,7 @@ fn main() {
         }
         let mut error_render = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
         error_render.textures_delta.clear();
-        assert!(format!("{:?}", error_render.shapes).contains("正则错误"));
+        assert!(format!("{:?}", error_render.shapes).contains("Regex error"));
         assert_eq!(app.document.buffer.to_string(), original);
 
         drop(app);
@@ -31039,11 +31110,11 @@ fn main() {
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
         assert!(
-            shapes.contains("将文件夹添加到工作区"),
+            shapes.contains("Add Folder to Workspace"),
             "add-folder prompt title missing"
         );
         assert!(
-            shapes.contains(".code-workspace 文件所在目录"),
+            shapes.contains(".code-workspace file"),
             "add-folder guidance missing"
         );
 
@@ -31188,7 +31259,7 @@ fn main() {
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
         assert!(
-            shapes.contains("搜索最近打开的工作区"),
+            shapes.contains("Search recently opened workspaces"),
             "recent workspace hint missing"
         );
         assert!(
@@ -31814,12 +31885,12 @@ fn main() {
         assert!(app.document.cursor.column > 4);
         let shapes = format!("{:?}", render(&ctx, &mut app, Vec::new()).shapes);
         for expected in [
-            "剪切 (Ctrl+X)",
-            "复制 (Ctrl+C)",
-            "粘贴 (Ctrl+V)",
-            "全选 (Ctrl+A)",
-            "格式化文档 (Shift+Alt+F)",
-            "命令面板… (Ctrl+Shift+P)",
+            "Cut (Ctrl+X)",
+            "Copy (Ctrl+C)",
+            "Paste (Ctrl+V)",
+            "Select All (Ctrl+A)",
+            "Format Document (Shift+Alt+F)",
+            "Command Palette… (Ctrl+Shift+P)",
             "Editor Menu: Empty Command",
         ] {
             assert!(
@@ -35051,13 +35122,16 @@ fn main() {
         let mut rendered = ctx.run_ui(frame(), |ui| super::shell::render_workbench(&mut app, ui));
         rendered.textures_delta.clear();
         let shapes = format!("{:?}", rendered.shapes);
-        assert!(shapes.contains("存储库"), "repository picker label missing");
+        assert!(
+            shapes.contains("Repositories"),
+            "repository picker label missing"
+        );
         assert!(
             shapes.contains("Backend App"),
             "selected repository label missing"
         );
         assert!(
-            shapes.contains("0 个更改"),
+            shapes.contains("0 changes"),
             "repository change count missing"
         );
 

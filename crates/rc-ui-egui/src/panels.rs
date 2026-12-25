@@ -1,4 +1,4 @@
-//! Headless models for the bottom panel, task output channels, and Problems list.
+﻿//! Headless models for the bottom panel, task output channels, and Problems list.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -117,7 +117,7 @@ pub fn collect_task_problems(
                 source: diagnostic
                     .source
                     .clone()
-                    .unwrap_or_else(|| format!("任务 {task}")),
+                    .unwrap_or_else(|| format!("Task {task}")),
             });
         }
     }
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(error.severity, 1);
         assert_eq!(error.line, 6);
         let warning = items.iter().find(|item| item.message == "unused").unwrap();
-        assert_eq!(warning.source, "任务 build");
+        assert_eq!(warning.source, "Task build");
         assert_eq!(problem_counts(&items), (1, 1));
     }
 

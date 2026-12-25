@@ -211,7 +211,7 @@ impl DebugManager {
         }
         self.swap_active_session(inactive_index);
         if let Some(name) = self.active_session_name() {
-            self.status = format!("当前调试会话: {name}");
+            self.status = format!("Active debug session: {name}");
         }
         true
     }
@@ -267,13 +267,15 @@ impl DebugManager {
 
     pub fn state_label(&self) -> &'static str {
         match self.state() {
-            None => "未调试",
-            Some(DebugState::Starting | DebugState::Configuring) => "正在启动",
-            Some(DebugState::Running) => "正在运行",
-            Some(DebugState::Stopped { reason, .. }) if reason == "exception" => "异常暂停",
-            Some(DebugState::Stopped { .. }) => "已暂停",
-            Some(DebugState::Terminated { .. }) => "已终止",
-            Some(DebugState::Failed(_)) => "启动失败",
+            None => "Not Debugging",
+            Some(DebugState::Starting | DebugState::Configuring) => "Starting",
+            Some(DebugState::Running) => "Running",
+            Some(DebugState::Stopped { reason, .. }) if reason == "exception" => {
+                "Paused on Exception"
+            }
+            Some(DebugState::Stopped { .. }) => "Paused",
+            Some(DebugState::Terminated { .. }) => "Terminated",
+            Some(DebugState::Failed(_)) => "Launch Failed",
         }
     }
 
@@ -284,7 +286,7 @@ impl DebugManager {
         active_file: Option<&Path>,
     ) -> Result<LaunchConfiguration, String> {
         if self.is_active() {
-            return Err("调试会话正在运行".into());
+            return Err("A debug session is running".into());
         }
         self.reload(active_file);
         if let Some(error) = &self.load_error {
@@ -295,7 +297,7 @@ impl DebugManager {
         if let Some(config) = self.selected_configuration().cloned() {
             return Ok(config);
         }
-        let message = "未找到 launch 配置，请先在 .vscode/launch.json 中配置调试适配器".to_string();
+        let message = "No launch configuration was found. Configure a debug adapter in .vscode/launch.json first.".to_string();
         self.status = message.clone();
         Err(message)
     }
@@ -304,7 +306,7 @@ impl DebugManager {
     /// Compound configurations launch every member into one managed session set.
     pub fn start_prepared(&mut self, config: LaunchConfiguration) -> Result<String, String> {
         if self.is_active() {
-            return Err("调试会话正在运行".into());
+            return Err("A debug session is running".into());
         }
         if config.is_compound() {
             return self.start_compound(config);
@@ -314,12 +316,12 @@ impl DebugManager {
         match self.spawn_configured_session(config) {
             Ok(session) => {
                 self.install_sessions(vec![session], None, false, post_task);
-                self.status = format!("正在启动调试: {name}");
+                self.status = format!("Starting debugging: {name}");
                 Ok(name)
             }
             Err(error) => {
                 self.post_debug_task_pending = None;
-                self.status = format!("启动调试失败: {error}");
+                self.status = format!("Failed to start debugging: {error}");
                 Err(error)
             }
         }
@@ -352,7 +354,10 @@ impl DebugManager {
                 .find(|config| config.name == *member && !config.is_compound())
                 .cloned()
             else {
-                let error = format!("复合配置 `{}` 引用了未知配置 `{member}`", compound.name);
+                let error = format!(
+                    "Compound configuration `{}` references unknown configuration `{member}`",
+                    compound.name
+                );
                 self.status = error.clone();
                 return Err(error);
             };
@@ -369,7 +374,7 @@ impl DebugManager {
                         }
                     }
                     let message = format!(
-                        "启动复合配置 `{}` 的 `{}` 失败: {error}",
+                        "Failed to start `{}` from compound configuration `{}`: {error}",
                         compound.name, config.name
                     );
                     self.status = message.clone();
@@ -385,7 +390,10 @@ impl DebugManager {
             compound.stop_all,
             post_task,
         );
-        self.status = format!("正在启动复合调试: {}（{count} 个会话）", compound.name);
+        self.status = format!(
+            "Starting compound debugging: {} ({count} sessions)",
+            compound.name
+        );
         Ok(compound.name)
     }
 
@@ -459,14 +467,14 @@ impl DebugManager {
         if self.is_stopped() {
             if let Some(session) = self.session.as_mut() {
                 if session.continue_debug() {
-                    self.status = "继续调试".into();
+                    self.status = "Continue Debugging".into();
                     return Ok(self.status.clone());
                 }
             }
-            return Err("无法继续调试：缺少线程信息".into());
+            return Err("Cannot continue debugging: thread information is unavailable".into());
         }
         if self.is_active() {
-            return Err("调试会话正在运行".into());
+            return Err("A debug session is running".into());
         }
         self.start(active_file)
     }
@@ -474,7 +482,7 @@ impl DebugManager {
     pub fn pause(&mut self) -> bool {
         let sent = self.session.as_mut().is_some_and(DebugSession::pause);
         if sent {
-            self.status = "已请求暂停调试".into();
+            self.status = "Pause requested".into();
         }
         sent
     }
@@ -483,16 +491,16 @@ impl DebugManager {
         if self.compound_stop_all {
             self.compound_stop_requested = true;
             self.stop_all_session_requests();
-            self.status = "正在停止全部调试会话".into();
+            self.status = "Stopping all debug sessions".into();
             return;
         }
         if let Some(session) = self.session.as_mut() {
             if session.is_active() {
                 session.stop();
                 self.status = if self.inactive_sessions.is_empty() {
-                    "正在停止调试".into()
+                    "Stopping debugging".into()
                 } else {
-                    "正在停止当前调试会话".into()
+                    "Stopping the current debug session".into()
                 };
             }
         }
@@ -503,14 +511,14 @@ impl DebugManager {
         self.compound_stop_requested = true;
         self.stop_all_session_requests();
         if self.session.is_some() {
-            self.status = "正在停止全部调试会话".into();
+            self.status = "Stopping all debug sessions".into();
         }
     }
 
     pub fn step_over(&mut self) -> bool {
         let sent = self.session.as_mut().is_some_and(DebugSession::step_over);
         if sent {
-            self.status = "单步跳过".into();
+            self.status = "Step Over".into();
         }
         sent
     }
@@ -518,7 +526,7 @@ impl DebugManager {
     pub fn step_into(&mut self) -> bool {
         let sent = self.session.as_mut().is_some_and(DebugSession::step_into);
         if sent {
-            self.status = "单步进入".into();
+            self.status = "Step Into".into();
         }
         sent
     }
@@ -526,7 +534,7 @@ impl DebugManager {
     pub fn step_out(&mut self) -> bool {
         let sent = self.session.as_mut().is_some_and(DebugSession::step_out);
         if sent {
-            self.status = "单步跳出".into();
+            self.status = "Step Out".into();
         }
         sent
     }
@@ -577,7 +585,8 @@ impl DebugManager {
             if any_active && any_ended {
                 self.compound_stop_requested = true;
                 self.stop_all_session_requests();
-                self.status = "复合调试中有会话结束，正在停止其余会话".into();
+                self.status =
+                    "A compound debug session ended; stopping the remaining sessions".into();
                 changed = true;
             }
         }
@@ -709,7 +718,8 @@ impl DebugManager {
             .find(|entry| entry.filter == filter && entry.supports_condition)
             .cloned()
         else {
-            self.status = "当前适配器不支持该异常断点条件".into();
+            self.status =
+                "The current adapter does not support this exception breakpoint condition".into();
             return false;
         };
         self.exception_condition_editor = Some(ExceptionConditionEditor {
@@ -743,7 +753,9 @@ impl DebugManager {
             options_supported = session.capabilities().supports_exception_filter_options;
             if !session.set_exception_filter_condition(&editor.filter, condition.clone()) {
                 self.exception_condition_editor = Some(editor);
-                self.status = "当前适配器不支持该异常断点条件".into();
+                self.status =
+                    "The current adapter does not support this exception breakpoint condition"
+                        .into();
                 return false;
             }
             self.exception_filter_selection = Some(session.exception_filters().clone());
@@ -767,13 +779,13 @@ impl DebugManager {
             }
         }
         let mut status = if condition.is_some() {
-            format!("已更新异常断点条件：{}", editor.label)
+            format!("Updated exception breakpoint condition: {}", editor.label)
         } else {
-            format!("已清除异常断点条件：{}", editor.label)
+            format!("Cleared exception breakpoint condition: {}", editor.label)
         };
         if live_session && !options_supported {
             status
-                .push_str("（适配器未声明 supportsExceptionFilterOptions，当前会话不会发送条件）");
+                .push_str("(The adapter does not advertise supportsExceptionFilterOptions; the condition will not be sent in this session)");
         }
         self.status = status;
         true
@@ -831,7 +843,7 @@ impl DebugManager {
                 .exception_info()
                 .map(|info| info.summary())
                 .or_else(|| description.clone())
-                .unwrap_or_else(|| "调试器在异常处暂停".into()),
+                .unwrap_or_else(|| "Debugger paused on an exception".into()),
         )
     }
 
@@ -955,11 +967,11 @@ impl DebugManager {
             return false;
         }
         let Some(session) = self.session.as_mut() else {
-            self.status = "当前没有活动的调试会话".into();
+            self.status = "There is no active debug session".into();
             return false;
         };
         if !session.is_active() {
-            self.status = "调试会话已结束，无法求值".into();
+            self.status = "The debug session has ended; evaluation is unavailable".into();
             return false;
         }
         if session.evaluate_repl(&expression) {
@@ -1026,7 +1038,10 @@ impl DebugManager {
     /// Open the breakpoint editor for an existing line breakpoint.
     pub fn open_breakpoint_editor(&mut self, path: &Path, line: u32) -> bool {
         let Some(breakpoint) = self.breakpoint(path, line).cloned() else {
-            self.status = format!("当前行没有断点：{}:{line}", path.display());
+            self.status = format!(
+                "No breakpoint on the current line: {}:{line}",
+                path.display()
+            );
             return false;
         };
         self.breakpoint_editor = Some(BreakpointEditor {
@@ -1079,9 +1094,9 @@ impl DebugManager {
             sibling.set_breakpoints(&path, entries.clone());
         }
         self.status = if log_message.is_some() {
-            format!("已更新日志断点：{}:{line}", path.display())
+            format!("Updated logpoint: {}:{line}", path.display())
         } else {
-            format!("已更新断点条件：{}:{line}", path.display())
+            format!("Updated breakpoint condition: {}:{line}", path.display())
         };
         true
     }
@@ -1238,7 +1253,7 @@ mod tests {
         assert_eq!(breakpoint.condition, None);
         assert_eq!(breakpoint.hit_condition, None);
         assert_eq!(breakpoint.log_message.as_deref(), Some("x = {x}"));
-        assert!(manager.status.contains("日志断点"));
+        assert!(manager.status.contains("logpoint"));
 
         assert!(!manager.open_breakpoint_editor(&path, 99));
         let _ = std::fs::remove_dir_all(root);
@@ -1248,7 +1263,7 @@ mod tests {
         let root = temp_workspace("exception-condition");
         let mut manager = DebugManager::new(root.clone());
         assert!(!manager.open_exception_condition_editor("uncaught"));
-        assert!(manager.status.contains("不支持"));
+        assert!(manager.status.contains("does not support"));
 
         manager.exception_condition_editor = Some(ExceptionConditionEditor {
             filter: "uncaught".into(),
@@ -1264,7 +1279,9 @@ mod tests {
             manager.exception_filter_condition("uncaught"),
             Some("exc is not None")
         );
-        assert!(manager.status.contains("已更新异常断点条件"));
+        assert!(manager
+            .status
+            .contains("Updated exception breakpoint condition"));
 
         manager.exception_condition_editor = Some(ExceptionConditionEditor {
             filter: "uncaught".into(),
@@ -1276,7 +1293,9 @@ mod tests {
         });
         assert!(manager.save_exception_condition_editor());
         assert_eq!(manager.exception_filter_condition("uncaught"), None);
-        assert!(manager.status.contains("已清除异常断点条件"));
+        assert!(manager
+            .status
+            .contains("Cleared exception breakpoint condition"));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1286,7 +1305,7 @@ mod tests {
         let mut manager = DebugManager::new(root.clone());
         assert!(manager.configurations.is_empty());
         let error = manager.start(None).unwrap_err();
-        assert!(error.contains("launch 配置"), "{error}");
+        assert!(error.contains("launch configuration"), "{error}");
 
         let path = manager.ensure_launch_file().unwrap();
         assert_eq!(path, root.join(".vscode/launch.json"));
@@ -1551,7 +1570,7 @@ mod tests {
         assert!(manager.select_session(0));
 
         manager.stop_all();
-        assert!(manager.status.contains("停止全部"));
+        assert!(manager.status.contains("Stopping all"));
         assert!(manager.compound_stop_requested);
         server_gate.release();
         client_gate.release();
@@ -1581,7 +1600,7 @@ mod tests {
             stop_all: true,
         };
         let error = manager.start_prepared(compound).unwrap_err();
-        assert!(error.contains("未知配置 `ghost`"), "{error}");
+        assert!(error.contains("unknown configuration `ghost`"), "{error}");
         assert_eq!(manager.session_count(), 0);
         let _ = std::fs::remove_dir_all(root);
     }
