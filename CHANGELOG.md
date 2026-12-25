@@ -13,6 +13,10 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 - English-first open-source entry: `README.md` is now the concise English landing page with a project banner, real workbench screenshot, honest benchmark snapshot and migration instructions; `README.zh-CN.md` mirrors it with language switching. Both documentation hubs, every paired reference page, `CONTRIBUTING` and `SECURITY` now provide English/Chinese navigation, and commit/PR guidance defaults to English. / 英文优先的开源入口：`README.md` 现在是简洁的英文主页，包含项目横幅、真实工作台截图、诚实的性能摘要和迁移命令；`README.zh-CN.md` 提供对应的中文版本与语言切换。文档导航、所有成对参考页面、`CONTRIBUTING` 与 `SECURITY` 均已加入中英文切换，提交和 PR 规范默认使用英文。
 - Public demo workspace: `examples/demo-workspace` now contains a polished TypeScript benchmark example plus VS Code-style settings, launch and task files for reproducible screenshots and manual smoke testing. / 公开演示工作区：新增 `examples/demo-workspace`，包含适合截图的 TypeScript 基准示例以及 VS Code 风格的设置、调试和任务文件，用于可复现演示和手工冒烟。
 
+### Changed / 变更
+
+- First-frame startup path: the GUI startup style now loads bundled Latin and Codicon fonts first, then defers reading and preparing the large system CJK fallback until after the first workbench frame; the next frame repaints immediately with CJK support restored. This keeps CJK source/UI rendering intact while moving a non-essential disk and font-atlas cost off first paint. Verified by the 387 GUI tests and Clippy; local timing samples were noisy, so no speedup percentage is claimed yet. / 首帧启动路径：GUI 启动样式先加载内置拉丁字体与 Codicons，再在首个工作台帧之后读取并准备较大的系统 CJK 字体，下一帧立即重绘并恢复 CJK 支持。中文源码/界面渲染保持完整，同时把非必要的磁盘读取和字体图集准备工作移出首帧。已通过 387 项 GUI 测试和 Clippy；本地计时样本波动较大，暂不宣称具体加速百分比。
+
 ## [Unreleased] — 2026-12-22
 
 ### Added / 新增

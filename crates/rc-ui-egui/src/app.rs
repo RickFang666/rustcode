@@ -1648,6 +1648,8 @@ pub struct EditorApp {
     lsp_config_paths: (PathBuf, PathBuf),
     /// Watches both `lsp.json` layers and wakes the UI on disk changes.
     pub(super) lsp_config_monitor: FileMonitor,
+    /// Deferred work after the first frame.
+    deferred_cjk_font_loaded: bool,
     /// Settings/keybindings layers backing the live configuration.
     config_paths: AppConfigPaths,
     /// Watches settings and keybindings files and wakes the UI on changes.
@@ -2218,6 +2220,7 @@ impl EditorApp {
             rc_syntax::document_symbols(&document.buffer.to_string(), outline_language);
 
         let mut app = Self {
+            deferred_cjk_font_loaded: false,
             tabs: TabManager::new(document.path.clone()),
             document,
             inactive_document: None,
@@ -16366,6 +16369,11 @@ impl eframe::App for EditorApp {
             self.handle_close_request(&ctx);
         }
         shell::render_workbench(self, ui);
+        if !self.deferred_cjk_font_loaded {
+            self.deferred_cjk_font_loaded = true;
+            shell::install_deferred_cjk_font(&ctx);
+            ctx.request_repaint();
+        }
         self.sync_terminal_focus_reporting(&ctx);
     }
 }
@@ -17546,7 +17554,7 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
         "RustCode",
         options,
         Box::new(move |cc| {
-            shell::configure_style(&cc.egui_ctx);
+            shell::configure_startup_style(&cc.egui_ctx);
             let mut app = EditorApp::new(path);
             app.enable_workspace_state_persistence();
             if let Some(workspace_file) = app.workspace_file.clone() {
