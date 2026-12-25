@@ -1,5 +1,8 @@
 # LSP 服务器配置（stdio）
 
+**简体中文** | [English](./en/language-servers.md)
+
+
 RustCode 使用标准 LSP JSON-RPC（stdio）连接独立语言服务器。默认只为 `Cargo.toml` 工作区的 Rust 文档按需启动内置 `rust-analyzer`；其它语言通过用户级和可选的受信任工作区 `lsp.json` 显式配置，不会从网络自动下载或安装服务器。
 
 ## 配置文件与分层

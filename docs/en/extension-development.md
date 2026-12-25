@@ -1,5 +1,7 @@
 # RustCode WASM Extension Development Guide
 
+**English** | [简体中文](../扩展开发.md)
+
 > Status: first release of the native v0.1 WASM extension ABI. The goal is to validate the full path from a constrained manifest to contributed commands, sandboxed execution and capability grants. **This is not a runtime for existing VS Code JavaScript extensions and cannot install VS Code Marketplace extensions directly.**
 
 ## 1. Quick start

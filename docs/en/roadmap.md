@@ -1,10 +1,14 @@
 # RustCode Roadmap
 
-> Updated: 2026-12-22. Every verifiable unit must include tests, documentation and a focused local commit.
+**English** | [简体中文](../执行计划.md)
+
+> Updated: 2026-12-26. Every verifiable unit must include tests, documentation and a focused local commit.
 
 ## Current position
 
 **Usable now:** Rust-native editor core with persistent incremental tree-sitter parsing and line-indexed syntax rendering, workspace explorer/search, multi-tab workbench with two side-by-side editor groups, official Codicons, a system CJK font fallback (read once per process, `RUSTCODE_UI_FONT` override, no bundled font) so Chinese UI labels and CJK source render instead of tofu boxes, real rust-analyzer diagnostics/hover/completion/definition/references/formatting/rename/code actions, a cached VS Code-style minimap and diagnostic/Quick-Diff overview ruler, task runner, Problems/Output/Terminal/Debug Console panels, ConPTY + stateful VT terminal with multi-tab selection/copy, in-terminal search and DECCKM/bracketed-paste/focus-reporting/xterm-mouse input modes, Git status/diff/stage/commit/branch/remote sync/stash workflows, in-editor merge-conflict resolution, Git Blame, Quick Diff with inline virtual removed-line diff, DAP debugging with exception filters and VS Code compounds/multi-session switching (`launch.json`, breakpoints, call stack, variables, Watch, REPL, stepping, `stopAll`, with real debugpy single and two-process compound smokes), Outline, Go to Line, workspace symbols with lazy `workspaceSymbol/resolve`, and syntax-aware bracket matching/navigation.
+
+**Migration and public entry:** `rustcode import-vscode` imports VS Code/Insiders/VSCodium `settings.json`, `keybindings.json` and snippet files with dry-run, backup and size limits; `examples/demo-workspace` provides a reproducible screenshot/demo workspace and English is the primary documentation entry.
 
 **Still missing:** advanced language-configuration fidelity (custom TextMate/tree-sitter grammar loading and more language-specific engines); full VS Code extension ecosystem; advanced debugging (staged/dynamic multi-target sessions, exception-filter conditions and inline values across more real adapters, and real LLDB/GDB/CodeLLDB validation); Remote; complete multi-root per-folder service isolation; 3+ groups and other draggable panel layouts; editable side-by-side Git merge editor and refined diff minimap patterns; non-Rust language-server discovery; crash recovery/auto-update/installers.
 

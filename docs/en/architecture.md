@@ -1,5 +1,7 @@
 # RustCode Technical Architecture
 
+**English** | [简体中文](../技术方案.md)
+
 > Status: implementation-oriented architecture as of 2026-12-22. The Chinese [technical plan](../技术方案.md) records the original detailed design; this document maps the design to the current codebase and explicitly separates implemented pieces from planned ones.
 
 ## 1. Goals and constraints

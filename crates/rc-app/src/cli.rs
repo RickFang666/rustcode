@@ -1,4 +1,4 @@
-﻿//! 命令行解析与分发。
+//! 命令行解析与分发。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,27 +11,32 @@ use rc_ui::EditorView;
 use rc_workspace::{Keymap, Settings};
 
 const USAGE: &str = "\
-RustCode — a VSCode-like editor written in Rust
+RustCode ? a native, Rust-built code editor with a VS Code-style workflow
 
 USAGE:
     rustcode <COMMAND> [OPTIONS]
 
 COMMANDS:
-    cat <file>              语法高亮输出到终端（带行号与光标行标记）
-    check <file>            解析文件并打印统计信息
-    search <pattern> [path] 在目录中递归搜索（尊重 .gitignore）
-    bench [--json]          运行内置微基准（编辑 / 大文件 / 语法 / 搜索 / 终端）
-    info                    打印设置、快捷键与扩展目录信息
-    demo                    演示编辑/撤销/注释切换/查找等核心能力
-    gui <file>              用图形界面打开文件（需 --features gui）
-    help                    显示本帮助
-    version                 显示版本号
+    cat <file>              Render syntax-highlighted source with line numbers
+    check <file>            Parse a source file and print statistics
+    search <pattern> [path] Search a directory while honoring .gitignore
+    bench [--json]          Run built-in edit, file, syntax, search and terminal benchmarks
+    info                    Show settings, keybindings and extension directories
+    demo                    Demonstrate core editing, undo, comment and search operations
+    import-vscode [source]  Import a VS Code User profile into RustCode
+    gui <file>              Open a file in the GUI (requires --features gui)
+    help                    Show this help
+    version                 Show the version
 
 OPTIONS:
-    --no-color              关闭 ANSI 颜色
-    --ignore-case, -i       搜索时忽略大小写
-    --word, -w              全词匹配
-    --max <n>               限制搜索结果条数
+    --no-color              Disable ANSI colors
+    --ignore-case, -i       Search without case sensitivity
+    --word, -w              Match whole words only
+    --max <n>               Limit the number of search results
+    --from <dir>            VS Code User directory, or its parent containing User/
+    --force                 Back up and replace existing imported files
+    --dry-run               Show the import plan without writing files
+    --no-snippets           Skip the VS Code snippets directory
 ";
 
 /// 解析并执行命令，返回进程退出码。
@@ -52,6 +57,16 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
                     opts.max_results = v.parse().ok();
                 }
             }
+            "--from" => match iter.next() {
+                Some(value) => opts.from = Some(PathBuf::from(value)),
+                None => {
+                    eprintln!("error: `--from` requires a directory");
+                    return 2;
+                }
+            },
+            "--force" => opts.force = true,
+            "--dry-run" => opts.dry_run = true,
+            "--no-snippets" => opts.no_snippets = true,
             "-h" | "--help" | "help" => {
                 print!("{USAGE}");
                 return 0;
@@ -101,6 +116,7 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
         "bench" => cmd_bench(opts.json),
         "info" => cmd_info(),
         "demo" => cmd_demo(),
+        "import-vscode" => cmd_import_vscode(positional.get(1).map(Path::new), &opts),
         #[cfg(feature = "gui")]
         "extension-host" => cmd_extension_host(),
         "gui" => cmd_gui(positional.get(1).map(Path::new)),
@@ -118,6 +134,10 @@ struct Options {
     whole_word: bool,
     max_results: Option<usize>,
     json: bool,
+    from: Option<PathBuf>,
+    force: bool,
+    dry_run: bool,
+    no_snippets: bool,
 }
 
 impl Default for Options {
@@ -128,6 +148,10 @@ impl Default for Options {
             whole_word: false,
             max_results: None,
             json: false,
+            from: None,
+            force: false,
+            dry_run: false,
+            no_snippets: false,
         }
     }
 }
@@ -424,6 +448,373 @@ fn cmd_info() -> i32 {
     0
 }
 
+const IMPORT_FILE_LIMIT: u64 = 2 * 1024 * 1024;
+const IMPORT_TOTAL_LIMIT: u64 = 32 * 1024 * 1024;
+const IMPORT_SNIPPET_LIMIT: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportAction {
+    Copied,
+    Overwritten,
+    Skipped,
+}
+
+#[derive(Debug, Default)]
+struct ImportSummary {
+    entries: Vec<(PathBuf, ImportAction)>,
+    copied: usize,
+    overwritten: usize,
+    skipped: usize,
+}
+
+struct ImportPayload {
+    relative: PathBuf,
+    bytes: Vec<u8>,
+}
+
+fn cmd_import_vscode(positional_source: Option<&Path>, opts: &Options) -> i32 {
+    let explicit_source = opts.from.as_deref().or(positional_source);
+    if opts.from.is_some() && positional_source.is_some() {
+        eprintln!(
+            "error: provide the VS Code profile either as an argument or with `--from`, not both"
+        );
+        return 2;
+    }
+    let source = match explicit_source {
+        Some(path) => path.to_path_buf(),
+        None => match discover_vscode_user_dir() {
+            Some(path) => path,
+            None => {
+                eprintln!("error: could not locate a VS Code User profile; pass its path or use `--from <dir>`");
+                return 1;
+            }
+        },
+    };
+    let destination = rc_workspace::settings::user_config_dir();
+    match import_vscode_profile(
+        &source,
+        &destination,
+        opts.force,
+        !opts.no_snippets,
+        opts.dry_run,
+    ) {
+        Ok(summary) => {
+            println!(
+                "VS Code profile import{}",
+                if opts.dry_run { " (dry run)" } else { "" }
+            );
+            println!("  source      {}", source.display());
+            println!("  destination {}", destination.display());
+            for (relative, action) in &summary.entries {
+                let label = match (opts.dry_run, action) {
+                    (true, ImportAction::Copied) => "would copy",
+                    (true, ImportAction::Overwritten) => "would replace",
+                    (true, ImportAction::Skipped) => "skip",
+                    (false, ImportAction::Copied) => "copied",
+                    (false, ImportAction::Overwritten) => "replaced",
+                    (false, ImportAction::Skipped) => "skipped",
+                };
+                println!("  {label:<13} {}", relative.display());
+            }
+            println!(
+                "Summary: {} {}, {} {}, {} skipped",
+                summary.copied,
+                if opts.dry_run {
+                    "would be copied"
+                } else {
+                    "copied"
+                },
+                summary.overwritten,
+                if opts.dry_run {
+                    "would be replaced"
+                } else {
+                    "replaced"
+                },
+                summary.skipped
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
+}
+
+fn discover_vscode_user_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    if let Some(app_data) = std::env::var_os("APPDATA") {
+        let app_data = PathBuf::from(app_data);
+        candidates.extend([
+            app_data.join("Code").join("User"),
+            app_data.join("Code - Insiders").join("User"),
+            app_data.join("VSCodium").join("User"),
+        ]);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Code")
+                .join("User"),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let config_root = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        if let Some(config_root) = config_root {
+            candidates.push(config_root.join("Code").join("User"));
+        }
+    }
+    candidates
+        .iter()
+        .find(|path| path.is_dir())
+        .cloned()
+        .or_else(|| candidates.into_iter().next())
+}
+
+fn normalize_vscode_user_dir(source: &Path) -> PathBuf {
+    let nested = source.join("User");
+    let already_user_dir = source.join("settings.json").is_file()
+        || source.join("keybindings.json").is_file()
+        || source.join("snippets").is_dir();
+    if nested.is_dir() && !already_user_dir {
+        nested
+    } else {
+        source.to_path_buf()
+    }
+}
+
+fn import_vscode_profile(
+    source: &Path,
+    destination: &Path,
+    force: bool,
+    include_snippets: bool,
+    dry_run: bool,
+) -> Result<ImportSummary, String> {
+    let source = normalize_vscode_user_dir(source);
+    if !source.is_dir() {
+        return Err(format!(
+            "VS Code User directory does not exist: {}",
+            source.display()
+        ));
+    }
+    if destination.exists() {
+        let source_canonical = std::fs::canonicalize(&source)
+            .map_err(|error| format!("cannot resolve {}: {error}", source.display()))?;
+        let destination_canonical = std::fs::canonicalize(destination)
+            .map_err(|error| format!("cannot resolve {}: {error}", destination.display()))?;
+        if source_canonical == destination_canonical {
+            return Err("source and destination are the same directory".into());
+        }
+    }
+
+    let mut payloads = Vec::new();
+    let mut total_bytes = 0u64;
+    for name in ["settings.json", "keybindings.json"] {
+        let path = source.join(name);
+        if path.exists() {
+            let bytes = read_import_file(&path, IMPORT_FILE_LIMIT)?;
+            total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+            if total_bytes > IMPORT_TOTAL_LIMIT {
+                return Err(format!(
+                    "profile exceeds the {} MiB import limit",
+                    IMPORT_TOTAL_LIMIT / (1024 * 1024)
+                ));
+            }
+            payloads.push(ImportPayload {
+                relative: PathBuf::from(name),
+                bytes,
+            });
+        }
+    }
+    if include_snippets {
+        let snippets = source.join("snippets");
+        if snippets.is_dir() {
+            let mut snippet_payloads = Vec::new();
+            let mut snippet_count = 0usize;
+            collect_snippet_payloads(
+                &snippets,
+                &snippets,
+                &mut snippet_payloads,
+                &mut snippet_count,
+                &mut total_bytes,
+            )?;
+            payloads.extend(snippet_payloads);
+        }
+    }
+    if payloads.is_empty() {
+        return Err(format!(
+            "no settings.json, keybindings.json or snippets were found in {}",
+            source.display()
+        ));
+    }
+
+    let mut summary = ImportSummary::default();
+    for payload in payloads {
+        let target = destination.join(&payload.relative);
+        let exists = target.exists();
+        if exists && !force {
+            summary.skipped += 1;
+            summary
+                .entries
+                .push((payload.relative, ImportAction::Skipped));
+            continue;
+        }
+        if !dry_run {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| format!("cannot create {}: {error}", parent.display()))?;
+            }
+            if exists {
+                backup_import_target(&target)?;
+            }
+            write_import_file(&target, &payload.bytes)?;
+        }
+        if exists {
+            summary.overwritten += 1;
+            summary
+                .entries
+                .push((payload.relative, ImportAction::Overwritten));
+        } else {
+            summary.copied += 1;
+            summary
+                .entries
+                .push((payload.relative, ImportAction::Copied));
+        }
+    }
+    Ok(summary)
+}
+
+fn collect_snippet_payloads(
+    root: &Path,
+    directory: &Path,
+    out: &mut Vec<ImportPayload>,
+    count: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), String> {
+    let mut entries = std::fs::read_dir(directory)
+        .map_err(|error| format!("cannot read {}: {error}", directory.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            collect_snippet_payloads(root, &path, out, count, total_bytes)?;
+            continue;
+        }
+        if !file_type.is_file() || !is_snippet_file(&path) {
+            continue;
+        }
+        *count += 1;
+        if *count > IMPORT_SNIPPET_LIMIT {
+            return Err(format!(
+                "profile contains more than {IMPORT_SNIPPET_LIMIT} snippet files"
+            ));
+        }
+        let bytes = read_import_file(&path, IMPORT_FILE_LIMIT)?;
+        *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if *total_bytes > IMPORT_TOTAL_LIMIT {
+            return Err(format!(
+                "profile exceeds the {} MiB import limit",
+                IMPORT_TOTAL_LIMIT / (1024 * 1024)
+            ));
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| format!("cannot map snippet path {}", path.display()))?;
+        out.push(ImportPayload {
+            relative: PathBuf::from("snippets").join(relative),
+            bytes,
+        });
+    }
+    Ok(())
+}
+
+fn is_snippet_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    name.ends_with(".code-snippets")
+        || path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+}
+
+fn read_import_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
+    if !metadata.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if metadata.len() > limit {
+        return Err(format!(
+            "{} is {} bytes, above the {} byte import limit",
+            path.display(),
+            metadata.len(),
+            limit
+        ));
+    }
+    std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
+fn backup_import_target(path: &Path) -> Result<PathBuf, String> {
+    let mut suffix = 0usize;
+    let backup = loop {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".rustcode-backup");
+        if suffix > 0 {
+            name.push(format!(".{suffix}"));
+        }
+        let candidate = PathBuf::from(name);
+        if !candidate.exists() {
+            break candidate;
+        }
+        suffix += 1;
+    };
+    std::fs::rename(path, &backup).map_err(|error| {
+        format!(
+            "cannot back up {} to {}: {error}",
+            path.display(),
+            backup.display()
+        )
+    })?;
+    Ok(backup)
+}
+
+fn write_import_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("import");
+    let temporary = parent.join(format!(
+        ".{file_name}.rustcode-import-{}",
+        std::process::id()
+    ));
+    std::fs::write(&temporary, bytes)
+        .map_err(|error| format!("cannot write {}: {error}", temporary.display()))?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(format!("cannot finish {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
 fn cmd_bench(json_output: bool) -> i32 {
     let workspace = workspace_root();
     let results = rc_bench::run_all(&workspace);
@@ -499,5 +890,95 @@ mod tests {
     fn usage_is_shown_without_args() {
         let code = run(std::iter::empty());
         assert_eq!(code, 2);
+    }
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("rustcode-{label}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn imports_vscode_profile_without_overwriting_by_default() {
+        let root = unique_temp_dir("import-default");
+        let source = root.join("Code");
+        let user = source.join("User");
+        let snippets = user.join("snippets");
+        let destination = root.join("rustcode");
+        std::fs::create_dir_all(&snippets).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(user.join("settings.json"), r#"{"editor.tabSize":4}"#).unwrap();
+        std::fs::write(user.join("keybindings.json"), "[]").unwrap();
+        std::fs::write(snippets.join("rust.json"), r#"{"Print":{"prefix":"pr"}}"#).unwrap();
+        std::fs::write(snippets.join("ignored.txt"), "not a snippet").unwrap();
+        std::fs::write(destination.join("settings.json"), r#"{"editor.tabSize":2}"#).unwrap();
+
+        let summary = import_vscode_profile(&source, &destination, false, true, false).unwrap();
+        assert_eq!(summary.copied, 2);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.overwritten, 0);
+        assert_eq!(
+            std::fs::read_to_string(destination.join("settings.json")).unwrap(),
+            r#"{"editor.tabSize":2}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("keybindings.json")).unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("snippets/rust.json")).unwrap(),
+            r#"{"Print":{"prefix":"pr"}}"#
+        );
+        assert!(!destination.join("snippets/ignored.txt").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forced_import_backs_up_existing_files_and_replaces_them() {
+        let root = unique_temp_dir("import-force");
+        let source = root.join("User");
+        let destination = root.join("rustcode");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(source.join("settings.json"), r#"{"editor.tabSize":4}"#).unwrap();
+        std::fs::write(source.join("snippets.json"), "ignored").unwrap();
+        std::fs::write(destination.join("settings.json"), r#"{"editor.tabSize":2}"#).unwrap();
+
+        let first = import_vscode_profile(&source, &destination, true, true, false).unwrap();
+        assert_eq!(first.copied, 0);
+        assert_eq!(first.overwritten, 1);
+        assert_eq!(
+            std::fs::read_to_string(destination.join("settings.json")).unwrap(),
+            r#"{"editor.tabSize":4}"#
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("settings.json.rustcode-backup")).unwrap(),
+            r#"{"editor.tabSize":2}"#
+        );
+
+        let second = import_vscode_profile(&source, &destination, true, true, false).unwrap();
+        assert_eq!(second.overwritten, 1);
+        assert!(destination.join("settings.json.rustcode-backup.1").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dry_run_reports_without_creating_destination_files() {
+        let root = unique_temp_dir("import-dry-run");
+        let source = root.join("User");
+        let destination = root.join("rustcode");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("settings.json"), "{}").unwrap();
+
+        let summary = import_vscode_profile(&source, &destination, false, false, true).unwrap();
+        assert_eq!(summary.copied, 1);
+        assert_eq!(summary.entries.len(), 1);
+        assert!(!destination.exists());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

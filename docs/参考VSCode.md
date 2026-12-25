@@ -1,4 +1,7 @@
-﻿# 官方 VSCode 参考仓库
+# 官方 VSCode 参考仓库
+
+**简体中文** | [English](./en/vscode-reference.md)
+
 
 ## 本地位置与版本
 

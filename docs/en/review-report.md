@@ -1,5 +1,7 @@
 # Review Report (Current Summary)
 
+**English** | [简体中文](../审查报告.md)
+
 > Historical review snapshots live in the Chinese `docs/审查报告.md`; this page tracks the concerns that remain relevant after the recent implementation passes.
 
 ## Correctness invariants

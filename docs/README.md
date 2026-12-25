@@ -1,36 +1,37 @@
-# RustCode 文档导航 / Documentation Index
+# RustCode Documentation
 
-中文文档与 English documentation 保持同步；若两者暂时不一致，以代码、测试与对标矩阵中的“真实状态”为准。
+**English** | [简体中文](zh-CN/README.md)
 
-## 中文
+RustCode documentation is maintained with English as the primary entry point and a Simplified Chinese translation for every paired page. If a translation temporarily lags, the current code, tests and feature matrix are authoritative.
 
-- [README](../README.md)
-- [开发环境与构建](./开发环境.md)
-- [VSCode 功能对标矩阵](./VSCode功能对标矩阵.md)
-- [执行计划](./执行计划.md)
-- [技术方案](./技术方案.md)
-- [LSP 服务器配置](./LSP服务器配置.md)
-- [WASM 扩展开发指南](./扩展开发.md)
-- [基准报告](./基准报告.md)
-- [参考 VSCode 仓库](./参考VSCode.md)
-- [审查报告](./审查报告.md)
-- [里程碑（历史记录）](./里程碑.md)
+## Start here
 
-## English
+- [Project README](../README.md)
+- [Import settings, keybindings and snippets from VS Code](migrate-from-vs-code.md)
+- [Roadmap](en/roadmap.md)
+- [Feature matrix](en/feature-matrix.md)
+- [Development environment and test gates](en/development-environment.md)
 
-- [README](../README.en.md)
-- [Development Environment](./en/development-environment.md)
-- [Feature Matrix](./en/feature-matrix.md)
-- [Roadmap](./en/roadmap.md)
-- [Architecture](./en/architecture.md)
-- [Language Server Configuration](./en/language-servers.md)
-- [WASM Extension Development Guide](./en/extension-development.md)
-- [Benchmark Report](./en/benchmark-report.md)
-- [VS Code Reference](./en/vscode-reference.md)
-- [Review Report](./en/review-report.md)
+## User and contributor guides
 
-## Project policies / 项目规范
+- [Language server configuration](en/language-servers.md)
+- [WASM extension development](en/extension-development.md)
+- [Technical architecture](en/architecture.md)
+- [Benchmark report](en/benchmark-report.md)
+- [VS Code reference checkout](en/vscode-reference.md)
+- [Review report](en/review-report.md)
 
-- [Contributing](../CONTRIBUTING.md)
-- [Security](../SECURITY.md)
+## Project policies
+
+- [Contributing (English)](../CONTRIBUTING.md) · [简体中文](../CONTRIBUTING.zh-CN.md)
+- [Security (English)](../SECURITY.md) · [简体中文](../SECURITY.zh-CN.md)
 - [Third-party notices](../THIRD_PARTY_NOTICES.md)
+
+## Chinese documentation
+
+- [中文文档导航](zh-CN/README.md)
+- [VS Code 配置迁移](zh-CN/migrate-from-vs-code.md)
+- [功能对标矩阵](VSCode功能对标矩阵.md)
+- [执行计划](执行计划.md)
+- [技术方案](技术方案.md)
+- [基准报告](基准报告.md)

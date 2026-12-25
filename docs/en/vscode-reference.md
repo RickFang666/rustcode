@@ -1,4 +1,6 @@
-﻿# VS Code Reference Checkout
+# VS Code Reference Checkout
+
+**English** | [简体中文](../参考VSCode.md)
 
 ## Local location and revision
 

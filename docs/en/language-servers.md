@@ -1,5 +1,7 @@
 # Language server configuration (stdio)
 
+**English** | [简体中文](../LSP服务器配置.md)
+
 RustCode connects to independent language servers over standard LSP JSON-RPC (stdio). The built-in route lazily starts `rust-analyzer` for Rust documents in a `Cargo.toml` workspace. Other languages are configured explicitly through a user-level and optional trusted workspace `lsp.json`; RustCode does not download or install servers automatically.
 
 ## Files and layering

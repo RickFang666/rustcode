@@ -2,6 +2,14 @@
 
 All notable changes are documented here. The project is pre-1.0; interfaces may change.
 
+## [Unreleased] — 2026-12-26
+
+### Added / 新增
+
+- VS Code profile import: the new `rustcode import-vscode` command copies `settings.json`, `keybindings.json` and `.json`/`.code-snippets` files from a VS Code, VS Code Insiders or VSCodium User profile into RustCode's user configuration directory. It supports explicit `--from`, `--dry-run`, `--no-snippets` and `--force`; existing files are skipped by default, forced replacements retain `.rustcode-backup[.N]` backups, symlinks and non-snippet files are ignored, and per-file/per-profile size and snippet-count limits prevent runaway copies. Covered by three new `rc-app` unit tests (5 total in the binary test target) and an explicit English/Chinese migration guide. / VS Code 配置迁移：新增 `rustcode import-vscode`，可将 VS Code、VS Code Insiders 或 VSCodium User 配置中的 `settings.json`、`keybindings.json` 以及 `.json`/`.code-snippets` 代码片段复制到 RustCode 用户配置目录。支持 `--from`、`--dry-run`、`--no-snippets`、`--force`；默认跳过已有文件，强制覆盖时保留 `.rustcode-backup[.N]` 备份，忽略符号链接和非片段文件，并限制单文件、总大小与片段数量。新增 3 项 `rc-app` 单元测试（该测试目标共 5 项），并提供完整中英文迁移指南。
+- English-first open-source entry: `README.md` is now the concise English landing page with a project banner, real workbench screenshot, honest benchmark snapshot and migration instructions; `README.zh-CN.md` mirrors it with language switching. Both documentation hubs, every paired reference page, `CONTRIBUTING` and `SECURITY` now provide English/Chinese navigation, and commit/PR guidance defaults to English. / 英文优先的开源入口：`README.md` 现在是简洁的英文主页，包含项目横幅、真实工作台截图、诚实的性能摘要和迁移命令；`README.zh-CN.md` 提供对应的中文版本与语言切换。文档导航、所有成对参考页面、`CONTRIBUTING` 与 `SECURITY` 均已加入中英文切换，提交和 PR 规范默认使用英文。
+- Public demo workspace: `examples/demo-workspace` now contains a polished TypeScript benchmark example plus VS Code-style settings, launch and task files for reproducible screenshots and manual smoke testing. / 公开演示工作区：新增 `examples/demo-workspace`，包含适合截图的 TypeScript 基准示例以及 VS Code 风格的设置、调试和任务文件，用于可复现演示和手工冒烟。
+
 ## [Unreleased] — 2026-12-22
 
 ### Added / 新增

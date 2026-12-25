@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="title desc">
+  <title id="title">RustCode</title>
+  <desc id="desc">A native, Rust-built code editor with a VS Code-style workflow.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1020"/>
+      <stop offset="0.55" stop-color="#111827"/>
+      <stop offset="1" stop-color="#172033"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.15" cy="0.2" r="0.8">
+      <stop offset="0" stop-color="#f97316" stop-opacity="0.32"/>
+      <stop offset="0.48" stop-color="#f97316" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#f97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blue" cx="0.9" cy="0.7" r="0.65">
+      <stop offset="0" stop-color="#38bdf8" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="shadow" x="-20%" y="-30%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#000" flood-opacity="0.45"/>
+    </filter>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fb923c"/>
+      <stop offset="1" stop-color="#f43f5e"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="360" rx="28" fill="url(#bg)"/>
+  <rect width="1280" height="360" rx="28" fill="url(#glow)"/>
+  <rect width="1280" height="360" rx="28" fill="url(#blue)"/>
+  <g opacity="0.2" stroke="#94a3b8" stroke-width="1">
+    <path d="M0 72h1280M0 144h1280M0 216h1280M0 288h1280"/>
+    <path d="M160 0v360M320 0v360M480 0v360M640 0v360M800 0v360M960 0v360M1120 0v360"/>
+  </g>
+  <g transform="translate(74 76)" filter="url(#shadow)">
+    <rect width="112" height="112" rx="28" fill="#0f172a" stroke="#f97316" stroke-opacity="0.55" stroke-width="2"/>
+    <path d="M31 35h29c17 0 28 9 28 24 0 10-5 17-14 21l17 27H70L57 84H52v23H31V35zm21 17v16h8c6 0 9-3 9-8s-3-8-9-8h-8z" fill="url(#mark)"/>
+    <circle cx="91" cy="77" r="6" fill="#38bdf8"/>
+  </g>
+  <text x="222" y="139" fill="#f8fafc" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="74" font-weight="750" letter-spacing="-2">RustCode</text>
+  <text x="225" y="188" fill="#cbd5e1" font-family="Segoe UI, Inter, Arial, sans-serif" font-size="27" font-weight="450">Native Rust editor. Familiar VS Code workflow.</text>
+  <g font-family="Segoe UI, Inter, Arial, sans-serif" font-size="19" font-weight="600">
+    <rect x="225" y="228" width="126" height="42" rx="21" fill="#f97316" fill-opacity="0.14" stroke="#fb923c" stroke-opacity="0.48"/>
+    <text x="288" y="255" text-anchor="middle" fill="#fdba74">Rust native</text>
+    <rect x="365" y="228" width="262" height="42" rx="21" fill="#38bdf8" fill-opacity="0.11" stroke="#38bdf8" stroke-opacity="0.4"/>
+    <text x="496" y="255" text-anchor="middle" fill="#7dd3fc">LSP / DAP / Git / Terminal</text>
+    <rect x="641" y="228" width="184" height="42" rx="21" fill="#a78bfa" fill-opacity="0.12" stroke="#a78bfa" stroke-opacity="0.4"/>
+    <text x="733" y="255" text-anchor="middle" fill="#c4b5fd">MIT / Apache-2.0</text>
+  </g>
+  <g transform="translate(1030 46)" opacity="0.9">
+    <rect width="190" height="118" rx="16" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
+    <rect x="18" y="22" width="16" height="16" rx="4" fill="#fb923c"/>
+    <rect x="46" y="24" width="86" height="10" rx="5" fill="#64748b"/>
+    <rect x="18" y="52" width="40" height="8" rx="4" fill="#38bdf8"/>
+    <rect x="72" y="52" width="94" height="8" rx="4" fill="#475569"/>
+    <rect x="18" y="74" width="74" height="8" rx="4" fill="#a78bfa"/>
+    <rect x="104" y="74" width="56" height="8" rx="4" fill="#475569"/>
+    <rect x="18" y="96" width="118" height="8" rx="4" fill="#334155"/>
+  </g>
+  <rect x="1" y="1" width="1278" height="358" rx="27" fill="none" stroke="#94a3b8" stroke-opacity="0.18" stroke-width="2"/>
+</svg>

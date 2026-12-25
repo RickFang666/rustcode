@@ -1,8 +1,10 @@
 # Development Environment
 
+**English** | [简体中文](../开发环境.md)
+
 ## Verified environment
 
-- Date: 2026-12-22
+- Date: 2026-12-26
 - OS: Windows 11 x64
 - Rust: stable `x86_64-pc-windows-msvc`
 - GUI: egui/eframe 0.38
@@ -47,6 +49,7 @@ $env:PATH             = "D:\rust\cargo\bin;$env:PATH"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --features rc-syntax/tree-sitter,rc-app/gui,rc-ui-egui/gui --offline -- -D warnings
 cargo test --workspace --offline
+cargo test -p rc-app --bin rustcode --offline
 cargo test --workspace --features rc-syntax/tree-sitter,rc-ui-egui/gui --offline
 cargo run -p rc-lsp --example rust_analyzer_smoke --offline
 cargo run -p rc-ui-egui --features gui --example advanced_lsp_smoke --offline
@@ -57,7 +60,7 @@ cargo run --release -p rc-ui-egui --features gui --offline --example lsp_latency
 cargo run -p rc-app --release --offline -- bench
 ```
 
-`advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits, formatting edits, signature help (including trigger characters and content-change retrigger), `semanticTokens/full` automatic open/change refreshes, a server-provided `InsertReplaceEdit`, a completion item whose documentation is resolved lazily with `completionItem/resolve`, and an `Instant` auto-import `additionalTextEdits` result from the real Rust language server. `configured_lsp_smoke` enables user-level trust in a temporary workspace, loads `.rustcode/lsp.json`, and uses the same executable as an external stdio fake server to verify initialization, document open and diagnostic publication. `extension_host_smoke` uses five WAT extensions to verify distinct worker PID, live configuration notifications, guest memory across business errors, status/log propagation, a 250 ms wall-clock timeout, hard cancellation and restart; the `rc-app` integration test verifies the hidden `rustcode extension-host` protocol entry point. Production `rustcode.exe` enables isolation by default; set `RUSTCODE_DISABLE_EXTENSION_HOST_PROCESS=1` for the local-thread fallback, `RUSTCODE_EXTENSION_TIMEOUT_MS` (1–300 s, default 10 s) for the wall-clock timeout, or `RUSTCODE_EXTENSION_HOST_EXE` to override the worker binary. `lsp_latency_bench` runs a release build against real `rust-analyzer` for UI-side hover/completion/definition/references/formatting/signature round-trip statistics and writes a JSON report (5 warmups + 30 measured samples per round).
+`advanced_lsp_smoke` opens an unsaved in-memory revision, so disk files are never modified. It verifies references, cross-file rename edits, formatting edits, signature help (including trigger characters and content-change retrigger), `semanticTokens/full` automatic open/change refreshes, a server-provided `InsertReplaceEdit`, a completion item whose documentation is resolved lazily with `completionItem/resolve`, and an `Instant` auto-import `additionalTextEdits` result from the real Rust language server. `configured_lsp_smoke` enables user-level trust in a temporary workspace, loads `.rustcode/lsp.json`, and uses the same executable as an external stdio fake server to verify initialization, document open and diagnostic publication. `extension_host_smoke` uses five WAT extensions to verify distinct worker PID, live configuration notifications, guest memory across business errors, status/log propagation, a 250 ms wall-clock timeout, hard cancellation and restart; the `rc-app` integration test verifies the hidden `rustcode extension-host` protocol entry point. `cargo test -p rc-app --bin rustcode --offline` runs five CLI unit tests, including VS Code profile import default-skip, forced-backup and dry-run cases. Production `rustcode.exe` enables isolation by default; set `RUSTCODE_DISABLE_EXTENSION_HOST_PROCESS=1` for the local-thread fallback, `RUSTCODE_EXTENSION_TIMEOUT_MS` (1–300 s, default 10 s) for the wall-clock timeout, or `RUSTCODE_EXTENSION_HOST_EXE` to override the worker binary. `lsp_latency_bench` runs a release build against real `rust-analyzer` for UI-side hover/completion/definition/references/formatting/signature round-trip statistics and writes a JSON report (5 warmups + 30 measured samples per round).
 
 ## Optional real debug adapter
 
