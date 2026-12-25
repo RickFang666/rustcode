@@ -79,6 +79,9 @@ See [Importing from VS Code](docs/migrate-from-vs-code.md) for limits and exampl
 
 ## Performance snapshot
 
+![RustCode interactive input readiness probe](assets/benchmarks/interactive.svg)
+
+
 ![RustCode efficiency snapshot](assets/benchmarks/performance.svg)
 
 Latest complete baseline: `b02d4e0`, measured on the same Windows machine against RSCode 1.151.0.5 and VS Code 1.151.1 with warm caches and extensions disabled.
@@ -88,8 +91,9 @@ Latest complete baseline: `b02d4e0`, measured on the same Windows machine agains
 | Working Set after 5 s | **103.19 MB** | 318.00 MB | 1,758.59 MB |
 | Private Bytes after 5 s | **186.39 MB** | 457.54 MB | 1,464.62 MB |
 | Idle process tree | **1 process** | 3 processes | 11 processes |
+| First accepted editor input (interactive probe) | **840.63 ms** | 1,446.18 ms | 1,787.77 ms |
 
-RustCode is roughly **17x lighter** than VS Code and **3.1x lighter** than RSCode on Working Set in this baseline, while running as a **single native process** instead of an 11-process editor stack. Raw samples, methodology and every limitation remain available in the [benchmark report](docs/en/benchmark-report.md).
+RustCode is roughly **17x lighter** than VS Code and **3.1x lighter** than RSCode on Working Set in this baseline, while running as a **single native process** instead of an 11-process editor stack. In a separate warm-cache five-sample interactive probe, RustCode accepted editor input in **840.63 ms** median versus **1,446.18 ms** for RSCode and **1,787.77 ms** for VS Code; a reverse-order three-sample check reproduced RustCode at **843.36 ms**. This measures first accepted input on the same file and machine, not a full ready-to-code benchmark. Raw samples, methodology and limitations are in the [benchmark report](docs/en/benchmark-report.md).
 
 ## Documentation
 

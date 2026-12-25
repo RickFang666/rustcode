@@ -79,6 +79,9 @@ rustcode import-vscode --from "$APPDATA/Code" --force
 
 ## 性能快照
 
+![RustCode 可交互启动探针](assets/benchmarks/interactive.svg)
+
+
 ![RustCode 效率对比](assets/benchmarks/performance.svg)
 
 最近一次完整基线为提交 `b02d4e0`，在 Windows 同机、热缓存、禁用扩展的条件下对比 RSCode 1.151.0.5 与 VS Code 1.151.1。
@@ -88,8 +91,9 @@ rustcode import-vscode --from "$APPDATA/Code" --force
 | 启动 5 秒 Working Set | **103.19 MB** | 318.00 MB | 1,758.59 MB |
 | 启动 5 秒 Private Bytes | **186.39 MB** | 457.54 MB | 1,464.62 MB |
 | 空闲进程树 | **1 个进程** | 3 个进程 | 11 个进程 |
+| 首次接受编辑器输入（交互探针） | **840.63 ms** | 1,446.18 ms | 1,787.77 ms |
 
-在该基线中，RustCode 的 Working Set 约为 VS Code 的 **1/17**、RSCode 的 **1/3.1**，并且只运行 **1 个原生进程**，而 VS Code 的空闲进程树为 11 个。原始样本、测试方法和全部限制见 [基准报告](docs/基准报告.md)。
+在该基线中，RustCode 的 Working Set 约为 VS Code 的 **1/17**、RSCode 的 **1/3.1**，并且只运行 **1 个原生进程**，而 VS Code 的空闲进程树为 11 个。另一组热缓存 5 样本交互探针中，RustCode 首次接受编辑器输入的中位数为 **840.63 ms**，RSCode 为 **1,446.18 ms**，VS Code 为 **1,787.77 ms**；反向顺序 3 样本复核中 RustCode 为 **843.36 ms**。这测的是同机同文件下首次接受输入，不是完整可工作状态启动。原始数据、方法和限制见 [基准报告](docs/基准报告.md)。
 
 ## 文档导航
 

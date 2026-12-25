@@ -16362,16 +16362,19 @@ fn build_preedit_job(
 
 impl eframe::App for EditorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        STARTUP_TRACE_FIRST_UI.call_once(|| startup_trace("first-ui-enter"));
         self.apply_pending_workspace_open();
         let ctx = ui.ctx().clone();
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close {
             self.handle_close_request(&ctx);
         }
         shell::render_workbench(self, ui);
+        STARTUP_TRACE_FIRST_RENDER.call_once(|| startup_trace("first-frame-rendered"));
         if let Some(receiver) = self.deferred_cjk_font_rx.take() {
             match receiver.try_recv() {
                 Ok(font) => {
                     shell::install_cjk_font(&ctx, font);
+                    startup_trace("cjk-font-installed");
                     ctx.request_repaint();
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -17544,8 +17547,31 @@ impl IntoColor32 for rc_ui::Color {
     }
 }
 
+static STARTUP_TRACE_ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static STARTUP_TRACE_FIRST_UI: std::sync::Once = std::sync::Once::new();
+static STARTUP_TRACE_FIRST_RENDER: std::sync::Once = std::sync::Once::new();
+
+fn startup_trace(label: &str) {
+    let Some(path) = std::env::var_os("RUSTCODE_STARTUP_TRACE") else {
+        return;
+    };
+    let elapsed = STARTUP_TRACE_ORIGIN
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_secs_f64()
+        * 1000.0;
+    let line = format!("{label} {elapsed:.3}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+}
+
 /// 启动编辑器窗口。
 pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
+    STARTUP_TRACE_ORIGIN.get_or_init(Instant::now);
+    startup_trace("run-enter");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
@@ -17560,13 +17586,17 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
         "RustCode",
         options,
         Box::new(move |cc| {
+            startup_trace("style-begin");
             shell::configure_startup_style(&cc.egui_ctx);
+            startup_trace("style-done");
             let mut app = EditorApp::new(path);
+            startup_trace("app-done");
             app.deferred_cjk_font_rx = Some(shell::preload_cjk_font_async());
             app.enable_workspace_state_persistence();
             if let Some(workspace_file) = app.workspace_file.clone() {
                 let _ = crate::recent::record_recent_workspace(&workspace_file);
             }
+            startup_trace("init-done");
             Ok(Box::new(app))
         }),
     )

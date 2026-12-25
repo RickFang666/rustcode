@@ -52,6 +52,10 @@ VS Code and RSCode are launched with isolated `--user-data-dir` / `--extensions-
 
 These are warm-cache startup and idle-memory snapshots. They are not typing latency, editing throughput, search/LSP/Git latency or long-session peak-memory measurements; keep those as separate metrics in the report.
 
+## 3b. Interactive input-readiness probe
+
+`interactive_probe.py` measures time-to-first-accepted-input with a screen-difference detector. It focuses the editor area, types six harmless characters, and accepts only when consecutive downsampled captures differ by 8–1000 pixels (excluding full-workbench repaint deltas). It kills the process without saving. Raw 5-sample and reverse-order 3-sample JSON files are committed under `benchmarks/results/interactive-*-20261226.json`; the README claims only the measured warm-cache input-readiness result.
+
 ## 4. Headless interactive render latency
 
 `run-interactive.ps1` runs the release `interactive_perf` headless egui example for 3 rounds by default and saves raw runs plus median summaries:

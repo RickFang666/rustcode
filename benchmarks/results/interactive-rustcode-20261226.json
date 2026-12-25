@@ -1,0 +1,51 @@
+{
+  "summary": {
+    "name": "rustcode",
+    "successful_samples": 5,
+    "total_samples": 5,
+    "median_window_ms": 145.36,
+    "p95_window_ms": 239.44,
+    "median_interactive_ms": 840.63,
+    "p95_interactive_ms": 901.76,
+    "changed_pixels_limit": 1000
+  },
+  "samples": [
+    {
+      "sample": 1,
+      "status": "ok",
+      "window_ms": 147.43,
+      "interactive_ms": 703.85,
+      "changed_pixels": 28
+    },
+    {
+      "sample": 2,
+      "status": "ok",
+      "window_ms": 239.44,
+      "interactive_ms": 901.76,
+      "changed_pixels": 28
+    },
+    {
+      "sample": 3,
+      "status": "ok",
+      "window_ms": 145.36,
+      "interactive_ms": 840.63,
+      "changed_pixels": 28
+    },
+    {
+      "sample": 4,
+      "status": "ok",
+      "window_ms": 144.28,
+      "interactive_ms": 857.74,
+      "changed_pixels": 28
+    },
+    {
+      "sample": 5,
+      "status": "ok",
+      "window_ms": 143.41,
+      "interactive_ms": 814.19,
+      "changed_pixels": 28
+    }
+  ],
+  "host": "unknown",
+  "method": "after main window appears, focus editor region and type six X characters; accept when 8..1000 downsampled pixels change between consecutive captures (excludes full-workbench repaint deltas)"
+}

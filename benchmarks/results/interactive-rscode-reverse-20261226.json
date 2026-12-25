@@ -1,0 +1,37 @@
+{
+  "summary": {
+    "name": "rscode",
+    "successful_samples": 3,
+    "total_samples": 3,
+    "median_window_ms": 346.27,
+    "p95_window_ms": 367.92,
+    "median_interactive_ms": 1320.48,
+    "p95_interactive_ms": 1336.76,
+    "changed_pixels_limit": 1000
+  },
+  "samples": [
+    {
+      "sample": 1,
+      "status": "ok",
+      "window_ms": 346.27,
+      "interactive_ms": 1260.16,
+      "changed_pixels": 181
+    },
+    {
+      "sample": 2,
+      "status": "ok",
+      "window_ms": 367.92,
+      "interactive_ms": 1320.48,
+      "changed_pixels": 184
+    },
+    {
+      "sample": 3,
+      "status": "ok",
+      "window_ms": 337.54,
+      "interactive_ms": 1336.76,
+      "changed_pixels": 184
+    }
+  ],
+  "host": "unknown",
+  "method": "after main window appears, focus editor region and type six X characters; accept when 8..1000 downsampled pixels change between consecutive captures (excludes full-workbench repaint deltas)"
+}

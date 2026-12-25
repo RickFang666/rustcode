@@ -1,0 +1,51 @@
+{
+  "summary": {
+    "name": "vscode",
+    "successful_samples": 5,
+    "total_samples": 5,
+    "median_window_ms": 300.73,
+    "p95_window_ms": 324.35,
+    "median_interactive_ms": 1787.77,
+    "p95_interactive_ms": 2237.78,
+    "changed_pixels_limit": 1000
+  },
+  "samples": [
+    {
+      "sample": 1,
+      "status": "ok",
+      "window_ms": 310.86,
+      "interactive_ms": 1345.63,
+      "changed_pixels": 461
+    },
+    {
+      "sample": 2,
+      "status": "ok",
+      "window_ms": 294.72,
+      "interactive_ms": 2237.78,
+      "changed_pixels": 91
+    },
+    {
+      "sample": 3,
+      "status": "ok",
+      "window_ms": 324.35,
+      "interactive_ms": 1814.52,
+      "changed_pixels": 284
+    },
+    {
+      "sample": 4,
+      "status": "ok",
+      "window_ms": 289.65,
+      "interactive_ms": 1787.77,
+      "changed_pixels": 282
+    },
+    {
+      "sample": 5,
+      "status": "ok",
+      "window_ms": 300.73,
+      "interactive_ms": 1380.72,
+      "changed_pixels": 523
+    }
+  ],
+  "host": "unknown",
+  "method": "after main window appears, focus editor region and type six X characters; accept when 8..1000 downsampled pixels change between consecutive captures (excludes full-workbench repaint deltas)"
+}
