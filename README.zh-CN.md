@@ -89,7 +89,7 @@ rustcode import-vscode --from "$APPDATA/Code" --force
 | 启动 5 秒 Private Bytes | **186.39 MB** | 457.54 MB | 1,464.62 MB |
 | 空闲进程树 | **1 个进程** | 3 个进程 | 11 个进程 |
 
-在该基线中，RustCode 的 Working Set 约为 VS Code 的 **1/17**、RSCode 的 **1/3.1**。在同样的热缓存窗口句柄口径下，原生窗口壳约 0.34 秒出现；这不是完整可交互启动指标，详细方法和全部数据见 [基准报告](docs/基准报告.md)。
+在该基线中，RustCode 的 Working Set 约为 VS Code 的 **1/17**、RSCode 的 **1/3.1**，并且只运行 **1 个原生进程**，而 VS Code 的空闲进程树为 11 个。原始样本、测试方法和全部限制见 [基准报告](docs/基准报告.md)。
 
 ## 文档导航
 

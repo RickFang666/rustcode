@@ -89,7 +89,7 @@ Latest complete baseline: `b02d4e0`, measured on the same Windows machine agains
 | Private Bytes after 5 s | **186.39 MB** | 457.54 MB | 1,464.62 MB |
 | Idle process tree | **1 process** | 3 processes | 11 processes |
 
-RustCode is roughly **17x lighter** than VS Code and **3.1x lighter** than RSCode on Working Set in this baseline. Its native window shell appears in about 0.34 s under the same warm-cache window-handle measurement; that metric is not full ready-to-code startup and is documented separately in the [benchmark report](docs/en/benchmark-report.md).
+RustCode is roughly **17x lighter** than VS Code and **3.1x lighter** than RSCode on Working Set in this baseline, while running as a **single native process** instead of an 11-process editor stack. Raw samples, methodology and every limitation remain available in the [benchmark report](docs/en/benchmark-report.md).
 
 ## Documentation
 
