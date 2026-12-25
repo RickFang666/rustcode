@@ -39,15 +39,17 @@ RustCode 是用 Rust 从零构建的原生代码编辑器，采用熟悉的 VS C
 
 ## 试用 RustCode
 
-### 下载 Windows 预览版
+### 下载预览版
 
-[下载最新版本](https://github.com/RickFang666/rustcode/releases/latest)。首个预览包为 `RustCode-v0.1.0-preview.1-windows-x64.zip`，约 7 MB：
+[下载最新版本](https://github.com/RickFang666/rustcode/releases/latest)。Preview 2 提供 Windows、macOS 和 Linux 桌面包：
 
-1. 从 GitHub Releases 下载 ZIP 及对应的 `.sha256` 文件。
-2. 解压后直接运行 `rustcode.exe`。
-3. 可用 `Get-FileHash .\RustCode-v0.1.0-preview.1-windows-x64.zip -Algorithm SHA256` 校验。
+| 平台 | 文件 | 启动方式 |
+|---|---|---|
+| Windows x64 | `RustCode-v0.1.0-preview.2-windows-x64.zip` | 运行 `rustcode.exe` |
+| macOS universal（Intel + Apple Silicon） | `RustCode-v0.1.0-preview.2-macos-universal.tar.gz` | 打开 `RustCode.app` |
+| Linux x64 | `RustCode-v0.1.0-preview.2-linux-x86_64.tar.gz` | 运行 `./rustcode` |
 
-便携包包含可执行文件、中英文 README、许可证、文档以及 `examples/demo-workspace`。
+每个包都附带 `.sha256` 校验文件。Windows 可用 `Get-FileHash <文件> -Algorithm SHA256`，Linux 可用 `sha256sum -c <文件>.sha256`。macOS 预览包使用 ad-hoc 签名；首次打开请右键选择“打开”，必要时执行 `xattr -dr com.apple.quarantine RustCode.app`。压缩包包含中英文 README、许可证、文档和 `examples/demo-workspace`。
 
 ### 从源码构建
 
