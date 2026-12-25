@@ -23433,7 +23433,7 @@ fn main() {
         } else {
             (
                 "/bin/sh",
-                vec!["-c", "sleep 30"],
+                vec!["-c", "exec sleep 30"],
                 "echo",
                 vec!["after-bg-ok"],
             )
@@ -23687,7 +23687,7 @@ fn main() {
                 ],
             )
         } else {
-            ("/bin/sh", vec!["-c", "sleep 30"])
+            ("/bin/sh", vec!["-c", "exec sleep 30"])
         };
         let tasks = serde_json::json!({
             "version": "2.0.0",
@@ -23869,7 +23869,7 @@ fn main() {
                 "/bin/sh",
                 vec![
                     "-c",
-                    "echo watch-start; sleep 0.25; echo watch-ready; sleep 30",
+                    "echo watch-start; sleep 0.25; echo watch-ready; exec sleep 30",
                 ],
                 "echo",
                 vec!["dependent-ok"],

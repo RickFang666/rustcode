@@ -821,9 +821,10 @@ mod tests {
         let root = Path::new("/repo");
         let active = root.join("src").join("main.rs");
         let launch = root.join(".vscode").join("launch.json");
-        let expected_command = root.join("tools").join("debugger.exe").to_string_lossy().into_owned();
-        let expected_program = root.join("target").join("debug").join("app.exe").to_string_lossy().into_owned();
-        let expected_cwd = root.to_string_lossy().into_owned();
+        let root_text = root.to_string_lossy().into_owned();
+        let expected_command = format!("{root_text}/tools/debugger.exe");
+        let expected_program = format!("{root_text}/target/debug/app.exe");
+        let expected_cwd = root_text;
         let text = r#"{
             // ordinary VSCode JSONC
             "version": "0.2.0",

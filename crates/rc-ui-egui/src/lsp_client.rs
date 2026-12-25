@@ -5883,27 +5883,49 @@ mod tests {
             Some(&json!(42))
         );
 
+        #[cfg(windows)]
+        let (uri, expected) = (
+            "file:///D:/work/demo/src/main.rs",
+            PathBuf::from("D:/work/demo/src/main.rs"),
+        );
+        #[cfg(not(windows))]
+        let (uri, expected) = (
+            "file:///tmp/work/demo/src/main.rs",
+            PathBuf::from("/tmp/work/demo/src/main.rs"),
+        );
         let location = json!({
-            "uri": "file:///D:/work/demo/src/main.rs",
+            "uri": uri,
             "range": {"start": {"line": 10, "character": 2}, "end": {"line": 10, "character": 6}}
         });
         let parsed = parse_definition(&location).unwrap();
-        assert_eq!(parsed.path, PathBuf::from("D:/work/demo/src/main.rs"));
+        assert_eq!(parsed.path, expected);
         assert_eq!((parsed.line, parsed.utf16_column), (10, 2));
     }
 
     #[test]
     fn parses_references_location_links_and_deduplicates() {
+        #[cfg(windows)]
+        let (root, a, b) = (
+            "file:///D:/work",
+            PathBuf::from("D:/work/a.rs"),
+            PathBuf::from("D:/work/b.rs"),
+        );
+        #[cfg(not(windows))]
+        let (root, a, b) = (
+            "file:///tmp/work",
+            PathBuf::from("/tmp/work/a.rs"),
+            PathBuf::from("/tmp/work/b.rs"),
+        );
         let value = json!([
-            {"uri": "file:///D:/work/b.rs", "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}},
-            {"targetUri": "file:///D:/work/a.rs", "targetSelectionRange": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}, "targetRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}},
-            {"uri": "file:///D:/work/b.rs", "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}}
+            {"uri": format!("{root}/b.rs"), "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}},
+            {"targetUri": format!("{root}/a.rs"), "targetSelectionRange": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 5}}, "targetRange": {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 5}}},
+            {"uri": format!("{root}/b.rs"), "range": {"start": {"line": 4, "character": 1}, "end": {"line": 4, "character": 5}}}
         ]);
         let locations = parse_locations(&value);
         assert_eq!(locations.len(), 2);
-        assert_eq!(locations[0].path, PathBuf::from("D:/work/a.rs"));
+        assert_eq!(locations[0].path, a);
         assert_eq!(locations[0].line, 1);
-        assert_eq!(locations[1].path, PathBuf::from("D:/work/b.rs"));
+        assert_eq!(locations[1].path, b);
     }
 
     #[test]
