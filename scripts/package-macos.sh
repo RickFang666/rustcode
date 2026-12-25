@@ -1,10 +1,10 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 VERSION="${1:-v0.1.0-preview.2}"
 ARCH="${2:-$(uname -m)}"
 HOST_ARCH="$(uname -m)"
-if [[ "$HOST_ARCH" != "$ARCH" ]]; then
+if [[ "$ARCH" != "universal" && "$HOST_ARCH" != "$ARCH" ]]; then
   echo "runner architecture $HOST_ARCH does not match requested $ARCH" >&2
   exit 1
 fi

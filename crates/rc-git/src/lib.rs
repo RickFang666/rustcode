@@ -1,4 +1,4 @@
-//! Git 集成：调用本机 git 获取分支与工作区变更，并提供后台刷新状态。
+﻿//! Git 集成：调用本机 git 获取分支与工作区变更，并提供后台刷新状态。
 
 pub mod inline;
 
@@ -146,14 +146,18 @@ pub enum GitError {
 }
 
 fn git_command() -> Command {
-    let mut command = Command::new("git");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut command = Command::new("git");
         command.creation_flags(CREATE_NO_WINDOW);
+        command
     }
-    command
+    #[cfg(not(windows))]
+    {
+        Command::new("git")
+    }
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, GitError> {

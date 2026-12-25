@@ -1,4 +1,4 @@
-﻿name: Release
+name: Release
 
 on:
   push:
@@ -30,37 +30,36 @@ jobs:
             dist/*windows-x64.zip
             dist/*windows-x64.zip.sha256
 
-  macos:
-    name: macOS ${{ matrix.arch }} package
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-13
-            arch: x86_64
-          - os: macos-14
-            arch: arm64
+  macos-universal:
+    name: macOS universal package
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Verify runner architecture
-        run: test "$(uname -m)" = "${{ matrix.arch }}"
       - name: Test GUI helpers
         run: cargo test -p rc-ui-egui --features gui --lib
-      - name: Build release
-        run: cargo build --release -p rc-app --features gui
+      - name: Build Intel and Apple Silicon binaries
+        run: |
+          cargo build --release --target x86_64-apple-darwin -p rc-app --features gui
+          cargo build --release --target aarch64-apple-darwin -p rc-app --features gui
+      - name: Create universal binary
+        run: |
+          mkdir -p target/release
+          lipo -create             target/x86_64-apple-darwin/release/rustcode             target/aarch64-apple-darwin/release/rustcode             -output target/release/rustcode
+          file target/release/rustcode
+          lipo -info target/release/rustcode
       - name: Package macOS app bundle
-        run: bash scripts/package-macos.sh "${{ github.ref_name }}" "${{ matrix.arch }}"
+        run: bash scripts/package-macos.sh "${{ github.ref_name }}" universal
       - uses: actions/upload-artifact@v4
         with:
-          name: package-macos-${{ matrix.arch }}
+          name: package-macos-universal
           path: |
-            dist/*macos-${{ matrix.arch }}.tar.gz
-            dist/*macos-${{ matrix.arch }}.tar.gz.sha256
+            dist/*macos-universal.tar.gz
+            dist/*macos-universal.tar.gz.sha256
 
   linux-x64:
     name: Linux x64 portable package
@@ -90,7 +89,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    needs: [windows-x64, macos, linux-x64]
+    needs: [windows-x64, macos-universal, linux-x64]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

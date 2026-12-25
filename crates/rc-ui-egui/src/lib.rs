@@ -1,4 +1,4 @@
-//! egui/eframe 图形后端（M1）。
+﻿//! egui/eframe 图形后端（M1）。
 //!
 //! 设计目标：
 //! - 只做「视图 + 输入」，所有文本操作都走 `rc-core` 的事务与历史；
@@ -10,6 +10,10 @@
 //! `rc-ui` 的抽象保持不变，后续可平滑替换为 GPUI。
 
 #![cfg_attr(not(feature = "gui"), allow(unused_crate_dependencies))]
+
+// Keep the syntax dependency referenced in CLI-only builds where GUI code is excluded.
+#[cfg(not(feature = "gui"))]
+use rc_syntax as _;
 
 #[cfg(feature = "gui")]
 pub mod app;

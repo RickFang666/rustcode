@@ -12,7 +12,6 @@ gui = [
     "dep:eframe",
     "dep:egui",
     "dep:rc-core",
-    "dep:rc-syntax",
     "rc-syntax/tree-sitter",
     "dep:rc-ui",
     "dep:rc-search",
@@ -32,7 +31,7 @@ gui = [
 
 [dependencies]
 rc-core = { workspace = true, optional = true }
-rc-syntax = { workspace = true, optional = true }
+rc-syntax = { workspace = true }
 rc-ui = { workspace = true, optional = true }
 rc-search = { workspace = true, optional = true }
 rc-workspace = { workspace = true, optional = true }
