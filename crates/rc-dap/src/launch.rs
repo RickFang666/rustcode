@@ -1,4 +1,4 @@
-//! VSCode-compatible launch configuration parsing and adapter discovery.
+﻿//! VSCode-compatible launch configuration parsing and adapter discovery.
 //!
 //! Standard `type`, `request`, `name`, `program`, `args`, `cwd`, `env` and
 //! `stopOnEntry` fields are preserved for the DAP `launch`/`attach` request.
@@ -815,8 +815,15 @@ mod tests {
     }
     #[test]
     fn parses_jsonc_expands_variables_and_keeps_standard_arguments() {
+        #[cfg(windows)]
         let root = Path::new("D:/repo");
-        let active = Path::new("D:/repo/src/main.rs");
+        #[cfg(not(windows))]
+        let root = Path::new("/repo");
+        let active = root.join("src").join("main.rs");
+        let launch = root.join(".vscode").join("launch.json");
+        let expected_command = root.join("tools").join("debugger.exe").to_string_lossy().into_owned();
+        let expected_program = root.join("target").join("debug").join("app.exe").to_string_lossy().into_owned();
+        let expected_cwd = root.to_string_lossy().into_owned();
         let text = r#"{
             // ordinary VSCode JSONC
             "version": "0.2.0",
@@ -841,30 +848,21 @@ mod tests {
                 "debugAdapterCommand": "ignored-because-explicit-wins",
             },],
         }"#;
-        let configs = parse_launch_configurations(
-            text,
-            Path::new("D:/repo/.vscode/launch.json"),
-            root,
-            Some(active),
-        )
-        .unwrap();
+        let configs = parse_launch_configurations(text, &launch, root, Some(&active)).unwrap();
         assert_eq!(configs.len(), 1);
         let config = &configs[0];
         assert_eq!(config.name, "Debug app");
         assert_eq!(config.kind, "my-debugger");
         assert_eq!(config.request, "launch");
-        assert_eq!(config.adapter.command, "D:/repo/tools/debugger.exe");
+        assert_eq!(config.adapter.command, expected_command);
         assert_eq!(config.adapter.cwd.as_deref(), Some(root));
         assert_eq!(
             config.adapter.env.get("MODE").map(String::as_str),
             Some("test")
         );
-        assert_eq!(
-            config.arguments["program"],
-            json!("D:/repo/target/debug/app.exe")
-        );
+        assert_eq!(config.arguments["program"], json!(expected_program));
         assert_eq!(config.arguments["args"], json!(["--input", "main.rs"]));
-        assert_eq!(config.arguments["cwd"], json!("D:/repo"));
+        assert_eq!(config.arguments["cwd"], json!(expected_cwd));
         assert!(config.arguments.get("debugAdapter").is_none());
         assert!(config.arguments.get("debugAdapterCommand").is_none());
         assert!(config.arguments.get("preLaunchTask").is_none());
