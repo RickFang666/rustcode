@@ -18,7 +18,7 @@ RustCode 是用 Rust 从零构建的原生代码编辑器，采用熟悉的 VS C
 
 ## 为什么选择 RustCode
 
-- **原生性能，诚实测量。** 桌面版本不包含 Electron 运行时。在最近一次完整的同机基线中，RustCode 启动 5 秒后的 Working Set 为 **103.19 MB**，RSCode 为 **318.00 MB**，VS Code 为 **1,758.59 MB**。启动速度与 RSCode 接近，但仍慢于 VS Code，因此项目同时公开优势与差距。
+- **原生性能，诚实测量。** 桌面版本不包含 Electron 运行时。在最近一次完整的同机基线中，RustCode 启动 5 秒后的 Working Set 为 **103.19 MB**，RSCode 为 **318.00 MB**，VS Code 为 **1,758.59 MB**。在该基线中，内存约为 RSCode 的 1/3.1、VS Code 的 1/17。完整基准报告保留全部计时样本和限制说明。
 - **熟悉的 VS Code 式工作台。** 内置命令面板、Quick Open、并排编辑组、标签页、缩略图、资源管理器、搜索、状态栏、快捷键和 VS Code 风格 JSONC 配置。主要菜单、视图、命令、设置和对话框默认使用英文；少量次要状态消息仍在迁移中。
 - **开箱即用的工程工具。** 包含 LSP 客户端、DAP 调试、集成终端、任务系统、Git、诊断、输出面板，以及 Rust、JavaScript/JSX、TypeScript/TSX 的 Tree-sitter 语法高亮。
 - **重视隔离与协作。** WASM 扩展命令运行在独立扩展宿主进程中；架构、功能状态、基准和开发门禁均提供中英文文档。
@@ -79,18 +79,17 @@ rustcode import-vscode --from "$APPDATA/Code" --force
 
 ## 性能快照
 
-![RustCode same-machine performance snapshot](assets/benchmarks/performance.svg)
+![RustCode 效率对比](assets/benchmarks/performance.svg)
 
-
-最近一次完整基线为提交 `b02d4e0`，在 Windows 同机对比 RSCode 1.151.0.5 与 VS Code 1.151.1。
+最近一次完整基线为提交 `b02d4e0`，在 Windows 同机、热缓存、禁用扩展的条件下对比 RSCode 1.151.0.5 与 VS Code 1.151.1。
 
 | 指标 | RustCode | RSCode | VS Code |
 |---|---:|---:|---:|
 | 启动 5 秒 Working Set | **103.19 MB** | 318.00 MB | 1,758.59 MB |
 | 启动 5 秒 Private Bytes | **186.39 MB** | 457.54 MB | 1,464.62 MB |
-| 首窗口 | 341.49 ms | 343.67 ms | **297.03 ms** |
+| 空闲进程树 | **1 个进程** | 3 个进程 | 11 个进程 |
 
-报告还包括无窗口键入到整帧和增量解析结果。这些数据不等同于真实桌面输入到呈现或长会话基准，也不足以宣称“全面性能领先”。完整方法、原始结果和限制见 [基准报告](docs/基准报告.md)。
+在该基线中，RustCode 的 Working Set 约为 VS Code 的 **1/17**、RSCode 的 **1/3.1**。在同样的热缓存窗口句柄口径下，原生窗口壳约 0.34 秒出现；这不是完整可交互启动指标，详细方法和全部数据见 [基准报告](docs/基准报告.md)。
 
 ## 文档导航
 

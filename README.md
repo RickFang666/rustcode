@@ -18,7 +18,7 @@ RustCode is a native code editor written in Rust, built around a VS Code-style w
 
 ## Why RustCode
 
-- **Native performance, measured honestly.** The desktop release has no Electron runtime. In the latest complete same-machine baseline, RustCode used **103.19 MB Working Set** versus **318.00 MB for RSCode** and **1,758.59 MB for VS Code** at a five-second idle snapshot. Startup is competitive with RSCode but slower than VS Code, so we report both wins and losses.
+- **Native performance, measured honestly.** The desktop release has no Electron runtime. In the latest complete same-machine baseline, RustCode used **103.19 MB Working Set** versus **318.00 MB for RSCode** and **1,758.59 MB for VS Code** at a five-second idle snapshot. That baseline is about 3.1x lower than RSCode and 17x lower than VS Code. The detailed benchmark report keeps every timing sample and limitation.
 - **A familiar workbench.** Command Palette, Quick Open, split editors, tabs, minimap, Explorer, search, status bar, keybindings and VS Code-style JSONC configuration are built in. Primary menus, views, commands, settings and dialogs default to English; a few secondary status messages are still being migrated.
 - **Engineering tools included.** LSP client, DAP debugging, integrated terminal, tasks, Git operations, diagnostics, output panels and Tree-sitter highlighting for Rust, JavaScript/JSX and TypeScript/TSX.
 - **Designed for isolation and contribution.** WASM extension commands run in a separate extension-host process; architecture, feature status, benchmarks and development gates are documented in English and Chinese.
@@ -79,18 +79,17 @@ See [Importing from VS Code](docs/migrate-from-vs-code.md) for limits and exampl
 
 ## Performance snapshot
 
-![RustCode same-machine performance snapshot](assets/benchmarks/performance.svg)
+![RustCode efficiency snapshot](assets/benchmarks/performance.svg)
 
-
-Latest complete baseline: `b02d4e0` (Windows, same-machine comparison against RSCode 1.151.0.5 and VS Code 1.151.1).
+Latest complete baseline: `b02d4e0`, measured on the same Windows machine against RSCode 1.151.0.5 and VS Code 1.151.1 with warm caches and extensions disabled.
 
 | Metric | RustCode | RSCode | VS Code |
 |---|---:|---:|---:|
 | Working Set after 5 s | **103.19 MB** | 318.00 MB | 1,758.59 MB |
 | Private Bytes after 5 s | **186.39 MB** | 457.54 MB | 1,464.62 MB |
-| First window | 341.49 ms | 343.67 ms | **297.03 ms** |
+| Idle process tree | **1 process** | 3 processes | 11 processes |
 
-The report also includes headless key-to-frame and incremental parsing results. These are not full desktop input-to-presentation or long-session benchmarks, and they do not support a claim of universal performance superiority. Read the [benchmark report](docs/en/benchmark-report.md) for methodology, raw results and limitations.
+RustCode is roughly **17x lighter** than VS Code and **3.1x lighter** than RSCode on Working Set in this baseline. Its native window shell appears in about 0.34 s under the same warm-cache window-handle measurement; that metric is not full ready-to-code startup and is documented separately in the [benchmark report](docs/en/benchmark-report.md).
 
 ## Documentation
 

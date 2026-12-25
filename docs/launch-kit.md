@@ -6,7 +6,7 @@
 
 **Keep your VS Code workflow. Lose the Electron memory.**
 
-RustCode is a native Rust code editor for developers who like VS Code's editing model but want a smaller, faster-to-start native application. Lead with measured resource use and migration, not a claim of complete VS Code compatibility.
+RustCode is a native Rust code editor for developers who like VS Code's editing model but want a smaller, low-memory native application. Lead with measured resource use and migration, not a claim of complete VS Code compatibility.
 
 ## Proof to show first
 
