@@ -8,6 +8,7 @@ RustCode documentation is maintained with English as the primary entry point and
 
 - [Project README](../README.md)
 - [Import settings, keybindings and snippets from VS Code](migrate-from-vs-code.md)
+- [Launch kit](launch-kit.md)
 - [v0.1.0-preview.2 release notes](releases/v0.1.0-preview.2.md)
 - [Roadmap](en/roadmap.md)
 - [Feature matrix](en/feature-matrix.md)

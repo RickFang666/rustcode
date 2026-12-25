@@ -79,6 +79,9 @@ rustcode import-vscode --from "$APPDATA/Code" --force
 
 ## 性能快照
 
+![RustCode same-machine performance snapshot](assets/benchmarks/performance.svg)
+
+
 最近一次完整基线为提交 `b02d4e0`，在 Windows 同机对比 RSCode 1.151.0.5 与 VS Code 1.151.1。
 
 | 指标 | RustCode | RSCode | VS Code |

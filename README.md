@@ -79,6 +79,9 @@ See [Importing from VS Code](docs/migrate-from-vs-code.md) for limits and exampl
 
 ## Performance snapshot
 
+![RustCode same-machine performance snapshot](assets/benchmarks/performance.svg)
+
+
 Latest complete baseline: `b02d4e0` (Windows, same-machine comparison against RSCode 1.151.0.5 and VS Code 1.151.1).
 
 | Metric | RustCode | RSCode | VS Code |

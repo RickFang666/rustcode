@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="470" viewBox="0 0 1280 470" role="img" aria-labelledby="title desc">
+<title id="title">RustCode same-machine performance snapshot</title>
+<desc id="desc">RustCode uses 103.19 MB working set versus 318 MB for RSCode and 1758.59 MB for VS Code after five seconds. First-window time is 341.49 ms versus 343.67 ms and 297.03 ms.</desc>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0b1020"/><stop offset="1" stop-color="#111827"/></linearGradient>
+  <linearGradient id="rust" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fb923c"/><stop offset="1" stop-color="#f43f5e"/></linearGradient>
+  <linearGradient id="blue" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#38bdf8"/><stop offset="1" stop-color="#3b82f6"/></linearGradient>
+  <linearGradient id="slate" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#64748b"/><stop offset="1" stop-color="#475569"/></linearGradient>
+</defs>
+<rect width="1280" height="470" rx="24" fill="url(#bg)"/>
+<rect x="1" y="1" width="1278" height="468" rx="23" fill="none" stroke="#94a3b8" stroke-opacity="0.2" stroke-width="2"/>
+<text x="42" y="54" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="27" font-weight="700">Measured on the same Windows machine</text>
+<text x="42" y="84" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="15">Reported as observed. Wins and losses are both shown.</text>
+<!-- memory panel -->
+<rect x="34" y="112" width="595" height="300" rx="18" fill="#0f172a" stroke="#334155"/>
+<text x="58" y="148" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="700">Working Set after 5 s</text>
+<text x="58" y="171" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="13">Lower is better · MB</text>
+<!-- memory bars max 1800 maps 440px -->
+<text x="58" y="213" fill="#fdba74" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="600">RustCode</text>
+<rect x="164" y="194" width="440" height="26" rx="8" fill="#1e293b"/>
+<rect x="164" y="194" width="25" height="26" rx="8" fill="url(#rust)"/>
+<text x="200" y="213" fill="#fed7aa" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">103.19 MB</text>
+<text x="58" y="263" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="15">RSCode</text>
+<rect x="164" y="244" width="440" height="26" rx="8" fill="#1e293b"/>
+<rect x="164" y="244" width="78" height="26" rx="8" fill="url(#blue)"/>
+<text x="253" y="263" fill="#bfdbfe" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="600">318.00 MB</text>
+<text x="58" y="313" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="15">VS Code</text>
+<rect x="164" y="294" width="440" height="26" rx="8" fill="#1e293b"/>
+<rect x="164" y="294" width="430" height="26" rx="8" fill="url(#slate)"/>
+<text x="58" y="358" fill="#fb923c" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">94.1% lower</text>
+<text x="161" y="358" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="14">than VS Code in this snapshot; 67.6% lower than RSCode.</text>
+<!-- startup panel -->
+<rect x="651" y="112" width="595" height="300" rx="18" fill="#0f172a" stroke="#334155"/>
+<text x="675" y="148" fill="#f8fafc" font-family="Segoe UI, Arial, sans-serif" font-size="19" font-weight="700">First window</text>
+<text x="675" y="171" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="13">Lower is better · ms</text>
+<!-- startup bars max 400 maps 380px -->
+<text x="675" y="213" fill="#fdba74" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="600">RustCode</text>
+<rect x="783" y="194" width="380" height="26" rx="8" fill="#1e293b"/>
+<rect x="783" y="194" width="324" height="26" rx="8" fill="url(#rust)"/>
+<text x="1116" y="213" fill="#fed7aa" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="700">341.49 ms</text>
+<text x="675" y="263" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="15">RSCode</text>
+<rect x="783" y="244" width="380" height="26" rx="8" fill="#1e293b"/>
+<rect x="783" y="244" width="326" height="26" rx="8" fill="url(#blue)"/>
+<text x="1118" y="263" fill="#bfdbfe" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="600">343.67 ms</text>
+<text x="675" y="313" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="15">VS Code</text>
+<rect x="783" y="294" width="380" height="26" rx="8" fill="#1e293b"/>
+<rect x="783" y="294" width="282" height="26" rx="8" fill="url(#slate)"/>
+<text x="1074" y="313" fill="#cbd5e1" font-family="Segoe UI, Arial, sans-serif" font-size="15" font-weight="600">297.03 ms</text>
+<text x="675" y="358" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="14">RustCode is close to RSCode here, but RustCode is</text>
+<text x="675" y="378" fill="#94a3b8" font-family="Segoe UI, Arial, sans-serif" font-size="14">15.0% slower than VS Code. We publish that gap too.</text>
+<text x="42" y="447" fill="#64748b" font-family="Segoe UI, Arial, sans-serif" font-size="13">Baseline b02d4e0 · RustCode preview · RSCode 1.151.0.5 · VS Code 1.151.1 · Full method and raw results in docs/en/benchmark-report.md</text>
+</svg>
