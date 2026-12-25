@@ -2068,7 +2068,7 @@ name = "rc-dap"
 version = "0.1.0"
 dependencies = [
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2078,7 +2078,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
  "wasmi",
  "wat",
 ]
@@ -2087,7 +2087,7 @@ dependencies = [
 name = "rc-git"
 version = "0.1.0"
 dependencies = [
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2097,7 +2097,7 @@ dependencies = [
  "rc-proto",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2113,7 +2113,7 @@ name = "rc-search"
 version = "0.1.0"
 dependencies = [
  "regex",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2133,7 +2133,7 @@ version = "0.1.0"
 dependencies = [
  "rc-workspace",
  "regex",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2141,7 +2141,7 @@ name = "rc-terminal"
 version = "0.1.0"
 dependencies = [
  "portable-pty",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2184,7 +2184,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
