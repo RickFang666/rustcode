@@ -1648,8 +1648,8 @@ pub struct EditorApp {
     lsp_config_paths: (PathBuf, PathBuf),
     /// Watches both `lsp.json` layers and wakes the UI on disk changes.
     pub(super) lsp_config_monitor: FileMonitor,
-    /// Deferred work after the first frame.
-    deferred_cjk_font_loaded: bool,
+    /// Background-loaded CJK fallback, installed asynchronously after startup.
+    deferred_cjk_font_rx: Option<std::sync::mpsc::Receiver<std::sync::Arc<egui::FontData>>>,
     /// Settings/keybindings layers backing the live configuration.
     config_paths: AppConfigPaths,
     /// Watches settings and keybindings files and wakes the UI on changes.
@@ -2215,12 +2215,11 @@ impl EditorApp {
         for config_path in config_paths.watch_paths() {
             config_monitor.watch(config_path, file_stamp(config_path));
         }
-        let outline_language = language_for_path(&document.path).unwrap_or("plain");
-        let outline_symbols =
-            rc_syntax::document_symbols(&document.buffer.to_string(), outline_language);
+        // Defer the first Outline parse so large files do not delay the first frame.
+        let outline_symbols = Vec::new();
 
         let mut app = Self {
-            deferred_cjk_font_loaded: false,
+            deferred_cjk_font_rx: None,
             tabs: TabManager::new(document.path.clone()),
             document,
             inactive_document: None,
@@ -2355,7 +2354,7 @@ impl EditorApp {
             signature_help_trigger: None,
             signature_help_trigger_kind: 1,
             signature_help_is_retrigger: false,
-            outline_refresh_due: None,
+            outline_refresh_due: Some(Instant::now() + Duration::from_millis(250)),
             fold_refresh_due: None,
             outline_generation: 0,
             outline_applied_generation: 0,
@@ -16369,10 +16368,17 @@ impl eframe::App for EditorApp {
             self.handle_close_request(&ctx);
         }
         shell::render_workbench(self, ui);
-        if !self.deferred_cjk_font_loaded {
-            self.deferred_cjk_font_loaded = true;
-            shell::install_deferred_cjk_font(&ctx);
-            ctx.request_repaint();
+        if let Some(receiver) = self.deferred_cjk_font_rx.take() {
+            match receiver.try_recv() {
+                Ok(font) => {
+                    shell::install_cjk_font(&ctx, font);
+                    ctx.request_repaint();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.deferred_cjk_font_rx = Some(receiver);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
         }
         self.sync_terminal_focus_reporting(&ctx);
     }
@@ -17556,6 +17562,7 @@ pub fn run(path: PathBuf) -> Result<(), eframe::Error> {
         Box::new(move |cc| {
             shell::configure_startup_style(&cc.egui_ctx);
             let mut app = EditorApp::new(path);
+            app.deferred_cjk_font_rx = Some(shell::preload_cjk_font_async());
             app.enable_workspace_state_persistence();
             if let Some(workspace_file) = app.workspace_file.clone() {
                 let _ = crate::recent::record_recent_workspace(&workspace_file);
@@ -20741,6 +20748,9 @@ fn main() {
         let path = root.join("lib.rs");
         std::fs::write(&path, "fn first() {}\n").unwrap();
         let mut app = EditorApp::new(path);
+        assert!(app.outline_refresh_due.is_some());
+        assert!(app.outline_symbols.is_empty());
+        app.flush_outline_refresh_now();
         assert!(app.outline_refresh_due.is_none());
         assert!(app
             .outline_symbols
@@ -20828,6 +20838,7 @@ fn main() {
         std::fs::write(&path, "fn alpha() {}\nstruct Beta;\n").unwrap();
 
         let mut app = EditorApp::new(path);
+        app.flush_outline_refresh_now();
         assert!(app
             .outline_symbols
             .iter()

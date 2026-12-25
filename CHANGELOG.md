@@ -15,6 +15,7 @@ All notable changes are documented here. The project is pre-1.0; interfaces may 
 
 ### Changed / 变更
 
+- Startup path refinement: the system CJK fallback is now read on a background thread and installed after the first frame, and the initial Outline parse is deferred by a short deadline instead of blocking `EditorApp::new`. This keeps first-frame work off disk reads and whole-document symbol extraction while preserving the existing debounce/refresh machinery. Verified by 387 GUI tests and Clippy; local timing samples did not establish a stable lead over RSCode/VS Code, so no startup-speed claim was added to the README or release notes. / 启动路径改进：系统 CJK 回退字体改为后台线程读取并在首帧后安装，初始 Outline 解析改为短延迟执行，不再阻塞 `EditorApp::new`。保留了现有防抖/刷新机制。已通过 387 项 GUI 测试和 Clippy；本地计时未稳定证明领先 RSCode/VS Code，因此 README 和发布说明没有添加启动速度结论。
 - First-frame startup path: the GUI startup style now loads bundled Latin and Codicon fonts first, then defers reading and preparing the large system CJK fallback until after the first workbench frame; the next frame repaints immediately with CJK support restored. This keeps CJK source/UI rendering intact while moving a non-essential disk and font-atlas cost off first paint. Verified by the 387 GUI tests and Clippy; local timing samples were noisy, so no speedup percentage is claimed yet. / 首帧启动路径：GUI 启动样式先加载内置拉丁字体与 Codicons，再在首个工作台帧之后读取并准备较大的系统 CJK 字体，下一帧立即重绘并恢复 CJK 支持。中文源码/界面渲染保持完整，同时把非必要的磁盘读取和字体图集准备工作移出首帧。已通过 387 项 GUI 测试和 Clippy；本地计时样本波动较大，暂不宣称具体加速百分比。
 
 ## [Unreleased] — 2026-12-22

@@ -1,4 +1,4 @@
-﻿//! VSCode Dark Modern 风格的工作台外壳。
+//! VSCode Dark Modern 风格的工作台外壳。
 //!
 //! 只负责布局、配色与交互入口；文本事务、搜索、LSP 都调用父模块已有能力。
 #![allow(deprecated)] // egui 0.38 的 Id::new 仍是稳定用法，替代 API 尚在调整
@@ -127,16 +127,32 @@ pub(super) fn configure_startup_style(ctx: &egui::Context) {
     configure_style_impl(ctx, false);
 }
 
-pub(super) fn install_deferred_cjk_font(ctx: &egui::Context) {
-    if system_cjk_font().is_some() {
-        install_fonts(ctx, true);
-    }
+pub(super) fn preload_cjk_font_async() -> std::sync::mpsc::Receiver<std::sync::Arc<egui::FontData>>
+{
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("rustcode-font-preload".into())
+        .spawn(move || {
+            if let Some(font) = system_cjk_font() {
+                let _ = sender.send(std::sync::Arc::clone(font));
+            }
+        });
+    receiver
+}
+
+pub(super) fn install_cjk_font(ctx: &egui::Context, font: std::sync::Arc<egui::FontData>) {
+    install_fonts(ctx, Some(font));
 }
 
 fn configure_style_impl(ctx: &egui::Context, include_cjk: bool) {
     // egui 0.38 keeps separate dark/light styles; force Dark before customizing.
     ctx.set_theme(egui::Theme::Dark);
-    install_fonts(ctx, include_cjk);
+    let cjk = if include_cjk {
+        system_cjk_font().map(std::sync::Arc::clone)
+    } else {
+        None
+    };
+    install_fonts(ctx, cjk);
 
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = bg_editor();
@@ -177,7 +193,7 @@ fn configure_style_impl(ctx: &egui::Context, include_cjk: bool) {
     });
 }
 
-fn install_fonts(ctx: &egui::Context, include_cjk: bool) {
+fn install_fonts(ctx: &egui::Context, cjk_font: Option<std::sync::Arc<egui::FontData>>) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         codicons::FONT_FAMILY.to_string(),
@@ -190,17 +206,13 @@ fn install_fonts(ctx: &egui::Context, include_cjk: bool) {
     // Official Codicons do not include CJK glyphs. Install one system font as
     // a proportional/monospace fallback after the first frame to keep warm
     // startup off the large font-file read and atlas preparation path.
-    if include_cjk {
-        if let Some(font) = system_cjk_font() {
-            let name = SYSTEM_CJK_FONT_NAME.to_string();
-            fonts
-                .font_data
-                .insert(name.clone(), std::sync::Arc::clone(font));
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                let fallbacks = fonts.families.entry(family).or_default();
-                if !fallbacks.contains(&name) {
-                    fallbacks.push(name.clone());
-                }
+    if let Some(font) = cjk_font {
+        let name = SYSTEM_CJK_FONT_NAME.to_string();
+        fonts.font_data.insert(name.clone(), font);
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let fallbacks = fonts.families.entry(family).or_default();
+            if !fallbacks.contains(&name) {
+                fallbacks.push(name.clone());
             }
         }
     }
