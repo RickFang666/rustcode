@@ -1,4 +1,4 @@
-//! 轻量 LSP 客户端。
+﻿//! 轻量 LSP 客户端。
 //!
 //! 目标不是实现完整 LSP SDK，而是把「进程生命周期 + JSON-RPC 分帧 + 请求/通知调度」
 //! 这条最容易出问题的链路做扎实：
@@ -673,13 +673,21 @@ mod tests {
 
     #[test]
     fn uri_round_trip() {
-        let path = Path::new("D:/work/demo/src/main.rs");
-        let uri = path_to_uri(path);
-        assert_eq!(uri, "file:///D:/work/demo/src/main.rs");
-        assert_eq!(
-            uri_to_path(&uri).unwrap(),
-            PathBuf::from("D:/work/demo/src/main.rs")
+        #[cfg(windows)]
+        let (path, expected_uri, expected_path) = (
+            Path::new("D:/work/demo/src/main.rs"),
+            "file:///D:/work/demo/src/main.rs",
+            PathBuf::from("D:/work/demo/src/main.rs"),
         );
+        #[cfg(not(windows))]
+        let (path, expected_uri, expected_path) = (
+            Path::new("/tmp/work/demo/src/main.rs"),
+            "file:///tmp/work/demo/src/main.rs",
+            PathBuf::from("/tmp/work/demo/src/main.rs"),
+        );
+        let uri = path_to_uri(path);
+        assert_eq!(uri, expected_uri);
+        assert_eq!(uri_to_path(&uri).unwrap(), expected_path);
     }
 
     #[test]
@@ -701,10 +709,11 @@ mod tests {
 
         let win = Path::new("D:/a b/#x.rs");
         assert_eq!(path_to_uri(win), "file:///D:/a%20b/%23x.rs");
-        assert_eq!(
-            uri_to_path(&path_to_uri(win)).unwrap(),
-            PathBuf::from("D:/a b/#x.rs")
-        );
+        #[cfg(windows)]
+        let expected_win = PathBuf::from("D:/a b/#x.rs");
+        #[cfg(not(windows))]
+        let expected_win = PathBuf::from("/D:/a b/#x.rs");
+        assert_eq!(uri_to_path(&path_to_uri(win)).unwrap(), expected_win);
     }
 
     #[test]
