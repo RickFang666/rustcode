@@ -83,3 +83,26 @@ jobs:
 
       - name: LSP crash and restart smoke
         run: cargo run -q -p rc-ui-egui --features gui --example lsp_restart_smoke
+
+  gui-portability:
+    name: GUI portability (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-13, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev libegl1-mesa-dev
+      - name: Test GUI helpers
+        run: cargo test -p rc-ui-egui --features gui --lib
+      - name: Build release GUI
+        run: cargo build --release -p rc-app --features gui

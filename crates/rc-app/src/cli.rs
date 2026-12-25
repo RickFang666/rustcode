@@ -1,4 +1,4 @@
-//! 命令行解析与分发。
+﻿//! 命令行解析与分发。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ COMMANDS:
     info                    Show settings, keybindings and extension directories
     demo                    Demonstrate core editing, undo, comment and search operations
     import-vscode [source]  Import a VS Code User profile into RustCode
-    gui <file>              Open a file in the GUI (requires --features gui)
+    gui [path]              Open a file or folder in the GUI (default for GUI builds)
     help                    Show this help
     version                 Show the version
 
@@ -84,8 +84,15 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
     }
 
     let Some(command) = positional.first().cloned() else {
-        print!("{USAGE}");
-        return 2;
+        #[cfg(feature = "gui")]
+        {
+            return cmd_gui(Some(Path::new(".")));
+        }
+        #[cfg(not(feature = "gui"))]
+        {
+            print!("{USAGE}");
+            return 2;
+        }
     };
 
     match command.as_str() {
