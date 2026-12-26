@@ -41,13 +41,13 @@ See the [feature matrix](docs/en/feature-matrix.md) for verified details and kno
 
 ### Download the preview
 
-[Download the latest release](https://github.com/RickFang666/rustcode/releases/latest). Preview 2 provides native packages for all three desktop platforms:
+[Download the latest release](https://github.com/RickFang666/rustcode/releases/latest). Preview 3 provides native packages for all three desktop platforms:
 
 | Platform | Asset | Launch |
 |---|---|---|
-| Windows x64 | `RustCode-v0.1.0-preview.2-windows-x64.zip` | Run `rustcode.exe` |
-| macOS universal (Intel + Apple Silicon) | `RustCode-v0.1.0-preview.2-macos-universal.tar.gz` | Open `RustCode.app` |
-| Linux x64 | `RustCode-v0.1.0-preview.2-linux-x86_64.tar.gz` | Run `./rustcode` |
+| Windows x64 | `RustCode-v0.1.0-preview.3-windows-x64.zip` | Run `rustcode.exe` |
+| macOS universal (Intel + Apple Silicon) | `RustCode-v0.1.0-preview.3-macos-universal.tar.gz` | Open `RustCode.app` |
+| Linux x64 | `RustCode-v0.1.0-preview.3-linux-x86_64.tar.gz` | Run `./rustcode` |
 
 Each archive has an attached `.sha256` file. Verify with `Get-FileHash <archive> -Algorithm SHA256` on Windows or `sha256sum -c <file>.sha256` on Linux. The macOS preview is ad-hoc signed; on first launch use right-click **Open**, or run `xattr -dr com.apple.quarantine RustCode.app` if needed. Archives include bilingual READMEs, licenses, documentation and `examples/demo-workspace`.
 
