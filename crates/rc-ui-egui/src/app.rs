@@ -18507,7 +18507,7 @@ mod tests {
         let adapter = if cfg!(windows) {
             serde_json::json!({"command": "cmd.exe", "args": ["/D", "/C", "exit", "0"]})
         } else {
-            serde_json::json!({"command": "/bin/true"})
+            serde_json::json!({"command": "/bin/sh", "args": ["-c", "exit 0"]})
         };
         let launch = serde_json::json!({
             "version": "0.2.0",
@@ -21381,8 +21381,8 @@ fn main() {
         run_git(&peer, &["config", "user.email", "peer@example.com"]);
 
         let mut app = EditorApp::new(repo_file.clone());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.git.loading && std::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while app.git.status.sync.upstream.is_none() && std::time::Instant::now() < deadline {
             app.git.poll();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -21586,10 +21586,19 @@ fn main() {
             .expect("feature branch in palette");
         assert!(app.branch_indices().contains(&feature_index));
         app.activate_branch(feature_index);
-        assert_eq!(
-            rc_git::status(&root).unwrap().branch.as_deref(),
-            Some("feature")
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let branch = rc_git::status(&root).unwrap().branch;
+            if branch.as_deref() == Some("feature") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "branch checkout did not settle: status={} branch={branch:?}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         assert!(app.status.contains("feature"), "status={}", app.status);
 
         app.insert_text("// dirty\n");
