@@ -261,7 +261,9 @@ impl QuickDiffState {
                 self.receiver = Some(receiver);
             }
             Err(error) => {
-                self.error = Some(format!("无法启动 Git Quick Diff 线程: {error}"));
+                self.error = Some(format!(
+                    "Unable to start the Git Quick Diff thread: {error}"
+                ));
             }
         }
     }
@@ -278,7 +280,7 @@ impl QuickDiffState {
                 self.receiver = None;
                 self.loading = false;
                 self.revision = self.revision.wrapping_add(1);
-                self.error = Some("Git Quick Diff 线程意外退出".into());
+                self.error = Some("The Git Quick Diff thread exited unexpectedly".into());
                 return true;
             }
         };
@@ -313,11 +315,11 @@ impl QuickDiffState {
 }
 
 fn run_quick_diff(workspace: &Path, path: &Path) -> Result<rc_git::QuickDiff, String> {
-    let repo =
-        rc_git::discover_repo(workspace).ok_or_else(|| "当前工作区不是 Git 仓库".to_string())?;
+    let repo = rc_git::discover_repo(workspace)
+        .ok_or_else(|| "The current workspace is not a Git repository".to_string())?;
     let relative = path
         .strip_prefix(&repo)
-        .map_err(|_| "当前文件不在 Git 仓库根目录内".to_string())?;
+        .map_err(|_| "The current file is not inside a Git repository root".to_string())?;
     rc_git::quick_diff(&repo, relative).map_err(|error| error.to_string())
 }
 

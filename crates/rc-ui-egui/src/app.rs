@@ -1,4 +1,4 @@
-﻿//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
+//! egui 编辑器窗口（M1）：语法着色、虚拟化滚动、选区、撤销、保存与中文输入法。
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
@@ -1800,11 +1800,17 @@ fn discover_workspace_folders(
                 if folder.path.is_dir() {
                     folders.push((folder.name, folder.path));
                 } else {
-                    warnings.push(format!("工作区文件夹不存在: {}", folder.path.display()));
+                    warnings.push(format!(
+                        "Workspace folder does not exist: {}",
+                        folder.path.display()
+                    ));
                 }
             }
             if folders.is_empty() {
-                warnings.push("工作区文件没有可用文件夹，已回退到父目录".into());
+                warnings.push(
+                    "Workspace file has no usable folders; falling back to the parent directory"
+                        .into(),
+                );
                 (fallback(), warnings)
             } else {
                 (folders, warnings)
@@ -1812,7 +1818,7 @@ fn discover_workspace_folders(
         }
         Err(error) => {
             let mut folders = fallback();
-            let warnings = vec![format!("工作区文件解析失败: {error}")];
+            let warnings = vec![format!("Failed to parse workspace file: {error}")];
             if let Some(parent) = path.parent() {
                 folders = vec![(
                     parent
@@ -1958,17 +1964,17 @@ impl EditorApp {
             .find(|repository| same_file_path(&repository.root, &repository_root))
             .cloned()
         else {
-            self.status = "所选 Git 存储库不在当前工作区中".into();
+            self.status = "The selected Git repository is not in the current workspace".into();
             return false;
         };
         if self.git.action_loading {
-            self.status = "Git 操作正在执行，请稍候".into();
+            self.status = "A Git operation is in progress. Please wait".into();
             return false;
         }
         self.git_manual_repo_folder = Some(self.active_folder_root());
         self.bind_git_workspace(repository.root.clone());
         self.status = format!(
-            "当前 Git 存储库：{}",
+            "Current Git repository: {}",
             self.git_repository_display_label(&repository.root)
         );
         true
@@ -2172,7 +2178,9 @@ impl EditorApp {
         let lsp = lsp_selection
             .as_ref()
             .map(|selection| start_lsp_manager(document_root, &document.path, selection))
-            .unwrap_or_else(|| LspManager::disabled("当前文档没有已配置的语言服务器"));
+            .unwrap_or_else(|| {
+                LspManager::disabled("No language server is configured for the current document")
+            });
         let lsp_active_key = lsp_selection
             .as_ref()
             .map(|selection| selection.cache_key.clone());
@@ -2188,11 +2196,11 @@ impl EditorApp {
         } else {
             let mut warnings = workspace_warnings;
             if let Some(error) = lsp_config_error {
-                warnings.push(format!("语言服务器配置错误: {error}"));
+                warnings.push(format!("Language server configuration error: {error}"));
             }
             if !extension_load_failures.is_empty() {
                 warnings.push(format!(
-                    "{} 个扩展或问题匹配器贡献加载失败",
+                    "Failed to load {} extension or problem matcher contributions",
                     extension_load_failures.len()
                 ));
             }
@@ -2893,7 +2901,7 @@ impl EditorApp {
             self.cancel_snippet_session();
             self.apply_multi_cursors(&targets);
             self.terminal_keyboard_active = false;
-            self.status = format!("已转到匹配括号（{} 个光标）", targets.len());
+            self.status = format!("Moved to matching bracket ({} cursors)", targets.len());
         }
     }
 
@@ -2948,7 +2956,7 @@ impl EditorApp {
         self.document.view.set_cursor(self.document.cursor);
         self.ensure_cursor_visible = true;
         self.terminal_keyboard_active = false;
-        self.status = format!("已选择匹配括号（{} 处）", normalized.len());
+        self.status = format!("Selected matching brackets ({})", normalized.len());
     }
 
     /// Return every selection as `(normalized range, active character offset)`,
@@ -3145,7 +3153,7 @@ impl EditorApp {
                     selections: entries,
                     positions,
                 });
-                self.status = "正在计算选择范围…".into();
+                self.status = "Computing selection range…".into();
                 return;
             }
         }
@@ -3210,8 +3218,8 @@ impl EditorApp {
             self.set_primary_aware_selections(primary_target, primary_reverse, targets);
             any_applied = true;
             self.status = match direction {
-                SmartSelectDirection::Expand => "已展开选择范围".into(),
-                SmartSelectDirection::Shrink => "已缩小选择范围".into(),
+                SmartSelectDirection::Expand => "Expanded selection".into(),
+                SmartSelectDirection::Shrink => "Shrunk selection".into(),
             };
         }
         any_applied
@@ -3357,7 +3365,7 @@ impl EditorApp {
             before_selections,
             after_selections,
         );
-        self.status = format!("已移除 {} 对匹配括号", pairs.len());
+        self.status = format!("Removed {} bracket pairs", pairs.len());
         self.refresh_view_with_transaction(&transaction);
         self.document.view.set_cursor(self.document.cursor);
     }
@@ -3681,9 +3689,9 @@ impl EditorApp {
             return false;
         }
         self.status = if outdent {
-            "已减少行缩进"
+            "Decreased line indent"
         } else {
-            "已增加行缩进"
+            "Increased line indent"
         }
         .into();
         true
@@ -3710,10 +3718,10 @@ impl EditorApp {
             return;
         }
         self.status = match (copy, direction < 0) {
-            (false, true) => "已向上移动行",
-            (false, false) => "已向下移动行",
-            (true, true) => "已向上复制行",
-            (true, false) => "已向下复制行",
+            (false, true) => "Moved lines up",
+            (false, false) => "Moved lines down",
+            (true, true) => "Copied lines up",
+            (true, false) => "Copied lines down",
         }
         .into();
     }
@@ -3781,9 +3789,9 @@ impl EditorApp {
         ctx.copy_text(text);
         if !cut {
             self.status = if copied_units == 1 && !has_non_empty {
-                "已复制当前行".into()
+                "Copied current line".into()
             } else {
-                format!("已复制 {copied_units} 处选区")
+                format!("Copied {copied_units} selections")
             };
             return;
         }
@@ -3813,9 +3821,9 @@ impl EditorApp {
         self.apply_multi_cursors(&result.cursors);
         self.refresh_view_with_transaction(&transaction);
         self.status = if normalized.len() == 1 && !has_non_empty {
-            "已剪切当前行".into()
+            "Cut current line".into()
         } else {
-            format!("已剪切 {} 处选区", normalized.len())
+            format!("Cut {} selections", normalized.len())
         };
     }
 
@@ -3841,14 +3849,14 @@ impl EditorApp {
             || metadata.as_ref().is_some_and(|metadata| metadata.is_block);
         let pasted_lines = split_clipboard_lines(&lf_text);
         if is_block && lf_text.contains('\n') && self.paste_block_lines(&pasted_lines) {
-            self.status = format!("已粘贴列块（{} 行）", pasted_lines.len());
+            self.status = format!("Pasted column block ({} lines)", pasted_lines.len());
             return;
         }
         if selections.len() > 1
             && pasted_lines.len() == selections.len()
             && self.paste_distributed_lines(&pasted_lines)
         {
-            self.status = format!("已向 {} 个光标分发粘贴", pasted_lines.len());
+            self.status = format!("Pasted at {} cursors", pasted_lines.len());
             return;
         }
         let normalized = if document_newline == "\r\n" {
@@ -3857,7 +3865,7 @@ impl EditorApp {
             lf_text
         };
         self.insert_text(&normalized);
-        self.status = format!("已粘贴 {} 个字符", normalized.chars().count());
+        self.status = format!("Pasted {} characters", normalized.chars().count());
     }
 
     fn paste_distributed_lines(&mut self, lines: &[String]) -> bool {
@@ -4047,9 +4055,9 @@ impl EditorApp {
         self.apply_multi_cursors(&result.cursors);
         let count = self.document.extra_selections.len() + 1;
         self.status = if count > 1 {
-            format!("在 {count} 个光标处插入")
+            format!("Inserted at {count} cursors")
         } else {
-            format!("输入 {} 字符", text.chars().count())
+            format!("Typed {} characters", text.chars().count())
         };
         self.refresh_view_with_transaction(&transaction);
         let mut chars = text.chars();
@@ -4090,7 +4098,7 @@ impl EditorApp {
         let primary = SelectionRange::caret(plan.primary);
         let extras = plan.extras.into_iter().map(SelectionRange::caret).collect();
         self.set_primary_aware_selections(primary, false, extras);
-        self.status = "换行".into();
+        self.status = "New line".into();
         self.refresh_view_with_transaction(&transaction);
     }
 
@@ -4130,7 +4138,7 @@ impl EditorApp {
             {
                 let next: Vec<usize> = offsets.iter().map(|&(start, _)| start + 1).collect();
                 self.apply_multi_cursors(&next);
-                self.status = format!("越过 {ch}");
+                self.status = format!("Skipped over {ch}");
                 return;
             }
         }
@@ -4312,7 +4320,7 @@ impl EditorApp {
         };
         self.apply_type_indent_plan(plan, typed, auto_close.map(|close| (open, close)));
         if auto_close.is_none() {
-            self.status = format!("自动调整缩进并输入 {typed}");
+            self.status = format!("Auto-adjusted indentation and typed {typed}");
         }
         true
     }
@@ -4333,9 +4341,9 @@ impl EditorApp {
         let extras = plan.extras.into_iter().map(SelectionRange::caret).collect();
         self.set_primary_aware_selections(primary, false, extras);
         if let Some((open, close)) = auto_close {
-            self.status = format!("自动缩进并配对 {open}{close}");
+            self.status = format!("Auto-indented and paired {open}{close}");
         } else {
-            self.status = format!("自动减少缩进并输入 {typed}");
+            self.status = format!("Auto-dedented and typed {typed}");
         }
         self.refresh_view_with_transaction(&transaction);
         if auto_close.is_some() {
@@ -4356,7 +4364,7 @@ impl EditorApp {
         }
         let carets: Vec<usize> = offsets.into_iter().map(|(start, _)| start).collect();
         self.apply_multi_cursors(&carets);
-        self.status = format!("自动配对 {open}{close}");
+        self.status = format!("Auto-paired {open}{close}");
     }
 
     /// 插入成对括号/引号；单光标时包裹选区，多光标时成对插入并回退一格。
@@ -4371,7 +4379,7 @@ impl EditorApp {
             }
             let carets: Vec<usize> = offsets.into_iter().map(|(start, _)| start).collect();
             self.apply_multi_cursors(&carets);
-            self.status = format!("在多个光标处配对 {display_open}{close}");
+            self.status = format!("Paired {display_open}{close} at multiple cursors");
             return;
         }
 
@@ -4388,7 +4396,7 @@ impl EditorApp {
                 self.document.anchor = point;
                 self.document.view.set_cursor(point);
                 self.ensure_cursor_visible = true;
-                self.status = format!("自动配对 {display_open}{close}");
+                self.status = format!("Auto-paired {display_open}{close}");
                 return;
             }
             let selected = self.document.buffer.text_range(start..end);
@@ -4406,7 +4414,7 @@ impl EditorApp {
             self.document.view.set_cursor(self.document.cursor);
             self.ensure_cursor_visible = true;
             self.refresh_view_with_transaction(&tx);
-            self.status = format!("用 {display_open}{close} 包裹选区");
+            self.status = format!("Surrounded selection with {display_open}{close}");
             return;
         }
 
@@ -4415,7 +4423,7 @@ impl EditorApp {
         self.document.cursor.column = self.document.cursor.column.saturating_sub(close_len as u32);
         self.document.anchor = self.document.cursor;
         self.document.view.set_cursor(self.document.cursor);
-        self.status = format!("自动配对 {display_open}{close}");
+        self.status = format!("Auto-paired {display_open}{close}");
     }
 
     /// 退格删除光标前一个字符（多光标/多选区为单事务）。
@@ -4431,7 +4439,7 @@ impl EditorApp {
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
-        self.status = "删除".into();
+        self.status = "Deleted".into();
         self.refresh_view_with_transaction(&transaction);
     }
 
@@ -4448,7 +4456,7 @@ impl EditorApp {
         self.document.history.push(transaction.clone(), Merge::None);
         self.document.dirty = true;
         self.apply_multi_cursors(&result.cursors);
-        self.status = "删除".into();
+        self.status = "Deleted".into();
         self.refresh_view_with_transaction(&transaction);
     }
 
@@ -4490,9 +4498,9 @@ impl EditorApp {
         self.lsp.hover = None;
         let selected = self.document.buffer.text_range(range);
         self.status = if selected.is_empty() {
-            "光标定位".into()
+            "Cursor position".into()
         } else {
-            format!("已选中词 {selected}")
+            format!("Selected word {selected}")
         };
     }
 
@@ -4512,7 +4520,7 @@ impl EditorApp {
             self.document.cursor = self.document.buffer.char_to_point(range.end);
             self.document.view.set_cursor(self.document.cursor);
             self.ensure_cursor_visible = true;
-            self.status = "已选中当前词，再按 Ctrl+D 添加下一个".into();
+            self.status = "Selected the current word; press Ctrl+D to add the next one".into();
             return;
         }
 
@@ -4532,7 +4540,7 @@ impl EditorApp {
             .into_iter()
             .find(|range| !existing.contains(&(range.start, range.end)))
         else {
-            self.status = "没有更多匹配项".into();
+            self.status = "No more matches".into();
             return;
         };
 
@@ -4546,7 +4554,10 @@ impl EditorApp {
         self.document.cursor = self.document.buffer.char_to_point(next.end);
         self.document.view.set_cursor(self.document.cursor);
         self.ensure_cursor_visible = true;
-        self.status = format!("{} 个光标/选区", self.document.extra_selections.len() + 1);
+        self.status = format!(
+            "{} cursors/selections",
+            self.document.extra_selections.len() + 1
+        );
     }
 
     /// 移动光标；extend 为 true 时扩展选区。
@@ -4614,9 +4625,9 @@ impl EditorApp {
         self.document.view.set_cursor(self.document.cursor);
         self.ensure_cursor_visible = true;
         self.status = format!(
-            "光标 {}{}",
+            "Cursor {}{}",
             self.document.cursor,
-            if extend { "（选区）" } else { "" }
+            if extend { " (selection)" } else { "" }
         );
     }
 
@@ -4694,7 +4705,7 @@ impl EditorApp {
         }
         self.set_primary_aware_selections(primary, primary_reverse, extras);
         self.lsp.hover = None;
-        self.status = format!("{} 个光标", self.all_selection_offsets().len());
+        self.status = format!("{} cursors", self.all_selection_offsets().len());
     }
 
     /// Home/End for every cursor. Extending keeps the normalized selection
@@ -4753,9 +4764,9 @@ impl EditorApp {
         self.set_primary_aware_selections(primary, primary_reverse, extras);
         self.lsp.hover = None;
         self.status = if end {
-            "移动到行尾"
+            "Move to End of Line"
         } else {
-            "移动到行首"
+            "Move to Start of Line"
         }
         .into();
     }
@@ -4769,7 +4780,7 @@ impl EditorApp {
         self.column_drag_origin = None;
         let before_count = self.all_selection_offsets().len();
         if before_count >= 10_000 {
-            self.status = "光标数量已达到上限".into();
+            self.status = "Maximum number of cursors reached".into();
             return;
         }
         let buffer = &self.document.buffer;
@@ -4809,9 +4820,9 @@ impl EditorApp {
         self.lsp.hover = None;
         let after_count = self.all_selection_offsets().len();
         self.status = if after_count > before_count {
-            format!("已添加 {} 个光标", after_count - before_count)
+            format!("Added {} cursors", after_count - before_count)
         } else {
-            "已到达行边界，未添加光标".into()
+            "Reached the line boundary; no cursor added".into()
         };
     }
 
@@ -4839,9 +4850,9 @@ impl EditorApp {
         self.lsp.hover = None;
         let after_count = self.all_selection_offsets().len();
         self.status = if after_count > before_count {
-            format!("已添加光标 {point}")
+            format!("Added cursor at {point}")
         } else {
-            "该位置已有光标".into()
+            "A cursor already exists at this position".into()
         };
     }
 
@@ -4916,7 +4927,7 @@ impl EditorApp {
         self.set_primary_aware_selections(primary, reverse, extras);
         self.lsp.hover = None;
         self.status = format!(
-            "列选择：{} 行 / {} 个光标",
+            "Column selection: {} lines / {} cursors",
             final_line.saturating_sub(first_line) + 1,
             self.all_selection_offsets().len()
         );
@@ -5193,7 +5204,7 @@ impl EditorApp {
                         self.document.view.set_cursor(active);
                         self.ensure_cursor_visible = false;
                         self.lsp.hover = None;
-                        self.status = format!("已选择至 {active}");
+                        self.status = format!("Selected to {active}");
                         ctx.request_repaint();
                     }
                 }
@@ -5215,7 +5226,7 @@ impl EditorApp {
         self.document.view.set_cursor(point);
         self.ensure_cursor_visible = false;
         self.lsp.hover = None;
-        self.status = format!("已选择至 {point}");
+        self.status = format!("Selected to {point}");
     }
 
     fn extend_column_selection_to_point(&mut self, point: Point) {
@@ -5256,7 +5267,7 @@ impl EditorApp {
             self.column_drag_origin = None;
             self.selection_drag_origin = None;
             self.document.view.set_cursor(self.document.cursor);
-            self.status = "已收起额外光标".into();
+            self.status = "Collapsed extra cursors".into();
         }
     }
 
@@ -5312,10 +5323,10 @@ impl EditorApp {
         self.set_primary_aware_selections(primary, primary_reverse, extras);
         self.lsp.hover = None;
         self.status = match (left, extend) {
-            (true, true) => "向左按词扩展选区",
-            (false, true) => "向右按词扩展选区",
-            (true, false) => "向左按词移动",
-            (false, false) => "向右按词移动",
+            (true, true) => "Extend selection left by word",
+            (false, true) => "Extend selection right by word",
+            (true, false) => "Move left by word",
+            (false, false) => "Move right by word",
         }
         .into();
     }
@@ -5412,9 +5423,9 @@ impl EditorApp {
         self.refresh_view_with_transaction(&transaction);
         self.document.view.set_cursor(self.document.cursor);
         self.status = if left {
-            "已删除左侧词"
+            "Deleted word to the left"
         } else {
-            "已删除右侧词"
+            "Deleted word to the right"
         }
         .into();
     }
@@ -5432,7 +5443,7 @@ impl EditorApp {
             self.document.buffer.line_text(last).chars().count() as u32,
         );
         self.document.view.set_cursor(self.document.cursor);
-        self.status = "全选".into();
+        self.status = "Select All".into();
     }
 
     /// Undo one history entry. Entries with selection metadata restore the
@@ -5516,7 +5527,7 @@ impl EditorApp {
         match event {
             egui::ImeEvent::Preedit { text, .. } => {
                 self.preedit = text;
-                self.status = "输入法组合中".into();
+                self.status = "IME composition in progress".into();
             }
             egui::ImeEvent::Commit(text) => {
                 self.preedit.clear();
@@ -5574,7 +5585,7 @@ impl EditorApp {
     fn replace_current(&mut self) {
         self.snippet_session = None;
         if let Some(error) = self.find.error.clone() {
-            self.status = format!("查找正则无效: {error}");
+            self.status = format!("Invalid search regex: {error}");
             return;
         }
         let Some(tx) = self.find.replace_current(&mut self.document.buffer) else {
@@ -5601,7 +5612,7 @@ impl EditorApp {
     fn replace_all(&mut self) {
         self.snippet_session = None;
         if let Some(error) = self.find.error.clone() {
-            self.status = format!("查找正则无效: {error}");
+            self.status = format!("Invalid search regex: {error}");
             return;
         }
         let Some(tx) = self.find.replace_all(&mut self.document.buffer) else {
@@ -5613,7 +5624,7 @@ impl EditorApp {
         if let Some(range) = self.find.selected_range() {
             self.select_match(range);
         }
-        self.status = "已替换全部匹配".into();
+        self.status = "Replaced all matches".into();
     }
 
     fn keybinding_command(&self, key: egui::Key, modifiers: &egui::Modifiers) -> Option<String> {
@@ -5665,7 +5676,7 @@ impl EditorApp {
                 .map(Chord::label)
                 .collect::<Vec<_>>()
                 .join(" ");
-            self.status = format!("快捷键前缀 {labels}，等待下一键（Esc 取消）");
+            self.status = format!("Chord {labels}; waiting for the next key (Esc to cancel)");
             self.pending_chord = sequence;
             return KeybindingOutcome::Pending;
         }
@@ -5695,22 +5706,22 @@ impl EditorApp {
         let name = theme.name.clone();
         self.document.view.set_theme(theme);
         self.minimap.invalidate();
-        self.status = format!("已加载主题 {name}");
+        self.status = format!("Loaded theme {name}");
         Ok(())
     }
 
     pub(super) fn begin_file_prompt(&mut self, kind: FilePromptKind) {
         if matches!(kind, FilePromptKind::AddWorkspaceFolder) && self.workspace_file.is_none() {
-            self.status = "仅打开的 .code-workspace 多根工作区支持添加文件夹".into();
+            self.status = "Folders can only be added to an open multi-root .code-workspace".into();
             return;
         }
         match &kind {
             FilePromptKind::Delete(paths) if paths.is_empty() => {
-                self.status = "请先在资源管理器中选择文件或文件夹".into();
+                self.status = "Select a file or folder in the Explorer first".into();
                 return;
             }
             FilePromptKind::Rename(path) if self.workspace_root_for_path(path).is_none() => {
-                self.status = "重命名目标不在当前工作区内".into();
+                self.status = "The rename target is not in the current workspace".into();
                 return;
             }
             _ => {}
@@ -5965,7 +5976,7 @@ impl EditorApp {
         );
         self.ensure_cursor_visible = true;
         self.status = if plans.len() > 1 {
-            format!("{status_label}（{} 处）", plans.len())
+            format!("{status_label} ({})", plans.len())
         } else {
             status_label.to_string()
         };
@@ -5978,7 +5989,7 @@ impl EditorApp {
         self.column_selection = None;
         self.column_drag_origin = None;
         let Some((open, close)) = self.document_block_comment_tokens() else {
-            self.status = "当前语言没有块注释语法".into();
+            self.status = "The current language has no block comment syntax".into();
             return;
         };
         let mut plans: Vec<CommentSelectionPlan> = Vec::new();
@@ -5997,7 +6008,7 @@ impl EditorApp {
                 is_primary,
             });
         }
-        self.commit_comment_selection_plans(plans, false, "切换块注释");
+        self.commit_comment_selection_plans(plans, false, "Toggle Block Comment");
     }
 
     fn toggle_line_comment(&mut self) {
@@ -6005,7 +6016,7 @@ impl EditorApp {
         self.column_selection = None;
         self.column_drag_origin = None;
         let Some(prefix) = self.document_comment_prefix() else {
-            self.status = "当前语言没有行注释语法".into();
+            self.status = "The current language has no line comment syntax".into();
             return;
         };
         let primary_reverse = self.document.anchor != self.document.cursor
@@ -6031,7 +6042,7 @@ impl EditorApp {
                 is_primary,
             });
         }
-        self.commit_comment_selection_plans(plans, primary_reverse, "切换行注释");
+        self.commit_comment_selection_plans(plans, primary_reverse, "Toggle Line Comment");
     }
 
     /// 状态栏语言显示名：扩展贡献使用首个 alias，内置语言沿用既有标签。
@@ -6158,7 +6169,7 @@ impl EditorApp {
     fn submit_add_workspace_folder(&mut self, input: &str) {
         let trimmed = input.trim();
         if trimmed.is_empty() {
-            self.status = "请输入要添加的文件夹路径".into();
+            self.status = "Enter the path of the folder to add".into();
             return;
         }
         self.add_workspace_folder(Path::new(trimmed));
@@ -6169,11 +6180,12 @@ impl EditorApp {
     /// 文件的未保存缓冲区修改。
     pub(super) fn add_workspace_folder(&mut self, folder: &Path) -> bool {
         let Some(workspace_file) = self.workspace_file.clone() else {
-            self.status = "仅打开的 .code-workspace 多根工作区支持添加文件夹".into();
+            self.status = "Folders can only be added to an open multi-root .code-workspace".into();
             return false;
         };
         if self.workspace_manifest_is_dirty(&workspace_file) {
-            self.status = "请先保存或关闭 .code-workspace 文件的未保存修改".into();
+            self.status =
+                "Save or discard unsaved changes to the .code-workspace file first".into();
             return false;
         }
         let resolved = if folder.is_absolute() {
@@ -6185,15 +6197,18 @@ impl EditorApp {
                 .unwrap_or_else(|| folder.to_path_buf())
         };
         let Ok(canonical) = std::fs::canonicalize(&resolved) else {
-            self.status = format!("文件夹不存在: {}", resolved.display());
+            self.status = format!("Folder does not exist: {}", resolved.display());
             return false;
         };
         if !canonical.is_dir() {
-            self.status = format!("不是文件夹: {}", resolved.display());
+            self.status = format!("Not a folder: {}", resolved.display());
             return false;
         }
         if self.workspace_roots.iter().any(|root| root == &canonical) {
-            self.status = format!("文件夹已在工作区中: {}", canonical.display());
+            self.status = format!(
+                "Folder is already in the workspace: {}",
+                canonical.display()
+            );
             return false;
         }
         let name = canonical
@@ -6207,14 +6222,14 @@ impl EditorApp {
             path: canonical.clone(),
         });
         if let Err(error) = definition.save(&workspace_file) {
-            self.status = format!("无法更新工作区文件: {error}");
+            self.status = format!("Unable to update the workspace file: {error}");
             return false;
         }
         self.workspace_roots.push(canonical.clone());
         self.workspace_folder_names.push(name.clone());
         self.explorer.add_root(name.clone(), canonical);
         self.refresh_workspace_views_after_root_change(&workspace_file);
-        self.status = format!("已将文件夹添加到工作区: {name}");
+        self.status = format!("Added folder to workspace: {name}");
         true
     }
 
@@ -6223,11 +6238,13 @@ impl EditorApp {
     /// 扩展与调试启动配置）；活动调试会话期间拒绝移除主根。
     pub(super) fn remove_workspace_folder(&mut self, root: &Path) -> bool {
         let Some(workspace_file) = self.workspace_file.clone() else {
-            self.status = "仅打开的 .code-workspace 多根工作区支持移除文件夹".into();
+            self.status =
+                "Folders can only be removed from an open multi-root .code-workspace".into();
             return false;
         };
         if self.workspace_manifest_is_dirty(&workspace_file) {
-            self.status = "请先保存或关闭 .code-workspace 文件的未保存修改".into();
+            self.status =
+                "Save or discard unsaved changes to the .code-workspace file first".into();
             return false;
         }
         let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
@@ -6236,22 +6253,24 @@ impl EditorApp {
             .iter()
             .position(|candidate| candidate == &canonical)
         else {
-            self.status = "该文件夹不在当前工作区中".into();
+            self.status = "That folder is not in the current workspace".into();
             return false;
         };
         if self.workspace_roots.len() <= 1 {
-            self.status = "不能移除最后一个工作区文件夹".into();
+            self.status = "The last workspace folder cannot be removed".into();
             return false;
         }
         let removing_primary = index == 0;
         if removing_primary && self.debug.is_active() {
-            self.status = "调试会话运行期间不能移除主工作区文件夹".into();
+            self.status =
+                "The primary workspace folder cannot be removed while a debug session is running"
+                    .into();
             return false;
         }
         let mut definition = self.workspace_definition_snapshot();
         definition.folders.remove(index);
         if let Err(error) = definition.save(&workspace_file) {
-            self.status = format!("无法更新工作区文件: {error}");
+            self.status = format!("Unable to update the workspace file: {error}");
             return false;
         }
         let removed_name = self.workspace_folder_names.remove(index);
@@ -6263,7 +6282,7 @@ impl EditorApp {
         }
         self.refresh_workspace_views_after_root_change(&workspace_file);
         self.sync_active_folder_context();
-        self.status = format!("已从工作区移除文件夹: {removed_name}");
+        self.status = format!("Removed folder from workspace: {removed_name}");
         true
     }
 
@@ -6417,7 +6436,7 @@ impl EditorApp {
         self.explorer_drop_target = None;
         let paths = crate::explorer::normalize_move_paths(paths);
         if paths.is_empty() {
-            self.status = "请先在资源管理器中选择要移动的项目".into();
+            self.status = "Select the item to move in the Explorer first".into();
             return false;
         }
         let target_dir =
@@ -6426,15 +6445,16 @@ impl EditorApp {
             .workspace_root_for_path(&target_dir)
             .map(Path::to_path_buf)
         else {
-            self.status = "移动目标必须是当前工作区内的工作区文件夹".into();
+            self.status =
+                "The move target must be a workspace folder in the current workspace".into();
             return false;
         };
         if !target_dir.is_dir() {
-            self.status = "移动目标必须是文件夹".into();
+            self.status = "The move target must be a folder".into();
             return false;
         }
         let Ok(target_relative) = target_dir.strip_prefix(&root) else {
-            self.status = "移动目标不在当前工作区内".into();
+            self.status = "The move target is not in the current workspace".into();
             return false;
         };
         let mut same_requests: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -6448,31 +6468,32 @@ impl EditorApp {
                 .iter()
                 .any(|workspace| workspace == source)
             {
-                self.status = "不能移动工作区根目录".into();
+                self.status = "The workspace root cannot be moved".into();
                 return false;
             }
             if source == &target_dir || target_dir.starts_with(source) {
-                self.status = "不能把文件夹移动到自身或其子文件夹中".into();
+                self.status =
+                    "A folder cannot be moved into itself or one of its subfolders".into();
                 return false;
             }
             if source.parent() == Some(target_dir.as_path()) {
                 continue;
             }
             let Some(file_name) = source.file_name() else {
-                self.status = "无法确定源文件名".into();
+                self.status = "Unable to determine the source file name".into();
                 return false;
             };
             let Some(source_root) = self.workspace_root_for_path(source).map(Path::to_path_buf)
             else {
-                self.status = "移动源不在当前工作区内".into();
+                self.status = "The move source is not in the current workspace".into();
                 return false;
             };
             let Ok(from_relative) = source.strip_prefix(&source_root) else {
-                self.status = "源路径不在所属工作区根内".into();
+                self.status = "The source path is outside its workspace root".into();
                 return false;
             };
             if !destinations.insert(target_dir.join(file_name)) {
-                self.status = "移动失败（未覆盖任何现有文件）: 多个源项目会冲突到同一目标".into();
+                self.status = "Move failed (no existing files were overwritten): multiple source items would resolve to the same target".into();
                 return false;
             }
             let to_relative = target_relative.join(file_name);
@@ -6489,19 +6510,20 @@ impl EditorApp {
             }
         }
         if same_requests.is_empty() && cross_requests.is_empty() {
-            self.status = "所选项目已位于该文件夹中".into();
+            self.status = "The selected item is already in that folder".into();
             return false;
         }
         let mut mapping: Vec<(PathBuf, PathBuf)> = Vec::new();
         if !same_requests.is_empty() {
             let Ok(operations) = FileOperations::new(&root) else {
-                self.status = "无法打开工作区文件操作".into();
+                self.status = "Unable to open the workspace file for this operation".into();
                 return false;
             };
             match operations.rename_many(&same_requests) {
                 Ok(renamed) => mapping.extend(same_old_paths.into_iter().zip(renamed)),
                 Err(error) => {
-                    self.status = format!("移动失败（未覆盖任何现有文件）: {error}");
+                    self.status =
+                        format!("Move failed (no existing files were overwritten): {error}");
                     return false;
                 }
             }
@@ -6524,13 +6546,15 @@ impl EditorApp {
                         }
                         self.refresh_explorer_after_fs_change();
                     }
-                    self.status = format!("跨根移动失败（未覆盖任何现有文件）: {error}");
+                    self.status = format!(
+                        "Cross-root move failed (no existing files were overwritten): {error}"
+                    );
                     return false;
                 }
             }
         }
         if mapping.is_empty() {
-            self.status = "没有可移动的项目".into();
+            self.status = "There are no items to move".into();
             return false;
         }
         let moved_count = mapping.len();
@@ -6564,7 +6588,7 @@ impl EditorApp {
             }
         }
         self.explorer_keyboard_active = true;
-        self.status = format!("已移动 {moved_count} 项");
+        self.status = format!("Moved {moved_count} items");
         true
     }
 
@@ -6592,12 +6616,12 @@ impl EditorApp {
             })
             .collect();
         if paths.is_empty() {
-            self.status = "请先在资源管理器中选择可复制的文件或文件夹".into();
+            self.status = "Select a file or folder to copy in the Explorer first".into();
             return false;
         }
         let count = paths.len();
         self.explorer_clipboard = Some(ExplorerClipboard { paths, cut });
-        self.status = format!("已{} {count} 项", if cut { "剪切" } else { "复制" });
+        self.status = format!("{} {count} items", if cut { "Cut" } else { "Copied" });
         true
     }
 
@@ -6625,7 +6649,7 @@ impl EditorApp {
     ) -> bool {
         let paths = crate::explorer::normalize_move_paths(paths);
         if paths.is_empty() {
-            self.status = "请先选择要复制的项目".into();
+            self.status = "Select the item to copy first".into();
             return false;
         }
         let target_dir =
@@ -6634,11 +6658,12 @@ impl EditorApp {
             .workspace_root_for_path(&target_dir)
             .map(Path::to_path_buf)
         else {
-            self.status = "复制目标必须是当前工作区内的工作区文件夹".into();
+            self.status =
+                "The copy target must be a workspace folder in the current workspace".into();
             return false;
         };
         if !target_dir.is_dir() {
-            self.status = "复制目标必须是文件夹".into();
+            self.status = "The copy target must be a folder".into();
             return false;
         }
         let mut requests: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -6650,31 +6675,31 @@ impl EditorApp {
                 .iter()
                 .any(|workspace| workspace == source)
             {
-                self.status = "不能复制工作区根目录".into();
+                self.status = "The workspace root cannot be copied".into();
                 return false;
             }
             let Some(source_root) = self.workspace_root_for_path(source).map(Path::to_path_buf)
             else {
-                self.status = "复制源不在当前工作区内".into();
+                self.status = "The copy source is not in the current workspace".into();
                 return false;
             };
             let Ok(from_rel) = source.strip_prefix(&source_root) else {
-                self.status = "源路径不在所属工作区根内".into();
+                self.status = "The source path is outside its workspace root".into();
                 return false;
             };
             let Some(name) = source.file_name() else {
-                self.status = "无法确定源名称".into();
+                self.status = "Unable to determine the source name".into();
                 return false;
             };
             if !source.exists() {
-                self.status = format!("复制源不存在: {}", source.display());
+                self.status = format!("Copy source does not exist: {}", source.display());
                 return false;
             }
             let destination =
                 unique_copy_path(&target_dir, name, source.is_dir(), &reserved_destinations);
             reserved_destinations.insert(destination.clone());
             let Ok(to_rel) = destination.strip_prefix(&root) else {
-                self.status = "复制目标不在当前工作区内".into();
+                self.status = "The copy target is not in the current workspace".into();
                 return false;
             };
             if source_root == root {
@@ -6690,13 +6715,14 @@ impl EditorApp {
         let mut destinations: Vec<PathBuf> = Vec::new();
         if !requests.is_empty() {
             let Ok(operations) = FileOperations::new(&root) else {
-                self.status = "无法打开工作区文件操作".into();
+                self.status = "Unable to open the workspace file for this operation".into();
                 return false;
             };
             match operations.copy_many(&requests) {
                 Ok(mut copied) => destinations.append(&mut copied),
                 Err(error) => {
-                    self.status = format!("复制失败（未覆盖任何现有文件）: {error}");
+                    self.status =
+                        format!("Copy failed (no existing files were overwritten): {error}");
                     return false;
                 }
             }
@@ -6715,7 +6741,9 @@ impl EditorApp {
                         }
                         self.refresh_explorer_after_fs_change();
                     }
-                    self.status = format!("跨根复制失败（未覆盖任何现有文件）: {error}");
+                    self.status = format!(
+                        "Cross-root copy failed (no existing files were overwritten): {error}"
+                    );
                     return false;
                 }
             }
@@ -6749,7 +6777,7 @@ impl EditorApp {
             }
         }
         self.explorer_keyboard_active = true;
-        self.status = format!("已复制 {count} 项");
+        self.status = format!("Copied {count} items");
         true
     }
 
@@ -6758,7 +6786,7 @@ impl EditorApp {
         let mut copied = 0usize;
         for source in normalized {
             let Some(parent) = source.parent().map(Path::to_path_buf) else {
-                self.status = "无法确定复制位置".into();
+                self.status = "Unable to determine the copy destination".into();
                 return false;
             };
             if !self.copy_explorer_paths_to(std::slice::from_ref(&source), &parent, true) {
@@ -6767,16 +6795,16 @@ impl EditorApp {
             copied += 1;
         }
         if copied == 0 {
-            self.status = "请先选择要复制的文件或文件夹".into();
+            self.status = "Select a file or folder to copy first".into();
             return false;
         }
-        self.status = format!("已复制一份 {copied} 项");
+        self.status = format!("Duplicated {copied} items");
         true
     }
 
     pub(super) fn paste_explorer_clipboard(&mut self) -> bool {
         let Some(clipboard) = self.explorer_clipboard.clone() else {
-            self.status = "资源管理器剪贴板为空".into();
+            self.status = "The Explorer clipboard is empty".into();
             return false;
         };
         let target_dir = self.explorer_paste_target_dir();
@@ -6784,7 +6812,7 @@ impl EditorApp {
             let count = clipboard.paths.len();
             if self.move_explorer_paths(&clipboard.paths, &target_dir) {
                 self.explorer_clipboard = None;
-                self.status = format!("已移动 {count} 项");
+                self.status = format!("Moved {count} items");
                 true
             } else {
                 false
@@ -6822,11 +6850,11 @@ impl EditorApp {
             FilePromptKind::AddWorkspaceFolder => None,
         };
         let Some(ops_root) = ops_root else {
-            self.status = "文件操作目标不在任何工作区根内".into();
+            self.status = "The file operation target is outside every workspace root".into();
             return;
         };
         let Ok(ops) = FileOperations::new(&ops_root) else {
-            self.status = "无法打开工作区文件操作".into();
+            self.status = "Unable to open the workspace file for this operation".into();
             return;
         };
         let result: Result<Option<PathBuf>, String> = match prompt.kind.clone() {
@@ -6853,7 +6881,7 @@ impl EditorApp {
             FilePromptKind::Rename(path) => {
                 let name = prompt.input.trim();
                 if name.is_empty() || name.contains('/') || name.contains('\\') {
-                    self.status = "重命名只接受文件名，不接受路径分隔符".into();
+                    self.status = "Rename accepts a file name only, not path separators".into();
                     return;
                 }
                 let from = path.strip_prefix(&ops_root).unwrap_or(&path).to_path_buf();
@@ -6866,16 +6894,25 @@ impl EditorApp {
                 let mut failure = None;
                 for path in &paths {
                     if self.workspace_roots.iter().any(|root| root == path) {
-                        failure = Some((path.clone(), "不能删除工作区根目录".to_string()));
+                        failure = Some((
+                            path.clone(),
+                            "The workspace root cannot be deleted".to_string(),
+                        ));
                         break;
                     }
                     let Some(root) = self.workspace_root_for_path(path).map(Path::to_path_buf)
                     else {
-                        failure = Some((path.clone(), "路径不在任何工作区根内".to_string()));
+                        failure = Some((
+                            path.clone(),
+                            "The path is outside every workspace root".to_string(),
+                        ));
                         break;
                     };
                     let Ok(root_ops) = FileOperations::new(&root) else {
-                        failure = Some((path.clone(), "无法打开工作区文件操作".to_string()));
+                        failure = Some((
+                            path.clone(),
+                            "Unable to open the workspace file for this operation".to_string(),
+                        ));
                         break;
                     };
                     let relative = path.strip_prefix(&root).unwrap_or(path);
@@ -6889,7 +6926,7 @@ impl EditorApp {
                 }
                 match failure {
                     Some((path, error)) => Err(format!(
-                        "已删除 {deleted} 项；{}: {error}",
+                        "Deleted {deleted} items; {}: {error}",
                         self.workspace_relative_path(&path)
                     )),
                     None => Ok(None),
@@ -6920,16 +6957,16 @@ impl EditorApp {
                     }
                 }
                 self.status = match &prompt.kind {
-                    FilePromptKind::Delete(paths) => format!("已删除 {} 项", paths.len()),
-                    FilePromptKind::Rename(_) => "已重命名".into(),
-                    FilePromptKind::NewFile => "已创建文件".into(),
-                    FilePromptKind::NewFolder => "已创建文件夹".into(),
-                    FilePromptKind::AddWorkspaceFolder => "已添加工作区文件夹".into(),
+                    FilePromptKind::Delete(paths) => format!("Deleted {} items", paths.len()),
+                    FilePromptKind::Rename(_) => "Renamed".into(),
+                    FilePromptKind::NewFile => "Created file".into(),
+                    FilePromptKind::NewFolder => "Created folder".into(),
+                    FilePromptKind::AddWorkspaceFolder => "Added workspace folder".into(),
                 };
             }
             Err(error) => {
                 self.explorer_keyboard_active = false;
-                self.status = format!("文件操作失败: {error}");
+                self.status = format!("File operation failed: {error}");
                 // A multi-delete can stop after earlier entries were removed;
                 // refresh even on failure so stale rows/tabs never linger.
                 if matches!(prompt.kind, FilePromptKind::Delete(_)) {
@@ -6980,14 +7017,15 @@ impl EditorApp {
                         if paths.len() == 1 {
                             self.begin_file_prompt(FilePromptKind::Rename(paths[0].clone()));
                         } else {
-                            self.status = "重命名需要恰好选择一个文件或文件夹".into();
+                            self.status =
+                                "Rename requires exactly one file or folder to be selected".into();
                         }
                         return true;
                     }
                     if *key == egui::Key::Delete && !modifiers.alt {
                         let paths = self.explorer_selection.paths_in_order(&visible);
                         if paths.is_empty() {
-                            self.status = "请先在资源管理器中选择文件或文件夹".into();
+                            self.status = "Select a file or folder in the Explorer first".into();
                         } else {
                             self.begin_file_prompt(FilePromptKind::Delete(paths));
                         }
@@ -6999,7 +7037,7 @@ impl EditorApp {
                         if *key == egui::Key::A && !modifiers.shift && !modifiers.alt {
                             self.explorer_selection.select_all(&visible);
                             self.status = format!(
-                                "已选择资源管理器中的 {} 项",
+                                "Selected {} items in the Explorer",
                                 self.explorer_selection.len()
                             );
                             return true;
@@ -7132,7 +7170,7 @@ impl EditorApp {
             let cwd = terminal_cwd(&self.workspace_root);
             let (_, result) = self.terminals.spawn(Some(&cwd));
             if let Err(error) = result {
-                self.status = format!("终端启动失败: {error}");
+                self.status = format!("Failed to start terminal: {error}");
             }
         }
         self.terminal_focus = true;
@@ -7142,9 +7180,9 @@ impl EditorApp {
         let cwd = terminal_cwd(&self.workspace_root);
         let (_, result) = self.terminals.spawn(Some(&cwd));
         if let Err(error) = result {
-            self.status = format!("终端启动失败: {error}");
+            self.status = format!("Failed to start terminal: {error}");
         } else if let Some(instance) = self.terminals.active() {
-            self.status = format!("已新建终端 {}", instance.label);
+            self.status = format!("Created terminal {}", instance.label);
         }
         self.terminal_keyboard_active = true;
         self.terminal_focus = true;
@@ -7156,7 +7194,7 @@ impl EditorApp {
             self.terminal_keyboard_active = true;
             self.terminal_focus = true;
             if let Some(instance) = self.terminals.active() {
-                self.status = format!("终端 {}", instance.label);
+                self.status = format!("Terminal {}", instance.label);
             }
         }
     }
@@ -7169,11 +7207,11 @@ impl EditorApp {
             self.bottom_panel = None;
             self.terminal_keyboard_active = false;
             self.overlay_was_open = true;
-            self.status = "已关闭最后一个终端".into();
+            self.status = "Closed the last terminal".into();
         } else {
             self.terminal_keyboard_active = true;
             self.terminal_focus = true;
-            self.status = "已关闭终端".into();
+            self.status = "Closed terminal".into();
         }
     }
 
@@ -7266,7 +7304,7 @@ impl EditorApp {
             .cloned()
         else {
             let message = format!(
-                "preLaunchTask `{task_label}` 未找到，无法启动调试 `{}`",
+                "preLaunchTask `{task_label}` was not found; unable to start debugging `{}`",
                 config.name
             );
             self.status = message.clone();
@@ -7278,7 +7316,9 @@ impl EditorApp {
             task_label: task_label.clone(),
             restarting,
         });
-        self.status = format!("preLaunchTask 运行中: {task_label}（完成或就绪后启动调试）");
+        self.status = format!(
+            "preLaunchTask running: {task_label} (debugging starts when it completes or is ready)"
+        );
         if !self.run_task(task) {
             self.pending_debug_start = None;
         }
@@ -7296,7 +7336,7 @@ impl EditorApp {
         let name = config.name.clone();
         let result = self.debug.start_prepared(config);
         if result.is_ok() {
-            self.status = format!("preLaunchTask `{task_label}` 已完成，开始调试: {name}");
+            self.status = format!("preLaunchTask `{task_label}` finished; starting debug: {name}");
         }
         self.finish_debug_start(result, false, restarting);
     }
@@ -7312,16 +7352,16 @@ impl EditorApp {
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::Debug;
                 if was_stopped {
-                    self.status = format!("继续调试: {name}");
+                    self.status = format!("Continuing debug: {name}");
                 } else {
                     self.bottom_panel = Some(BottomPanelTab::DebugConsole);
                     self.debug.console_focus_requested = true;
                     self.terminal_keyboard_active = false;
                     self.overlay_was_open = true;
                     self.status = if restarting {
-                        format!("正在重启调试: {name}")
+                        format!("Restarting debug: {name}")
                     } else {
-                        format!("开始调试: {name}")
+                        format!("Starting debug: {name}")
                     };
                 }
             }
@@ -7344,7 +7384,7 @@ impl EditorApp {
         let line = self.document.cursor.line + 1;
         if self.debug.open_breakpoint_editor(&path, line) {
             self.overlay_was_open = true;
-            self.status = format!("编辑断点 {}:{line}", path.display());
+            self.status = format!("Edit breakpoint {}:{line}", path.display());
         } else {
             self.status = self.debug.status.clone();
         }
@@ -7353,7 +7393,7 @@ impl EditorApp {
         if self.debug.pause() {
             self.status = self.debug.status.clone();
         } else {
-            self.status = "当前无法暂停调试".into();
+            self.status = "Debugging cannot be paused right now".into();
         }
     }
 
@@ -7368,7 +7408,7 @@ impl EditorApp {
         if self.debug.step_over() {
             self.status = self.debug.status.clone();
         } else {
-            self.status = "当前无法单步跳过".into();
+            self.status = "Step over is not available right now".into();
         }
     }
 
@@ -7376,7 +7416,7 @@ impl EditorApp {
         if self.debug.step_into() {
             self.status = self.debug.status.clone();
         } else {
-            self.status = "当前无法单步进入".into();
+            self.status = "Step into is not available right now".into();
         }
     }
 
@@ -7384,7 +7424,7 @@ impl EditorApp {
         if self.debug.step_out() {
             self.status = self.debug.status.clone();
         } else {
-            self.status = "当前无法单步跳出".into();
+            self.status = "Step out is not available right now".into();
         }
     }
 
@@ -7393,18 +7433,18 @@ impl EditorApp {
         let path = self.document.path.clone();
         let enabled = self.debug.toggle_breakpoint(&path, line);
         self.status = if enabled {
-            format!("已添加断点：第 {line} 行")
+            format!("Added breakpoint on line {line}")
         } else {
-            format!("已移除断点：第 {line} 行")
+            format!("Removed breakpoint on line {line}")
         };
     }
 
     pub(super) fn toggle_debug_breakpoint(&mut self, path: PathBuf, line: u32) {
         let enabled = self.debug.toggle_breakpoint(&path, line);
         self.status = if enabled {
-            format!("已添加断点：{}:{line}", path.display())
+            format!("Added breakpoint at {}:{line}", path.display())
         } else {
-            format!("已移除断点：{}:{line}", path.display())
+            format!("Removed breakpoint at {}:{line}", path.display())
         };
     }
 
@@ -7417,15 +7457,18 @@ impl EditorApp {
                 self.debug.reload(Some(&active_file));
                 self.explorer_open = true;
                 self.sidebar_view = SidebarView::Debug;
-                self.status = format!("已打开调试配置 {}", path.display());
+                self.status = format!("Opened debug configuration {}", path.display());
             }
-            Err(error) => self.status = format!("无法创建 launch.json: {error}"),
+            Err(error) => self.status = format!("Unable to create launch.json: {error}"),
         }
     }
 
     pub(super) fn open_debug_location(&mut self, location: &DebugStopLocation) {
         if !location.path.is_file() {
-            self.status = format!("调试源文件不存在: {}", location.path.display());
+            self.status = format!(
+                "Debug source file does not exist: {}",
+                location.path.display()
+            );
             return;
         }
         self.open_path(location.path.clone());
@@ -7443,7 +7486,7 @@ impl EditorApp {
         self.ensure_cursor_visible = true;
         self.lsp.hover = None;
         self.status = format!(
-            "调试位置 {}:{}:{}",
+            "Debug location {}:{}:{}",
             self.document.path.display(),
             line + 1,
             column + 1
@@ -7459,7 +7502,7 @@ impl EditorApp {
         let requests = self.debug.take_terminal_requests();
         for request in requests {
             let Some(command) = request.args.first().cloned() else {
-                self.debug.status = "调试适配器发起了空的 runInTerminal 请求".into();
+                self.debug.status = "The debug adapter sent an empty runInTerminal request".into();
                 continue;
             };
             let cwd = request
@@ -7484,10 +7527,10 @@ impl EditorApp {
                 self.terminal_keyboard_active = true;
                 self.terminal_focus = true;
                 self.overlay_was_open = true;
-                self.status = format!("已为调试启动终端: {command}");
+                self.status = format!("Started terminal for debugging: {command}");
             } else if let Err(error) = result {
-                self.debug.status = format!("调试终端启动失败: {error}");
-                self.status = format!("调试终端启动失败: {error}");
+                self.debug.status = format!("Failed to start the debug terminal: {error}");
+                self.status = format!("Failed to start the debug terminal: {error}");
             }
         }
         if let Some(location) = self.debug.take_open_location() {
@@ -7497,7 +7540,7 @@ impl EditorApp {
 
     fn run_post_debug_task(&mut self, label: String) {
         if let Err(error) = self.reload_workspace_tasks() {
-            self.status = format!("postDebugTask `{label}` 无法加载: {error}");
+            self.status = format!("postDebugTask `{label}` could not be loaded: {error}");
             return;
         }
         let Some(task) = self
@@ -7506,13 +7549,13 @@ impl EditorApp {
             .find(|task| task.label == label)
             .cloned()
         else {
-            self.status = format!("postDebugTask `{label}` 未找到");
+            self.status = format!("postDebugTask `{label}` was not found");
             return;
         };
-        self.status = format!("运行 postDebugTask: {label}");
+        self.status = format!("Running postDebugTask: {label}");
         if !self.run_task(task) {
             let reason = self.status.clone();
-            self.status = format!("无法运行 postDebugTask `{label}`: {reason}");
+            self.status = format!("Unable to run postDebugTask `{label}`: {reason}");
         }
     }
 
@@ -7523,7 +7566,7 @@ impl EditorApp {
                 Ok(())
             }
             Err(error) => {
-                self.status = format!("读取 tasks.json 失败: {error}");
+                self.status = format!("Failed to read tasks.json: {error}");
                 Err(error.to_string())
             }
         }
@@ -7551,9 +7594,9 @@ impl EditorApp {
             self.open_task_palette(Some(TaskGroup::Build));
         } else if !self.workspace_tasks.is_empty() {
             self.open_task_palette(None);
-            self.status = "没有默认生成任务，请选择要运行的任务".into();
+            self.status = "There is no default build task; select the task to run".into();
         } else {
-            self.status = "未找到 .vscode/tasks.json 或 .rustcode/tasks.json 中的任务".into();
+            self.status = "No tasks found in .vscode/tasks.json or .rustcode/tasks.json".into();
         }
     }
 
@@ -7563,7 +7606,9 @@ impl EditorApp {
             .iter()
             .any(|run| !run.is_background() && !run.is_finished());
         if self.task_plan.is_some() || foreground_running {
-            self.status = "已有前台任务正在运行；请等待完成或先终止当前任务".into();
+            self.status =
+                "A foreground task is already running; wait for it to finish or terminate it first"
+                    .into();
             return false;
         }
         let plan = if self
@@ -7581,11 +7626,11 @@ impl EditorApp {
                 self.prepare_task_plan_inputs(target, stages)
             }
             Ok(_) => {
-                self.status = format!("任务 `{}` 没有可执行阶段", task.label);
+                self.status = format!("Task `{}` has no runnable step", task.label);
                 false
             }
             Err(error) => {
-                let message = format!("无法运行任务 `{}`: {error}", task.label);
+                let message = format!("Unable to run task `{}`: {error}", task.label);
                 self.status = message.clone();
                 let channel = format!("task-plan:{}", task.label);
                 let output = self
@@ -7594,7 +7639,7 @@ impl EditorApp {
                     .or_insert_with(|| TaskOutputState::new(channel.clone()));
                 output.running = false;
                 output.exit_code = None;
-                output.status = "任务依赖错误".into();
+                output.status = "Task dependency error".into();
                 append_output_bounded(
                     &mut output.text,
                     &format!("{message}\r\n"),
@@ -7628,7 +7673,7 @@ impl EditorApp {
         let definitions = match load_task_inputs(&self.workspace_root) {
             Ok(definitions) => definitions,
             Err(error) => {
-                self.status = format!("读取任务 inputs 失败: {error}");
+                self.status = format!("Failed to read task inputs: {error}");
                 return false;
             }
         };
@@ -7636,7 +7681,7 @@ impl EditorApp {
         for id in referenced {
             let Some(input) = definitions.get(&id).cloned() else {
                 self.status = format!(
-                    "任务 `{target}` 引用了未定义或不支持的输入 `{id}`（支持 promptString/pickString/command）"
+                    "Task `{target}` references an undefined or unsupported input `{id}` (promptString/pickString/command are supported)"
                 );
                 return false;
             };
@@ -7661,7 +7706,7 @@ impl EditorApp {
             };
             match &current.kind {
                 TaskInputKind::PromptString { .. } | TaskInputKind::PickString { .. } => {
-                    self.status = "请填写任务输入".into();
+                    self.status = "Fill in the task input".into();
                     return true;
                 }
                 TaskInputKind::Command { command, args } => {
@@ -7695,13 +7740,13 @@ impl EditorApp {
                         Ok(None) => {
                             self.task_input_prompt = None;
                             self.pending_debug_start = None;
-                            self.status = "已取消任务输入，未启动任务".into();
+                            self.status = "Task input canceled; the task was not started".into();
                             return false;
                         }
                         Err(error) => {
                             self.task_input_prompt = None;
                             self.pending_debug_start = None;
-                            self.status = format!("任务输入命令 `{command}` 失败: {error}");
+                            self.status = format!("Task input command `{command}` failed: {error}");
                             return false;
                         }
                     }
@@ -7718,14 +7763,14 @@ impl EditorApp {
     ) -> Result<Option<String>, String> {
         if !self.extensions.registry().contains(command) {
             return Err(format!(
-                "未找到提供返回值的扩展命令（任务输入 `{input_id}` 引用 `{command}`）"
+                "No extension command returning a value was found (task input `{input_id}` references `{command}`)"
             ));
         }
         match self.invoke_extension_command(command, args.clone(), false)? {
             serde_json::Value::String(value) => Ok(Some(value)),
             serde_json::Value::Null => Ok(None),
             other => Err(format!(
-                "命令 `{command}` 必须返回 string 或 null，实际为 {}",
+                "Command `{command}` must return a string or null, but returned {}",
                 json_value_kind(&other)
             )),
         }
@@ -7752,7 +7797,7 @@ impl EditorApp {
             }
             TaskInputKind::PickString { options } => {
                 let Some(option) = options.get(prompt.selected) else {
-                    prompt.error = Some("请选择一个有效选项".into());
+                    prompt.error = Some("Select a valid option".into());
                     return;
                 };
                 option.value.clone()
@@ -7775,7 +7820,7 @@ impl EditorApp {
     pub(super) fn cancel_task_input_prompt(&mut self) {
         if self.task_input_prompt.take().is_some() {
             self.pending_debug_start = None;
-            self.status = "已取消任务输入，未启动任务".into();
+            self.status = "Task input canceled; the task was not started".into();
         }
     }
 
@@ -7789,7 +7834,7 @@ impl EditorApp {
         self.task_input_values = inputs;
         self.task_secret_values = secrets;
         let Some(first_stage) = stages.first().cloned() else {
-            self.status = format!("任务 `{target}` 没有可执行阶段");
+            self.status = format!("Task `{target}` has no runnable step");
             return false;
         };
         stages.remove(0);
@@ -7821,13 +7866,14 @@ impl EditorApp {
                     }
                 }
                 self.task_plan = None;
-                self.status = format!("任务计划启动失败：{label} 无法启动");
+                self.status =
+                    format!("Failed to start the task plan: {label} could not be started");
                 return false;
             }
             started.push(label);
         }
         if background_only_standalone {
-            self.status = format!("已启动后台任务：{target}");
+            self.status = format!("Started background task: {target}");
             if self
                 .pending_debug_start
                 .as_ref()
@@ -7842,7 +7888,7 @@ impl EditorApp {
             return true;
         }
         self.status = format!(
-            "正在运行任务计划：{target}（{} 个阶段）",
+            "Running task plan: {target} ({} steps)",
             1 + self.task_plan.as_ref().map_or(0, |plan| plan.stages.len())
         );
         true
@@ -7876,9 +7922,9 @@ impl EditorApp {
                 output.exit_code = None;
                 output.duration_ms = None;
                 output.status = if task.is_background {
-                    "后台运行中".into()
+                    "Running in the background".into()
                 } else {
-                    "正在运行".into()
+                    "Running".into()
                 };
                 if echo {
                     let display_line = redact_secrets(&command_line, &self.task_secret_values);
@@ -7889,9 +7935,9 @@ impl EditorApp {
                 self.running_tasks.push(run);
                 self.bottom_panel = Some(BottomPanelTab::Output);
                 self.status = if task.is_background {
-                    format!("正在运行后台任务: {label}")
+                    format!("Running background task: {label}")
                 } else {
-                    format!("正在运行任务: {label}")
+                    format!("Running task: {label}")
                 };
                 true
             }
@@ -7902,7 +7948,7 @@ impl EditorApp {
                     .or_insert_with(|| TaskOutputState::new(label.clone()));
                 output.running = false;
                 output.exit_code = None;
-                output.status = "启动失败".into();
+                output.status = "Failed to start".into();
                 append_output_bounded(
                     &mut output.text,
                     &format!("{error}\r\n"),
@@ -7959,13 +8005,13 @@ impl EditorApp {
 
     pub(super) fn cancel_close_with_tasks(&mut self) {
         self.task_close_prompt = None;
-        self.status = "已取消退出，任务继续运行".into();
+        self.status = "Exit canceled; tasks keep running".into();
     }
 
     fn terminate_active_task(&mut self) {
         if let Some(pending) = self.pending_debug_start.take() {
             self.status = format!(
-                "已取消待启动的调试 `{}`（preLaunchTask `{}`）",
+                "Canceled pending debug `{}` (preLaunchTask `{}`)",
                 pending.config.name, pending.task_label
             );
         }
@@ -7977,7 +8023,7 @@ impl EditorApp {
                 }
             }
             self.status = format!(
-                "正在终止任务计划 `{}`（{signalled} 个运行中任务）",
+                "Terminating task plan `{}` ({signalled} running tasks)",
                 plan.target
             );
             return;
@@ -7989,12 +8035,12 @@ impl EditorApp {
             .rposition(|run| active.as_deref() == Some(run.label()))
             .or_else(|| self.running_tasks.len().checked_sub(1));
         let Some(index) = index else {
-            self.status = "没有正在运行的任务".into();
+            self.status = "No tasks are running".into();
             return;
         };
         let label = self.running_tasks[index].label().to_string();
         if self.running_tasks[index].terminate() {
-            self.status = format!("正在终止任务: {label}");
+            self.status = format!("Terminating task: {label}");
         } else {
             self.status = format!("Task finished: {label}");
         }
@@ -8088,7 +8134,7 @@ impl EditorApp {
                             .push((channel.clone(), TaskProblemUpdate::Cleanup(cleanup)));
                     }
                     TaskEvent::BackgroundReady => {
-                        output.status = "后台任务就绪".into();
+                        output.status = "Background task ready".into();
                     }
                     TaskEvent::Exited {
                         code,
@@ -8101,13 +8147,13 @@ impl EditorApp {
                         output.status = if cancelled {
                             "Terminated".into()
                         } else if success {
-                            "任务完成（退出代码 0）".into()
+                            "Task finished (exit code 0)".into()
                         } else if let Some(code) = code {
-                            format!("退出代码 {code}")
+                            format!("Exit code {code}")
                         } else {
-                            "任务异常结束".into()
+                            "Task ended unexpectedly".into()
                         };
-                        self.status = format!("任务 {channel}: {}", output.status);
+                        self.status = format!("Task {channel}: {}", output.status);
                     }
                 }
             }
@@ -8116,7 +8162,7 @@ impl EditorApp {
                 output.duration_ms = Some(elapsed_ms);
                 if matches!(
                     output.status.as_str(),
-                    "正在运行" | "后台运行中" | "后台任务就绪"
+                    "Running" | "Running in the background" | "Background task ready"
                 ) {
                     output.status = "Finished".into();
                 }
@@ -8188,13 +8234,16 @@ impl EditorApp {
         if let Some(failed) = failed {
             if let Some(pending) = self.pending_debug_start.take() {
                 let message = format!(
-                    "preLaunchTask `{}` 未成功（{failed}），已取消启动调试 `{}`",
+                    "preLaunchTask `{}` did not succeed ({failed}); canceled starting debug `{}`",
                     pending.task_label, pending.config.name
                 );
                 self.status = message.clone();
                 self.debug.status = message;
             } else {
-                self.status = format!("任务 `{failed}` 未成功，已停止后续任务链：{}", plan.target);
+                self.status = format!(
+                    "Task `{failed}` did not succeed; stopped the remaining task chain: {}",
+                    plan.target
+                );
             }
             return;
         }
@@ -8207,7 +8256,7 @@ impl EditorApp {
             {
                 self.launch_pending_debug();
             } else {
-                self.status = format!("任务计划完成：{target}");
+                self.status = format!("Task plan finished: {target}");
             }
             return;
         };
@@ -8240,20 +8289,21 @@ impl EditorApp {
                 self.task_plan = None;
                 if let Some(pending) = self.pending_debug_start.take() {
                     let message = format!(
-                        "preLaunchTask `{}` 启动失败（{label}），已取消启动调试 `{}`",
+                        "preLaunchTask `{}` failed to start ({label}); canceled starting debug `{}`",
                         pending.task_label, pending.config.name
                     );
                     self.status = message.clone();
                     self.debug.status = message;
                 } else {
-                    self.status = format!("任务计划启动失败：{label} 无法启动");
+                    self.status =
+                        format!("Failed to start the task plan: {label} could not be started");
                 }
                 return;
             }
             started.push(label);
         }
         if background_only_standalone {
-            self.status = format!("已启动后台任务：{target}");
+            self.status = format!("Started background task: {target}");
             if self
                 .pending_debug_start
                 .as_ref()
@@ -8268,7 +8318,7 @@ impl EditorApp {
             return;
         }
         self.status = format!(
-            "任务计划 `{target}` 正在运行（剩余 {} 个阶段）",
+            "Task plan `{target}` is running ({} steps remaining)",
             self.task_plan.as_ref().map_or(0, |plan| plan.stages.len())
         );
     }
@@ -8285,7 +8335,7 @@ impl EditorApp {
         match self.terminals.write_active(bytes) {
             Ok(()) => true,
             Err(error) => {
-                self.status = format!("终端输入失败: {error}");
+                self.status = format!("Terminal input failed: {error}");
                 false
             }
         }
@@ -8298,7 +8348,8 @@ impl EditorApp {
         if self.terminals.active().is_some() {
             self.terminals.open_search_active();
             self.terminal_keyboard_active = false;
-            self.status = "终端查找：Enter 下一个，Shift+Enter 上一个，Esc 关闭".into();
+            self.status =
+                "Terminal find: Enter for next, Shift+Enter for previous, Esc to close".into();
         }
     }
 
@@ -8306,10 +8357,10 @@ impl EditorApp {
         if let Some(text) = self.terminals.selection_text() {
             let count = text.chars().count();
             ctx.copy_text(text);
-            self.status = format!("已复制终端选区（{count} 个字符）");
+            self.status = format!("Copied terminal selection ({count} characters)");
             true
         } else {
-            self.status = "终端没有选中的文本".into();
+            self.status = "The terminal has no selected text".into();
             false
         }
     }
@@ -8323,12 +8374,12 @@ impl EditorApp {
                 match terminal_external_uri_scheme(url) {
                     Ok(scheme) if self.terminal_link_policy.allows(&scheme) => {
                         match open_external_url_with_policy(url, &self.terminal_link_policy) {
-                            Ok(()) => self.status = format!("已打开链接: {url}"),
+                            Ok(()) => self.status = format!("Opened link: {url}"),
                             Err(error) => self.status = error,
                         }
                     }
                     Ok(scheme) => {
-                        self.status = format!("终端链接请求打开未允许的 {scheme}: 协议，等待确认");
+                        self.status = format!("A terminal link requested the untrusted {scheme}: protocol; awaiting confirmation");
                         self.terminal_scheme_prompt = Some(TerminalSchemePrompt {
                             scheme,
                             uri: url.clone(),
@@ -8339,7 +8390,7 @@ impl EditorApp {
             }
             crate::terminals::TerminalLinkTarget::File { path, line, column } => {
                 if !path.is_file() {
-                    self.status = format!("终端链接文件不存在: {}", path.display());
+                    self.status = format!("Terminal link file does not exist: {}", path.display());
                     return;
                 }
                 self.terminal_keyboard_active = false;
@@ -8347,7 +8398,7 @@ impl EditorApp {
                     path.clone(),
                     line.unwrap_or(0),
                     column.unwrap_or(0),
-                    "已打开终端链接",
+                    "Opened terminal link",
                 );
                 ctx.memory_mut(|memory| memory.request_focus(editor_id()));
             }
@@ -8360,7 +8411,7 @@ impl EditorApp {
         let next = self
             .terminal_link_policy
             .with_scheme(scheme)
-            .ok_or_else(|| format!("不允许启用不安全的 URI 协议 {scheme}:"))?;
+            .ok_or_else(|| format!("Refusing to enable the unsafe URI protocol {scheme}:"))?;
         self.write_user_setting(
             "terminal.integrated.allowedLinkSchemes",
             next.as_json_value(),
@@ -8374,16 +8425,22 @@ impl EditorApp {
             return;
         };
         if !allow {
-            self.status = format!("已取消打开 {}: 终端链接", prompt.scheme);
+            self.status = format!("Canceled opening {}: terminal link", prompt.scheme);
             return;
         }
         if let Err(error) = self.allow_terminal_link_scheme(&prompt.scheme) {
-            self.status = format!("无法允许终端链接协议 {}: {error}", prompt.scheme);
+            self.status = format!(
+                "Unable to allow the terminal link protocol {}: {error}",
+                prompt.scheme
+            );
             return;
         }
         match open_external_url_with_policy(&prompt.uri, &self.terminal_link_policy) {
             Ok(()) => {
-                self.status = format!("已允许 {}: 协议并打开终端链接", prompt.scheme);
+                self.status = format!(
+                    "Allowed the {}: protocol and opened the terminal link",
+                    prompt.scheme
+                );
             }
             Err(error) => self.status = error,
         }
@@ -8425,7 +8482,7 @@ impl EditorApp {
                 .is_some_and(|instance| instance.selection.is_some())
             {
                 self.terminals.clear_selection_active();
-                self.status = "已清除终端选区".into();
+                self.status = "Cleared terminal selection".into();
                 return true;
             }
             return false;
@@ -8580,7 +8637,7 @@ impl EditorApp {
 
     fn show_quick_diff_inline_at(&mut self, index: usize) -> bool {
         let Some(hunk) = self.quick_diff.hunks().get(index).cloned() else {
-            self.status = "当前文件没有可导航的 Git 更改".into();
+            self.status = "The current file has no Git changes to navigate".into();
             return false;
         };
         let (anchor_x, anchor_y) = self
@@ -8596,7 +8653,7 @@ impl EditorApp {
             anchor_y,
             error: None,
         });
-        self.status = format!("Git 更改 {} / {}", index + 1, total);
+        self.status = format!("Git change {} / {}", index + 1, total);
         true
     }
 
@@ -8604,7 +8661,7 @@ impl EditorApp {
         let total = self.quick_diff.hunks().len();
         if total == 0 {
             self.git_inline_peek = None;
-            self.status = "当前文件没有可导航的 Git 更改".into();
+            self.status = "The current file has no Git changes to navigate".into();
             return;
         }
         if let Some(peek) = self.git_inline_peek.as_ref() {
@@ -8627,7 +8684,7 @@ impl EditorApp {
                 anchor_y,
                 error: None,
             });
-            self.status = format!("Git 更改 {} / {}", next + 1, total);
+            self.status = format!("Git change {} / {}", next + 1, total);
             return;
         }
         let line = self.document.cursor.line + 1;
@@ -8639,7 +8696,7 @@ impl EditorApp {
         if let Some(index) = next {
             self.show_quick_diff_inline_at(index);
         } else {
-            self.status = "当前文件没有可导航的 Git 更改".into();
+            self.status = "The current file has no Git changes to navigate".into();
         }
     }
 
@@ -8651,7 +8708,7 @@ impl EditorApp {
             self.quick_diff.find_previous_change(line, false)
         };
         let Some(index) = next else {
-            self.status = "当前文件没有可导航的 Git 更改".into();
+            self.status = "The current file has no Git changes to navigate".into();
             return;
         };
         let Some((start, end)) = self.quick_diff.hunk_line_range(index) else {
@@ -8670,9 +8727,9 @@ impl EditorApp {
         self.document.view.set_cursor(point);
         self.ensure_cursor_visible = true;
         self.status = if start == end {
-            format!("Git 更改 {} / {}（第 {start} 行）", index + 1, total)
+            format!("Git change {} / {} (line {start})", index + 1, total)
         } else {
-            format!("Git 更改 {} / {}（第 {start}–{end} 行）", index + 1, total)
+            format!("Git change {} / {} (lines {start}-{end})", index + 1, total)
         };
     }
 
@@ -8847,7 +8904,7 @@ impl EditorApp {
                 rect.bottom() + 4.0,
             ) {
                 self.status = format!(
-                    "Git 更改 {} / {}（第 {} 行删除）",
+                    "Git change {} / {} (line {} deleted)",
                     hunk_index + 1,
                     self.quick_diff.hunks().len(),
                     old_line
@@ -8895,7 +8952,7 @@ impl EditorApp {
             self.document.view.set_cursor(point);
             self.ensure_cursor_visible = false;
             self.terminal_keyboard_active = false;
-            self.status = format!("光标 {}:1", target_line + 1);
+            self.status = format!("Cursor {}:1", target_line + 1);
         }
     }
 
@@ -8939,19 +8996,19 @@ impl EditorApp {
         };
         if self.quick_diff.hunks().get(peek.hunk_index) != Some(&peek.hunk) {
             if let Some(state) = self.git_inline_peek.as_mut() {
-                state.error = Some("差异已变化，请关闭并重新打开该差异块".into());
+                state.error = Some("The diff has changed; close and reopen this diff hunk".into());
             }
             return;
         }
         let Some(repo) = rc_git::discover_repo(self.quick_diff.workspace()) else {
             if let Some(state) = self.git_inline_peek.as_mut() {
-                state.error = Some("当前工作区不是 Git 仓库".into());
+                state.error = Some("The current workspace is not a Git repository".into());
             }
             return;
         };
         let Ok(relative) = peek.path.strip_prefix(&repo) else {
             if let Some(state) = self.git_inline_peek.as_mut() {
-                state.error = Some("当前文件不在 Git 仓库根目录内".into());
+                state.error = Some("The current file is not inside a Git repository root".into());
             }
             return;
         };
@@ -8970,24 +9027,24 @@ impl EditorApp {
                         self.sync_lsp_document();
                     }
                     self.sync_file_monitor_with_open_tabs();
-                    self.status = format!("已还原差异块 #{}", peek.hunk_index + 1);
+                    self.status = format!("Reverted diff hunk #{}", peek.hunk_index + 1);
                 } else {
                     self.quick_diff.refresh();
-                    self.status = format!("已暂存差异块 #{}", peek.hunk_index + 1);
+                    self.status = format!("Staged diff hunk #{}", peek.hunk_index + 1);
                 }
             }
             Err(error) => {
                 if let Some(state) = self.git_inline_peek.as_mut() {
                     state.error = Some(error.to_string());
                 }
-                self.status = format!("逐块操作失败: {error}");
+                self.status = format!("Hunk operation failed: {error}");
             }
         }
     }
 
     fn open_git_diff(&mut self, path: PathBuf, staged: bool) {
         let Some(repo) = self.active_git_repo_root() else {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         };
         let relative = path
@@ -9005,7 +9062,7 @@ impl EditorApp {
                     .unwrap_or(true);
                 self.git_diff = Some(GitDiffView::new(path, staged, files, side_by_side));
             }
-            Err(error) => self.status = format!("读取 Git diff 失败: {error}"),
+            Err(error) => self.status = format!("Failed to read the Git diff: {error}"),
         }
     }
 
@@ -9023,7 +9080,7 @@ impl EditorApp {
                 .iter()
                 .any(|dirty| same_file_path(dirty, &path))
         {
-            self.status = "请先保存该文件，再暂存或标记为已解决".into();
+            self.status = "Save the file before staging or marking it resolved".into();
             return;
         }
         let relative = path
@@ -9038,16 +9095,16 @@ impl EditorApp {
         match result {
             Ok(()) => {
                 self.status = if currently_staged {
-                    "已取消暂存".into()
+                    "Staging canceled".into()
                 } else if was_conflict {
-                    "已标记为已解决并暂存".into()
+                    "Marked as resolved and staged".into()
                 } else {
-                    "已暂存文件".into()
+                    "Staged file".into()
                 };
                 self.refresh_git_state();
                 self.quick_diff.refresh();
             }
-            Err(error) => self.status = format!("Git 暂存失败: {error}"),
+            Err(error) => self.status = format!("Git staging failed: {error}"),
         }
     }
 
@@ -9108,25 +9165,25 @@ impl EditorApp {
     ) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            self.status = "The current file has no Git conflict markers to resolve".into();
             return false;
         }
         let Some(block) = conflicts.get(index) else {
-            self.status = "目标冲突块已失效，请重新导航".into();
+            self.status = "The target conflict hunk is no longer valid; navigate again".into();
             return false;
         };
         let target = block.start;
         let Some(transaction) = apply_conflict_choice(&mut self.document.buffer, block, choice)
         else {
-            self.status = "无法解析当前冲突块".into();
+            self.status = "Unable to parse the current conflict hunk".into();
             return false;
         };
         let remaining = conflicts.len().saturating_sub(1);
         self.finish_conflict_resolution(transaction, target);
         self.status = if remaining == 0 {
-            "已解决文件内全部冲突；请保存并暂存文件以标记为已解决".into()
+            "Resolved all conflicts in the file; save and stage it to mark it resolved".into()
         } else {
-            format!("{}，剩余 {remaining} 处冲突", choice.label())
+            format!("{}, {remaining} conflicts remaining", choice.label())
         };
         if auto_navigate && remaining > 0 {
             self.goto_next_conflict();
@@ -9137,11 +9194,11 @@ impl EditorApp {
     fn open_conflict_compare_at(&mut self, index: usize) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "当前文件没有可比较的 Git 冲突标记".into();
+            self.status = "The current file has no Git conflict markers to compare".into();
             return false;
         }
         let Some(block) = conflicts.get(index) else {
-            self.status = "目标冲突块已失效，请重新导航".into();
+            self.status = "The target conflict hunk is no longer valid; navigate again".into();
             return false;
         };
         let current = self
@@ -9157,29 +9214,31 @@ impl EditorApp {
             index,
             total: conflicts.len(),
             current_label: if block.ours_label.is_empty() {
-                "当前".into()
+                "Current".into()
             } else {
                 block.ours_label.clone()
             },
             incoming_label: if block.theirs_label.is_empty() {
-                "传入".into()
+                "Incoming".into()
             } else {
                 block.theirs_label.clone()
             },
             rows: build_conflict_diff_rows(&current, &incoming),
         });
-        self.status = format!("正在比较第 {} / {} 处冲突", index + 1, conflicts.len());
+        self.status = format!("Comparing conflict {} / {}", index + 1, conflicts.len());
         true
     }
 
     fn open_conflict_compare(&mut self) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "当前文件没有可比较的 Git 冲突标记".into();
+            self.status = "The current file has no Git conflict markers to compare".into();
             return false;
         }
         let Some(index) = self.conflict_containing_cursor(&conflicts) else {
-            self.status = "光标不在合并冲突内，请先转到要比较的冲突".into();
+            self.status =
+                "The cursor is not inside a merge conflict; go to the conflict to compare first"
+                    .into();
             return false;
         };
         self.open_conflict_compare_at(index)
@@ -9190,11 +9249,12 @@ impl EditorApp {
         let text = self.document.buffer.to_string();
         let conflicts = find_conflicts(&text);
         if conflicts.is_empty() {
-            self.status = "当前文件没有可编辑的 Git 冲突标记".into();
+            self.status = "The current file has no editable Git conflict markers".into();
             return false;
         }
         if conflicts.len() > 500 || text.len() > 4 * 1024 * 1024 {
-            self.status = "冲突块过多或文件过大，无法打开合并编辑器".into();
+            self.status =
+                "Too many conflict hunks or the file is too large to open the merge editor".into();
             return false;
         }
         let selected = self.active_conflict_index(&conflicts).unwrap_or(0);
@@ -9202,12 +9262,12 @@ impl EditorApp {
             .iter()
             .map(|block| MergeConflictView {
                 current_label: if block.ours_label.is_empty() {
-                    "当前".into()
+                    "Current".into()
                 } else {
                     block.ours_label.clone()
                 },
                 incoming_label: if block.theirs_label.is_empty() {
-                    "传入".into()
+                    "Incoming".into()
                 } else {
                     block.theirs_label.clone()
                 },
@@ -9229,7 +9289,7 @@ impl EditorApp {
             focus_result: true,
         });
         self.conflict_compare = None;
-        self.status = format!("已打开合并编辑器：{count} 处冲突");
+        self.status = format!("Opened the merge editor: {count} conflicts");
         true
     }
 
@@ -9241,7 +9301,9 @@ impl EditorApp {
             return false;
         };
         if state.result_edited {
-            self.status = "合并结果已手动编辑；请先重置结果再使用快捷选择".into();
+            self.status =
+                "The merge result was edited manually; reset the result before using quick actions"
+                    .into();
             return false;
         }
         let Some(slot) = state.choices.get_mut(state.selected) else {
@@ -9250,8 +9312,8 @@ impl EditorApp {
         *slot = choice;
         regenerate_merge_result(state);
         self.status = match choice {
-            Some(choice) => format!("冲突 {}：{}", state.selected + 1, choice.label()),
-            None => format!("已重置冲突 {}", state.selected + 1),
+            Some(choice) => format!("Conflict {}: {}", state.selected + 1, choice.label()),
+            None => format!("Reset conflict {}", state.selected + 1),
         };
         true
     }
@@ -9270,7 +9332,7 @@ impl EditorApp {
             (state.selected + len - 1) % len
         };
         state.focus_result = false;
-        self.status = format!("合并编辑器：冲突 {} / {len}", state.selected + 1);
+        self.status = format!("Merge editor: conflict {} / {len}", state.selected + 1);
         true
     }
 
@@ -9280,7 +9342,7 @@ impl EditorApp {
         };
         state.choices.fill(None);
         regenerate_merge_result(state);
-        self.status = "已重置合并结果并恢复全部冲突标记".into();
+        self.status = "Reset the merge result and restored all conflict markers".into();
     }
 
     /// Apply the edited Result pane to the document as one undoable
@@ -9290,36 +9352,38 @@ impl EditorApp {
             return false;
         };
         if merge_result_has_markers(&state.result) {
-            self.status = "合并结果仍包含未解决的冲突标记；请选择处理方式或手动清除全部标记".into();
+            self.status = "The merge result still contains unresolved conflict markers; choose an action or clear all markers manually".into();
             return false;
         }
         if state.path != self.document.path {
-            self.status = "活动文档已切换；请返回原文件后重新打开合并编辑器".into();
+            self.status = "The active document changed; return to the original file and reopen the merge editor".into();
             return false;
         }
         let result = state.result.clone();
         let current = self.document.buffer.to_string();
         if result == current {
             self.merge_editor = None;
-            self.status = "合并结果没有变化".into();
+            self.status = "The merge result is unchanged".into();
             return true;
         }
         let len = self.document.buffer.len_chars();
         let transaction = self.document.buffer.replace_range(0..len, &result);
         self.merge_editor = None;
         self.finish_conflict_resolution(transaction, 0);
-        self.status = "已应用合并编辑器结果；请保存并暂存文件以标记为已解决".into();
+        self.status =
+            "Applied the merge editor result; save and stage the file to mark it resolved".into();
         true
     }
 
     pub(super) fn resolve_git_conflict(&mut self, choice: ConflictChoice) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            self.status = "The current file has no Git conflict markers to resolve".into();
             return false;
         }
         let Some(index) = self.active_conflict_index(&conflicts) else {
-            self.status = "光标不在合并冲突内，请先转到下一处冲突".into();
+            self.status =
+                "The cursor is not inside a merge conflict; go to the next conflict first".into();
             return false;
         };
         let auto_navigate = self.merge_conflict_auto_navigate();
@@ -9337,7 +9401,7 @@ impl EditorApp {
     pub(super) fn resolve_all_git_conflicts(&mut self, choice: ConflictChoice) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            self.status = "The current file has no Git conflict markers to resolve".into();
             return false;
         }
         let count = conflicts.len();
@@ -9345,22 +9409,24 @@ impl EditorApp {
         let Some(transaction) =
             apply_conflict_choices(&mut self.document.buffer, &conflicts, choice)
         else {
-            self.status = "无法批量解析当前文件中的冲突".into();
+            self.status = "Unable to resolve all conflicts in the current file".into();
             return false;
         };
         self.finish_conflict_resolution(transaction, target);
-        self.status = format!("已解决文件内全部 {count} 处冲突；请保存并暂存文件以标记为已解决");
+        self.status = format!(
+            "Resolved all {count} conflicts in the file; save and stage it to mark it resolved"
+        );
         true
     }
 
     pub(super) fn accept_conflict_selection(&mut self) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "当前文件没有可解决的 Git 冲突标记".into();
+            self.status = "The current file has no Git conflict markers to resolve".into();
             return false;
         }
         let Some(index) = self.conflict_containing_cursor(&conflicts) else {
-            self.status = "光标不在合并冲突内".into();
+            self.status = "The cursor is not inside a merge conflict".into();
             return false;
         };
         let block = &conflicts[index];
@@ -9374,9 +9440,9 @@ impl EditorApp {
         };
         let Some(choice) = choice else {
             self.status = if cursor < block.separator_start {
-                "光标位于共同祖先内容中，请移到当前或传入内容后再采用".into()
+                "The cursor is in the common ancestor; move to the current or incoming content before adopting it".into()
             } else {
-                "光标位于冲突分隔标记上，请移到当前或传入内容后再采用".into()
+                "The cursor is on a conflict separator; move to the current or incoming content before adopting it".into()
             };
             return false;
         };
@@ -9386,12 +9452,12 @@ impl EditorApp {
     fn navigate_conflict(&mut self, forward: bool) -> bool {
         let conflicts = self.active_file_conflicts();
         if conflicts.is_empty() {
-            self.status = "此文件没有合并冲突".into();
+            self.status = "This file has no merge conflicts".into();
             return false;
         }
         let current = self.conflict_containing_cursor(&conflicts);
         if conflicts.len() == 1 && current == Some(0) {
-            self.status = "此文件没有其他合并冲突".into();
+            self.status = "This file has no other merge conflicts".into();
             return false;
         }
         let cursor = self.document.buffer.point_to_char(self.document.cursor);
@@ -9419,7 +9485,7 @@ impl EditorApp {
         self.document.extra_selections.clear();
         self.document.view.set_cursor(point);
         self.ensure_cursor_visible = true;
-        self.status = format!("已转到第 {} / {} 处冲突", index + 1, conflicts.len());
+        self.status = format!("Moved to conflict {} / {}", index + 1, conflicts.len());
         true
     }
 
@@ -9434,7 +9500,7 @@ impl EditorApp {
     fn commit_git(&mut self) {
         let message = self.commit_message.trim().to_string();
         if message.is_empty() {
-            self.status = "请输入提交消息".into();
+            self.status = "Enter a commit message".into();
             return;
         }
         let Some(repo) = self.active_git_repo_root() else {
@@ -9443,12 +9509,12 @@ impl EditorApp {
         match rc_git::commit(&repo, &message) {
             Ok(()) => {
                 self.commit_message.clear();
-                self.status = "提交成功".into();
+                self.status = "Committed successfully".into();
                 self.refresh_git_state();
                 self.git_blame.refresh();
                 self.quick_diff.refresh();
             }
-            Err(error) => self.status = format!("提交失败: {error}"),
+            Err(error) => self.status = format!("Commit failed: {error}"),
         }
     }
 
@@ -9475,11 +9541,11 @@ impl EditorApp {
             return;
         }
         if self.git.action_loading {
-            self.status = "Git 操作正在执行，请稍候".into();
+            self.status = "A Git operation is in progress. Please wait".into();
             return;
         }
         if !self.git.status.is_repo {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         }
         if self.git.run_action(action) {
@@ -9491,15 +9557,15 @@ impl EditorApp {
     pub(super) fn run_git_stash_action(&mut self, action: rc_git::GitStashAction) {
         let mutates_worktree = !matches!(action, rc_git::GitStashAction::Drop { .. });
         if mutates_worktree && self.any_dirty_all_groups() {
-            self.status = "Git 储藏操作已取消：存在未保存的标签页".into();
+            self.status = "Git stash canceled: there are unsaved tabs".into();
             return;
         }
         if self.git.action_loading {
-            self.status = "Git 操作正在执行，请稍候".into();
+            self.status = "A Git operation is in progress. Please wait".into();
             return;
         }
         if !self.git.status.is_repo {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         }
         let label = action.label();
@@ -9531,18 +9597,18 @@ impl EditorApp {
                 }
                 self.status = format!("Git: {message}");
             }
-            Err(error) => self.status = format!("Git 操作失败: {error}"),
+            Err(error) => self.status = format!("Git operation failed: {error}"),
         }
         self.refresh_git_state();
     }
 
     pub(super) fn open_git_stash_prompt(&mut self) {
         if !self.git.status.is_repo {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         }
         if self.any_dirty_all_groups() {
-            self.status = "储藏前请先保存所有未保存的标签页".into();
+            self.status = "Save all unsaved tabs before stashing".into();
             return;
         }
         self.palette_open = false;
@@ -9566,12 +9632,12 @@ impl EditorApp {
 
     pub(super) fn open_stash_palette(&mut self) {
         let Some(repo) = self.active_git_repo_root() else {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         };
         match rc_git::list_stashes(&repo) {
             Ok(stashes) if stashes.is_empty() => {
-                self.status = "没有已储藏的更改".into();
+                self.status = "There are no stashed changes".into();
             }
             Ok(stashes) => {
                 self.palette_stashes = stashes;
@@ -9581,9 +9647,9 @@ impl EditorApp {
                 self.palette_query.clear();
                 self.palette_selected = 0;
                 self.palette_task_scope = None;
-                self.status = format!("{} 个储藏", self.palette_stashes.len());
+                self.status = format!("{} stashes", self.palette_stashes.len());
             }
-            Err(error) => self.status = format!("读取储藏失败: {error}"),
+            Err(error) => self.status = format!("Failed to read stashes: {error}"),
         }
     }
 
@@ -9658,7 +9724,7 @@ impl EditorApp {
 
     fn pop_latest_stash(&mut self) {
         let Some(repo) = self.active_git_repo_root() else {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         };
         match rc_git::list_stashes(&repo) {
@@ -9666,9 +9732,9 @@ impl EditorApp {
                 Some(stash) => self.run_git_stash_action(rc_git::GitStashAction::Pop {
                     selector: stash.selector.clone(),
                 }),
-                None => self.status = "没有已储藏的更改".into(),
+                None => self.status = "There are no stashed changes".into(),
             },
-            Err(error) => self.status = format!("读取储藏失败: {error}"),
+            Err(error) => self.status = format!("Failed to read stashes: {error}"),
         }
     }
 
@@ -9695,15 +9761,15 @@ impl EditorApp {
             self.pending_explorer_reveal = Some(path.clone());
             self.explorer_keyboard_active = true;
             self.status = format!(
-                "已在资源管理器中显示 {}",
+                "Revealed {} in the Explorer",
                 self.workspace_relative_path(&path)
             );
             true
         } else if self.workspace_root_for_path(&path).is_none() {
-            self.status = "活动文件不在当前工作区内，无法在资源管理器中显示".into();
+            self.status = "The active file is not in the current workspace and cannot be revealed in the Explorer".into();
             false
         } else {
-            self.status = "活动文件被忽略或不在当前文件树中".into();
+            self.status = "The active file is ignored or not in the current file tree".into();
             false
         }
     }
@@ -9737,9 +9803,9 @@ impl EditorApp {
         };
         ctx.copy_text(text.clone());
         self.status = if relative {
-            format!("已复制相对路径: {text}")
+            format!("Copied relative path: {text}")
         } else {
-            format!("已复制路径: {text}")
+            format!("Copied path: {text}")
         };
     }
 
@@ -9761,7 +9827,8 @@ impl EditorApp {
 
     fn replace_all_workspace(&mut self) {
         if self.any_dirty_all_groups() {
-            self.workspace_search.error = Some("请先保存所有打开的文件，再执行工作区替换".into());
+            self.workspace_search.error =
+                Some("Save all open files before running Replace in Files".into());
             return;
         }
         let replaced = self.workspace_search.results.len();
@@ -9776,7 +9843,11 @@ impl EditorApp {
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
                 self.workspace_search.error = None;
-                self.status = format!("已在 {} 个文件中替换 {} 处", changed.len(), replaced);
+                self.status = format!(
+                    "Replaced {} occurrences in {} files",
+                    changed.len(),
+                    replaced
+                );
                 self.start_workspace_search();
             }
             Err(error) => self.workspace_search.error = Some(error),
@@ -9904,7 +9975,7 @@ impl EditorApp {
 
     fn run_fold_action(&mut self, action: FoldAction) {
         if !self.folding_enabled() {
-            self.status = "代码折叠已通过 editor.folding=false 禁用".into();
+            self.status = "Code folding is disabled by editor.folding=false".into();
             return;
         }
         self.ensure_folding_fresh();
@@ -9953,28 +10024,28 @@ impl EditorApp {
         if changed == 0 {
             self.status = match action {
                 FoldAction::Unfold | FoldAction::UnfoldRecursively | FoldAction::UnfoldAll => {
-                    "当前位置没有已折叠区域".into()
+                    "There is no folded region at the current position".into()
                 }
-                FoldAction::FoldAll => "没有可折叠区域".into(),
-                _ => "当前位置没有可折叠区域".into(),
+                FoldAction::FoldAll => "There are no foldable regions".into(),
+                _ => "There is no foldable region at the current position".into(),
             };
             return;
         }
         self.refresh_selection_after_fold();
         self.status = match action {
-            FoldAction::Fold | FoldAction::FoldRecursively => format!("已折叠 {changed} 个区域"),
+            FoldAction::Fold | FoldAction::FoldRecursively => format!("Folded {changed} regions"),
             FoldAction::Unfold | FoldAction::UnfoldRecursively => {
-                format!("已展开 {changed} 个区域")
+                format!("Unfolded {changed} regions")
             }
-            FoldAction::Toggle => format!("已切换 {changed} 个折叠区域"),
-            FoldAction::FoldAll => format!("已折叠 {changed} 个顶层区域"),
-            FoldAction::UnfoldAll => format!("已展开 {changed} 个区域"),
+            FoldAction::Toggle => format!("Toggled {changed} fold regions"),
+            FoldAction::FoldAll => format!("Folded {changed} top-level regions"),
+            FoldAction::UnfoldAll => format!("Unfolded {changed} regions"),
         };
     }
 
     fn toggle_fold_at_line(&mut self, line: usize) {
         if !self.folding_enabled() {
-            self.status = "代码折叠已禁用".into();
+            self.status = "Code folding is disabled".into();
             return;
         }
         self.ensure_folding_fresh();
@@ -9983,9 +10054,9 @@ impl EditorApp {
         };
         self.refresh_selection_after_fold();
         self.status = if collapsed {
-            format!("已折叠 {} 行", range.span_lines())
+            format!("Folded {} lines", range.span_lines())
         } else {
-            "已展开折叠区域".into()
+            "Unfolded region".into()
         };
     }
 
@@ -10091,7 +10162,7 @@ impl EditorApp {
             .cloned()
             .collect();
         self.open_palette(PaletteMode::Symbols);
-        self.status = format!("{} 个符号", self.palette_symbols.len());
+        self.status = format!("{} symbols", self.palette_symbols.len());
     }
 
     fn open_goto_line(&mut self) {
@@ -10101,13 +10172,13 @@ impl EditorApp {
         self.palette_query.clear();
         self.palette_selected = 0;
         self.palette_task_scope = None;
-        self.status = "输入行号，或 行号:列号".into();
+        self.status = "Type a line number, or line:column".into();
     }
 
     pub(super) fn submit_goto_line(&mut self) {
         let line_count = self.document.buffer.len_lines();
         let Some((line, column)) = parse_goto_line(&self.palette_query, line_count) else {
-            self.status = format!("无效行号；当前文件共 {line_count} 行");
+            self.status = format!("Invalid line number; the current file has {line_count} lines");
             return;
         };
         let line_index = line.saturating_sub(1).min(line_count.saturating_sub(1));
@@ -10122,12 +10193,12 @@ impl EditorApp {
         self.document.view.set_cursor(point);
         self.ensure_cursor_visible = true;
         self.palette_open = false;
-        self.status = format!("第 {} 行，第 {} 列", line_index + 1, column_index + 1);
+        self.status = format!("Line {}, Column {}", line_index + 1, column_index + 1);
     }
 
     fn open_branch_palette(&mut self) {
         let Some(repo) = self.active_git_repo_root() else {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         };
         match rc_git::branches(&repo) {
@@ -10144,9 +10215,9 @@ impl EditorApp {
                     .iter()
                     .filter(|branch| !branch.remote)
                     .count();
-                self.status = format!("{local} 个本地分支");
+                self.status = format!("{local} local branches");
             }
-            Err(error) => self.status = format!("读取分支失败: {error}"),
+            Err(error) => self.status = format!("Failed to read branches: {error}"),
         }
     }
 
@@ -10167,16 +10238,16 @@ impl EditorApp {
         };
         if branch.current {
             self.palette_open = false;
-            self.status = format!("已在分支 {}", branch.name);
+            self.status = format!("Already on branch {}", branch.name);
             return;
         }
         if self.any_dirty_all_groups() {
             self.palette_open = false;
-            self.status = "切换分支已取消：存在未保存的标签页".into();
+            self.status = "Branch switch canceled: there are unsaved tabs".into();
             return;
         }
         let Some(repo) = self.active_git_repo_root() else {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         };
         match rc_git::checkout(&repo, &branch.name) {
@@ -10190,11 +10261,11 @@ impl EditorApp {
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
                 self.refresh_git_state();
-                self.status = format!("已切换到分支 {}", branch.name);
+                self.status = format!("Switched to branch {}", branch.name);
             }
             Err(error) => {
                 self.palette_open = false;
-                self.status = format!("切换分支失败: {error}");
+                self.status = format!("Failed to switch branch: {error}");
             }
         }
     }
@@ -10209,7 +10280,7 @@ impl EditorApp {
         self.palette_query.clear();
         self.palette_selected = 0;
         self.palette_task_scope = None;
-        self.status = "正在索引工作区符号…".into();
+        self.status = "Indexing workspace symbols…".into();
     }
 
     pub(super) fn poll_workspace_symbols(&mut self) {
@@ -10224,14 +10295,14 @@ impl EditorApp {
         }
         if self.workspace_symbols.poll() {
             if let Some(error) = &self.workspace_symbols.error {
-                self.status = format!("工作区符号索引失败: {error}");
+                self.status = format!("Workspace symbol indexing failed: {error}");
             } else {
                 let elapsed = self.workspace_symbols.elapsed_ms.unwrap_or_default();
                 let cached = self.workspace_symbols.cache_hits;
                 let scanned = cached + self.workspace_symbols.cache_misses;
                 self.status = if cached > 0 && scanned > 0 {
                     format!(
-                        "工作区符号：{} 个（{} ms，缓存命中 {}/{}）",
+                        "Workspace symbols: {} ({} ms, cache hits {}/{})",
                         self.workspace_symbols.entries.len(),
                         elapsed,
                         cached,
@@ -10239,7 +10310,7 @@ impl EditorApp {
                     )
                 } else {
                     format!(
-                        "工作区符号：{} 个（{} ms）",
+                        "Workspace symbols: {} ({} ms)",
                         self.workspace_symbols.entries.len(),
                         elapsed
                     )
@@ -10262,18 +10333,20 @@ impl EditorApp {
         };
         if entry.needs_resolve {
             let Some(lsp_index) = entry.lsp_index else {
-                self.status = "该工作区符号缺少可解析索引".into();
+                self.status = "That workspace symbol has no resolvable index".into();
                 return;
             };
             if !self.workspace_symbols.begin_resolve(index) {
-                self.status = "正在解析工作区符号位置…".into();
+                self.status = "Resolving workspace symbol location…".into();
                 return;
             }
             if self.lsp.request_workspace_symbol_resolve(lsp_index) {
-                self.status = "正在解析工作区符号位置…".into();
+                self.status = "Resolving workspace symbol location…".into();
             } else {
                 self.workspace_symbols.resolving = None;
-                self.status = "LSP 尚未就绪或未声明 workspaceSymbol/resolve".into();
+                self.status =
+                    "The language server is not ready or does not declare workspaceSymbol/resolve"
+                        .into();
             }
             return;
         }
@@ -10297,7 +10370,7 @@ impl EditorApp {
             entry.offset.min(self.document.buffer.len_chars())
         };
         self.select_match(offset..offset);
-        self.status = format!("已转到 {}", entry.name);
+        self.status = format!("Moved to {}", entry.name);
     }
 
     fn open_palette(&mut self, mode: PaletteMode) {
@@ -10336,7 +10409,7 @@ impl EditorApp {
         entries: Vec<crate::recent::RecentWorkspace>,
     ) {
         if entries.is_empty() {
-            self.status = "暂无最近打开的工作区".into();
+            self.status = "No recent workspaces".into();
             return;
         }
         self.open_palette(PaletteMode::RecentWorkspaces);
@@ -10361,11 +10434,11 @@ impl EditorApp {
     /// 文件缺失或目标已是当前工作区时拒绝并给出状态提示。
     pub(super) fn request_open_workspace(&mut self, path: PathBuf) {
         if self.any_dirty_all_groups() {
-            self.status = "请先保存或关闭所有未保存文件，再切换工作区".into();
+            self.status = "Save or close all unsaved files before switching workspaces".into();
             return;
         }
         if !path.is_file() {
-            self.status = format!("工作区文件不存在: {}", path.display());
+            self.status = format!("Workspace file does not exist: {}", path.display());
             return;
         }
         let same_as_current = self.workspace_file.as_ref().is_some_and(|current| {
@@ -10377,7 +10450,7 @@ impl EditorApp {
                     .is_some_and(|(current, target)| current == target)
         });
         if same_as_current {
-            self.status = "该工作区已经打开".into();
+            self.status = "That workspace is already open".into();
             return;
         }
         self.palette_open = false;
@@ -10445,7 +10518,7 @@ impl EditorApp {
                 start_lsp_manager(document_root, &self.document.path, &selection)
             }
         } else {
-            LspManager::disabled("当前文档没有已配置的语言服务器")
+            LspManager::disabled("No language server is configured for the current document")
         };
         let old_manager = std::mem::replace(&mut self.lsp, new_manager);
         self.lsp.clear_document_highlights();
@@ -10467,7 +10540,7 @@ impl EditorApp {
     fn apply_lsp_registry(&mut self, registry: LanguageServerRegistry) {
         self.lsp_registry = registry;
         self.lsp_inactive.clear();
-        self.lsp = LspManager::disabled("语言服务器配置已重载，正在重新启动…");
+        self.lsp = LspManager::disabled("Language server configuration reloaded; restarting…");
         self.lsp_active_key = None;
         self.lsp_language_id = None;
         self.lsp_sync_due = None;
@@ -10506,11 +10579,13 @@ impl EditorApp {
         }
         match self.reload_lsp_configuration() {
             Ok(true) => {
-                self.status = "LSP 配置已变化，已自动重载并重启受影响的服务器".to_string();
+                self.status =
+                    "LSP configuration changed; affected servers were reloaded and restarted"
+                        .to_string();
             }
             Ok(false) => {}
             Err(error) => {
-                self.status = format!("LSP 配置自动重载失败（保留旧服务器）: {error}");
+                self.status = format!("Automatic LSP configuration reload failed (keeping the previous servers): {error}");
             }
         }
     }
@@ -10572,11 +10647,11 @@ impl EditorApp {
         }
         if !errors.is_empty() {
             self.status = format!(
-                "设置/快捷键自动重载失败（保留旧配置）: {}",
+                "Automatic settings/keybindings reload failed (keeping the previous configuration): {}",
                 errors.join("; ")
             );
         } else if changed {
-            self.status = "设置与快捷键已自动重载".to_string();
+            self.status = "Settings and keybindings were reloaded".to_string();
         }
     }
 
@@ -10809,12 +10884,12 @@ impl EditorApp {
         );
         if sent {
             self.status = if local_count > 0 {
-                format!("正在请求补全…（{local_count} 个本地代码片段）")
+                format!("Requesting completions… ({local_count} local snippets)")
             } else {
-                "正在请求补全…".into()
+                "Requesting completions…".into()
             };
         } else if local_count > 0 {
-            self.status = format!("{local_count} 个代码片段");
+            self.status = format!("{local_count} snippets");
         }
     }
 
@@ -10836,11 +10911,11 @@ impl EditorApp {
     }
 
     fn goto_definition(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
-        self.goto_location(path, line, utf16_col, "已跳转到定义");
+        self.goto_location(path, line, utf16_col, "Went to definition");
     }
 
     pub(super) fn goto_problem(&mut self, path: PathBuf, line: u32, utf16_col: u32) {
-        self.goto_location(path, line, utf16_col, "已定位到问题");
+        self.goto_location(path, line, utf16_col, "Located the problem");
     }
 
     fn request_signature_help_from_cursor(
@@ -10850,7 +10925,7 @@ impl EditorApp {
         is_retrigger: bool,
     ) -> bool {
         if self.lsp_language_id.is_none() || !self.lsp.ready {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
             return false;
         }
         let (line, character) = self.lsp_character();
@@ -10863,10 +10938,10 @@ impl EditorApp {
             trigger_kind,
             is_retrigger,
         ) {
-            self.status = "正在请求参数提示…".into();
+            self.status = "Requesting signature help…".into();
             true
         } else {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
             false
         }
     }
@@ -10886,7 +10961,7 @@ impl EditorApp {
         let (line, character) = self.lsp_character();
         let path = self.document.path.clone();
         if !self.lsp.request_hover(&path, line, character) {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
@@ -10894,7 +10969,7 @@ impl EditorApp {
         let (line, character) = self.lsp_character();
         let path = self.document.path.clone();
         if !self.lsp.request_definition(&path, line, character) {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
@@ -11054,7 +11129,7 @@ impl EditorApp {
         let path = self.document.path.clone();
         self.lsp
             .set_local_completions(&path, items, replacement_chars);
-        self.status = format!("{count} 个代码片段");
+        self.status = format!("{count} snippets");
     }
 
     fn request_completion(&mut self) {
@@ -11076,10 +11151,10 @@ impl EditorApp {
         self.lsp
             .set_local_completions(&path, local_items, prefix_chars);
         self.status = match (lsp_requested, local_count) {
-            (true, 0) => "正在请求补全…".into(),
-            (true, count) => format!("正在请求补全…（{count} 个本地代码片段）"),
-            (false, 0) => "LSP 尚未就绪".into(),
-            (false, count) => format!("{count} 个代码片段"),
+            (true, 0) => "Requesting completions…".into(),
+            (true, count) => format!("Requesting completions… ({count} local snippets)"),
+            (false, 0) => "The language server is not ready yet".into(),
+            (false, count) => format!("{count} snippets"),
         };
     }
 
@@ -11179,7 +11254,7 @@ impl EditorApp {
                     return;
                 }
             }
-            self.status = format!("未找到代码片段: {name}");
+            self.status = format!("Snippet not found: {name}");
             return;
         }
         self.open_snippet_palette(lang_id);
@@ -11217,7 +11292,7 @@ impl EditorApp {
         ) {
             Ok(result) => result,
             Err(error) => {
-                self.status = format!("无法插入代码片段 {}: {error}", snippet.name);
+                self.status = format!("Unable to insert snippet {}: {error}", snippet.name);
                 return;
             }
         };
@@ -11270,11 +11345,11 @@ impl EditorApp {
         }
         self.status = if snippet_active {
             format!(
-                "已插入代码片段 {}（Tab/Shift+Tab 切换，Esc 退出）",
+                "Inserted snippet {} (Tab/Shift+Tab to move, Esc to exit)",
                 snippet.name
             )
         } else {
-            format!("已插入代码片段 {}", snippet.name)
+            format!("Inserted snippet {}", snippet.name)
         };
         self.refresh_view_with_transaction(&transaction);
     }
@@ -11283,9 +11358,9 @@ impl EditorApp {
         let (line, character) = self.lsp_character();
         let path = self.document.path.clone();
         if self.lsp.request_references(&path, line, character) {
-            self.status = "正在查找引用…".into();
+            self.status = "Finding references…".into();
         } else {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
@@ -11294,11 +11369,11 @@ impl EditorApp {
         let tab_size = self.settings.editor.tab_size.unwrap_or(4);
         let insert_spaces = self.settings.editor.insert_spaces.unwrap_or(true);
         if self.lsp.request_formatting(&path, tab_size, insert_spaces) {
-            self.status = "正在格式化文档…".into();
+            self.status = "Formatting document…".into();
         } else if self.lsp.ready {
-            self.status = "当前语言服务器不支持格式化".into();
+            self.status = "The current language server does not support formatting".into();
         } else {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
@@ -11320,11 +11395,11 @@ impl EditorApp {
             tab_size,
             insert_spaces,
         ) {
-            self.status = "正在格式化选区…".into();
+            self.status = "Formatting selection…".into();
         } else if self.lsp.ready {
-            self.status = "当前语言服务器不支持选区格式化".into();
+            self.status = "The current language server does not support range formatting".into();
         } else {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
@@ -11343,22 +11418,22 @@ impl EditorApp {
         let end = self.lsp_point_for_offset(end);
         let path = self.document.path.clone();
         if self.lsp.request_code_actions(&path, start, end) {
-            self.status = "正在请求代码动作…".into();
+            self.status = "Requesting code actions…".into();
         } else {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
     fn begin_rename(&mut self) {
         if !self.lsp.ready {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
             return;
         }
         if self.lsp.supports_prepare_rename() {
             let (line, character) = self.lsp_character();
             let path = self.document.path.clone();
             if self.lsp.request_prepare_rename(&path, line, character) {
-                self.status = "正在准备重命名…".into();
+                self.status = "Preparing rename…".into();
                 return;
             }
         }
@@ -11369,7 +11444,7 @@ impl EditorApp {
         let offset = self.document.buffer.point_to_char(self.document.cursor);
         let range = self.word_range_in_document(offset);
         if range.is_empty() {
-            self.status = "请把光标放在要重命名的符号上".into();
+            self.status = "Place the cursor on the symbol to rename".into();
             return;
         }
         let start_point = self.document.buffer.char_to_point(range.start);
@@ -11393,7 +11468,7 @@ impl EditorApp {
         placeholder: Option<String>,
     ) {
         if !same_file_path(&path, &self.document.path) {
-            self.status = "重命名目标已不在当前文档，已取消".into();
+            self.status = "The rename target is no longer in the current document; canceled".into();
             return;
         }
         let Some(range) = range else {
@@ -11406,7 +11481,7 @@ impl EditorApp {
             .filter(|value| !value.is_empty())
             .unwrap_or(old_text);
         if old_name.is_empty() {
-            self.status = "服务器返回了空的重命名范围".into();
+            self.status = "The server returned an empty rename range".into();
             return;
         }
         self.rename_prompt = Some(RenamePrompt {
@@ -11417,7 +11492,7 @@ impl EditorApp {
             old_name,
             focus: true,
         });
-        self.status = "已通过 prepareRename 验证重命名范围".into();
+        self.status = "Validated the rename range via prepareRename".into();
     }
 
     pub(super) fn submit_rename(&mut self) {
@@ -11426,11 +11501,11 @@ impl EditorApp {
         };
         let new_name = prompt.new_name.trim().to_string();
         if new_name.is_empty() {
-            self.status = "新名称不能为空".into();
+            self.status = "The new name cannot be empty".into();
             return;
         }
         if new_name == prompt.old_name {
-            self.status = "名称没有变化".into();
+            self.status = "The name is unchanged".into();
             return;
         }
         let prompt = self.rename_prompt.take().expect("rename prompt checked");
@@ -11438,15 +11513,15 @@ impl EditorApp {
             .lsp
             .request_rename(&prompt.path, prompt.line, prompt.utf16_column, &new_name)
         {
-            self.status = format!("正在重命名为 {new_name}…");
+            self.status = format!("Renaming to {new_name}…");
         } else {
-            self.status = "LSP 尚未就绪".into();
+            self.status = "The language server is not ready yet".into();
         }
     }
 
     fn open_references_palette(&mut self, locations: Vec<LspLocation>) {
         if locations.is_empty() {
-            self.status = "没有找到引用".into();
+            self.status = "No references found".into();
             return;
         }
         self.find.close();
@@ -11456,7 +11531,7 @@ impl EditorApp {
         self.palette_task_scope = None;
         self.palette_mode = PaletteMode::References;
         self.palette_open = true;
-        self.status = format!("{} 处引用", self.palette_locations.len());
+        self.status = format!("{} references", self.palette_locations.len());
     }
 
     fn show_call_hierarchy(&mut self) {
@@ -11477,7 +11552,7 @@ impl EditorApp {
             self.sync_lsp_document();
         }
         if !self.lsp.supports_call_hierarchy() {
-            self.status = "当前语言服务器不支持调用层次结构".into();
+            self.status = "The current language server does not support call hierarchies".into();
             return;
         }
         let path = self.document.path.clone();
@@ -11493,16 +11568,17 @@ impl EditorApp {
             self.call_hierarchy_incoming = false;
             self.call_hierarchy_loading = true;
             self.call_hierarchy_error = None;
-            self.status = "正在准备调用层次结构…".into();
+            self.status = "Preparing call hierarchy…".into();
         } else {
-            self.status = "LSP 尚未就绪，无法准备调用层次结构".into();
+            self.status =
+                "The language server is not ready; cannot prepare the call hierarchy".into();
         }
     }
 
     pub(super) fn show_call_hierarchy_direction(&mut self, incoming: bool) {
         let Some(root) = self.call_hierarchy_root.clone() else {
             if incoming {
-                self.status = "请先选择调用层次结构根项".into();
+                self.status = "Select a call hierarchy root item first".into();
             } else {
                 self.request_call_hierarchy();
             }
@@ -11521,14 +11597,15 @@ impl EditorApp {
             .request_call_hierarchy_calls(&path, &root, incoming)
         {
             self.status = if incoming {
-                "正在查询传入调用…".into()
+                "Querying incoming calls…".into()
             } else {
-                "正在查询传出调用…".into()
+                "Querying outgoing calls…".into()
             };
         } else {
             self.call_hierarchy_loading = false;
-            self.call_hierarchy_error = Some("语言服务器未能查询调用层次结构".into());
-            self.status = "调用层次结构查询失败".into();
+            self.call_hierarchy_error =
+                Some("The language server failed to query the call hierarchy".into());
+            self.status = "Call hierarchy query failed".into();
         }
     }
 
@@ -11555,13 +11632,13 @@ impl EditorApp {
         } else if items.is_empty() {
             self.call_hierarchy_prepared.clear();
             if self.call_hierarchy_error.is_none() {
-                self.call_hierarchy_error = Some("未找到调用层次结构项".into());
+                self.call_hierarchy_error = Some("No call hierarchy items found".into());
             }
-            self.status = "未找到调用层次结构项".into();
+            self.status = "No call hierarchy items found".into();
         } else {
             let count = items.len();
             self.call_hierarchy_prepared = items;
-            self.status = format!("找到 {count} 个调用层次结构根项，请选择");
+            self.status = format!("Found {count} call hierarchy roots; choose one");
         }
     }
 
@@ -11592,16 +11669,16 @@ impl EditorApp {
         self.palette_open = true;
         self.status = if self.call_hierarchy_calls.is_empty() {
             if self.call_hierarchy_error.is_some() {
-                "调用层次结构查询失败".into()
+                "Call hierarchy query failed".into()
             } else if incoming {
-                "没有传入调用".into()
+                "No incoming calls".into()
             } else {
-                "没有传出调用".into()
+                "No outgoing calls".into()
             }
         } else if incoming {
-            format!("找到 {} 个传入调用", self.call_hierarchy_calls.len())
+            format!("Found {} incoming calls", self.call_hierarchy_calls.len())
         } else {
-            format!("找到 {} 个传出调用", self.call_hierarchy_calls.len())
+            format!("Found {} outgoing calls", self.call_hierarchy_calls.len())
         };
     }
 
@@ -11668,13 +11745,13 @@ impl EditorApp {
             item.path,
             item.selection_range.start_line,
             item.selection_range.start_character,
-            "已转到调用项",
+            "Moved to the call item",
         );
     }
 
     fn open_code_action_palette(&mut self, actions: Vec<CodeActionItem>) {
         if actions.is_empty() {
-            self.status = "该位置没有代码动作".into();
+            self.status = "There are no code actions at this position".into();
             return;
         }
         self.find.close();
@@ -11684,7 +11761,7 @@ impl EditorApp {
         self.palette_task_scope = None;
         self.palette_mode = PaletteMode::CodeActions;
         self.palette_open = true;
-        self.status = format!("{} 个代码动作", self.palette_code_actions.len());
+        self.status = format!("{} code actions", self.palette_code_actions.len());
     }
 
     pub(super) fn reference_indices(&self) -> Vec<usize> {
@@ -11764,7 +11841,7 @@ impl EditorApp {
             link.tooltip
                 .clone()
                 .or_else(|| link.target.clone())
-                .unwrap_or_else(|| "Ctrl+单击打开链接".into()),
+                .unwrap_or_else(|| "Ctrl+Click to open link".into()),
         )
     }
 
@@ -11785,10 +11862,10 @@ impl EditorApp {
         }
         if self.lsp.request_document_link_resolve(&path, index) {
             self.pending_document_link_open = Some((path, index));
-            self.status = "正在解析文档链接…".into();
+            self.status = "Resolving document link…".into();
             return true;
         }
-        self.status = "文档链接缺少可解析的目标".into();
+        self.status = "The document link has no resolvable target".into();
         true
     }
 
@@ -11801,7 +11878,7 @@ impl EditorApp {
     ) {
         let pending = self.pending_document_link_open.take();
         if let Some(error) = error {
-            self.status = format!("解析文档链接失败: {error}");
+            self.status = format!("Failed to resolve the document link: {error}");
             return;
         }
         let Some((pending_path, pending_index)) = pending else {
@@ -11819,14 +11896,14 @@ impl EditorApp {
         if let Some(target) = target {
             self.follow_document_link_target(&target);
         } else {
-            self.status = "语言服务器未解析出文档链接目标".into();
+            self.status = "The language server did not resolve a document link target".into();
         }
     }
 
     fn follow_document_link_target(&mut self, target: &str) {
         let target = target.trim();
         if target.is_empty() {
-            self.status = "文档链接目标为空".into();
+            self.status = "The document link target is empty".into();
             return;
         }
         let (uri, fragment) = target
@@ -11838,8 +11915,8 @@ impl EditorApp {
         }
         if uri.contains("://") || uri.starts_with("mailto:") || uri.starts_with("tel:") {
             match open_external_url_with_policy(target, &self.terminal_link_policy) {
-                Ok(()) => self.status = format!("已打开文档链接: {target}"),
-                Err(error) => self.status = format!("无法打开文档链接: {error}"),
+                Ok(()) => self.status = format!("Opened document link: {target}"),
+                Err(error) => self.status = format!("Unable to open the document link: {error}"),
             }
             return;
         }
@@ -11847,7 +11924,8 @@ impl EditorApp {
             && !Path::new(uri).is_absolute()
             && !uri.as_bytes().get(1).is_some_and(|byte| *byte == b':')
         {
-            self.status = format!("暂不支持打开该协议文档链接: {uri}");
+            self.status =
+                format!("Opening document links with this scheme is not supported yet: {uri}");
             return;
         }
         let path = PathBuf::from(uri);
@@ -11865,14 +11943,17 @@ impl EditorApp {
 
     fn open_document_link_path(&mut self, path: PathBuf, fragment: Option<&str>) {
         if !path.is_file() {
-            self.status = format!("文档链接目标不存在: {}", path.display());
+            self.status = format!(
+                "The document link target does not exist: {}",
+                path.display()
+            );
             return;
         }
         let (line, utf16_column) = fragment
             .and_then(parse_document_link_fragment)
             .unwrap_or((0, 0));
         self.terminal_keyboard_active = false;
-        self.goto_location(path, line, utf16_column, "已打开文档链接");
+        self.goto_location(path, line, utf16_column, "Opened document link");
     }
 
     fn handle_lsp_action(&mut self, action: LspAction) {
@@ -11905,16 +11986,19 @@ impl EditorApp {
                 let mut apply_error = None;
                 if active
                     && !changes.is_empty()
-                    && !self.apply_workspace_edit(changes, "保存前格式化")
+                    && !self.apply_workspace_edit(changes, "Format on save")
                 {
                     apply_error = Some(self.status.clone());
                 }
                 if active {
                     self.save_to_disk();
                     if let Some(error) = error {
-                        self.status = format!("保存前格式化失败，已直接保存: {error}");
+                        self.status =
+                            format!("Format on save failed; saved without formatting: {error}");
                     } else if let Some(error) = apply_error {
-                        self.status = format!("保存前格式化未应用，已直接保存: {error}");
+                        self.status = format!(
+                            "Format on save was not applied; saved without formatting: {error}"
+                        );
                     }
                 }
             }
@@ -11950,10 +12034,10 @@ impl EditorApp {
                     && self.palette_mode == PaletteMode::WorkspaceSymbols
                 {
                     if let Some(error) = error {
-                        self.status = format!("LSP 工作区符号查询失败: {error}");
+                        self.status = format!("LSP workspace symbol query failed: {error}");
                     } else if !self.workspace_symbols.lsp_entries.is_empty() {
                         self.status = format!(
-                            "工作区符号：{} 个（含 LSP）",
+                            "Workspace symbols: {} (including LSP)",
                             self.workspace_symbols.entries.len()
                         );
                     }
@@ -12018,7 +12102,7 @@ impl EditorApp {
                         && self.palette_open
                         && self.palette_mode == PaletteMode::WorkspaceSymbols
                     {
-                        self.status = format!("解析工作区符号失败: {error}");
+                        self.status = format!("Failed to resolve the workspace symbol: {error}");
                     }
                 }
             },
@@ -12031,7 +12115,7 @@ impl EditorApp {
         label: &str,
     ) -> bool {
         if changes.is_empty() {
-            self.status = "没有可应用的修改".into();
+            self.status = "There are no edits to apply".into();
             return false;
         }
         self.snippet_session = None;
@@ -12066,14 +12150,14 @@ impl EditorApp {
             let mut buffer = match TextBuffer::load(path) {
                 Ok(buffer) => buffer,
                 Err(error) => {
-                    self.status = format!("无法读取 {}: {error}", path.display());
+                    self.status = format!("Unable to read {}: {error}", path.display());
                     return false;
                 }
             };
             let transaction = match build_lsp_transaction(&buffer, edits) {
                 Ok(transaction) => transaction,
                 Err(error) => {
-                    self.status = format!("无效工作区编辑: {error}");
+                    self.status = format!("Invalid workspace edit: {error}");
                     return false;
                 }
             };
@@ -12088,7 +12172,7 @@ impl EditorApp {
             Some(edits) => match build_lsp_transaction(&self.document.buffer, edits) {
                 Ok(transaction) => Some(transaction),
                 Err(error) => {
-                    self.status = format!("无效工作区编辑: {error}");
+                    self.status = format!("Invalid workspace edit: {error}");
                     return false;
                 }
             },
@@ -12098,14 +12182,14 @@ impl EditorApp {
             .as_ref()
             .is_some_and(|transaction| !transaction.is_empty());
         if !changes_active && disk_updates.is_empty() {
-            self.status = "文档已是最新状态".into();
+            self.status = "The document is already up to date".into();
             return false;
         }
 
         let mut changed_paths = Vec::new();
         for (path, buffer) in &disk_updates {
             if let Err(error) = buffer.save(path) {
-                self.status = format!("写入 {} 失败: {error}", path.display());
+                self.status = format!("Failed to write {}: {error}", path.display());
                 return false;
             }
             changed_paths.push(path.clone());
@@ -12137,7 +12221,7 @@ impl EditorApp {
             None => self.refresh_view(),
         }
         let file_count = changed_paths.len() + usize::from(changes_active);
-        self.status = format!("{label}（{file_count} 个文件）");
+        self.status = format!("{label} ({file_count} files)");
         true
     }
 
@@ -12203,14 +12287,14 @@ impl EditorApp {
         };
         if let Some(next) = next {
             self.enter_snippet_stop(next);
-            self.status = format!("代码片段 Tab 位 {}/{}", next + 1, count);
+            self.status = format!("Snippet tab stop {}/{}", next + 1, count);
         } else {
             self.snippet_session = None;
             if self.has_selection() {
                 self.document.anchor = self.document.cursor;
                 self.document.view.set_cursor(self.document.cursor);
             }
-            self.status = "已完成代码片段导航".into();
+            self.status = "Finished snippet navigation".into();
         }
         true
     }
@@ -12221,7 +12305,7 @@ impl EditorApp {
                 self.document.anchor = self.document.cursor;
                 self.document.view.set_cursor(self.document.cursor);
             }
-            self.status = "已退出代码片段导航".into();
+            self.status = "Exited snippet navigation".into();
         }
     }
 
@@ -12384,7 +12468,7 @@ impl EditorApp {
         ) {
             Ok(range) => range,
             Err(error) => {
-                self.status = format!("无法应用补全 {}: {error}", item.label);
+                self.status = format!("Unable to apply completion {}: {error}", item.label);
                 return;
             }
         };
@@ -12422,7 +12506,7 @@ impl EditorApp {
         ) {
             Ok(result) => result,
             Err(error) => {
-                self.status = format!("无法应用补全 {}: {error}", item.label);
+                self.status = format!("Unable to apply completion {}: {error}", item.label);
                 return;
             }
         };
@@ -12478,14 +12562,14 @@ impl EditorApp {
         }
         self.status = if snippet_active {
             format!(
-                "已补全 {}（代码片段：Tab/Shift+Tab 切换，Esc 退出）",
+                "Completed {} (snippet: Tab/Shift+Tab to move, Esc to exit)",
                 item.label
             )
         } else if item.additional_edits.is_empty() {
-            format!("已补全 {}", item.label)
+            format!("Completed {}", item.label)
         } else {
             format!(
-                "已补全 {}（含 {} 个附加编辑）",
+                "Completed {} (with {} additional edits)",
                 item.label,
                 item.additional_edits.len()
             )
@@ -12519,7 +12603,7 @@ impl EditorApp {
                 self.format_on_save_pending = None;
                 if same_file_path(&self.document.path, &path) {
                     self.save_to_disk();
-                    self.status = "保存前格式化服务不可用，已直接保存".into();
+                    self.status = "Format on save is unavailable; saved without formatting".into();
                 }
             }
         }
@@ -12700,7 +12784,7 @@ impl EditorApp {
             )
         };
         let Some(path) = path else {
-            self.status = "未配置用户级配置文件路径".into();
+            self.status = "No user-level configuration file path is configured".into();
             return;
         };
         if !path.is_file() {
@@ -12709,12 +12793,12 @@ impl EditorApp {
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| std::fs::write(&path, default_contents));
             if let Err(error) = created {
-                self.status = format!("无法创建 {}: {error}", path.display());
+                self.status = format!("Unable to create {}: {error}", path.display());
                 return;
             }
         }
         self.open_path(path);
-        self.status = format!("已打开 {label}（保存后自动热重载）");
+        self.status = format!("Opened {label} (reloads automatically when saved)");
     }
 
     /// Open the interactive Settings window with a focused empty search box.
@@ -12726,19 +12810,19 @@ impl EditorApp {
         });
         self.palette_open = false;
         self.find.close();
-        self.status = "已打开设置".into();
+        self.status = "Opened Settings".into();
     }
 
     /// Write one flat VS Code-style setting into the user settings layer and
     /// apply it immediately. Invalid existing JSON is never overwritten.
     fn write_user_setting(&mut self, key: &str, value: serde_json::Value) -> Result<(), String> {
         let Some(path) = self.config_paths.settings.first().cloned() else {
-            return Err("未配置用户级设置文件路径".into());
+            return Err("No user-level settings file path is configured".into());
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(format!("无法读取 {}: {error}", path.display())),
+            Err(error) => return Err(format!("Unable to read {}: {error}", path.display())),
         };
         let mut root = crate::settings_ui::parse_editable_settings(&text)?;
         crate::settings_ui::set_setting_value(&mut root, key, value);
@@ -12935,7 +13019,7 @@ impl EditorApp {
         self.sync_file_monitor_with_open_tabs();
         self.layout_fingerprint = Some(self.layout_fingerprint());
         self.layout_save_due = None;
-        self.status = "已恢复上次会话布局".into();
+        self.status = "Restored the previous session layout".into();
         true
     }
 
@@ -13033,7 +13117,7 @@ impl EditorApp {
 
     pub(super) fn split_editor(&mut self) {
         if self.inactive_document.is_some() {
-            self.status = "编辑器已拆分（仅支持两个并排组）".into();
+            self.status = "Editor split (only two side-by-side groups are supported)".into();
             return;
         }
         let duplicate = self.document.duplicate_for_split();
@@ -13045,17 +13129,17 @@ impl EditorApp {
         self.inactive_scroll_offset = self.editor_scroll_offset;
         self.pending_inactive_scroll = Some(self.editor_scroll_offset);
         self.sync_file_monitor_with_open_tabs();
-        self.status = "已拆分编辑器（Ctrl+\\ 或命令面板可合并）".into();
+        self.status = "Split the editor (press Ctrl+\\ or use the Command Palette to merge)".into();
     }
 
     pub(super) fn join_all_editor_groups(&mut self) {
         let Some(tabs) = self.inactive_tabs.take() else {
-            self.status = "当前没有拆分编辑器".into();
+            self.status = "The editor is not split".into();
             return;
         };
         let Some(document) = self.inactive_document.take() else {
             self.inactive_tabs = Some(tabs);
-            self.status = "当前没有拆分编辑器".into();
+            self.status = "The editor is not split".into();
             return;
         };
         self.tabs.absorb(tabs, document);
@@ -13064,7 +13148,7 @@ impl EditorApp {
         self.pending_inactive_scroll = None;
         self.inactive_scroll_offset = 0.0;
         self.sync_file_monitor_with_open_tabs();
-        self.status = "已合并所有编辑器组".into();
+        self.status = "Merged all editor groups".into();
     }
 
     /// Focus a physical editor side without moving its document. The active
@@ -13072,7 +13156,7 @@ impl EditorApp {
     /// `active_editor_group` keeps each document on the same physical side.
     fn move_active_tab_to_other_group(&mut self) {
         if !self.has_split_editor() {
-            self.status = "请先拆分编辑器，再将标签移动到另一组".into();
+            self.status = "Split the editor before moving a tab to another group".into();
             return;
         }
         let source = self.active_editor_group;
@@ -13110,7 +13194,7 @@ impl EditorApp {
             self.pending_inactive_scroll = None;
             self.inactive_scroll_offset = 0.0;
             self.sync_file_monitor_with_open_tabs();
-            self.status = "已移动标签并自动收起空编辑器组".into();
+            self.status = "Moved the tab and automatically collapsed the empty editor group".into();
             return true;
         }
         let Some((path, state, preview)) = self.tabs.detach(from, &mut self.document) else {
@@ -13136,7 +13220,7 @@ impl EditorApp {
         self.reset_document_ui();
         self.sync_lsp_document();
         self.focus_editor_group(target, None, Some(0.0));
-        self.status = format!("已将 {display_name} 移动到另一编辑器组");
+        self.status = format!("Moved {display_name} to the other editor group");
         true
     }
 
@@ -13178,8 +13262,8 @@ impl EditorApp {
             self.set_active_cursor(point);
         }
         self.status = match self.active_editor_group {
-            EditorGroupSide::Left => "焦点：左侧编辑器组".into(),
-            EditorGroupSide::Right => "焦点：右侧编辑器组".into(),
+            EditorGroupSide::Left => "Focus: left editor group".into(),
+            EditorGroupSide::Right => "Focus: right editor group".into(),
         };
     }
 
@@ -13236,7 +13320,7 @@ impl EditorApp {
             && self.inactive_tabs.is_some()
             && self.inactive_document.is_some();
         if self.tabs.len() <= 1 && !closing_last_in_split {
-            self.status = "至少保留一个标签页".into();
+            self.status = "Keep at least one tab open".into();
             return;
         }
         if self.tabs.is_dirty(index, &self.document) {
@@ -13255,7 +13339,7 @@ impl EditorApp {
         if self.tabs.len() == 1 && self.inactive_tabs.is_some() && self.inactive_document.is_some()
         {
             if self.tabs.is_dirty(index, &self.document) && !force {
-                self.status = "标签页有未保存修改".into();
+                self.status = "The tab has unsaved changes".into();
                 return;
             }
             let closing_path = self.tabs.path(index).map(Path::to_path_buf);
@@ -13281,7 +13365,7 @@ impl EditorApp {
             self.reset_document_ui();
             self.sync_lsp_document();
             self.sync_file_monitor_with_open_tabs();
-            self.status = "已关闭最后一个标签并收起编辑器组".into();
+            self.status = "Closed the last tab and collapsed the editor group".into();
             return;
         }
         let closing_path = self.tabs.path(index).map(Path::to_path_buf);
@@ -13298,11 +13382,11 @@ impl EditorApp {
             }
             self.reset_document_ui();
             self.sync_lsp_document();
-            self.status = "已关闭标签页".into();
+            self.status = "Closed tab".into();
         } else if self.tabs.is_dirty(index, &self.document) {
-            self.status = "标签页有未保存修改".into();
+            self.status = "The tab has unsaved changes".into();
         } else {
-            self.status = "至少保留一个标签页".into();
+            self.status = "Keep at least one tab open".into();
         }
     }
 
@@ -13393,10 +13477,13 @@ impl EditorApp {
                 self.reset_document_ui();
                 self.sync_lsp_document();
             }
-            self.status = format!("已重新加载外部修改的文件 {}", change.path.display());
+            self.status = format!(
+                "Reloaded the externally modified file {}",
+                change.path.display()
+            );
             return;
         }
-        self.status = "检测到文件在磁盘上发生变化，等待处理".into();
+        self.status = "The file changed on disk; waiting for a decision".into();
         self.external_change_prompt = Some(ExternalChangePrompt {
             path: change.path,
             observed_stamp: change.stamp,
@@ -13418,7 +13505,8 @@ impl EditorApp {
         };
         let display = relative_display(&prompt.path, &self.workspace_root);
         if prompt.observed_stamp.is_none() {
-            self.status = "文件已从磁盘删除，没有可比较的磁盘内容".into();
+            self.status =
+                "The file was deleted from disk; there is no on-disk content to compare".into();
             self.external_change_prompt = Some(prompt);
             return false;
         }
@@ -13432,11 +13520,12 @@ impl EditorApp {
                 let editor = self.document.buffer.to_string();
                 let rows = build_conflict_diff_rows(&editor, &disk);
                 self.external_compare = Some(ExternalCompareView { prompt, rows });
-                self.status = format!("正在比较 {display} 的编辑器内容与磁盘内容");
+                self.status =
+                    format!("Comparing the editor contents of {display} with the disk contents");
                 true
             }
             Err(error) => {
-                self.status = format!("无法读取磁盘内容进行比较: {error}");
+                self.status = format!("Unable to read the disk contents for comparison: {error}");
                 self.external_change_prompt = Some(prompt);
                 false
             }
@@ -13453,7 +13542,7 @@ impl EditorApp {
         if let Some(decision) = decision {
             self.resolve_external_change_prompt(decision);
         } else {
-            self.status = "已关闭差异比较，可继续选择如何处理外部更改".into();
+            self.status = "Closed the diff comparison; you can still choose how to handle the external change".into();
         }
     }
 
@@ -13476,7 +13565,7 @@ impl EditorApp {
                 self.tabs
                     .acknowledge_disk_stamp(&path, prompt.observed_stamp, &mut self.document);
                 self.file_monitor.acknowledge(&path, prompt.observed_stamp);
-                self.status = format!("文件已删除，保留编辑器中的 {display}");
+                self.status = format!("The file was deleted; keeping {display} in the editor");
             }
             ExternalChangeDecision::ReloadFromDisk => {
                 let active_reloaded =
@@ -13486,7 +13575,7 @@ impl EditorApp {
                     self.reset_document_ui();
                     self.sync_lsp_document();
                 }
-                self.status = format!("已从磁盘重新加载 {display}");
+                self.status = format!("Reloaded {display} from disk");
             }
             ExternalChangeDecision::OverwriteDisk => {
                 if index != self.tabs.active_index() {
@@ -13494,17 +13583,18 @@ impl EditorApp {
                 }
                 self.save();
                 if self.document.dirty {
-                    self.status = "覆盖磁盘失败，未保存的编辑器内容仍保留".into();
+                    self.status = "Failed to overwrite the file on disk; the unsaved editor contents are preserved".into();
                     self.external_change_prompt = Some(prompt);
                 } else {
-                    self.status = format!("已用编辑器内容覆盖磁盘 {display}");
+                    self.status = format!("Overwrote {display} on disk with the editor contents");
                 }
             }
             ExternalChangeDecision::Dismiss => {
                 self.tabs
                     .acknowledge_disk_stamp(&path, prompt.observed_stamp, &mut self.document);
                 self.file_monitor.acknowledge(&path, prompt.observed_stamp);
-                self.status = format!("已保留编辑器内容；保存时将覆盖磁盘上的 {display}");
+                self.status =
+                    format!("Kept the editor contents; saving will overwrite {display} on disk");
             }
         }
         if self.external_change_prompt.is_none() {
@@ -13518,7 +13608,7 @@ impl EditorApp {
         };
         match decision {
             CloseTabDecision::Cancel => {
-                self.status = "已取消关闭标签页".into();
+                self.status = "Canceled closing the tab".into();
             }
             CloseTabDecision::Save => {
                 if index != self.tabs.active_index() {
@@ -13649,7 +13739,7 @@ impl EditorApp {
             }
             EditorContextAction::Paste => {
                 self.terminal_keyboard_active = false;
-                self.status = "正在粘贴…".into();
+                self.status = "Pasting…".into();
                 ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             }
             EditorContextAction::SelectAll => {
@@ -13759,7 +13849,7 @@ impl EditorApp {
                     .unwrap_or_else(|| extension.manifest.name.clone())
             })
             .unwrap_or_else(|| id.to_string());
-        format!("扩展: {label}")
+        format!("Extension: {label}")
     }
 
     fn record_extension_command_outcome(
@@ -13777,16 +13867,16 @@ impl EditorApp {
         }
         let (status, exit_code) = if outcome.cancelled {
             entry.push_str("cancelled: extension command cancelled\n");
-            (format!("已取消 · {} ms", elapsed.as_millis()), 130)
+            (format!("Canceled · {} ms", elapsed.as_millis()), 130)
         } else {
             match &outcome.result {
                 Ok(value) => {
                     entry.push_str(&format!("result: {value}\n"));
-                    (format!("已完成 · {} ms", elapsed.as_millis()), 0)
+                    (format!("Completed · {} ms", elapsed.as_millis()), 0)
                 }
                 Err(error) => {
                     entry.push_str(&format!("error: {error}\n"));
-                    (format!("失败 · {} ms", elapsed.as_millis()), 1)
+                    (format!("Failed · {} ms", elapsed.as_millis()), 1)
                 }
             }
         };
@@ -13808,11 +13898,11 @@ impl EditorApp {
             self.bottom_panel = Some(BottomPanelTab::Output);
         }
         self.status = if outcome.cancelled {
-            format!("扩展命令已取消: {id}")
+            format!("Extension command canceled: {id}")
         } else {
             match &outcome.result {
-                Ok(_) => format!("扩展命令完成: {id}"),
-                Err(error) => format!("扩展命令失败: {error}"),
+                Ok(_) => format!("Extension command completed: {id}"),
+                Err(error) => format!("Extension command failed: {error}"),
             }
         };
         match outcome.result {
@@ -13833,7 +13923,9 @@ impl EditorApp {
         reveal_output: bool,
     ) -> Result<serde_json::Value, String> {
         if self.pending_extension_command.is_some() {
-            let message = "已有扩展命令正在执行，请等待完成或先取消".to_string();
+            let message =
+                "An extension command is already running; wait for it to finish or cancel it first"
+                    .to_string();
             self.status = message.clone();
             return Err(message);
         }
@@ -13846,14 +13938,14 @@ impl EditorApp {
                     .entry(channel.clone())
                     .or_insert_with(|| TaskOutputState::new(channel.clone()));
                 output.running = true;
-                output.status = "正在执行…".into();
+                output.status = "Running…".into();
                 output.exit_code = None;
                 output.duration_ms = None;
                 self.active_output_channel = Some(channel.clone());
                 if reveal_output {
                     self.bottom_panel = Some(BottomPanelTab::Output);
                 }
-                self.status = format!("扩展命令执行中: {id}");
+                self.status = format!("Running extension command: {id}");
                 self.pending_extension_command = Some(PendingExtensionCommand {
                     id: id.to_string(),
                     channel,
@@ -13899,7 +13991,7 @@ impl EditorApp {
             rc_ext::ExtensionCommandPoll::Disconnected => rc_ext::ExtensionCommandOutcome {
                 extension: String::new(),
                 display_name: String::new(),
-                result: Err("扩展命令后台线程意外断开".into()),
+                result: Err("The extension command worker thread disconnected unexpectedly".into()),
                 logs: Vec::new(),
                 cancelled: false,
             },
@@ -13921,12 +14013,12 @@ impl EditorApp {
 
     pub(super) fn cancel_extension_command(&mut self) {
         let Some(pending) = self.pending_extension_command.as_ref() else {
-            self.status = "没有正在执行的扩展命令".into();
+            self.status = "No extension command is running".into();
             return;
         };
         if !pending.execution.is_cancel_requested() {
             pending.execution.request_cancel();
-            self.status = format!("正在取消扩展命令: {}", pending.id);
+            self.status = format!("Canceling extension command: {}", pending.id);
         }
     }
 
@@ -13938,7 +14030,7 @@ impl EditorApp {
         reveal_output: bool,
     ) -> Result<serde_json::Value, String> {
         let Some(extension) = self.extensions.extension_for_command(id) else {
-            let message = format!("未知命令: {id}");
+            let message = format!("Unknown command: {id}");
             self.status = message.clone();
             return Err(message);
         };
@@ -13947,7 +14039,7 @@ impl EditorApp {
             .display_name
             .clone()
             .unwrap_or_else(|| extension.manifest.name.clone());
-        let channel = format!("扩展: {label}");
+        let channel = format!("Extension: {label}");
         let started = Instant::now();
         let outcome = match self.extensions.execute_captured(id, args) {
             Ok(outcome) => outcome,
@@ -13971,22 +14063,22 @@ impl EditorApp {
     /// 打开当前光标行 Blame 对应的提交详情（后台加载，不阻塞 UI）。
     pub(super) fn open_blame_commit(&mut self) {
         if self.git_blame.is_uncommitted() {
-            self.status = "当前行尚未提交".into();
+            self.status = "The current line is not committed yet".into();
             return;
         }
         let line = self.document.cursor.line + 1;
         let Some(info) = self.git_blame.line_info(line).cloned() else {
-            self.status = "当前行没有可用的 Blame 提交信息".into();
+            self.status = "No blame commit information is available for the current line".into();
             return;
         };
         if info.is_uncommitted() {
-            self.status = "当前行尚未提交".into();
+            self.status = "The current line is not committed yet".into();
             return;
         }
         let Some(repo_root) = rc_git::discover_repo(self.git_blame.workspace())
             .or_else(|| self.active_git_repo_root())
         else {
-            self.status = "当前工作区不是 Git 仓库".into();
+            self.status = "The current workspace is not a Git repository".into();
             return;
         };
         let target_hash = info.commit.clone();
@@ -14001,7 +14093,7 @@ impl EditorApp {
                 let _ = sender.send((worker_hash, result));
             });
         if spawned.is_err() {
-            self.status = "无法启动提交加载线程".into();
+            self.status = "Unable to start the commit loading thread".into();
             return;
         }
         self.git_commit_request = Some(receiver);
@@ -14012,13 +14104,13 @@ impl EditorApp {
             details: None,
             error: None,
         });
-        self.status = format!("正在加载提交 {short_hash}");
+        self.status = format!("Loading commit {short_hash}");
     }
 
     pub(super) fn close_git_commit_view(&mut self) {
         self.git_commit_request = None;
         if self.git_commit_view.take().is_some() {
-            self.status = "已关闭提交视图".into();
+            self.status = "Closed the commit view".into();
         }
     }
 
@@ -14036,10 +14128,10 @@ impl EditorApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.git_commit_request = None;
                 if let Some(view) = self.git_commit_view.as_mut() {
-                    let error = "提交加载线程意外断开".to_string();
+                    let error = "The commit loading thread disconnected unexpectedly".to_string();
                     view.loading = false;
                     view.error = Some(error.clone());
-                    self.status = format!("加载提交失败: {error}");
+                    self.status = format!("Failed to load the commit: {error}");
                 }
                 return;
             }
@@ -14055,11 +14147,11 @@ impl EditorApp {
             match result {
                 Ok(details) => {
                     view.short_hash = details.short_hash.clone();
-                    status_update = Some(format!("已打开提交 {}", details.short_hash));
+                    status_update = Some(format!("Opened commit {}", details.short_hash));
                     view.details = Some(details);
                 }
                 Err(error) => {
-                    status_update = Some(format!("加载提交失败: {error}"));
+                    status_update = Some(format!("Failed to load the commit: {error}"));
                     view.error = Some(error);
                 }
             }
@@ -14093,7 +14185,7 @@ impl EditorApp {
                 self.reveal_active_file_in_explorer();
             }
             "workbench.action.importTheme" => {
-                self.status = "将 .tmTheme 文件拖入窗口即可应用主题".into();
+                self.status = "Drop a .tmTheme file onto the window to apply the theme".into();
             }
             "workbench.action.gotoSymbol" => self.open_symbol_palette(),
             "workbench.action.showAllSymbols" => self.open_workspace_symbol_palette(),
@@ -14121,17 +14213,17 @@ impl EditorApp {
             "git.blame.toggleEditorDecoration" => {
                 let enabled = self.git_blame.toggle_editor_decoration();
                 self.status = if enabled {
-                    "已显示 Git Blame 编辑器装饰".into()
+                    "Showed the Git Blame editor decoration".into()
                 } else {
-                    "已隐藏 Git Blame 编辑器装饰".into()
+                    "Hid the Git Blame editor decoration".into()
                 };
             }
             "git.blame.toggleStatusBarItem" => {
                 let enabled = self.git_blame.toggle_status_bar_item();
                 self.status = if enabled {
-                    "已显示 Git Blame 状态栏项".into()
+                    "Showed the Git Blame status bar item".into()
                 } else {
-                    "已隐藏 Git Blame 状态栏项".into()
+                    "Hid the Git Blame status bar item".into()
                 };
             }
             "merge-conflict.accept.current" | "git.acceptCurrentChange" => {
@@ -14231,15 +14323,17 @@ impl EditorApp {
                 self.explorer.refresh();
                 self.workspace_files = list_workspace_files(&self.workspace_roots);
                 let mut message = if self.extension_load_failures.is_empty() {
-                    "已重新加载设置、快捷键、扩展与 LSP 配置".to_string()
+                    "Reloaded settings, keybindings, extensions and LSP configuration".to_string()
                 } else {
                     format!(
-                        "已重新加载设置、快捷键、扩展与 LSP 配置（{} 个扩展或贡献项加载失败）",
+                        "Reloaded settings, keybindings, extensions and LSP configuration ({} extensions or contributions failed to load)",
                         self.extension_load_failures.len()
                     )
                 };
                 if let Some(error) = lsp_reload_error {
-                    message.push_str(&format!("；LSP 配置错误（保留旧服务器）: {error}"));
+                    message.push_str(&format!(
+                        "; LSP configuration error (keeping the previous servers): {error}"
+                    ));
                 }
                 self.status = message;
             }
@@ -14330,12 +14424,14 @@ impl EditorApp {
                 {
                     Ok(()) => {
                         self.status = if enabled {
-                            "已启用列选择模式".into()
+                            "Column selection mode enabled".into()
                         } else {
-                            "已停用列选择模式".into()
+                            "Column selection mode disabled".into()
                         };
                     }
-                    Err(error) => self.status = format!("切换列选择模式失败: {error}"),
+                    Err(error) => {
+                        self.status = format!("Failed to toggle column selection mode: {error}")
+                    }
                 }
             }
             "editor.action.insertCursorAbove" => self.add_cursor_vertical(-1),
@@ -14357,9 +14453,9 @@ impl EditorApp {
                 }
                 self.minimap.last_rect = None;
                 self.status = if enabled {
-                    "已显示缩略图".into()
+                    "Showed the minimap".into()
                 } else {
-                    "已隐藏缩略图".into()
+                    "Hid the minimap".into()
                 };
             }
             "workbench.action.quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -14367,7 +14463,7 @@ impl EditorApp {
             other if self.extensions.registry().contains(other) => {
                 self.execute_extension_command(other, args)
             }
-            other => self.status = format!("未知命令: {other}"),
+            other => self.status = format!("Unknown command: {other}"),
         }
     }
 
@@ -14478,7 +14574,7 @@ impl EditorApp {
                                     self.palette_open = false;
                                     self.select_match(offset..offset);
                                     self.status =
-                                        format!("已转到 {}", self.palette_symbols[index].name);
+                                        format!("Moved to {}", self.palette_symbols[index].name);
                                 }
                             }
                             PaletteMode::Tasks => {
@@ -14498,7 +14594,7 @@ impl EditorApp {
                                         location.path,
                                         location.line,
                                         location.utf16_column,
-                                        "已转到引用",
+                                        "Moved to the reference",
                                     );
                                 }
                             }
@@ -14666,7 +14762,7 @@ impl EditorApp {
                                 .unwrap_or_default();
                             self.accept_completion();
                             self.type_char(ch);
-                            self.status = format!("已补全 {label} 并输入 {ch}");
+                            self.status = format!("Completed {label} and typed {ch}");
                             handled = true;
                             break;
                         }
@@ -14898,12 +14994,12 @@ impl EditorApp {
     /// Save the active file, optionally running LSP formatting first.
     fn save(&mut self) {
         if let Some(error) = &self.document.load_error {
-            self.status = format!("拒绝保存：原文件读取失败（{error}）");
+            self.status = format!("Save refused: failed to read the original file ({error})");
             return;
         }
         let path = self.document.path.clone();
         if self.format_on_save_pending.as_ref() == Some(&path) {
-            self.status = "正在等待保存前格式化…".into();
+            self.status = "Waiting for format on save…".into();
             return;
         }
         if self.format_on_save_pending.take().is_some() {
@@ -14917,7 +15013,7 @@ impl EditorApp {
                 .request_formatting_for_save(&path, tab_size, insert_spaces)
             {
                 self.format_on_save_pending = Some(path);
-                self.status = "保存前格式化中…".into();
+                self.status = "Formatting before save…".into();
                 return;
             }
         }
@@ -14933,11 +15029,11 @@ impl EditorApp {
                 self.document.disk_stamp = stamp;
                 self.sync_saved_state_to_duplicates(&path, stamp);
                 self.file_monitor.acknowledge(&path, stamp);
-                self.status = format!("已保存 {}", path.display());
+                self.status = format!("Saved {}", path.display());
                 self.git_blame.refresh();
                 self.quick_diff.refresh();
             }
-            Err(e) => self.status = format!("保存失败: {e}"),
+            Err(e) => self.status = format!("Save failed: {e}"),
         }
     }
 
@@ -15346,9 +15442,9 @@ impl EditorApp {
                 let path = self.document.path.clone();
                 let enabled = self.debug.toggle_breakpoint(&path, line.number as u32);
                 self.status = if enabled {
-                    format!("已添加断点：第 {} 行", line.number)
+                    format!("Added breakpoint on line {}", line.number)
                 } else {
-                    format!("已移除断点：第 {} 行", line.number)
+                    format!("Removed breakpoint on line {}", line.number)
                 };
             } else if let Some(pos) = pointer {
                 let text_x = pos.x - rect.left() - self.text_x_offset();
@@ -15393,7 +15489,7 @@ impl EditorApp {
                     self.cancel_snippet_session();
                 } else {
                     self.set_active_cursor(point);
-                    self.status = format!("光标 {point}");
+                    self.status = format!("Cursor {point}");
                 }
                 self.terminal_keyboard_active = false;
                 ui.ctx().memory_mut(|m| m.request_focus(editor_id()));
@@ -15472,10 +15568,10 @@ impl EditorApp {
                     let display = value.display_text();
                     let mut tooltip = value.value.clone();
                     if let Some(type_name) = &value.type_name {
-                        tooltip.push_str(&format!("\n类型: {type_name}"));
+                        tooltip.push_str(&format!("\nType: {type_name}"));
                     }
                     if let Some(expression) = &value.expression {
-                        tooltip.push_str(&format!("\n表达式: {expression}"));
+                        tooltip.push_str(&format!("\nExpression: {expression}"));
                     }
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(0x26, 0x38, 0x4a))
@@ -19682,7 +19778,11 @@ mod tests {
             "use demo;\nfn main() {\n    let value = demo()\n}\n"
         );
         assert_eq!(app.document.cursor, Point::new(2, 22));
-        assert!(app.status.contains("1 个附加编辑"), "status={}", app.status);
+        assert!(
+            app.status.contains("1 additional edits"),
+            "status={}",
+            app.status
+        );
         assert!(app.lsp.completions.is_none());
         assert!(app
             .document
@@ -20531,7 +20631,7 @@ fn main() {
         });
         assert_eq!(std::fs::read_to_string(&path).unwrap(), fallback_text);
         assert!(!app.document.dirty);
-        assert!(app.status.contains("保存前格式化失败"));
+        assert!(app.status.contains("Format on save failed"));
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -20587,7 +20687,7 @@ fn main() {
         app.poll_lsp();
         assert!(app.format_on_save_pending.is_none());
         assert!(!app.document.dirty);
-        assert!(app.status.contains("服务不可用"));
+        assert!(app.status.contains("is unavailable"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), fallback);
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -21064,7 +21164,7 @@ fn main() {
         };
         app.open_terminal_link(&link, &egui::Context::default());
         assert_eq!(app.document.cursor, Point::new(1, 3));
-        assert_eq!(app.status, "已打开终端链接");
+        assert_eq!(app.status, "Opened terminal link");
         assert!(crate::terminals::open_external_url("file:///not-allowed").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -21266,7 +21366,7 @@ fn main() {
         );
         assert!(!app.document.dirty);
         assert!(app.external_change_prompt.is_none());
-        assert!(app.status.contains("重新加载"), "status={}", app.status);
+        assert!(app.status.contains("Reloaded"), "status={}", app.status);
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -21446,7 +21546,7 @@ fn main() {
             "pulled-from-peer-longer"
         );
         assert!(!app.document.dirty);
-        assert!(app.status.contains("完成"), "status={}", app.status);
+        assert!(app.status.contains("completed"), "status={}", app.status);
 
         app.insert_text("// dirty\n");
         app.run_git_remote_action(rc_git::GitRemoteAction::Pull);
@@ -21613,7 +21713,7 @@ fn main() {
             .position(|branch| branch.name == initial)
             .expect("initial branch in palette");
         app.activate_branch(initial_index);
-        assert!(app.status.contains("未保存"), "status={}", app.status);
+        assert!(app.status.contains("unsaved"), "status={}", app.status);
         assert_eq!(
             rc_git::status(&root).unwrap().branch.as_deref(),
             Some("feature")
@@ -21792,7 +21892,11 @@ fn main() {
         let ctx = egui::Context::default();
         app.execute_command("demo.greet", &ctx);
         assert!(app.extension_command_pending());
-        assert!(app.status.contains("扩展命令执行中"), "{}", app.status);
+        assert!(
+            app.status.contains("Running extension command"),
+            "{}",
+            app.status
+        );
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.extension_command_pending() {
             app.poll_extension_command();
@@ -21802,10 +21906,14 @@ fn main() {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(app.status.contains("扩展命令完成"), "{}", app.status);
+        assert!(
+            app.status.contains("Extension command completed"),
+            "{}",
+            app.status
+        );
         assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
         let channel = app.active_output_channel.clone().unwrap();
-        assert_eq!(channel, "扩展: Demo Extension");
+        assert_eq!(channel, "Extension: Demo Extension");
         let output = &app.task_outputs[&channel];
         assert!(output.text.contains("guest ready"), "{}", output.text);
         assert!(output.text.contains("hello"), "{}", output.text);
@@ -21865,9 +21973,17 @@ fn main() {
         let ctx = egui::Context::default();
         app.execute_command("slow.run", &ctx);
         assert!(app.extension_command_pending());
-        assert!(app.status.contains("扩展命令执行中"), "{}", app.status);
+        assert!(
+            app.status.contains("Running extension command"),
+            "{}",
+            app.status
+        );
         app.cancel_extension_command();
-        assert!(app.status.contains("正在取消扩展命令"), "{}", app.status);
+        assert!(
+            app.status.contains("Canceling extension command"),
+            "{}",
+            app.status
+        );
         let first_outcome = first.wait().expect("first command outcome");
         assert!(!first_outcome.cancelled);
 
@@ -21880,10 +21996,14 @@ fn main() {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(app.status.contains("扩展命令已取消"), "{}", app.status);
+        assert!(
+            app.status.contains("Extension command canceled"),
+            "{}",
+            app.status
+        );
         assert_eq!(app.bottom_panel, Some(BottomPanelTab::Output));
         let channel = app.active_output_channel.clone().unwrap();
-        assert_eq!(channel, "扩展: Slow Extension");
+        assert_eq!(channel, "Extension: Slow Extension");
         let output = &app.task_outputs[&channel];
         assert_eq!(output.exit_code, Some(130));
         assert!(!output.running);
@@ -22148,7 +22268,11 @@ fn main() {
         app.document.cursor = separator;
         app.document.anchor = separator;
         assert!(!app.accept_conflict_selection());
-        assert!(app.status.contains("分隔标记"), "status={}", app.status);
+        assert!(
+            app.status.contains("conflict separator"),
+            "status={}",
+            app.status
+        );
         assert_eq!(app.document.buffer.to_string(), conflicted);
 
         // Accept Selection uses the cursor side and is one undoable edit.
@@ -22169,7 +22293,7 @@ fn main() {
         );
         assert!(!app.goto_next_conflict());
         assert!(
-            app.status.contains("没有其他合并冲突"),
+            app.status.contains("no other merge conflicts"),
             "status={}",
             app.status
         );
@@ -22180,7 +22304,11 @@ fn main() {
 
         // Staging while dirty must never mark stale on-disk markers as resolved.
         app.toggle_git_stage(file.clone(), false);
-        assert!(app.status.contains("请先保存"), "status={}", app.status);
+        assert!(
+            app.status.contains("Save the file before"),
+            "status={}",
+            app.status
+        );
         assert!(rc_git::status(&root).unwrap().changes.iter().any(|change| {
             change.kind == rc_git::GitChangeKind::Conflict && same_file_path(&change.path, &file)
         }));
@@ -22190,7 +22318,7 @@ fn main() {
         let expected_incoming = "top\nincoming-one\na\nb\nc\nd\ne\nf\nincoming-two\nbottom\n";
         assert_eq!(incoming_text, expected_incoming);
         assert!(
-            app.status.contains("全部 2 处冲突"),
+            app.status.contains("all 2 conflicts"),
             "status={}",
             app.status
         );
@@ -22218,7 +22346,11 @@ fn main() {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), expected_current);
 
         app.toggle_git_stage(file.clone(), false);
-        assert!(app.status.contains("标记为已解决"), "status={}", app.status);
+        assert!(
+            app.status.contains("mark it resolved"),
+            "status={}",
+            app.status
+        );
         wait_for_git_idle(&mut app);
         let resolved_status = rc_git::status(&root).unwrap();
         assert!(resolved_status
@@ -22283,7 +22415,7 @@ fn main() {
             remaining[0].start
         );
         assert!(
-            app.status.contains("已转到第 1 / 1 处冲突"),
+            app.status.contains("Moved to conflict 1 / 1"),
             "status={}",
             app.status
         );
@@ -22407,10 +22539,10 @@ fn main() {
         app.execute_command("git.blame.toggleStatusBarItem", &ctx);
         assert!(app.git_blame.status_label(1, now).is_none());
         assert!(app.git_blame.editor_label(1, now).is_some());
-        assert!(app.status.contains("已隐藏 Git Blame 状态栏项"));
+        assert!(app.status.contains("Hid the Git Blame status bar item"));
         app.execute_command("git.blame.toggleEditorDecoration", &ctx);
         assert!(app.git_blame.editor_label(1, now).is_none());
-        assert!(app.status.contains("已隐藏 Git Blame 编辑器装饰"));
+        assert!(app.status.contains("Hid the Git Blame editor decoration"));
         app.execute_command("git.blame.toggleStatusBarItem", &ctx);
         wait_for_blame_idle(&mut app);
         assert!(app.git_blame.status_label(1, now).is_some());
@@ -22419,10 +22551,10 @@ fn main() {
         assert!(app.document.dirty);
         app.execute_command("git.viewCommit", &ctx);
         assert!(app.git_commit_view.is_none());
-        assert!(app.status.contains("尚未提交"), "{}", app.status);
+        assert!(app.status.contains("not committed yet"), "{}", app.status);
         assert_eq!(
             app.git_blame.status_label(1, now).as_deref(),
-            Some("未提交更改")
+            Some("Uncommitted changes")
         );
         app.save();
         assert!(!app.document.dirty);
@@ -22430,7 +22562,7 @@ fn main() {
         assert!(app.git_blame.error.is_none(), "{:?}", app.git_blame.error);
         assert_eq!(
             app.git_blame.status_label(1, now).as_deref(),
-            Some("未提交更改")
+            Some("Uncommitted changes")
         );
         let line_two = app
             .document
@@ -22958,7 +23090,12 @@ fn main() {
 
         app.execute_command("merge-conflict.compare", &ctx);
         assert!(app.conflict_compare.is_none());
-        assert!(app.status.contains("光标不在合并冲突内"), "{}", app.status);
+        assert!(
+            app.status
+                .contains("The cursor is not inside a merge conflict"),
+            "{}",
+            app.status
+        );
 
         let first = app.document.buffer.char_to_point(conflicts[0].ours_start);
         app.document.cursor = first;
@@ -23138,7 +23275,7 @@ fn main() {
         app.cancel_task_input_prompt();
         assert!(app.task_input_prompt.is_none());
         assert!(app.running_tasks.is_empty());
-        assert!(app.status.contains("已取消任务输入"));
+        assert!(app.status.contains("Task input canceled"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -23373,13 +23510,13 @@ fn main() {
         assert!(app.task_input_prompt.is_none());
         assert!(app.running_tasks.is_empty());
         assert!(app.task_plan.is_none());
-        assert!(app.status.contains("已取消任务输入"), "{}", app.status);
+        assert!(app.status.contains("Task input canceled"), "{}", app.status);
 
         app.run_task(bad_task);
         assert!(app.task_input_prompt.is_none());
         assert!(app.running_tasks.is_empty());
         assert!(
-            app.status.contains("必须返回 string 或 null"),
+            app.status.contains("must return a string or null"),
             "{}",
             app.status
         );
@@ -23389,7 +23526,8 @@ fn main() {
         assert!(app.task_input_prompt.is_none());
         assert!(app.running_tasks.is_empty());
         assert!(
-            app.status.contains("未找到提供返回值的扩展命令"),
+            app.status
+                .contains("No extension command returning a value was found"),
             "{}",
             app.status
         );
@@ -23596,7 +23734,8 @@ fn main() {
             .unwrap();
         app.run_task(quick);
         assert_ne!(
-            app.status, "已有前台任务正在运行；请等待完成或先终止当前任务",
+            app.status,
+            "A foreground task is already running; wait for it to finish or terminate it first",
             "background task should not block foreground work"
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -24140,7 +24279,7 @@ fn main() {
         let ruler_rect = app.minimap.last_rect.expect("overview ruler rectangle");
         assert!((ruler_rect.width() - crate::minimap::OVERVIEW_RULER_WIDTH).abs() < 0.5);
         assert_eq!(app.minimap.last_rendered_samples, 0);
-        assert!(app.status.contains("隐藏缩略图"));
+        assert!(app.status.contains("Hid the minimap"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -24813,7 +24952,7 @@ fn main() {
         assert_eq!(paths.len(), 2);
         assert!(paths.contains(&a));
         assert!(paths.contains(&b));
-        assert!(app.status.contains("收起空编辑器组"));
+        assert!(app.status.contains("collapsed the empty editor group"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -24997,7 +25136,7 @@ fn main() {
         assert_eq!(app.document.cursor, Point::new(2, 3));
         assert!(!app.workspace_symbols.lsp_entries[0].needs_resolve);
         assert_eq!(app.workspace_symbols.lsp_entries[0].line, 2);
-        assert!(app.status.contains("已转到 target"));
+        assert!(app.status.contains("Moved to target"));
 
         app.workspace_symbols.schedule_lsp_query("deferred");
         let unresolved = WorkspaceSymbolEntry {
@@ -25021,7 +25160,9 @@ fn main() {
             index: 0,
             result: Err("no location".into()),
         });
-        assert!(app.status.contains("解析工作区符号失败: no location"));
+        assert!(app
+            .status
+            .contains("Failed to resolve the workspace symbol: no location"));
         assert!(app.workspace_symbols.resolving.is_none());
 
         drop(app);
@@ -25112,7 +25253,7 @@ fn main() {
         let key = app.lsp_active_key.as_deref().expect("new LSP selection");
         assert!(key.starts_with("config:new-python@"), "key={key}");
         assert!(key.contains(&project.display().to_string()), "key={key}");
-        assert!(app.lsp.status.contains("启动") || app.lsp.status.contains("Failed"));
+        assert!(app.lsp.status.contains("starting") || app.lsp.status.contains("failed"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -25183,14 +25324,14 @@ fn main() {
             app.status
         );
         assert!(app.lsp_inactive.is_empty());
-        assert!(app.status.contains("自动重载"), "status={}", app.status);
+        assert!(app.status.contains("reloaded"), "status={}", app.status);
 
         // A broken in-progress save must keep the previous server alive and
         // surface the parse error instead of tearing down working features.
         std::fs::write(&user_config, r#"{"servers": ["#).unwrap();
         assert!(
             wait_for_lsp_config(&mut app, Duration::from_secs(6), |app| {
-                app.status.contains("自动重载失败")
+                app.status.contains("reload failed")
             }),
             "invalid config was not reported; status={}",
             app.status
@@ -25330,13 +25471,13 @@ fn main() {
             app.settings.extra["scm.diffDecorations"],
             serde_json::Value::String("all".into())
         );
-        assert!(app.status.contains("自动重载"), "status={}", app.status);
+        assert!(app.status.contains("reloaded"), "status={}", app.status);
 
         // Invalid settings keep the last known-good values.
         std::fs::write(&settings_path, r#"{"editor":{"fontSize":"#).unwrap();
         assert!(
             wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
-                app.status.contains("自动重载失败")
+                app.status.contains("reload failed")
             }),
             "invalid settings were not reported; status={}",
             app.status
@@ -25381,7 +25522,7 @@ fn main() {
         .unwrap();
         assert!(
             wait_for_config_change(&mut app, Duration::from_secs(6), |app| {
-                app.status.contains("自动重载失败") && app.settings.editor.font_size == Some(16.0)
+                app.status.contains("reload failed") && app.settings.editor.font_size == Some(16.0)
             }),
             "invalid keybindings or valid settings were not handled; status={}",
             app.status
@@ -25465,7 +25606,11 @@ fn main() {
         output.textures_delta.clear();
         assert!(app.explorer_open);
         assert_eq!(app.pending_chord.len(), 1);
-        assert!(app.status.contains("等待下一键"), "status={}", app.status);
+        assert!(
+            app.status.contains("waiting for the next key"),
+            "status={}",
+            app.status
+        );
         assert_eq!(app.document.buffer.to_string(), "fn main() {}\n");
 
         // Ctrl+B completes ctrl+k ctrl+b and toggles the sidebar.
@@ -25616,7 +25761,11 @@ fn main() {
         });
         output.textures_delta.clear();
         assert_eq!(app.pending_chord.len(), 1);
-        assert!(app.status.contains("等待下一键"), "status={}", app.status);
+        assert!(
+            app.status.contains("waiting for the next key"),
+            "status={}",
+            app.status
+        );
         ctx.memory_mut(|memory| memory.request_focus(editor_id()));
         let mut output = ctx.run_ui(frame(vec![press(egui::Key::S, ctrl)]), |ui| {
             super::shell::render_workbench(&mut app, ui)
@@ -25724,7 +25873,7 @@ fn main() {
         assert_eq!(restored.inactive_document.as_ref().unwrap().path, b);
         assert!((restored.editor_split_ratio - 0.62).abs() < 0.001);
         assert!(
-            restored.status.contains("恢复"),
+            restored.status.contains("Restored"),
             "status={}",
             restored.status
         );
@@ -26037,7 +26186,7 @@ fn main() {
             (app.document.cursor.line, app.document.cursor.column),
             (0, 2)
         );
-        assert!(app.status.contains("向上移动"));
+        assert!(app.status.contains("Moved lines up"));
         app.execute_command("editor.action.moveLinesUpAction", &ctx);
         assert_eq!(
             app.document.buffer.to_string(),
@@ -26081,7 +26230,7 @@ fn main() {
             (app.document.cursor.line, app.document.cursor.column),
             (2, 2)
         );
-        assert!(app.status.contains("向下复制"));
+        assert!(app.status.contains("Copied lines down"));
         // Copy up keeps the cursor on the newly inserted copy above.
         let path = write("d.rs", "alpha\nbeta\n");
         let mut app = EditorApp::new(path);
@@ -26168,7 +26317,7 @@ fn main() {
         assert_eq!(app.active_editor_group, EditorGroupSide::Left);
         assert_eq!(app.document.path, b);
         assert_eq!(app.tabs.paths(), vec![a.clone(), b.clone()]);
-        assert!(app.status.contains("收起"), "status={}", app.status);
+        assert!(app.status.contains("Collapsed"), "status={}", app.status);
 
         // A dirty last tab prompts first: Cancel keeps the split, Discard
         // collapses it and focuses the clean surviving group. The right group
@@ -26203,7 +26352,7 @@ fn main() {
         let mut single = EditorApp::new(a.clone());
         single.close_tab(0);
         assert_eq!(single.tabs.len(), 1);
-        assert!(single.status.contains("至少保留一个标签页"));
+        assert!(single.status.contains("Keep at least one tab open"));
 
         drop(app);
         drop(single);
@@ -26284,7 +26433,11 @@ fn main() {
         send_tab(&mut app, true);
         assert_eq!(app.document.buffer.to_string(), original);
         assert_eq!(app.document.cursor, Point::new(2, line2_len));
-        assert!(app.status.contains("减少行缩进"), "status={}", app.status);
+        assert!(
+            app.status.contains("Decreased line indent"),
+            "status={}",
+            app.status
+        );
 
         // A whole single-line selection also indents that line with Tab.
         app.document.anchor = Point::new(1, 0);
@@ -27124,7 +27277,7 @@ fn main() {
         assert_eq!(app.document.cursor, Point::new(1, 0));
         assert!(!app.document.dirty);
         assert_eq!(app.document.history.undo_len(), 0);
-        assert_eq!(app.status, "已向上移动行");
+        assert_eq!(app.status, "Moved lines up");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -27184,7 +27337,7 @@ fn main() {
         assert_eq!(app.document.cursor, Point::new(3, 0));
         assert_eq!(app.document.extra_selections, vec![(0, 0)]);
         assert_eq!(app.all_selection_offsets(), vec![(0, 0), (6, 6)]);
-        assert!(app.status.contains("向上复制"));
+        assert!(app.status.contains("Copied lines up"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -27534,7 +27687,7 @@ fn main() {
         assert_eq!(app.document.cursor, Point::new(0, 2));
         assert_eq!(app.document.extra_selections, vec![(8, 8)]);
         assert_eq!(app.all_selection_offsets(), vec![(2, 2), (8, 8)]);
-        assert!(app.status.contains("已添加 1 个光标"));
+        assert!(app.status.contains("Added 1"));
 
         // Running again translates both existing cursors, yielding a three-line
         // column while deduplicating the overlapping middle position.
@@ -27543,7 +27696,7 @@ fn main() {
         assert_eq!(app.document.cursor, Point::new(0, 2));
         app.execute_command("editor.action.insertCursorAbove", &ctx);
         assert_eq!(app.all_selection_offsets(), vec![(2, 2), (8, 8), (13, 13)]);
-        assert!(app.status.contains("已到达行边界"));
+        assert!(app.status.contains("Reached the line boundary"));
         app.escape_editor();
         assert!(app.document.extra_selections.is_empty());
         assert_eq!(app.document.cursor, Point::new(0, 2));
@@ -27621,7 +27774,7 @@ fn main() {
         app.add_cursor_at_point(Point::new(1, 1));
         assert_eq!(app.document.cursor, Point::new(0, 4));
         assert_eq!(app.document.extra_selections, vec![(6, 6), (9, 9)]);
-        assert!(app.status.contains("已添加光标"));
+        assert!(app.status.contains("Added cursor"));
         app.escape_editor();
         assert!(app.document.extra_selections.is_empty());
 
@@ -27787,12 +27940,12 @@ fn main() {
         // Gutter toggling collapses and expands the secondary function.
         app.toggle_fold_at_line(7);
         assert!(app.document.folding.is_collapsed_start(7));
-        assert!(app.status.contains("已折叠 2 行"));
+        assert!(app.status.contains("Folded 2 lines"));
         app.ensure_inline_diff_layout();
         assert_eq!(app.editor_row_count(), 8);
         app.toggle_fold_at_line(7);
         assert!(!app.document.folding.is_collapsed_start(7));
-        assert!(app.status.contains("已展开"));
+        assert!(app.status.contains("Unfolded"));
 
         // Fold All collapses both top-level blocks and maps multi-cursors to
         // their visible fold headers; Unfold All restores the full row count.
@@ -27824,7 +27977,7 @@ fn main() {
         app.rebuild_folding_now();
         assert!(app.document.folding.ranges().is_empty());
         app.execute_command("editor.fold", &ctx);
-        assert!(app.status.contains("禁用"));
+        assert!(app.status.contains("disabled"));
         app.ensure_inline_diff_layout();
         assert_eq!(app.editor_row_count(), 10);
 
@@ -28730,7 +28883,7 @@ fn main() {
             clipboard_copy_command(&ctx, &mut app, false),
             "three four\n"
         );
-        assert_eq!(app.status, "已复制当前行");
+        assert_eq!(app.status, "Copied current line");
 
         app.document.anchor = Point::new(0, 0);
         app.document.cursor = Point::new(0, 0);
@@ -28966,7 +29119,7 @@ fn main() {
         assert_eq!(app.document.anchor, Point::new(0, 0));
         assert_eq!(app.document.cursor, Point::new(1, 6));
         assert!(app.selection_offsets().is_some());
-        assert!(app.status.contains("已选择至"));
+        assert!(app.status.contains("Selected to"));
 
         // Let egui finish the previous drag gesture before starting a fresh
         // Shift+click, matching real frame-separated pointer input.
@@ -29147,10 +29300,10 @@ fn main() {
         assert!(!app.column_selection_mode_enabled());
         let stored = std::fs::read_to_string(&settings_path).unwrap();
         assert!(stored.contains("\"editor.columnSelection\": false"));
-        assert!(app.status.contains("已停用列选择模式"));
+        assert!(app.status.contains("Column selection mode disabled"));
         app.execute_command("editor.action.toggleColumnSelection", &ctx);
         assert!(app.column_selection_mode_enabled());
-        assert!(app.status.contains("已启用列选择模式"));
+        assert!(app.status.contains("Column selection mode enabled"));
         drop(app);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -29455,7 +29608,7 @@ fn main() {
         press_key(&ctx, &mut app, egui::Key::A, ctrl);
         assert_eq!(app.explorer_selection.len(), 4);
         assert_eq!(app.document.anchor, Point::new(0, 1));
-        assert!(app.status.contains("已选择资源管理器中的 4 项"));
+        assert!(app.status.contains("Selected 4 items in the Explorer"));
 
         // Global shortcuts still reach the normal workbench pipeline.
         press_key(&ctx, &mut app, egui::Key::P, ctrl);
@@ -29481,7 +29634,7 @@ fn main() {
         assert_eq!(std::fs::read_to_string(&b_renamed).unwrap(), "bravo\n");
         assert_eq!(app.explorer_selection.paths(), vec![b_renamed.clone()]);
         assert_eq!(app.document.path, b_renamed);
-        assert_eq!(app.status, "已重命名");
+        assert_eq!(app.status, "Renamed");
 
         // Refresh the row rectangles after the rename, then select files/dirs
         // with Ctrl+click and delete the whole multi-selection with Delete.
@@ -29504,7 +29657,7 @@ fn main() {
         assert!(!dir.exists());
         assert!(b_renamed.exists());
         assert!(app.explorer_selection.is_empty());
-        assert_eq!(app.status, "已删除 3 项");
+        assert_eq!(app.status, "Deleted 3 items");
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -29658,7 +29811,7 @@ fn main() {
         );
         assert!(app.workspace_files.contains(&moved_a));
         assert!(app.workspace_files.contains(&moved_b));
-        assert_eq!(app.status, "已移动 2 项");
+        assert_eq!(app.status, "Moved 2 items");
 
         // Moving the containing folder remaps open tabs for descendants as well.
         assert!(app.move_explorer_paths(std::slice::from_ref(&dest), &archive));
@@ -29668,7 +29821,7 @@ fn main() {
         assert_eq!(app.tabs.paths(), vec![nested_a.clone(), nested_b.clone()]);
         assert!(nested_a.exists());
         assert!(nested_b.exists());
-        assert_eq!(app.status, "已移动 1 项");
+        assert_eq!(app.status, "Moved 1");
 
         // A conflicting target rejects the whole batch and never overwrites.
         let z = src.join("z.txt");
@@ -29680,7 +29833,7 @@ fn main() {
             std::fs::read_to_string(archive.join("z.txt")).unwrap(),
             "existing\n"
         );
-        assert!(app.status.contains("未覆盖任何现有文件"));
+        assert!(app.status.contains("no existing files were overwritten"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -29741,7 +29894,7 @@ fn main() {
         assert_eq!(app.explorer_selection.active(), Some(a.as_path()));
         assert!(app.explorer_selection.contains(&a));
         assert!(app.explorer_keyboard_active);
-        assert!(app.status.contains("已在资源管理器中显示"));
+        assert!(app.status.contains("Revealed"));
         assert!(app
             .last_explorer_entry_rects
             .iter()
@@ -29761,7 +29914,7 @@ fn main() {
         app.explorer_open = false;
         app.execute_command("workbench.files.action.showActiveFileInExplorer", &ctx);
         assert!(!app.explorer_open);
-        assert!(app.status.contains("不在当前工作区内"));
+        assert!(app.status.contains("not in the current workspace"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -29901,7 +30054,7 @@ fn main() {
         });
         assert!(!app.open_external_compare());
         assert!(app.external_change_prompt.is_some());
-        assert!(app.status.contains("没有可比较的磁盘内容"));
+        assert!(app.status.contains("no on-disk content to compare"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -29952,7 +30105,7 @@ fn main() {
         let prompt = app.terminal_scheme_prompt.as_ref().expect("scheme prompt");
         assert_eq!(prompt.scheme, "ftp");
         assert_eq!(prompt.uri, "ftp://example.com/archive.zip");
-        assert!(app.status.contains("等待确认"));
+        assert!(app.status.contains("awaiting confirmation"));
 
         let frame = || egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -29982,7 +30135,7 @@ fn main() {
 
         app.resolve_terminal_scheme_prompt(false);
         assert!(app.terminal_scheme_prompt.is_none());
-        assert!(app.status.contains("已取消"));
+        assert!(app.status.contains("Canceled"));
         assert_eq!(app.terminal_link_policy.schemes(), ["https"]);
 
         assert!(app.allow_terminal_link_scheme("javascript").is_err());
@@ -30030,7 +30183,7 @@ fn main() {
         };
         app.open_terminal_link(&dangerous, &ctx);
         assert!(app.terminal_scheme_prompt.is_none());
-        assert!(app.status.contains("禁止外部打开"));
+        assert!(app.status.contains("blocked for security reasons"));
 
         drop(app);
         let _ = std::fs::remove_dir_all(root);
@@ -30198,7 +30351,7 @@ fn main() {
         output.textures_delta.clear();
         assert_eq!(copied, clean_path_for_clipboard(&nested));
         assert!(!copied.contains("\\?\\"));
-        assert!(app.status.contains("已复制路径"));
+        assert!(app.status.contains("Copied path"));
         let mut relative_copied = String::new();
         let mut output = ctx.run_ui(raw_input(Vec::new()), |ui| {
             app.copy_explorer_path(&nested, true, ui.ctx());
@@ -30216,7 +30369,7 @@ fn main() {
         });
         output.textures_delta.clear();
         assert_eq!(relative_copied, "src/nested/c.txt");
-        assert!(app.status.contains("已复制相对路径"));
+        assert!(app.status.contains("Copied relative path"));
 
         // autoReveal defaults to true: opening a hidden nested file expands its
         // ancestors, selects it and queues scroll-to-row.
@@ -30372,7 +30525,7 @@ fn main() {
             state.result_edited = true;
         }
         assert!(!app.set_merge_editor_choice(None));
-        assert!(app.status.contains("请先重置结果"));
+        assert!(app.status.contains("reset the result"));
         assert!(app
             .merge_editor
             .as_ref()
@@ -30393,7 +30546,7 @@ fn main() {
             app.merge_editor.as_mut().unwrap().result = candidate.into();
             assert!(!app.apply_merge_editor_result());
             assert!(app.merge_editor.is_some());
-            assert!(app.status.contains("未解决的冲突标记"));
+            assert!(app.status.contains("unresolved conflict markers"));
             assert_eq!(app.document.buffer.to_string(), source);
             assert!(!app.document.dirty);
         }
@@ -30409,7 +30562,7 @@ fn main() {
         assert_eq!(app.document.buffer.to_string(), expected);
         assert!(app.document.dirty);
         assert!(find_conflicts(&app.document.buffer.to_string()).is_empty());
-        assert!(app.status.contains("已应用合并编辑器结果"));
+        assert!(app.status.contains("Applied the merge editor result"));
 
         // The entire result is one undoable transaction.
         app.undo_once();
@@ -30447,7 +30600,7 @@ fn main() {
         let clipboard = app.explorer_clipboard.as_ref().expect("file clipboard");
         assert_eq!(clipboard.paths, vec![src.clone()]);
         assert!(!clipboard.cut);
-        assert_eq!(app.status, "已复制 1 项");
+        assert_eq!(app.status, "Copied 1");
 
         app.explorer_selection.select_single(&dest);
         assert!(app.paste_explorer_clipboard());
@@ -30478,7 +30631,7 @@ fn main() {
         assert!(app.duplicate_explorer_paths(std::slice::from_ref(&nested_file)));
         let duplicated = dest.join("src/nested/b copy.txt");
         assert_eq!(std::fs::read_to_string(&duplicated).unwrap(), "bravo\n");
-        assert_eq!(app.status, "已复制一份 1 项");
+        assert_eq!(app.status, "Duplicated 1");
 
         // Cutting an open directory into Archive moves it and remaps open tabs.
         let open_file = dest.join("src/a.txt");
@@ -30502,7 +30655,7 @@ fn main() {
         app.begin_file_prompt(FilePromptKind::Delete(vec![moved_dir.clone()]));
         app.submit_file_prompt(true);
         assert!(!moved_dir.exists());
-        assert!(app.status == "已删除 1 项");
+        assert!(app.status == "Deleted 1");
         assert!(app.document.buffer.to_string() == "alpha\n");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -30634,7 +30787,7 @@ fn main() {
         );
         let dest_a = dest.join("a.txt");
         assert_eq!(std::fs::read_to_string(&dest_a).unwrap(), "alpha\n");
-        assert_eq!(app.status, "已复制 1 项");
+        assert_eq!(app.status, "Copied 1");
 
         // Ctrl+D duplicates the just-pasted destination file.
         let ctrl = egui::Modifiers {
@@ -30655,7 +30808,7 @@ fn main() {
         );
         let dest_a_copy = dest.join("a copy.txt");
         assert!(dest_a_copy.is_file());
-        assert_eq!(app.status, "已复制一份 1 项");
+        assert_eq!(app.status, "Duplicated 1");
 
         // Ctrl+drag copies B into the destination without moving the source.
         render(&ctx, &mut app, Vec::new());
@@ -30701,7 +30854,7 @@ fn main() {
             std::fs::read_to_string(dest.join("b.txt")).unwrap(),
             "bravo\n"
         );
-        assert_eq!(app.status, "已复制 1 项");
+        assert_eq!(app.status, "Copied 1");
         assert_eq!(app.document.path, a);
 
         drop(app);
@@ -30794,7 +30947,7 @@ fn main() {
         app.find.refresh(&app.document.buffer, 0);
         assert!(app.find.error.is_some());
         app.replace_all();
-        assert!(app.status.contains("查找正则无效"));
+        assert!(app.status.contains("Invalid search regex"));
         for _ in 0..2 {
             let mut warmup = ctx.run_ui(frame(), |ui| shell::render_workbench(&mut app, ui));
             warmup.textures_delta.clear();
@@ -30861,7 +31014,7 @@ fn main() {
         assert!(rows.iter().any(|row| row.path == front_file));
         assert!(app.workspace_files.contains(&front_file));
         assert!(app.workspace_files.contains(&back_file));
-        assert!(app.status.is_empty() || !app.status.contains("解析失败"));
+        assert!(app.status.is_empty() || !app.status.contains("Failed to parse"));
 
         // Headless rendering shows both root headers.
         let ctx = egui::Context::default();
@@ -30929,7 +31082,7 @@ fn main() {
         let fallback = EditorApp::new(std::fs::canonicalize(&invalid).unwrap());
         assert_eq!(fallback.workspace_roots.len(), 1);
         assert_eq!(fallback.workspace_roots[0], root.join("workspace"));
-        assert!(fallback.status.contains("工作区文件"));
+        assert!(fallback.status.contains("workspace file"));
 
         drop(app);
         drop(fallback);
@@ -30986,7 +31139,7 @@ fn main() {
         assert_eq!(app.document.path, moved_to);
         assert!(app.workspace_files.contains(&moved_to));
         assert!(!app.workspace_files.contains(&moved));
-        assert!(app.status.contains("已移动 1 项"));
+        assert!(app.status.contains("Moved 1"));
 
         // Cut in the backend root and paste into a frontend folder.
         let keep = backend.join("keep.txt");
@@ -31049,7 +31202,7 @@ fn main() {
         assert!(!app.move_explorer_paths(std::slice::from_ref(&front_conflict), &backend));
         assert_eq!(std::fs::read_to_string(&front_conflict).unwrap(), "front");
         assert_eq!(std::fs::read_to_string(&back_conflict).unwrap(), "back");
-        assert!(app.status.contains("移动失败"));
+        assert!(app.status.contains("Move failed"));
 
         // Two same-named sources in one batch are rejected before any move.
         std::fs::create_dir_all(frontend.join("a")).unwrap();
@@ -31074,14 +31227,14 @@ fn main() {
         app.submit_file_prompt(true);
         assert!(!front_delete.exists());
         assert!(!back_delete.exists());
-        assert!(app.status.contains("已删除 2 项"));
+        assert!(app.status.contains("Deleted 2 items"));
         assert!(frontend.join("src/keep.txt").exists());
 
         // Workspace root folders themselves can never be deleted, moved or copied.
         app.begin_file_prompt(FilePromptKind::Delete(vec![frontend.clone()]));
         app.submit_file_prompt(true);
         assert!(frontend.is_dir());
-        assert!(app.status.contains("不能删除工作区根目录"));
+        assert!(app.status.contains("The workspace root cannot be deleted"));
         assert!(!app.copy_explorer_paths_to(std::slice::from_ref(&frontend), &backend, true));
         assert!(!app.move_explorer_paths(std::slice::from_ref(&frontend), &backend));
         assert!(frontend.is_dir());
@@ -31192,7 +31345,7 @@ fn main() {
         );
         assert_eq!(app.explorer.root_count(), 3);
         assert!(app.workspace_files.contains(&third.join("sub/third.txt")));
-        assert!(app.status.contains("已将文件夹添加到工作区"));
+        assert!(app.status.contains("Added folder to workspace"));
         let value =
             rc_workspace::jsonc::parse(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
         assert_eq!(value["settings"]["window.title"], "demo");
@@ -31207,9 +31360,9 @@ fn main() {
 
         // Duplicate and missing folders are rejected without touching the file.
         assert!(!app.add_workspace_folder(&third));
-        assert!(app.status.contains("已在工作区中"));
+        assert!(app.status.contains("already in the workspace"));
         assert!(!app.add_workspace_folder(&root.join("missing")));
-        assert!(app.status.contains("文件夹不存在"));
+        assert!(app.status.contains("Folder does not exist"));
         assert_eq!(app.workspace_roots.len(), 3);
 
         // Removing a non-primary root keeps the primary folder and rewrites the file.
@@ -31243,11 +31396,15 @@ fn main() {
             .workspace_files
             .iter()
             .any(|path| path.starts_with(&frontend)));
-        assert!(app.status.contains("已从工作区移除文件夹: Frontend"));
+        assert!(app
+            .status
+            .contains("Removed folder from workspace: Frontend"));
 
         // The final folder can never be removed.
         assert!(!app.remove_workspace_folder(&backend));
-        assert!(app.status.contains("不能移除最后一个工作区文件夹"));
+        assert!(app
+            .status
+            .contains("The last workspace folder cannot be removed"));
         let value =
             rc_workspace::jsonc::parse(&std::fs::read_to_string(&workspace_file).unwrap()).unwrap();
         assert_eq!(value["folders"].as_array().unwrap().len(), 1);
@@ -31342,10 +31499,10 @@ fn main() {
         // Selecting the current or a missing workspace is rejected.
         app.request_open_workspace(ws_a.clone());
         assert!(app.pending_workspace_open.is_none());
-        assert!(app.status.contains("已经打开"));
+        assert!(app.status.contains("already open"));
         app.request_open_workspace(root.join("missing.code-workspace"));
         assert!(app.pending_workspace_open.is_none());
-        assert!(app.status.contains("不存在"));
+        assert!(app.status.contains("does not exist"));
 
         // Keyboard Enter on the filtered recent entry requests the switch; the
         // frame-start hook then applies it in place with the new workspace.
@@ -31383,7 +31540,7 @@ fn main() {
         assert!(app.any_dirty_all_groups());
         app.request_open_workspace(ws_a.clone());
         assert!(app.pending_workspace_open.is_none());
-        assert!(app.status.contains("未保存"));
+        assert!(app.status.contains("unsaved"));
         app.document.dirty = false;
         app.request_open_workspace(ws_a.clone());
         assert_eq!(app.pending_workspace_open.as_deref(), Some(ws_a.as_path()));
@@ -31937,7 +32094,7 @@ fn main() {
                 modifiers: egui::Modifiers::NONE,
             }],
         );
-        assert!(app.status.contains("光标"));
+        assert!(app.status.contains("Cursor"));
         for _ in 0..2 {
             render(&ctx, &mut app, Vec::new());
         }
@@ -32244,12 +32401,13 @@ fn main() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
-            app.status.contains("扩展命令完成: status.target"),
+            app.status
+                .contains("Extension command completed: status.target"),
             "{}",
             app.status
         );
         let channel = app.active_output_channel.clone().unwrap();
-        assert_eq!(channel, "扩展: Status Extension");
+        assert_eq!(channel, "Extension: Status Extension");
         assert!(app.task_outputs[&channel].text.contains("clicked"));
 
         drop(app);
@@ -33687,7 +33845,7 @@ fn main() {
         decrease.type_char('}');
         assert_eq!(decrease.document.buffer.to_string(), "fn a() {\n}\n}\n");
         assert_eq!(decrease.document.cursor, Point::new(1, 1));
-        assert!(decrease.status.contains("自动减少缩进"));
+        assert!(decrease.status.contains("Auto-dedented"));
         decrease.undo_once();
         assert_eq!(decrease.document.buffer.to_string(), decrease_original);
 
@@ -33761,7 +33919,7 @@ fn main() {
         mid.type_char('o');
         assert_eq!(mid.document.buffer.to_string(), "begin\nfoobar\n");
         assert_eq!(mid.document.cursor, Point::new(1, 3));
-        assert!(mid.status.contains("自动减少缩进"));
+        assert!(mid.status.contains("Auto-dedented"));
         mid.undo_once();
         assert_eq!(mid.document.buffer.to_string(), mid_original);
         drop(mid);
@@ -33782,7 +33940,7 @@ fn main() {
             "fn a() {\n    if ready\n    {}\n}\n"
         );
         assert_eq!(opener.document.cursor, Point::new(2, 5));
-        assert!(opener.status.contains("自动缩进并配对"));
+        assert!(opener.status.contains("Auto-indented and paired"));
         opener.undo_once();
         assert_eq!(opener.document.buffer.to_string(), opener_original);
         drop(opener);
@@ -33911,7 +34069,7 @@ fn main() {
         disallowed.type_char('{');
         assert_eq!(disallowed.document.buffer.to_string(), "if ready\n{\n");
         assert_eq!(disallowed.document.cursor, Point::new(1, 1));
-        assert!(disallowed.status.contains("自动调整缩进"));
+        assert!(disallowed.status.contains("Auto-adjusted indentation"));
         disallowed.undo_once();
         assert_eq!(disallowed.document.buffer.to_string(), disallowed_original);
         drop(disallowed);
@@ -33931,7 +34089,7 @@ fn main() {
             "    if nested\n    {}\n"
         );
         assert_eq!(allowed.document.cursor, Point::new(1, 5));
-        assert!(allowed.status.contains("自动缩进并配对"));
+        assert!(allowed.status.contains("Auto-indented and paired"));
         assert!(allowed.status.contains("{}"));
         allowed.undo_once();
         assert_eq!(allowed.document.buffer.to_string(), allowed_original);
@@ -34489,8 +34647,8 @@ fn main() {
                 end_character: 3,
             })
         );
-        assert!(!app.status.contains("尚未就绪"));
-        assert!(app.status.contains("代码片段"));
+        assert!(!app.status.contains("not ready"));
+        assert!(app.status.contains("snippets"));
 
         let ctx = egui::Context::default();
         shell::configure_style(&ctx);
@@ -34628,7 +34786,7 @@ fn main() {
         let labels: Vec<&str> = state.items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(labels, vec!["dg", "dm"]);
         assert_eq!(app.document.buffer.to_string(), "d");
-        assert_eq!(app.status, "2 个代码片段");
+        assert_eq!(app.status, "2 snippets");
 
         app.type_char('m');
         let state = app

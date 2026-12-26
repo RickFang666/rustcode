@@ -177,7 +177,7 @@ impl WorkspaceSymbolsState {
         if let Err(error) = spawn {
             self.loading = false;
             self.receiver = None;
-            self.error = Some(format!("无法启动符号索引线程: {error}"));
+            self.error = Some(format!("Unable to start the symbol index thread: {error}"));
         }
     }
 
@@ -333,7 +333,7 @@ impl WorkspaceSymbolsState {
             Err(TryRecvError::Disconnected) => {
                 self.receiver = None;
                 self.loading = false;
-                self.error = Some("符号索引线程意外退出".into());
+                self.error = Some("The symbol index thread exited unexpectedly".into());
                 true
             }
         }

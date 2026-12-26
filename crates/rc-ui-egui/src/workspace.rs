@@ -27,23 +27,27 @@ pub fn is_code_workspace_file(path: &Path) -> bool {
 
 impl WorkspaceDefinition {
     pub fn load(workspace_file: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(workspace_file)
-            .map_err(|error| format!("无法读取工作区文件 {}: {error}", workspace_file.display()))?;
+        let text = std::fs::read_to_string(workspace_file).map_err(|error| {
+            format!(
+                "Unable to read the workspace file {}: {error}",
+                workspace_file.display()
+            )
+        })?;
         Self::parse(&text, workspace_file)
     }
 
     pub fn parse(text: &str, workspace_file: &Path) -> Result<Self, String> {
         let value = rc_workspace::jsonc::parse(text)
-            .map_err(|error| format!("工作区 JSONC 无效: {error}"))?;
+            .map_err(|error| format!("Invalid workspace JSONC: {error}"))?;
         let object = value
             .as_object()
-            .ok_or_else(|| "工作区文件根必须是对象".to_string())?;
+            .ok_or_else(|| "The workspace file root must be an object".to_string())?;
         let folders = object
             .get("folders")
             .and_then(Value::as_array)
-            .ok_or_else(|| "工作区文件缺少 folders 数组".to_string())?;
+            .ok_or_else(|| "The workspace file is missing the folders array".to_string())?;
         if folders.is_empty() {
-            return Err("工作区文件的 folders 数组不能为空".into());
+            return Err("The folders array in the workspace file cannot be empty".into());
         }
         let workspace_file = absolutize_path(workspace_file);
         let base = workspace_file
@@ -55,13 +59,13 @@ impl WorkspaceDefinition {
         for (index, folder) in folders.iter().enumerate() {
             let folder = folder
                 .as_object()
-                .ok_or_else(|| format!("folders[{index}] 必须是对象"))?;
+                .ok_or_else(|| format!("folders[{index}] must be an object"))?;
             let raw_path = folder
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|path| !path.is_empty())
-                .ok_or_else(|| format!("folders[{index}].path 必须是非空字符串"))?;
+                .ok_or_else(|| format!("folders[{index}].path must be a non-empty string"))?;
             let raw = Path::new(raw_path);
             let joined = if raw.is_absolute() {
                 raw.to_path_buf()
@@ -91,7 +95,7 @@ impl WorkspaceDefinition {
             });
         }
         if parsed.is_empty() {
-            return Err("工作区文件没有可用文件夹".into());
+            return Err("The workspace file has no usable folders".into());
         }
         Ok(Self { folders: parsed })
     }
@@ -106,15 +110,19 @@ impl WorkspaceDefinition {
     /// 同时写入显示名。JSONC 注释与原始排版会因重新格式化而丢失。
     pub fn save(&self, workspace_file: &Path) -> Result<(), String> {
         if self.folders.is_empty() {
-            return Err("工作区至少需要一个文件夹".into());
+            return Err("A workspace needs at least one folder".into());
         }
         let workspace_file = absolutize_path(workspace_file);
-        let text = std::fs::read_to_string(&workspace_file)
-            .map_err(|error| format!("无法读取工作区文件 {}: {error}", workspace_file.display()))?;
+        let text = std::fs::read_to_string(&workspace_file).map_err(|error| {
+            format!(
+                "Unable to read the workspace file {}: {error}",
+                workspace_file.display()
+            )
+        })?;
         let mut value = rc_workspace::jsonc::parse(&text)
-            .map_err(|error| format!("工作区 JSONC 无效: {error}"))?;
+            .map_err(|error| format!("Invalid workspace JSONC: {error}"))?;
         let Some(object) = value.as_object_mut() else {
-            return Err("工作区文件根必须是对象".into());
+            return Err("The workspace file root must be an object".into());
         };
         let base = workspace_file
             .parent()
@@ -140,7 +148,7 @@ impl WorkspaceDefinition {
             .collect::<Vec<_>>();
         object.insert("folders".into(), Value::Array(folders));
         let mut rendered = serde_json::to_string_pretty(&value)
-            .map_err(|error| format!("无法序列化工作区文件: {error}"))?;
+            .map_err(|error| format!("Unable to serialize the workspace file: {error}"))?;
         rendered.push('\n');
         // Round-trip before replacing the file so a bad rewrite can never
         // clobber a working workspace definition.
@@ -158,10 +166,10 @@ impl WorkspaceDefinition {
             std::process::id()
         ));
         std::fs::write(&temp, rendered.as_bytes())
-            .map_err(|error| format!("无法写入临时工作区文件: {error}"))?;
+            .map_err(|error| format!("Unable to write the temporary workspace file: {error}"))?;
         if let Err(error) = std::fs::rename(&temp, &workspace_file) {
             let _ = std::fs::remove_file(&temp);
-            return Err(format!("无法替换工作区文件: {error}"));
+            return Err(format!("Unable to replace the workspace file: {error}"));
         }
         Ok(())
     }
@@ -399,7 +407,7 @@ mod tests {
             .contains("folders"));
         assert!(WorkspaceDefinition::parse(r#"{"folders":[]}"#, file)
             .unwrap_err()
-            .contains("不能为空"));
+            .contains("cannot be empty"));
         assert!(
             WorkspaceDefinition::parse(r#"{"folders":[{"name":"x"}]}"#, file)
                 .unwrap_err()
@@ -493,7 +501,7 @@ mod tests {
         assert!(WorkspaceDefinition::from_folders(Vec::new())
             .save(&workspace_file)
             .unwrap_err()
-            .contains("至少需要一个文件夹"));
+            .contains("needs at least one folder"));
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -666,10 +666,10 @@ impl LspManager {
     /// Start the built-in rust-analyzer route for a Cargo workspace.
     pub fn start(root: &Path, _active_path: &Path) -> Self {
         if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
-            return Self::disabled("LSP 已禁用");
+            return Self::disabled("LSP is disabled");
         }
         if !root.join("Cargo.toml").is_file() {
-            return Self::disabled("当前工作区没有已配置的语言服务器");
+            return Self::disabled("No language server is configured for the current workspace");
         }
         Self::start_command_with_options(
             root,
@@ -702,7 +702,7 @@ impl LspManager {
         initialization_options: Option<Value>,
     ) -> Self {
         if std::env::var_os("RUSTCODE_NO_LSP").is_some() {
-            return Self::disabled("LSP 已禁用");
+            return Self::disabled("LSP is disabled");
         }
         let name = name.into();
         let launch = LspLaunchConfig {
@@ -727,14 +727,16 @@ impl LspManager {
             Ok(service) => {
                 manager.service = Some(service);
                 manager.ready = false;
-                manager.status = format!("{name} 启动中…");
+                manager.status = format!("{name} is starting…");
             }
             Err(error) => {
                 manager.restart_attempt = 1;
                 let delay = restart_backoff(1);
                 manager.next_restart_at = Some(Instant::now() + delay);
-                manager.status =
-                    format!("{name} 启动失败，{} ms 后重试: {error}", delay.as_millis());
+                manager.status = format!(
+                    "{name} failed to start; retrying in {} ms: {error}",
+                    delay.as_millis()
+                );
             }
         }
         manager
@@ -744,7 +746,7 @@ impl LspManager {
         self.launch
             .as_ref()
             .map(|launch| launch.name.as_str())
-            .unwrap_or("语言服务器")
+            .unwrap_or("Language server")
     }
 
     /// Whether a live worker is starting/finishing or a response is pending.
@@ -822,7 +824,7 @@ impl LspManager {
             selected: 0,
             prefix_chars,
         });
-        self.status = format!("{count} 个代码片段");
+        self.status = format!("{count} snippets");
     }
 
     fn clear_semantic_tokens(&mut self) {
@@ -1199,8 +1201,14 @@ impl LspManager {
         let delay = restart_backoff(self.restart_attempt);
         self.next_restart_at = Some(Instant::now() + delay);
         self.status = match reason {
-            Some(error) => format!("LSP 异常退出: {error}; {} ms 后重启", delay.as_millis()),
-            None => format!("LSP 进程已退出，{} ms 后重启…", delay.as_millis()),
+            Some(error) => format!(
+                "LSP exited unexpectedly: {error}; restarting in {} ms",
+                delay.as_millis()
+            ),
+            None => format!(
+                "The LSP process exited; restarting in {} ms…",
+                delay.as_millis()
+            ),
         };
     }
 
@@ -1231,7 +1239,10 @@ impl LspManager {
         ) {
             Ok(service) => {
                 self.restart_count = self.restart_count.saturating_add(1);
-                self.status = format!("{} 第 {} 次重启中…", launch.name, self.restart_count);
+                self.status = format!(
+                    "Restarting {} (attempt {})…",
+                    launch.name, self.restart_count
+                );
                 self.service = Some(service);
                 self.ready = false;
                 self.opened.clear();
@@ -1255,7 +1266,7 @@ impl LspManager {
                 let delay = restart_backoff(self.restart_attempt);
                 self.next_restart_at = Some(Instant::now() + delay);
                 self.status = format!(
-                    "{} 重启失败，{} ms 后重试: {error}",
+                    "Failed to restart {}; retrying in {} ms: {error}",
                     launch.name,
                     delay.as_millis()
                 );
@@ -2072,7 +2083,7 @@ impl LspManager {
             PendingKind::ExecuteCommand { title },
         );
         if !sent {
-            self.status = "无法向语言服务器发送命令".into();
+            self.status = "Unable to send the command to the language server".into();
         }
         sent
     }
@@ -2087,7 +2098,7 @@ impl LspManager {
             if !edit.changes.is_empty() {
                 return Some(LspAction::ApplyWorkspaceEdit {
                     changes: edit.changes.clone(),
-                    label: format!("已应用: {}", action.title),
+                    label: format!("Applied: {}", action.title),
                 });
             }
         }
@@ -2186,7 +2197,7 @@ impl LspManager {
                 self.ready = true;
                 self.restart_attempt = 0;
                 self.probe_until = None;
-                self.status = format!("{server_name} 就绪");
+                self.status = format!("{server_name} ready");
                 Some(LspAction::SyncActive)
             }
             ServiceEvent::Initialized(Err(error)) => {
@@ -2201,7 +2212,7 @@ impl LspManager {
                 self.rename_prepare_provider = false;
                 self.clear_symbol_caches();
                 self.clear_semantic_tokens();
-                self.status = format!("LSP 初始化失败: {error}");
+                self.status = format!("LSP initialization failed: {error}");
                 None
             }
             ServiceEvent::Diagnostics { uri, diagnostics } => {
@@ -2229,7 +2240,7 @@ impl LspManager {
                     let message = params
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("语言服务器发送了消息");
+                        .unwrap_or("The language server sent a message");
                     self.status = format!("LSP: {message}");
                 } else if method == "window/logMessage" {
                     let message = params.get("message").and_then(Value::as_str).unwrap_or("");
@@ -2240,7 +2251,7 @@ impl LspManager {
                 None
             }
             ServiceEvent::Error(error) => {
-                self.status = format!("LSP 错误: {error}");
+                self.status = format!("LSP error: {error}");
                 // Give an exiting worker a short window in which the UI keeps
                 // polling so thread completion is observed promptly.
                 self.probe_until = Some(Instant::now() + Duration::from_millis(750));
@@ -2264,9 +2275,9 @@ impl LspManager {
                 match result.ok().and_then(|value| parse_hover(&value)) {
                     Some(text) => {
                         self.hover = Some(text);
-                        self.status = "悬停信息已返回".into();
+                        self.status = "Hover information returned".into();
                     }
-                    None => self.status = "该位置没有悬停信息".into(),
+                    None => self.status = "There is no hover information at this position".into(),
                 }
                 None
             }
@@ -2388,7 +2399,7 @@ impl LspManager {
                     .unwrap_or(0);
                 if lsp_items.is_empty() && local_count == 0 {
                     self.clear_completions();
-                    self.status = "没有补全建议".into();
+                    self.status = "There are no completion suggestions".into();
                 } else {
                     self.cancel_family(RequestFamily::CompletionResolve);
                     self.completion_generation = self.completion_generation.wrapping_add(1);
@@ -2403,9 +2414,9 @@ impl LspManager {
                         prefix_chars,
                     });
                     self.status = if local_count > 0 && lsp_count == 0 && total == local_count {
-                        format!("{local_count} 个代码片段")
+                        format!("{local_count} snippets")
                     } else {
-                        format!("{total} 个补全项")
+                        format!("{total} completion items")
                     };
                 }
                 None
@@ -2429,7 +2440,9 @@ impl LspManager {
                             self.stale_dropped = self.stale_dropped.saturating_add(1);
                         }
                     }
-                    Err(error) => self.status = format!("补全详情获取失败: {error}"),
+                    Err(error) => {
+                        self.status = format!("Failed to fetch completion details: {error}")
+                    }
                 }
                 None
             }
@@ -2508,10 +2521,10 @@ impl LspManager {
                                 candidate.raw = value;
                                 Ok(symbol)
                             } else {
-                                Err("工作区符号索引已失效".into())
+                                Err("The workspace symbol index is stale".into())
                             }
                         }
-                        None => Err("workspaceSymbol/resolve 缺少有效文件范围".into()),
+                        None => Err("workspaceSymbol/resolve is missing a valid file range".into()),
                     },
                     Err(error) => Err(error),
                 };
@@ -2621,12 +2634,12 @@ impl LspManager {
             PendingKind::SignatureHelp => {
                 match result.ok().and_then(|value| parse_signature_help(&value)) {
                     Some(state) => {
-                        self.status = format!("{} 个参数提示", state.signatures.len());
+                        self.status = format!("{} signature help items", state.signatures.len());
                         self.signature_help = Some(state);
                     }
                     None => {
                         self.signature_help = None;
-                        self.status = "该位置没有参数提示".into();
+                        self.status = "There is no signature help at this position".into();
                     }
                 }
                 None
@@ -2640,23 +2653,23 @@ impl LspManager {
                         utf16_column: location.utf16_column,
                     }),
                     None => {
-                        self.status = "没有找到定义".into();
+                        self.status = "No definition found".into();
                         None
                     }
                 }
             }
             PendingKind::References => match result {
                 Err(error) => {
-                    self.status = format!("查找引用失败: {error}");
+                    self.status = format!("Finding references failed: {error}");
                     None
                 }
                 Ok(value) => {
                     let locations = parse_locations(&value);
                     if locations.is_empty() {
-                        self.status = "没有找到引用".into();
+                        self.status = "No references found".into();
                         None
                     } else {
-                        self.status = format!("找到 {} 处引用", locations.len());
+                        self.status = format!("Found {} references", locations.len());
                         Some(LspAction::ShowReferences { locations })
                     }
                 }
@@ -2681,53 +2694,53 @@ impl LspManager {
             }
             PendingKind::Formatting => match result {
                 Err(error) => {
-                    self.status = format!("格式化失败: {error}");
+                    self.status = format!("Formatting failed: {error}");
                     None
                 }
                 Ok(value) => {
                     let edits = parse_text_edit_array(&value);
                     if edits.is_empty() {
-                        self.status = "文档已格式化（无变化）".into();
+                        self.status = "Document formatted (no changes)".into();
                         None
                     } else {
                         let mut changes = BTreeMap::new();
                         changes.insert(path, edits);
-                        self.status = "格式化完成".into();
+                        self.status = "Formatting complete".into();
                         Some(LspAction::ApplyWorkspaceEdit {
                             changes,
-                            label: "格式化文档".into(),
+                            label: "Format document".into(),
                         })
                     }
                 }
             },
             PendingKind::RangeFormatting => match result {
                 Err(error) => {
-                    self.status = format!("选区格式化失败: {error}");
+                    self.status = format!("Range formatting failed: {error}");
                     None
                 }
                 Ok(value) => {
                     let edits = parse_text_edit_array(&value);
                     if edits.is_empty() {
-                        self.status = "选区无需格式化".into();
+                        self.status = "The selection does not need formatting".into();
                         None
                     } else {
                         let mut changes = BTreeMap::new();
                         changes.insert(path, edits);
-                        self.status = "选区格式化完成".into();
+                        self.status = "Range formatting complete".into();
                         Some(LspAction::ApplyWorkspaceEdit {
                             changes,
-                            label: "格式化选区".into(),
+                            label: "Format selection".into(),
                         })
                     }
                 }
             },
             PendingKind::PrepareRename => match result {
                 Err(error) => {
-                    self.status = format!("准备重命名失败: {error}");
+                    self.status = format!("Preparing rename failed: {error}");
                     None
                 }
                 Ok(value) if value.is_null() => {
-                    self.status = "该位置无法重命名".into();
+                    self.status = "The symbol at this position cannot be renamed".into();
                     None
                 }
                 Ok(value) => {
@@ -2744,7 +2757,7 @@ impl LspManager {
                     }
                     let range = value.get("range").unwrap_or(&value).clone();
                     let Some(range) = parse_lsp_position_range(&range) else {
-                        self.status = "准备重命名响应缺少有效范围".into();
+                        self.status = "The prepareRename response is missing a valid range".into();
                         return None;
                     };
                     let placeholder = value
@@ -2761,55 +2774,55 @@ impl LspManager {
             },
             PendingKind::Rename => match result {
                 Err(error) => {
-                    self.status = format!("重命名失败: {error}");
+                    self.status = format!("Rename failed: {error}");
                     None
                 }
                 Ok(value) => match parse_workspace_edit(&value) {
                     Some(edit) if !edit.changes.is_empty() => {
-                        self.status = "重命名完成".into();
+                        self.status = "Rename complete".into();
                         Some(LspAction::ApplyWorkspaceEdit {
                             changes: edit.changes,
-                            label: "重命名符号".into(),
+                            label: "Rename symbol".into(),
                         })
                     }
                     _ => {
-                        self.status = "没有可应用的名称修改".into();
+                        self.status = "There are no name edits to apply".into();
                         None
                     }
                 },
             },
             PendingKind::CodeActions => match result {
                 Err(error) => {
-                    self.status = format!("获取代码动作失败: {error}");
+                    self.status = format!("Failed to fetch code actions: {error}");
                     None
                 }
                 Ok(value) => {
                     let actions = parse_code_actions(&value);
                     if actions.is_empty() {
-                        self.status = "该位置没有代码动作".into();
+                        self.status = "There are no code actions at this position".into();
                         None
                     } else {
-                        self.status = format!("{} 个代码动作", actions.len());
+                        self.status = format!("{} code actions", actions.len());
                         Some(LspAction::ShowCodeActions { actions })
                     }
                 }
             },
             PendingKind::ExecuteCommand { title } => match result {
                 Err(error) => {
-                    self.status = format!("执行 LSP 命令失败: {error}");
+                    self.status = format!("Failed to execute the LSP command: {error}");
                     None
                 }
                 Ok(value) => {
                     if let Some(edit) = parse_workspace_edit(&value) {
                         if !edit.changes.is_empty() {
-                            self.status = "LSP 命令返回了工作区编辑".into();
+                            self.status = "The LSP command returned a workspace edit".into();
                             return Some(LspAction::ApplyWorkspaceEdit {
                                 changes: edit.changes,
-                                label: format!("已应用: {title}"),
+                                label: format!("Applied: {title}"),
                             });
                         }
                     }
-                    self.status = format!("已执行 LSP 命令: {title}");
+                    self.status = format!("Executed LSP command: {title}");
                     None
                 }
             },
@@ -3630,10 +3643,10 @@ fn parse_selection_ranges(
     }
     let items = value
         .as_array()
-        .ok_or_else(|| "selectionRange 响应不是数组".to_string())?;
+        .ok_or_else(|| "The selectionRange response is not an array".to_string())?;
     if items.len() != expected_positions {
         return Err(format!(
-            "selectionRange 数量不匹配：期望 {expected_positions}，实际 {}",
+            "selectionRange count mismatch: expected {expected_positions}, got {}",
             items.len()
         ));
     }
@@ -3648,19 +3661,22 @@ fn parse_selection_ranges(
         for depth in 0..=MAX_SELECTION_RANGE_DEPTH {
             let Some(node) = current else { break };
             if depth == MAX_SELECTION_RANGE_DEPTH {
-                return Err("selectionRange 嵌套深度超过上限".to_string());
+                return Err("The selectionRange nesting depth exceeds the limit".to_string());
             }
             let range = node
                 .get("range")
                 .and_then(parse_lsp_position_range)
-                .ok_or_else(|| "selectionRange 包含非法范围".to_string())?;
+                .ok_or_else(|| "selectionRange contains an invalid range".to_string())?;
             if let Some(child) = chain.last().copied() {
                 let contains = (range.start_line, range.start_character)
                     <= (child.start_line, child.start_character)
                     && (range.end_line, range.end_character)
                         >= (child.end_line, child.end_character);
                 if !contains {
-                    return Err("selectionRange 父子范围不是嵌套包含关系".to_string());
+                    return Err(
+                        "selectionRange parent and child ranges are not properly nested"
+                            .to_string(),
+                    );
                 }
                 if range != child {
                     chain.push(range);
@@ -5358,7 +5374,7 @@ mod tests {
             result: Ok(Value::Null),
         });
         assert!(action.is_none());
-        assert!(manager.status.contains("无法重命名"));
+        assert!(manager.status.contains("cannot be renamed"));
 
         manager.pending.insert(
             404,
@@ -5373,7 +5389,7 @@ mod tests {
             result: Err("rename rejected".into()),
         });
         assert!(action.is_none());
-        assert!(manager.status.contains("准备重命名失败"));
+        assert!(manager.status.contains("Preparing rename failed"));
 
         let mut legacy = LspManager::disabled("test");
         legacy.handle_event(ServiceEvent::Initialized(Ok(json!({
@@ -6045,7 +6061,7 @@ mod tests {
         let Some(LspAction::ApplyWorkspaceEdit { changes, label }) = action else {
             panic!("expected range formatting edit action");
         };
-        assert_eq!(label, "格式化选区");
+        assert_eq!(label, "Format selection");
         assert_eq!(changes[&path][0].new_text, "formatted range");
 
         manager.pending.insert(
@@ -6061,7 +6077,7 @@ mod tests {
             result: Ok(json!([])),
         });
         assert!(action.is_none());
-        assert_eq!(manager.status, "选区无需格式化");
+        assert_eq!(manager.status, "The selection does not need formatting");
 
         manager.pending.insert(
             322,
@@ -6076,7 +6092,7 @@ mod tests {
             result: Err("range formatter failed".into()),
         });
         assert!(action.is_none());
-        assert!(manager.status.contains("选区格式化失败"));
+        assert!(manager.status.contains("Range formatting failed"));
     }
 
     #[test]
@@ -6221,7 +6237,7 @@ mod tests {
             .expect("local snippets survive empty LSP result");
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.items[0].label, "say");
-        assert!(manager.status.contains("代码片段"));
+        assert!(manager.status.contains("snippets"));
 
         manager.pending.insert(
             93,
@@ -6442,7 +6458,7 @@ mod tests {
             .next_restart_at
             .is_some_and(|deadline| deadline > Instant::now()));
         assert!(
-            manager.status.contains("重启失败"),
+            manager.status.contains("Failed to restart"),
             "status={}",
             manager.status
         );

@@ -228,7 +228,7 @@ impl GitBlameState {
                 self.receiver = Some(receiver);
             }
             Err(error) => {
-                self.error = Some(format!("无法启动 Git Blame 线程: {error}"));
+                self.error = Some(format!("Unable to start the Git Blame thread: {error}"));
             }
         }
     }
@@ -245,7 +245,7 @@ impl GitBlameState {
             Err(TryRecvError::Disconnected) => {
                 self.receiver = None;
                 self.loading = false;
-                self.error = Some("Git Blame 线程意外退出".into());
+                self.error = Some("The Git Blame thread exited unexpectedly".into());
                 return true;
             }
         };
@@ -279,11 +279,11 @@ impl GitBlameState {
 
     fn label_for(&self, line: u32, now: i64, template: &str) -> Option<String> {
         if self.uncommitted {
-            return Some("未提交更改".into());
+            return Some("Uncommitted changes".into());
         }
         let info = self.line_info(line)?;
         if info.is_uncommitted() {
-            Some("未提交更改".into())
+            Some("Uncommitted changes".into())
         } else {
             Some(format_blame_template(
                 template,
@@ -310,7 +310,7 @@ impl GitBlameState {
 
     pub fn tooltip(&self, line: u32) -> Option<String> {
         if self.uncommitted {
-            return Some("未提交更改\n保存文件后刷新 Git 追溯".into());
+            return Some("Uncommitted changes\nSave the file to refresh Git blame".into());
         }
         let info = self.line_info(line)?;
         Some(format_blame_tooltip(info, self.config.short_hash_len))
@@ -322,11 +322,11 @@ fn run_blame(
     path: &Path,
     ignore_whitespace: bool,
 ) -> Result<Vec<BlameLine>, String> {
-    let repo =
-        rc_git::discover_repo(workspace).ok_or_else(|| "当前工作区不是 Git 仓库".to_string())?;
+    let repo = rc_git::discover_repo(workspace)
+        .ok_or_else(|| "The current workspace is not a Git repository".to_string())?;
     let relative = path
         .strip_prefix(&repo)
-        .map_err(|_| "当前文件不在 Git 仓库根目录内".to_string())?;
+        .map_err(|_| "The current file is not inside a Git repository root".to_string())?;
     rc_git::blame(&repo, relative, ignore_whitespace).map_err(|error| error.to_string())
 }
 
@@ -364,11 +364,11 @@ pub fn format_blame_template(
 
 pub fn format_blame_tooltip(info: &BlameLine, short_hash_len: usize) -> String {
     if info.is_uncommitted() {
-        return "未提交更改\n保存文件后刷新 Git 追溯".into();
+        return "Uncommitted changes\nSave the file to refresh Git blame".into();
     }
     let short_hash: String = info.commit.chars().take(short_hash_len).collect();
     format!(
-        "提交: {short_hash} ({})\n作者: {} <{}>\n日期: {}\n主题: {}",
+        "Commit: {short_hash} ({})\nAuthor: {} <{}>\nDate: {}\nSubject: {}",
         info.commit,
         info.author,
         info.author_email,
@@ -380,17 +380,17 @@ pub fn format_blame_tooltip(info: &BlameLine, short_hash_len: usize) -> String {
 fn relative_time(timestamp: i64, now: i64) -> String {
     let seconds = now.saturating_sub(timestamp).max(0);
     if seconds < 60 {
-        "刚刚".into()
+        "Just now".into()
     } else if seconds < 3_600 {
-        format!("{} 分钟前", seconds / 60)
+        format!("{} minutes ago", seconds / 60)
     } else if seconds < 86_400 {
-        format!("{} 小时前", seconds / 3_600)
+        format!("{} hours ago", seconds / 3_600)
     } else if seconds < 30 * 86_400 {
-        format!("{} 天前", seconds / 86_400)
+        format!("{} days ago", seconds / 86_400)
     } else if seconds < 365 * 86_400 {
-        format!("{} 个月前", seconds / (30 * 86_400))
+        format!("{} months ago", seconds / (30 * 86_400))
     } else {
-        format!("{} 年前", seconds / (365 * 86_400))
+        format!("{} years ago", seconds / (365 * 86_400))
     }
 }
 
@@ -491,7 +491,7 @@ mod tests {
                 7,
                 now,
             ),
-            "abcdef0 Fix parser, Alice (2 分钟前)"
+            "abcdef0 Fix parser, Alice (2 minutes ago)"
         );
         assert_eq!(
             format_blame_template("${authorDate}", &info, 7, now),
@@ -526,8 +526,14 @@ mod tests {
             receiver: None,
             generation: 0,
         };
-        assert_eq!(state.status_label(1, 0).as_deref(), Some("未提交更改"));
-        assert!(state.tooltip(1).unwrap().contains("保存文件后刷新"));
+        assert_eq!(
+            state.status_label(1, 0).as_deref(),
+            Some("Uncommitted changes")
+        );
+        assert!(state
+            .tooltip(1)
+            .unwrap()
+            .contains("Save the file to refresh"));
         state.uncommitted = false;
         assert!(state.status_label(1, 0).is_none());
         assert!(state.toggle_editor_decoration());

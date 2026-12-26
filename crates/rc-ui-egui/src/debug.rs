@@ -1132,16 +1132,14 @@ impl DebugManager {
         let template = r#"{
   "version": "0.2.0",
   // RustCode reads VSCode launch.json files directly.
-  // RustCode 直接兼容 VSCode launch.json。
   //
   // Without an extension host, map adapter types to executables explicitly:
-  // 没有扩展宿主时，可以用 debugAdapters 把 type 映射到适配器程序：
   // "debugAdapters": {
   //   "my-debugger": { "command": "path/to/debug-adapter", "args": [] }
   // },
   "configurations": [
     // {
-    //   "name": "调试当前项目",
+    //   "name": "Debug current project",
     //   "type": "lldb",
     //   "request": "launch",
     //   "program": "${workspaceFolder}/target/debug/your-binary",

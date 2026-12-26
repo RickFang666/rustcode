@@ -61,7 +61,7 @@ impl FindReplaceState {
             self.in_selection = false;
             self.matches.clear();
             self.selected = None;
-            self.error = Some("选区为空，无法仅在选区内查找".into());
+            self.error = Some("The selection is empty; cannot search only in the selection".into());
         }
     }
 

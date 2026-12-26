@@ -99,12 +99,12 @@ pub fn record_recent_workspace_at(
     workspace_file: &Path,
 ) -> Result<Vec<RecentWorkspace>, String> {
     if !crate::workspace::is_code_workspace_file(workspace_file) {
-        return Err("只有 .code-workspace 文件会记入最近工作区".into());
+        return Err("Only .code-workspace files are recorded in recent workspaces".into());
     }
     let canonical = std::fs::canonicalize(workspace_file)
-        .map_err(|error| format!("无法读取工作区文件: {error}"))?;
+        .map_err(|error| format!("Unable to read the workspace file: {error}"))?;
     if !canonical.is_file() {
-        return Err("工作区路径不是文件".into());
+        return Err("The workspace path is not a file".into());
     }
     let mut entries = load_recent_workspaces_from(state_path);
     let key = normalized_key(&canonical);
@@ -131,11 +131,12 @@ pub fn clear_recent_workspaces_at(state_path: &Path) -> Result<(), String> {
 
 fn write_recent_workspaces(state_path: &Path, entries: &[RecentWorkspace]) -> Result<(), String> {
     if let Some(parent) = state_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("无法创建最近工作区目录: {error}"))?;
+        std::fs::create_dir_all(parent).map_err(|error| {
+            format!("Unable to create the recent workspaces directory: {error}")
+        })?;
     }
     let mut text = serde_json::to_string_pretty(entries)
-        .map_err(|error| format!("无法序列化最近工作区: {error}"))?;
+        .map_err(|error| format!("Unable to serialize recent workspaces: {error}"))?;
     text.push('\n');
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -148,10 +149,12 @@ fn write_recent_workspaces(state_path: &Path, entries: &[RecentWorkspace]) -> Re
     let temp =
         state_path.with_file_name(format!(".{file_name}.tmp-{}-{unique}", std::process::id()));
     std::fs::write(&temp, text.as_bytes())
-        .map_err(|error| format!("无法写入最近工作区: {error}"))?;
+        .map_err(|error| format!("Unable to write recent workspaces: {error}"))?;
     if let Err(error) = std::fs::rename(&temp, state_path) {
         let _ = std::fs::remove_file(&temp);
-        return Err(format!("无法替换最近工作区列表: {error}"));
+        return Err(format!(
+            "Unable to replace the recent workspaces list: {error}"
+        ));
     }
     Ok(())
 }

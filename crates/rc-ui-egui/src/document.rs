@@ -131,14 +131,14 @@ impl DocumentState {
     pub fn open(path: PathBuf) -> (Self, String) {
         let disk_stamp = file_stamp(&path);
         let (buffer, load_error, status) = match TextBuffer::load(&path) {
-            Ok(buffer) => (buffer, None, String::from("就绪")),
+            Ok(buffer) => (buffer, None, String::from("Ready")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (TextBuffer::from_str(""), None, String::from("新文件"))
+                (TextBuffer::from_str(""), None, String::from("Untitled"))
             }
             Err(e) => (
                 TextBuffer::from_str(""),
                 Some(e.to_string()),
-                format!("文件读取失败: {e}"),
+                format!("Failed to read the file: {e}"),
             ),
         };
         let first_line = buffer.line_text(0);

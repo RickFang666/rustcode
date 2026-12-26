@@ -481,10 +481,13 @@ impl TerminalInstance {
     }
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         if self.exited {
-            return Err("终端进程已退出".into());
+            return Err("The terminal process has exited".into());
         }
         let Some(session) = self.session.as_mut() else {
-            return Err(self.error.clone().unwrap_or_else(|| "终端尚未启动".into()));
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "The terminal has not started yet".into()));
         };
         session.write(bytes).map_err(|error| error.to_string())
     }
@@ -616,7 +619,7 @@ impl TerminalManager {
         self.spawn_config(
             config,
             None,
-            "RustCode 集成终端（ConPTY / portable-pty）\r\n",
+            "RustCode integrated terminal (ConPTY / portable-pty)\r\n",
         )
     }
 
@@ -630,7 +633,10 @@ impl TerminalManager {
         env: &std::collections::BTreeMap<String, String>,
     ) -> (usize, Result<(), String>) {
         if command.trim().is_empty() {
-            return (self.active, Err("调试终端缺少可执行命令".into()));
+            return (
+                self.active,
+                Err("The debug terminal is missing an executable command".into()),
+            );
         }
         let config = TerminalConfig {
             shell: Some(PathBuf::from(command)),
@@ -649,7 +655,7 @@ impl TerminalManager {
         self.spawn_config(
             config,
             label,
-            "RustCode 调试终端（DAP runInTerminal / ConPTY）\r\n",
+            "RustCode debug terminal (DAP runInTerminal / ConPTY)\r\n",
         )
     }
 
@@ -727,7 +733,7 @@ impl TerminalManager {
 
     pub fn write_active(&mut self, bytes: &[u8]) -> Result<(), String> {
         let Some(instance) = self.active_mut() else {
-            return Err("终端尚未启动".into());
+            return Err("The terminal has not started yet".into());
         };
         let result = instance.write(bytes);
         if let Err(error) = &result {
@@ -1117,11 +1123,14 @@ fn validate_external_uri(uri: &str) -> Result<String, String> {
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace())
     {
-        return Err("终端链接 URI 为空、过长或包含非法空白/控制字符".into());
+        return Err("The terminal link URI is empty, too long, or contains invalid whitespace or control characters".into());
     }
-    let scheme = terminal_uri_scheme(trimmed).ok_or_else(|| "终端链接 URI 协议无效".to_string())?;
+    let scheme = terminal_uri_scheme(trimmed)
+        .ok_or_else(|| "The terminal link URI has an invalid scheme".to_string())?;
     if is_forbidden_external_scheme(&scheme) || scheme == "file" {
-        return Err(format!("出于安全原因禁止外部打开 {scheme}: URI"));
+        return Err(format!(
+            "Opening {scheme}: URIs externally is blocked for security reasons"
+        ));
     }
     let rest = trimmed
         .split_once(':')
@@ -1142,7 +1151,9 @@ fn validate_external_uri(uri: &str) -> Result<String, String> {
         _ => !rest.is_empty(),
     };
     if !valid {
-        return Err(format!("终端链接 URI 不符合 {scheme}: 协议格式"));
+        return Err(format!(
+            "The terminal link URI does not match the {scheme}: scheme format"
+        ));
     }
     Ok(scheme)
 }
@@ -1312,7 +1323,7 @@ pub fn terminal_url_scheme_allowed(
     let scheme = validate_external_uri(url)?;
     if !policy.allows(&scheme) {
         return Err(format!(
-            "终端链接协议 {scheme} 未在 terminal.integrated.allowedLinkSchemes 中允许"
+            "The terminal link scheme {scheme} is not allowed by terminal.integrated.allowedLinkSchemes"
         ));
     }
     Ok(scheme)
@@ -1334,7 +1345,7 @@ pub fn open_external_url_with_policy(url: &str, policy: &TerminalLinkPolicy) -> 
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|error| format!("无法启动系统链接处理器: {error}"))?;
+        .map_err(|error| format!("Unable to start the system link handler: {error}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
     });
