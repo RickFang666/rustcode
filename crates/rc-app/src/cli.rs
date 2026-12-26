@@ -8,6 +8,9 @@ use rc_core::TextBuffer;
 use rc_search::{search, SearchOptions};
 use rc_syntax::{engine_for, language_for_path, PlainEngine, SyntaxEngine};
 use rc_ui::EditorView;
+use rc_workspace::toolchain::{
+    RustAnalyzerSource, RustAnalyzerStatus, ToolStatus, ToolchainReport,
+};
 use rc_workspace::{Keymap, Settings};
 
 const USAGE: &str = "\
@@ -22,6 +25,8 @@ COMMANDS:
     search <pattern> [path] Search a directory while honoring .gitignore
     bench [--json]          Run built-in edit, file, syntax, search and terminal benchmarks
     info                    Show settings, keybindings and extension directories
+    doctor [--json]         Check the Rust toolchain and rust-analyzer status
+    setup rust-analyzer     Install rust-analyzer via rustup (explicit, never automatic)
     demo                    Demonstrate core editing, undo, comment and search operations
     import-vscode [source]  Import a VS Code User profile into RustCode
     gui [path]              Open a file or folder in the GUI (default for GUI builds)
@@ -122,6 +127,8 @@ pub fn run<I: Iterator<Item = String>>(args: I) -> i32 {
         },
         "bench" => cmd_bench(opts.json),
         "info" => cmd_info(),
+        "doctor" => cmd_doctor(opts.json),
+        "setup" => cmd_setup(positional.get(1).map(String::as_str)),
         "demo" => cmd_demo(),
         "import-vscode" => cmd_import_vscode(positional.get(1).map(Path::new), &opts),
         #[cfg(feature = "gui")]
@@ -453,6 +460,172 @@ fn cmd_info() -> i32 {
     println!("  directory      {ext_dir} ({loaded} loaded)");
 
     0
+}
+
+fn cmd_doctor(json_output: bool) -> i32 {
+    let report = rc_workspace::toolchain::detect_toolchain();
+    if json_output {
+        match serde_json::to_string_pretty(&report) {
+            Ok(text) => println!("{text}"),
+            Err(error) => {
+                eprintln!("error: failed to serialize the toolchain report: {error}");
+                return 1;
+            }
+        }
+        return doctor_exit_code(&report);
+    }
+    print!("{}", render_doctor_report(&report));
+    doctor_exit_code(&report)
+}
+
+/// `doctor` exits non-zero when a required tool is missing; the JSON report is
+/// still printed on stdout so GUI integrations can ignore the exit code.
+fn doctor_exit_code(report: &ToolchainReport) -> i32 {
+    if report.is_healthy() {
+        0
+    } else {
+        1
+    }
+}
+
+fn render_doctor_report(report: &ToolchainReport) -> String {
+    let mut out = String::from("RustCode toolchain doctor\n\n");
+    push_tool_status(&mut out, "rustup", &report.rustup);
+    push_tool_status(&mut out, "cargo", &report.cargo);
+    push_tool_status(&mut out, "rustc", &report.rustc);
+    push_rust_analyzer_status(&mut out, &report.rust_analyzer);
+
+    out.push_str("\nenvironment\n");
+    push_env_path(
+        &mut out,
+        "RUSTUP_HOME",
+        report.environment.rustup_home.as_deref(),
+    );
+    push_env_path(
+        &mut out,
+        "CARGO_HOME",
+        report.environment.cargo_home.as_deref(),
+    );
+    out.push('\n');
+
+    if report.is_healthy() {
+        out.push_str("Toolchain is ready for Rust editing.\n");
+    } else {
+        out.push_str("Problems found:\n");
+        if !report.cargo.available {
+            out.push_str("  - cargo is not available; install Rust from https://rustup.rs.\n");
+        }
+        if !report.rustc.available {
+            out.push_str("  - rustc is not available; install Rust from https://rustup.rs.\n");
+        }
+        if !report.rust_analyzer.available {
+            out.push_str(
+                "  - rust-analyzer is not installed. Install it explicitly with:\n      rustcode setup rust-analyzer\n",
+            );
+            out.push_str(
+                "    This runs `rustup component add rust-analyzer`; RustCode never installs it during startup.\n",
+            );
+        }
+    }
+    out
+}
+
+fn push_tool_status(out: &mut String, label: &str, status: &ToolStatus) {
+    let state = if status.available { "found" } else { "missing" };
+    out.push_str(&format!("  {label:<15} {state}"));
+    if let Some(version) = &status.version {
+        out.push_str(&format!("    {version}"));
+    }
+    out.push('\n');
+    if let Some(path) = &status.path {
+        out.push_str(&format!("  {:<15} {}\n", "path", path.display()));
+    }
+    if let Some(error) = &status.error {
+        out.push_str(&format!("  {:<15} {error}\n", "error"));
+    }
+}
+
+fn push_rust_analyzer_status(out: &mut String, status: &RustAnalyzerStatus) {
+    let state = if status.available { "found" } else { "missing" };
+    out.push_str(&format!("  {:<15} {state}", "rust-analyzer"));
+    if let Some(version) = &status.version {
+        out.push_str(&format!("    {version}"));
+    }
+    out.push('\n');
+    if let Some(path) = &status.path {
+        out.push_str(&format!("  {:<15} {}\n", "path", path.display()));
+    }
+    if let Some(source) = status.source {
+        let label = match source {
+            RustAnalyzerSource::Rustup => "rustup toolchain",
+            RustAnalyzerSource::CargoHome => "CARGO_HOME/bin rustup proxy",
+            RustAnalyzerSource::Path => "PATH",
+        };
+        out.push_str(&format!("  {:<15} {label}\n", "source"));
+    }
+    if let Some(error) = &status.error {
+        out.push_str(&format!("  {:<15} {error}\n", "error"));
+    }
+}
+
+fn push_env_path(out: &mut String, label: &str, value: Option<&Path>) {
+    match value {
+        Some(path) => out.push_str(&format!("  {label:<15} {}\n", path.display())),
+        None => out.push_str(&format!("  {label:<15} not set\n")),
+    }
+}
+
+fn cmd_setup(component: Option<&str>) -> i32 {
+    match component {
+        Some("rust-analyzer") => cmd_setup_rust_analyzer(),
+        Some(other) => {
+            eprintln!("error: unknown setup component `{other}`; expected `rust-analyzer`");
+            eprintln!("usage: rustcode setup rust-analyzer");
+            2
+        }
+        None => {
+            eprintln!("error: `setup` requires a component");
+            eprintln!("usage: rustcode setup rust-analyzer");
+            2
+        }
+    }
+}
+
+fn cmd_setup_rust_analyzer() -> i32 {
+    println!("Installing rust-analyzer with rustup...");
+    match rc_workspace::toolchain::install_rust_analyzer() {
+        Ok(summary) => {
+            if !summary.stdout.is_empty() {
+                println!("{}", summary.stdout);
+            }
+            if !summary.stderr.is_empty() {
+                eprintln!("{}", summary.stderr);
+            }
+            let report = rc_workspace::toolchain::detect_toolchain();
+            if report.rust_analyzer.available {
+                match report.rust_analyzer.version.as_deref() {
+                    Some(version) => println!("{version} is ready."),
+                    None => println!("rust-analyzer is ready."),
+                }
+                0
+            } else {
+                eprintln!(
+                    "error: rustup reported success, but rust-analyzer is still not usable: {}",
+                    report
+                        .rust_analyzer
+                        .error
+                        .as_deref()
+                        .unwrap_or("no diagnostic available")
+                );
+                eprintln!("Try running `rust-analyzer --version` in a terminal.");
+                1
+            }
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            1
+        }
+    }
 }
 
 const IMPORT_FILE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -987,5 +1160,69 @@ mod tests {
         assert_eq!(summary.entries.len(), 1);
         assert!(!destination.exists());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn sample_report(healthy: bool) -> ToolchainReport {
+        ToolchainReport {
+            schema_version: 1,
+            rustup: ToolStatus {
+                available: true,
+                path: Some(PathBuf::from("/usr/bin/rustup")),
+                version: Some("rustup 1.28.1".to_string()),
+                error: None,
+            },
+            cargo: ToolStatus {
+                available: true,
+                path: Some(PathBuf::from("/usr/bin/cargo")),
+                version: Some("cargo 1.75.0".to_string()),
+                error: None,
+            },
+            rustc: ToolStatus {
+                available: true,
+                path: Some(PathBuf::from("/usr/bin/rustc")),
+                version: Some("rustc 1.75.0".to_string()),
+                error: None,
+            },
+            rust_analyzer: RustAnalyzerStatus {
+                available: healthy,
+                path: None,
+                version: None,
+                source: None,
+                managed_by_rustup: false,
+                error: None,
+                install_command: (!healthy).then(|| "rustcode setup rust-analyzer".to_string()),
+            },
+            environment: rc_workspace::toolchain::ToolchainEnvironment {
+                rustup_home: None,
+                cargo_home: Some(PathBuf::from("/home/user/.cargo")),
+            },
+        }
+    }
+
+    #[test]
+    fn doctor_report_prompts_for_explicit_rust_analyzer_setup() {
+        let text = render_doctor_report(&sample_report(false));
+        assert!(text.contains("rust-analyzer   missing"));
+        assert!(text.contains("rustcode setup rust-analyzer"));
+        assert!(text.contains("never installs it during startup"));
+        assert_eq!(doctor_exit_code(&sample_report(false)), 1);
+    }
+
+    #[test]
+    fn doctor_report_is_clean_when_toolchain_is_ready() {
+        let report = sample_report(true);
+        let text = render_doctor_report(&report);
+        assert!(text.contains("Toolchain is ready for Rust editing."));
+        assert!(!text.contains("Problems found"));
+        assert_eq!(doctor_exit_code(&report), 0);
+    }
+
+    #[test]
+    fn setup_requires_a_known_component() {
+        assert_eq!(run(["setup".to_string()].into_iter()), 2);
+        assert_eq!(
+            run(["setup".to_string(), "cargo-hack".to_string()].into_iter()),
+            2
+        );
     }
 }

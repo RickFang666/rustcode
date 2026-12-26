@@ -8,6 +8,7 @@ pub mod lsp;
 pub mod problem_matchers;
 pub mod settings;
 pub mod tasks;
+pub mod toolchain;
 pub mod watcher;
 
 pub use file_ops::{
@@ -24,6 +25,10 @@ pub use tasks::{
     CustomProblemMatcher, ProblemBackgroundMatcher, ProblemFileLocation, ProblemPattern,
     TaskDefinition, TaskDependsOrder, TaskExecution, TaskGroup, TaskInput, TaskInputKind,
     TaskInputOption, TaskOptions, TaskPresentation, TaskProblemMatcher,
+};
+pub use toolchain::{
+    detect_toolchain, install_rust_analyzer, DetectOptions, InstallSummary, RustAnalyzerSource,
+    RustAnalyzerStatus, ToolStatus, ToolchainError, ToolchainReport,
 };
 pub use watcher::{FileEvent, Watcher};
 
