@@ -17697,6 +17697,9 @@ fn run_typing_benchmark(
     full_syntax_reparse: bool,
 ) -> Result<TypingBenchOutcome, String> {
     let mut app = EditorApp::new(path.clone());
+    // The constructor schedules a deferred initial Outline parse. Benchmark the
+    // post-edit refresh explicitly instead of racing that startup worker.
+    app.outline_refresh_due = None;
     app.benchmark_full_syntax_reparse = full_syntax_reparse;
     app.document.cursor = Point::new(cursor_line, 0);
     app.document.anchor = app.document.cursor;
