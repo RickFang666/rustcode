@@ -99,7 +99,7 @@ jobs:
           path: dist
       - name: List release assets
         run: ls -lh dist
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, 'preview') || contains(github.ref_name, 'rc') }}
