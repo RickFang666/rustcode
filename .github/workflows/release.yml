@@ -23,7 +23,7 @@ jobs:
       - name: Package portable archive
         shell: pwsh
         run: ./scripts/package-windows.ps1 -Version "${{ github.ref_name }}" -SkipBuild
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-windows-x64
           path: |
@@ -54,7 +54,7 @@ jobs:
           lipo -info target/release/rustcode
       - name: Package macOS app bundle
         run: bash scripts/package-macos.sh "${{ github.ref_name }}" universal
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-macos-universal
           path: |
@@ -80,7 +80,7 @@ jobs:
         run: cargo build --release -p rc-app --features gui
       - name: Package Linux archive
         run: bash scripts/package-linux.sh "${{ github.ref_name }}" x86_64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: package-linux-x86_64
           path: |
